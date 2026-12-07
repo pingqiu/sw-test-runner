@@ -11,6 +11,9 @@ writes one record with --json:
   fail     the findings that make it FAIL
   unknown  the findings that make it UNKNOWN
   notes    observations that never decide (optional)
+  run      the run's identity (run_identity.py, from the run header):
+           product_sha, runner_sha, scenario, scenario_sha256, seed,
+           box_class
 
 This combines the two records, and nothing else: it reads no history and
 decides no finding of its own beyond the pairing.
@@ -22,7 +25,12 @@ a FAIL in either run is a FAIL (the twin's is a defect without the fault).
   FAIL     the fault run FAILs, or the twin FAILs.
   UNKNOWN  either record is not what it claims: not of this cell's fault
            (or twin) mode, a verdict outside the three, a PASS that carries
-           findings or a FAIL that carries none; no twin run for a cell that
+           findings or a FAIL that carries none; a record without the run's
+           identity, or with one of product_sha, runner_sha, scenario,
+           scenario_sha256 or box_class empty; a twin from another run (any
+           identity field, seed included, not equal to the fault run's: an
+           old build or another scenario cannot validate a fault run); no
+           twin run for a cell that
            has one, or a twin given to a cell without one; the fault run
            UNKNOWN; the twin not PASS.
   PASS     both PASS.
@@ -34,7 +42,15 @@ twin:); notes likewise, and they never decide.
 """
 import argparse
 import json
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from run_identity import FIELDS as IDENTITY  # noqa: E402
+
+# The identity fields a run must record (the seed may be empty: a cell with
+# no generator has none; it must still be equal).
+IDENTITY_REQUIRED = tuple(f for f in IDENTITY if f != 'seed')
 
 TWIN = 'none'
 
@@ -59,7 +75,8 @@ VERDICTS = ('PASS', 'FAIL', 'UNKNOWN')
 
 # The checks of the pairing, by name; the tests switch each off in turn to
 # show a control depends on it.
-CHECKS = ('record', 'mode', 'fault_fail', 'twin_fail', 'twin_missing', 'twin_extra', 'fault_unknown', 'twin_not_pass')
+CHECKS = ('record', 'mode', 'identity', 'same_run', 'fault_fail', 'twin_fail', 'twin_missing', 'twin_extra', 'fault_unknown',
+          'twin_not_pass')
 DISABLED = {}
 
 
@@ -91,7 +108,7 @@ def combine(cell, fault, twin):
     if cell not in CELLS:
         raise ValueError('unknown cell %r (cells: %s)' % (cell, ', '.join(sorted(CELLS))))
     spec = CELLS[cell]
-    out = {'cell': cell, 'rule': None, 'verdict': None, 'fault': None, 'twin': None,
+    out = {'cell': cell, 'rule': None, 'verdict': None, 'run': None, 'fault': None, 'twin': None,
            'fail': [], 'unknown': [], 'notes': []}
     U, F = out['unknown'].append, out['fail'].append
 
@@ -106,12 +123,22 @@ def combine(cell, fault, twin):
             if want == 'twin' and m != spec['twin']:
                 U('%s: mode %r is not the twin of %s (%s)' % (label, m, cell, spec['twin']))
         row = {'mode': m, 'verdict': j.get('verdict') if isinstance(j, dict) else None}
+        ident = j.get('run') if isinstance(j, dict) else None
+        if _on('identity'):
+            if not isinstance(ident, dict):
+                U("%s: the run's identity not recorded" % label)
+            else:
+                empty = [f for f in IDENTITY_REQUIRED if not ident.get(f)]
+                if empty:
+                    U("%s: the run's identity not recorded in full (%s empty)" % (label, ', '.join(empty)))
+        row['run'] = ident if isinstance(ident, dict) else None
         if isinstance(j, dict):
             for x in j.get('notes') or []:
                 out['notes'].append('%s: %s' % (label, x))
         return row
 
     out['fault'] = take('fault run', fault, 'fault')
+    out['run'] = out['fault']['run']
     out['rule'] = spec['rule'].get(out['fault']['mode'])
     fv = out['fault']['verdict']
     if fv == 'FAIL' and _on('fault_fail'):
@@ -128,6 +155,11 @@ def combine(cell, fault, twin):
             U('no twin run: the fault run\'s verdict is not attributable to the fault')
     else:
         out['twin'] = take('twin', twin, 'twin')
+        fr, tr = out['fault']['run'], out['twin']['run']
+        if fr is not None and tr is not None and _on('same_run'):
+            diff = [f for f in IDENTITY if (fr.get(f) or '') != (tr.get(f) or '')]
+            if diff:
+                U('twin from another run: %s' % '; '.join("%s %r, the fault run's %r" % (f, tr.get(f), fr.get(f)) for f in diff))
         tv = out['twin']['verdict']
         if tv == 'FAIL' and _on('twin_fail'):
             for x in twin.get('fail') or []:

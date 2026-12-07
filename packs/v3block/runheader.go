@@ -29,7 +29,20 @@ var runHeaderFields = []string{"product_loop_interval"}
 // lowercase hex commit id (7 to 64 digits, as git prints it) or refused.
 // upgrade_cell, the v1.1 upgrade scenario's cell, from which UP reads which
 // rows the run exercises (rolling, finalize: the format gate's).
-var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha", "upgrade_cell"}
+// scenario, scenario_sha256 and box_class, with product_sha, runner_sha and
+// gen_seed the run's identity, by which a chaos cell's twin is shown to be
+// its fault run's twin: the scenario file and the hash of its content (the
+// run bundle's, given to the scenario as scenario_file and scenario_sha256;
+// 64 lowercase hex digits) and the class of box the run ran on; none of
+// them may hold a space or an unresolved template.
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha", "upgrade_cell", "scenario", "scenario_sha256", "box_class"}
+
+// runHeaderWords are the optional fields that must be one word (no space,
+// no unresolved template) when set.
+var runHeaderWords = map[string]bool{"scenario": true, "scenario_sha256": true, "box_class": true}
+
+// sha256Hex is a SHA-256 as lowercase hex.
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // runHeaderGiven are the settings recorded whenever a step gives the param,
 // empty included: upgrade_back, the v1.1 upgrade scenario's back cell, where
@@ -104,6 +117,12 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		if v := act.Params[k]; v != "" {
 			if runHeaderSHAs[k] && !commitID.MatchString(v) {
 				return nil, fmt.Errorf("v3_run_header: %s %q is not a commit id (7 to 64 lowercase hex digits)", k, v)
+			}
+			if runHeaderWords[k] && (strings.ContainsAny(v, " \t\r\n") || strings.Contains(v, "{{")) {
+				return nil, fmt.Errorf("v3_run_header: %s %q is not one word (a space or an unresolved template)", k, v)
+			}
+			if k == "scenario_sha256" && !sha256Hex.MatchString(v) {
+				return nil, fmt.Errorf("v3_run_header: scenario_sha256 %q is not 64 lowercase hex digits", v)
 			}
 			res[k] = v
 		}
