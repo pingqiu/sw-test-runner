@@ -213,9 +213,6 @@ class Tool(unittest.TestCase):
             self.assertEqual(json.loads(p.stdout)['lines']['L3']['verdict'], 'FAIL')
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 def busy(v, k, t):
     """The v1.1.3 known issue as the renewer records it: the re-grant's
@@ -306,3 +303,7 @@ class KnownIssue(unittest.TestCase):
             self.assertEqual(got['verdict'], oj.KNOWN_ISSUE, got)
             self.assertEqual(got['summary'], oj.KNOWN_ISSUE_SUMMARY)
             self.assertEqual(code, 4, got)
+
+
+if __name__ == '__main__':
+    unittest.main()
