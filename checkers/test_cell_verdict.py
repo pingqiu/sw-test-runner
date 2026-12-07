@@ -13,8 +13,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cell_verdict as cv  # noqa: E402
 
 
-def run(verdict, mode, fail=(), unknown=(), notes=None, key='mode'):
+IDENT = {'product_sha': '0123456789abcdef0123456789abcdef01234567', 'runner_sha': 'fedcba9876543210fedcba9876543210fedcba98',
+         'scenario': 'scenarios/v3block/x2-late-mutation.yaml',
+         'scenario_sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+         'seed': '', 'box_class': 'd4s_v5'}
+
+
+def run(verdict, mode, fail=(), unknown=(), notes=None, key='mode', ident=None, **change):
     j = {'verdict': verdict, key: mode, 'fail': list(fail), 'unknown': list(unknown)}
+    j['run'] = dict(IDENT if ident is None else ident, **change)
     if notes is not None:
         j['notes'] = list(notes)
     return j
@@ -37,7 +44,7 @@ class Green(unittest.TestCase):
         self.assertIn('fence latches', out['rule'])
 
     def test_a_cell_without_a_twin(self):
-        out = cv.combine('X7', {'verdict': 'PASS', 'fail': [], 'unknown': []}, None)
+        out = cv.combine('X7', {'verdict': 'PASS', 'fail': [], 'unknown': [], 'run': dict(IDENT)}, None)
         self.assertEqual(out['verdict'], 'PASS', out)
         self.assertIsNone(out['twin'])
 
@@ -103,11 +110,55 @@ class RedUnknown(unittest.TestCase):
         self.assertUnknown(cv.combine('X2', run('OK', 'hold'), PASS_TWIN), 'inconsistent')
 
     def test_a_twin_given_to_a_cell_without_one(self):
-        self.assertUnknown(cv.combine('X7', {'verdict': 'PASS', 'fail': [], 'unknown': []}, PASS_TWIN), 'has no twin')
+        self.assertUnknown(cv.combine('X7', {'verdict': 'PASS', 'fail': [], 'unknown': [], 'run': dict(IDENT)}, PASS_TWIN),
+                           'has no twin')
 
     def test_an_unknown_cell(self):
         with self.assertRaises(ValueError):
             cv.combine('X9', PASS_FAULT, PASS_TWIN)
+
+
+class RedIdentity(unittest.TestCase):
+    """The twin must be this fault run's twin: the same product build, runner
+    checkout, scenario file and content, seed and box class; only the fault
+    mode differs."""
+
+    def assertUnknown(self, out, why):
+        self.assertEqual(out['verdict'], 'UNKNOWN', out)
+        self.assertIn(why, ' '.join(out['unknown']))
+
+    def test_the_identity_is_carried(self):
+        out = cv.combine('X2', PASS_FAULT, PASS_TWIN)
+        self.assertEqual(out['run'], IDENT)
+
+    def test_a_twin_from_another_run(self):
+        for k, other in (('product_sha', 'abcdef0'), ('runner_sha', 'abcdef0'), ('scenario', 'scenarios/v3block/x8-feature-skew.yaml'),
+                         ('scenario_sha256', 'f' * 64), ('seed', '7'), ('box_class', 'd8s_v5')):
+            with self.subTest(field=k):
+                self.assertUnknown(cv.combine('X2', PASS_FAULT, run('PASS', 'none', **{k: other})), 'twin from another run')
+
+    def test_a_fault_run_without_its_identity(self):
+        f = dict(PASS_FAULT)
+        del f['run']
+        self.assertUnknown(cv.combine('X2', f, PASS_TWIN), 'identity not recorded')
+
+    def test_a_twin_without_its_identity(self):
+        t = dict(PASS_TWIN)
+        del t['run']
+        self.assertUnknown(cv.combine('X2', PASS_FAULT, t), 'identity not recorded')
+
+    def test_an_identity_missing_a_field(self):
+        for k in ('product_sha', 'runner_sha', 'scenario', 'scenario_sha256', 'box_class'):
+            with self.subTest(field=k):
+                self.assertUnknown(cv.combine('X2', run('PASS', 'hold', **{k: ''}), run('PASS', 'none', **{k: ''})),
+                                   'identity not recorded')
+
+    def test_a_single_run_cell_needs_its_identity_too(self):
+        self.assertUnknown(cv.combine('X7', {'verdict': 'PASS', 'fail': [], 'unknown': []}, None), 'identity not recorded')
+
+    def test_a_fault_fail_stands_whatever_the_twin(self):
+        out = cv.combine('X2', run('FAIL', 'hold', fail=['x']), run('PASS', 'none', product_sha='abcdef0'))
+        self.assertEqual(out['verdict'], 'FAIL', out)
 
 
 class Mutations(unittest.TestCase):
@@ -115,7 +166,7 @@ class Mutations(unittest.TestCase):
 
     def red_controls(self):
         suite = unittest.TestSuite()
-        for cls in (RedFail, RedUnknown):
+        for cls in (RedFail, RedUnknown, RedIdentity):
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(cls))
         r = unittest.TestResult()
         suite.run(r)
