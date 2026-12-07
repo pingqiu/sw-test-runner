@@ -47,6 +47,13 @@ class Hist:
             'tries': 10, 'readable': 10, 'change': {'first': ref(b), 'last_before': ref(a)}})
 
 
+def level(h, lv, t=50 * S):
+    """The master's own answer: format level lv, read before the stop."""
+    h.add(kind='observe', verb='format_level', from_mono_ns=t - S // 10, mono_ns=t,
+          result={'cluster_format_level': {'exit': 0, 'text': ['format level %d' % lv]}})
+    return h
+
+
 def run(answered_s, vols=8, restart='ok', **kw):
     """A stop at 100 s and a restart answering answered_s after it."""
     h = Hist()
@@ -69,11 +76,39 @@ class Judge(unittest.TestCase):
         self.assertIn('not below V_min', ' '.join(j['fail']))
 
     def test_red_a_fence_inside_validity_is_a_product_defect(self):
-        h = run(6.0, vols=7)
+        h = level(run(6.0, vols=7), 1)
         h.lost('v008', 102 * S, 103 * S)
         j = xj.judge(h.recs)
         self.assertEqual(j['verdict'], 'FAIL')
         self.assertIn('v008 fenced inside the restart budget (a product defect', ' '.join(j['fail']))
+
+    def test_restart_budget_at_a_slow_renewal_is_6_6_s(self):
+        # (2/3)(V_min - S - 2.4) >= R: at R = 2 s (the renewal call's
+        # timeout) S <= 12 - 2.4 - 3 = 6.6 s
+        self.assertEqual(xj.judge(run(5.9).recs)['budget_slow_s'], 6.6)
+
+    def test_red_a_fence_past_the_slow_renewal_budget_is_not_called_a_product_defect(self):
+        h = level(run(8.0, vols=7), 1)
+        h.lost('v008', 103 * S, 104 * S)
+        j = xj.judge(h.recs)
+        self.assertEqual(j['verdict'], 'FAIL')
+        fails = ' '.join(j['fail'])
+        self.assertIn('v008 fenced past the restart budget at a slow renewal', fails)
+        self.assertNotIn('product defect', fails)
+
+    def test_red_a_fence_without_format_level_1_is_not_called_a_product_defect(self):
+        # the floor holds at format level 1 only (level 0 caps a renewal at
+        # the persisted horizon)
+        for setup in (lambda h: h, lambda h: level(h, 0)):
+            h = setup(run(6.0, vols=7))
+            h.lost('v008', 102 * S, 103 * S)
+            j = xj.judge(h.recs)
+            self.assertEqual(j['verdict'], 'FAIL')
+            fails = ' '.join(j['fail'])
+            self.assertNotIn('product defect', fails)
+            self.assertIn('format level', fails)
+        self.assertEqual(xj.judge(level(run(5.9), 1).recs)['format_level'], 1)
+        self.assertEqual(xj.judge(run(5.9).recs)['format_level'], None)
 
     def test_restart_budget_at_the_product_defaults_is_9_6_s(self):
         # B = V_min - the link's reconnect back-off (up to 2.4 s), a prompt
