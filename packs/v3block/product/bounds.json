@@ -3781,7 +3781,7 @@
   },
   {
     "id": "x5-store-full.yaml: env supervise_seconds",
-    "value": "240s",
+    "value": "600s",
     "basis": "unmeasured"
   },
   {
@@ -3797,6 +3797,16 @@
   {
     "id": "x5-store-full.yaml: master[1] exec timeout",
     "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: provenance[1] exec timeout",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {

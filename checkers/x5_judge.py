@@ -39,22 +39,37 @@ holder start; no restart loop.
            start served) and its first cut after it typed or ok (an ok cut
            judged as above); or unknown with the exit code 75
            (exitWorkspaceRetry, cmd/blockvolume/process_exit.go:19), from
-           the restart's own record or the holder_exit record of that pid,
-           and the reason startup_probe_timeout from the holder_exit record
-           (the holder's final exiting line). Every unit relaunch of the
-           volume after the kill (unit_restart) follows an exit 75, and a
-           holder_exit record of the pid it replaced, if any, names
-           startup_probe_timeout.
+           the launch wrapper's exit file: the restart's own record or the
+           holder_exit record of that pid. The exit code decides, whatever
+           the reason (the product exits 75 with assignment_timeout or
+           lease_expired, among others). The reason, from the holder's
+           final exiting line (holder_exit), is an observation: recorded in
+           the output (start, cycles, notes), never a FAIL or an UNKNOWN,
+           and none recorded is no UNKNOWN. Every unit relaunch of the
+           volume after the kill (unit_restart) up to the start limit
+           (record 4) follows an exit 75, by its exit code alone.
   record 4 no restart loop by the shipped unit
-           (deploy/systemd/sw-blockvolume.service at the product pin:
+           (deploy/systemd/sw-blockvolume.service:
            StartLimitIntervalSec=600 :10, StartLimitBurst=10 :11,
-           RestartSec=5s :77): a loop is more than StartLimitBurst unit
-           relaunches launched at their due time (exit + RestartSec, within
-           the runner's launch allowance UNIT_LAUNCH_ALLOWANCE_S of
-           checkers/history_check.py) inside one StartLimitIntervalSec. Each
-           relaunch record's launch timing is read by
-           history_check.unit_timing. The holder's /status capacity field
-           is an observation only; it decides nothing.
+           RestartSec=5s :79): a loop is the unit's start limit reached,
+           StartLimitBurst starts (the start after the kill and the unit's
+           relaunches) inside one StartLimitIntervalSec. A relaunch counts
+           at its launch time when launched at its due time (exit +
+           RestartSec, within the runner's launch allowance
+           UNIT_LAUNCH_ALLOWANCE_S of checkers/history_check.py; each
+           relaunch record's launch timing read by
+           history_check.unit_timing). Relaunches after the start that
+           reached the limit are the runner's unit emulation past the
+           unit's limit: not judged. The watch covers the unit's interval:
+           after a start that exited 75 and no limit reached, the last
+           healthy look after the kill is at least StartLimitIntervalSec
+           after that start, unless a healthy look after the last start
+           shows the holder served. Each start's and exit's time (seconds
+           after the kill) is in the output (cycles), so the verdict shows
+           the cadence. The holder's /status capacity field is an
+           observation only; it decides nothing.
+  build    the run header's product_sha and runner_sha are recorded in the
+           output (build); they decide nothing.
 
   FAIL     untyped_cut: a cut of record 1, or the first cut after a start
            that served, untyped; ok_cut_unreadable: an ok cut whose next
@@ -62,11 +77,10 @@ holder start; no restart loop.
            acknowledged block not ok or with other content; verify_findings:
            a verify of the volume after the window start with findings (a
            verify an ok cut was judged by counts under ok_cut_unreadable);
-           other_exit: the start's exit other than 75, or 75 with a reason
-           other than startup_probe_timeout, or a relaunch after an exit
-           other than 75 (or a recorded reason other than
-           startup_probe_timeout); restart_loop: relaunches beyond the burst
-           inside the interval.
+           other_exit: the start's exit code other than 75, or a judged
+           relaunch after an exit code other than 75; restart_loop: the
+           unit's start limit reached at the RestartSec cadence inside its
+           interval.
   UNKNOWN  no cut answering remote_full and no store sample with no
            writable volume (the store did not fill: the cell did not run);
            a store sample gap above 2 x every (the sampler's recorded
@@ -80,10 +94,11 @@ holder start; no restart loop.
            complete, or DUR not PASS or not given; no ok kill, no restart,
            or a restart refused or never answered; a start that neither
            served nor exited with a recorded code (an exit whose code was
-           not recorded); exit 75 with no reason recorded; a relaunch
-           record with no or an inconsistent launch timing, or a RestartSec
-           other than the shipped unit's; relaunches beyond the burst only
-           when the runner's late launches are counted. Mode none: a cut
+           not recorded); a judged relaunch record with no or an
+           inconsistent launch timing, or a RestartSec other than the
+           shipped unit's; the start limit reached only when the runner's
+           late launches are counted; a start that exited 75 with the watch
+           short of the unit's interval (above). Mode none: a cut
            answering remote_full or a sample with no writable volume (the
            twin filled the store), a typed cut that is not ok, or a start
            that did not serve, or its first cut not ok (the twin did not
@@ -106,9 +121,8 @@ OUTCOMES = Path(__file__).resolve().parent.parent / 'packs' / 'v3block' / 'produ
 CUT_PATH = 'ops chunk cut'
 FULL_CODE = 'remote_full'           # core/host/volume/chunk_control.go:459-460
 EXIT_RETRY = 75                     # cmd/blockvolume/process_exit.go:19 exitWorkspaceRetry
-START_REASON = 'startup_probe_timeout'
-# The shipped unit, deploy/systemd/sw-blockvolume.service at the product pin.
-RESTART_SEC = 5                     # :77 RestartSec=5s
+# The shipped unit, deploy/systemd/sw-blockvolume.service.
+RESTART_SEC = 5                     # :79 RestartSec=5s
 START_LIMIT_BURST = 10              # :11 StartLimitBurst=10
 START_LIMIT_INTERVAL = 600          # :10 StartLimitIntervalSec=600 (seconds)
 X5_FULL_WINDOW_S = 900              # the cell's window after the first full answer (product/bounds.json: unmeasured)
@@ -149,6 +163,12 @@ def _ops(recs, verb, volume):
 def _obs(recs, verb, volume=None):
     return [r for r in recs if r['kind'] == 'observe' and r.get('verb') == verb
             and (volume is None or r.get('volume') == volume or _res(r).get('volume') == volume)]
+
+
+def _build(recs):
+    """The builds of record from the run header (none when absent)."""
+    res = _res(next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None))
+    return {'product_sha': res.get('product_sha') or None, 'runner_sha': res.get('runner_sha') or None}
 
 
 def _writable(r):
@@ -224,8 +244,8 @@ def judge(recs, mode, volume='v001', checks=None, codes=None):
     if mode not in ('fill', 'none'):
         raise ValueError('mode must be fill or none')
     codes = cut_codes() if codes is None else codes
-    out = {'verdict': None, 'mode': mode, 'volume': volume, 'fail': [], 'unknown': [], 'window': None, 'cuts': [],
-           'start': None, 'relaunches': 0, 'max_sample_gap_s': None, 'ok_cut_verifies': []}
+    out = {'verdict': None, 'mode': mode, 'volume': volume, 'fail': [], 'unknown': [], 'notes': [], 'build': _build(recs),
+           'window': None, 'cuts': [], 'start': None, 'relaunches': 0, 'cycles': [], 'max_sample_gap_s': None, 'ok_cut_verifies': []}
     U = out['unknown'].append
     cuts = _ops(recs, 'cut', volume)
     fills = _ops(recs, 'fill', volume)
@@ -295,7 +315,7 @@ def judge(recs, mode, volume='v001', checks=None, codes=None):
         U('no read of an acknowledged block after the window start')
 
     # Record 3: the start after the kill.
-    _record3(out, recs, volume, kill, cuts, codes, checks, mode)
+    first = _record3(out, recs, volume, kill, cuts, codes, checks, mode)
 
     # Record 2's verify: every verify after the window start, those an ok
     # cut was judged by already counted there.
@@ -313,7 +333,7 @@ def judge(recs, mode, volume='v001', checks=None, codes=None):
 
     # Record 4: the unit's relaunches.
     if kill is not None:
-        _record4(out, recs, volume, kill[0]['seq'])
+        _record4(out, recs, volume, kill[0], first)
 
     # Coverage: the samples and the window after the first full answer.
     cell = [r for r in recs if r['kind'] in ('invoke', 'complete', 'observe') and r.get('verb') not in SAMPLE_VERBS]
@@ -327,33 +347,38 @@ def judge(recs, mode, volume='v001', checks=None, codes=None):
 
 
 def _record3(out, recs, volume, kill, cuts, codes, checks, mode):
+    """Judge the start after the kill; return it for record 4 (None when
+    nothing started): its time, pid, exit code and reason."""
     U = out['unknown'].append
     if kill is None:
         U('no ok kill of %s\'s holder after the window start: the start half did not run' % volume)
-        return
+        return None
     kinv, kcomp = kill
     if (kcomp or {}).get('outcome') != 'ok':
         U('the kill of %s\'s holder (seq %d) answered %s, not ok' % (volume, kinv['seq'], (kcomp or {}).get('outcome', 'nothing')))
-        return
+        return None
     rs = [(i, c) for i, c in hc.operations(recs) if i.get('verb') == 'restart' and (i.get('args') or {}).get('volume') == volume
           and i['seq'] > kcomp['seq']]
     if not rs:
         U('no restart of %s after the kill' % volume)
-        return
+        return None
     rinv, rcomp = rs[0]
     st = out['start'] = {'seq': rinv['seq'], 'outcome': (rcomp or {}).get('outcome')}
     if rcomp is None:
         U('the restart of %s (seq %d) never answered' % (volume, rinv['seq']))
-        return
+        return None
     o = rcomp.get('outcome')
     if o == 'refused':
         U('the restart of %s (seq %d) was refused (%s): nothing started' % (volume, rinv['seq'], _res(rcomp).get('detail')))
-        return
+        return None
+    pid = str(_res(rcomp).get('pid', ''))
+    first = {'start_ns': rinv['mono_ns'], 'pid': pid, 'exit_status': None, 'reason': None, 'exited_retry': False}
     if o == 'ok':
+        st['pid'] = pid
         nxt = next(((i, c) for i, c in cuts if i['seq'] > rcomp['seq']), None)
         if nxt is None:
             U('the start served (seq %d) and no cut follows it' % rcomp['seq'])
-            return
+            return first
         kind, why = answer(nxt[1], codes)
         st['next_cut'] = {'seq': nxt[0]['seq'], 'answer': kind, 'code': why if kind == 'typed' else None}
         if kind == 'untyped':
@@ -362,72 +387,123 @@ def _record3(out, recs, volume, kill, cuts, codes, checks, mode):
             _judge_ok_cut(out, recs, volume, nxt[1], checks, 'the first cut after the start (seq %d)' % nxt[0]['seq'])
         elif mode == 'none':
             U('the twin did not pass: the first cut after the start answered %s, not ok' % why)
-        return
-    # unknown: the start did not serve; its exit.
-    pid = str(_res(rcomp).get('pid', ''))
+        return first
+    # unknown: the start did not serve; its exit code decides, its reason is noted.
     exits = [r for r in _obs(recs, 'holder_exit', volume) if r['seq'] > rcomp['seq'] and str(_res(r).get('pid', '')) == pid]
     ex = _res(exits[0]) if exits else {}
     status = _res(rcomp).get('exit_status')
     if not isinstance(status, int):
         status = ex.get('exit_status')
-    st.update(pid=pid, exit_status=status, reason=ex.get('reason'))
+    reason = ex.get('reason')
+    st.update(pid=pid, exit_status=status, reason=reason)
+    first.update(exit_status=status, reason=reason)
     if not isinstance(status, int) or isinstance(status, bool):
         if ex.get('still_running'):
             U('the start (seq %d) neither served nor exited: pid %s still running at the exit record (seq %d)' % (rinv['seq'], pid, exits[0]['seq']))
         else:
             U('the start (seq %d) did not serve and its exit code was not recorded (%s)' % (rinv['seq'], ex.get('detail') or _res(rcomp).get('detail')))
-        return
+        return first
+    out['notes'].append('the start (seq %d) exited %d, reason %s (the holder\'s final exiting line: recorded, not judged)' % (
+        rinv['seq'], status, reason if reason is not None else 'none recorded (%s)' % (ex.get('log_detail') or ex.get('detail') or 'no exit record')))
     if status != EXIT_RETRY:
-        _fail(out, 'other_exit', 'the start (seq %d) exited %d, not %d %s' % (rinv['seq'], status, EXIT_RETRY, START_REASON))
-        return
-    reason = ex.get('reason')
-    if reason is None:
-        U('the start (seq %d) exited %d and no reason is recorded for pid %s' % (rinv['seq'], status, pid))
-        return
-    if reason != START_REASON:
-        _fail(out, 'other_exit', 'the start (seq %d) exited %d with reason %s, not %s' % (rinv['seq'], status, reason, START_REASON))
-        return
+        _fail(out, 'other_exit', 'the start (seq %d) exited %d, not %d' % (rinv['seq'], status, EXIT_RETRY))
+        return first
+    first['exited_retry'] = True
     if mode == 'none':
-        U('the twin did not pass: the start exited %d %s, it did not serve' % (status, reason))
+        U('the twin did not pass: the start exited %d, it did not serve' % status)
+    return first
 
 
-def _record4(out, recs, volume, after):
+def _limit(ts):
+    """The time of the start that reached the unit's start limit
+    (StartLimitBurst starts inside StartLimitIntervalSec), or None."""
+    ts = sorted(ts)
+    for j in range(START_LIMIT_BURST - 1, len(ts)):
+        if ts[j] - ts[j - START_LIMIT_BURST + 1] <= START_LIMIT_INTERVAL * S:
+            return ts[j]
+    return None
+
+
+def _record4(out, recs, volume, kinv, first):
     U = out['unknown'].append
-    rl = [r for r in _obs(recs, 'unit_restart') if r['seq'] > after and _res(r).get('volume') == volume]
+    k_ns = kinv['mono_ns']
+    rl = [r for r in _obs(recs, 'unit_restart') if r['seq'] > kinv['seq'] and _res(r).get('volume') == volume]
     out['relaunches'] = len(rl)
     allowance = hc.UNIT_LAUNCH_ALLOWANCE_S * S
-    on_time, late = [], []
+    exits = _obs(recs, 'holder_exit', volume)
+
+    def reason_of(pid):
+        return next((_res(x).get('reason') for x in exits if str(_res(x).get('pid', '')) == pid and _res(x).get('reason') is not None), None)
+
+    def rel(ns):
+        return None if ns is None else round((ns - k_ns) / S, 3)
+
+    # Each relaunch placed in time: its launch when its timing is whole, else its record.
+    placed = []
     for r in rl:
         res = _res(r)
+        timing, bad = hc.unit_timing(r)
+        p = {'r': r, 't': r['mono_ns'], 'launch': None, 'exit': None, 'bad': None, 'on_time': False}
+        if timing is None:
+            p['bad'] = bad or 'no launch timing (exit_ts, due_ts, launch_ts) recorded'
+        else:
+            ex, due, launch = timing
+            p.update(t=launch, launch=launch, exit=ex)
+            if res.get('restart_sec') != RESTART_SEC:
+                p['bad'] = 'the emulated unit read RestartSec %s, not the shipped unit\'s %d s' % (res.get('restart_sec'), RESTART_SEC)
+            else:
+                p['on_time'] = launch - due <= allowance
+        placed.append(p)
+    starts = ([first['start_ns']] if first else []) + [p['launch'] for p in placed if p['launch'] is not None]
+    on_time = ([first['start_ns']] if first else []) + [p['launch'] for p in placed if p['on_time']]
+    cutoff = _limit(starts)         # the limit reached, counting every start
+    reached = _limit(on_time)       # the limit reached at the unit's own cadence
+
+    # The cycles: each start, its exit, its exit code and reason.
+    cycles = []
+    if first:
+        cycles.append({'by': 'restart', 'pid': first['pid'], 'start_s': rel(first['start_ns']), 'exit_s': None,
+                       'exit_status': first['exit_status'], 'reason': first['reason'], 'judged': True})
+    for p in placed:
+        res = _res(p['r'])
+        judged = cutoff is None or p['t'] <= cutoff
+        old = str(res.get('old_pid', ''))
+        prev = next((c for c in reversed(cycles) if c['pid'] == old), cycles[-1] if cycles else None)
+        if prev is not None:
+            prev['exit_s'] = rel(p['exit'])
+            if prev['exit_status'] is None:
+                prev['exit_status'] = res.get('exit_status')
+        new = str(res.get('new_pid', ''))
+        cycles.append({'by': 'unit', 'pid': new, 'start_s': rel(p['launch']), 'exit_s': None, 'exit_status': None,
+                       'reason': reason_of(new), 'judged': judged})
+        if not judged:
+            continue
         status = res.get('exit_status')
         if status != EXIT_RETRY:
-            _fail(out, 'other_exit', 'the unit relaunched %s (seq %d) after an exit of status %s, not %d' % (volume, r['seq'], status, EXIT_RETRY))
-        old = str(res.get('old_pid', ''))
-        why = next((_res(x).get('reason') for x in _obs(recs, 'holder_exit', volume) if str(_res(x).get('pid', '')) == old
-                    and _res(x).get('reason') is not None), None)
-        if why is not None and why != START_REASON:
-            _fail(out, 'other_exit', 'pid %s, relaunched at seq %d, exited with reason %s, not %s' % (old, r['seq'], why, START_REASON))
-        timing, bad = hc.unit_timing(r)
-        if timing is None:
-            U('the relaunch at seq %d: %s' % (r['seq'], bad or 'no launch timing (exit_ts, due_ts, launch_ts) recorded'))
-            continue
-        if res.get('restart_sec') != RESTART_SEC:
-            U('the relaunch at seq %d: the emulated unit read RestartSec %s, not the shipped unit\'s %d s' % (r['seq'], res.get('restart_sec'), RESTART_SEC))
-            continue
-        _, due, launch = timing
-        (late if launch - due > allowance else on_time).append(launch)
+            _fail(out, 'other_exit', 'the unit relaunched %s (seq %d) after an exit code %s, not %d' % (volume, p['r']['seq'], status, EXIT_RETRY))
+        if p['bad']:
+            U('the relaunch at seq %d: %s' % (p['r']['seq'], p['bad']))
+    out['cycles'] = cycles
 
-    def loop(ts):
-        ts = sorted(ts)
-        return max((sum(1 for u in ts if t <= u <= t + START_LIMIT_INTERVAL * S) for t in ts), default=0)
-
-    n = loop(on_time)
-    if n > START_LIMIT_BURST:
-        _fail(out, 'restart_loop', '%d relaunches of %s at the RestartSec cadence inside %d s, beyond the unit\'s StartLimitBurst %d' % (
-            n, volume, START_LIMIT_INTERVAL, START_LIMIT_BURST))
-    elif late and loop(on_time + late) > START_LIMIT_BURST:
-        U('%d relaunches of %s inside %d s beyond the burst %d only with %d launched late by the runner' % (
-            loop(on_time + late), volume, START_LIMIT_INTERVAL, START_LIMIT_BURST, len(late)))
+    if reached is not None:
+        _fail(out, 'restart_loop', 'the start limit of %s reached: %d starts inside %d s at the RestartSec cadence, the %dth at +%.1f s after the kill '
+              '(the unit\'s StartLimitBurst %d, StartLimitIntervalSec %d)' % (volume, START_LIMIT_BURST, START_LIMIT_INTERVAL, START_LIMIT_BURST,
+                                                                             (reached - k_ns) / S, START_LIMIT_BURST, START_LIMIT_INTERVAL))
+        return
+    if cutoff is not None:
+        U('the start limit of %s reached only with the runner\'s late launches counted (at +%.1f s after the kill)' % (volume, (cutoff - k_ns) / S))
+        return
+    # The watch covers the unit's interval after a start that exited 75.
+    if first and first['exited_retry']:
+        last = max(starts)
+        looks = [h for h in _obs(recs, 'healthy') if h['seq'] > kinv['seq']]
+        if any(_res(h).get('healthy') is True and h['mono_ns'] >= last for h in looks):
+            return
+        end = max((h['mono_ns'] for h in looks), default=None)
+        if end is None or end - first['start_ns'] < START_LIMIT_INTERVAL * S:
+            U('the watch of %s ended %s after the start, short of the unit\'s StartLimitIntervalSec %d s, no holder serving: '
+              'a start limit is not ruled out' % (volume, 'with no healthy look' if end is None else '%.0f s' % ((end - first['start_ns']) / S),
+                                                  START_LIMIT_INTERVAL))
 
 
 def _gaps(out, recs, samples, begin, end):
@@ -487,6 +563,14 @@ def main(argv):
             json.dump(j, f, indent=1)
     sys.stdout.write('X5 %s %s: window %s, cuts %d, start %s, relaunches %s, max sample gap %s s\n' % (
         a.mode, j['verdict'], j.get('window'), len(j.get('cuts') or []), j.get('start'), j.get('relaunches'), j.get('max_sample_gap_s')))
+    b = j.get('build') or {}
+    sys.stdout.write('  build: product %s runner %s\n' % (b.get('product_sha') or 'not recorded', b.get('runner_sha') or 'not recorded'))
+    sec = lambda x: '-' if x is None else '+%.1f s' % x
+    for k, c in enumerate(j.get('cycles') or []):
+        sys.stdout.write('  cycle %d (%s, pid %s): start %s exit %s status %s reason %s%s\n' % (
+            k, c['by'], c['pid'], sec(c['start_s']), sec(c['exit_s']), c['exit_status'], c['reason'], '' if c['judged'] else ' (past the start limit: not judged)'))
+    for r in j.get('notes') or []:
+        sys.stdout.write('  NOTE: %s\n' % r)
     for r in j['fail']:
         sys.stdout.write('  FAIL: %s\n' % r)
     for r in j['unknown']:
