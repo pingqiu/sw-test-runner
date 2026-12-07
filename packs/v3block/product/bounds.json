@@ -20,6 +20,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_chunk_usage param timeout_seconds",
+    "value": "300s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_chunk_usage/steps[0]/runner_deadline_seconds",
+    "value": "330s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_create/variants[0]/runner_deadline_seconds",
     "value": "90s",
     "basis": "unmeasured"
@@ -82,6 +92,31 @@
   {
     "id": "actions.json:v3_op_fault_restore_store/variants[0]/runner_deadline_seconds",
     "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_filer_proxy_arm_hold/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_filer_proxy_arm_strip/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_filer_proxy_disarm/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_filer_proxy_record/steps[0]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_filer_proxy_start/steps[0]/runner_deadline_seconds",
+    "value": "120s",
     "basis": "unmeasured"
   },
   {
@@ -336,6 +371,11 @@
   },
   {
     "id": "actions.json:v3_op_snapshot_delete/variants[1]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot_delete_cli/variants[0]/runner_deadline_seconds",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -665,6 +705,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "capacity.go: capReadSeconds const capReadSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity.go: v3CapacityPreflight 6 * capReadSeconds * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
     "value": "100ms",
     "basis": "unmeasured"
@@ -867,6 +917,46 @@
   {
     "id": "filer_metrics.py: timeout= text=urllib.request.urlopen(url,timeout=10).read().decode(\"utf-8\",\"replace\")",
     "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filer_proxy.py: timeout= p=subprocess.run([\"bash\",own,\"spawn\",work,tok,\"filerproxy\",\"--log\",log]+ports+[\"--\"]+argv,capture_output=True,text=True,timeout=90)",
+    "value": "90s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: (*selftestRig).wantRecord 10 * time.Millisecond",
+    "value": "10ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: (*selftestRig).wantRecord 2 * time.Second",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: (*selftestRig).wantRecord 20 * time.Millisecond",
+    "value": "20ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: mutate 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: selftest 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: selftest 3 * time.Second",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filerproxy/main.go: selftest 400 * time.Millisecond",
+    "value": "400ms",
     "basis": "unmeasured"
   },
   {
@@ -1127,6 +1217,11 @@
   {
     "id": "heapprofile.go: v3OpHeapProfile string unclassified (28: timeout, 7: no connection)",
     "value": "28,7",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_chunk_status.py: unclassified out[\"elapsed_ms\"]=int((time.monotonic()-t0)*1000)",
+    "value": "0,1000",
     "basis": "unmeasured"
   },
   {
@@ -2112,16 +2207,6 @@
   {
     "id": "r4.sh: unclassified while kill -0 \"$pid\" 2\u003e/dev/null \u0026\u0026 (( SECONDS \u003c end )); do sleep 0.2; done",
     "value": "0,2,0.2",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "capacity.go: capReadSeconds const capReadSeconds",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "capacity.go: v3CapacityPreflight 6 * capReadSeconds * time.Second",
-    "value": "1m0s",
     "basis": "unmeasured"
   },
   {
@@ -3702,6 +3787,121 @@
   {
     "id": "volset.go: waitServing 250 * time.Millisecond",
     "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: build[1] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: judge[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: setup[9] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x2-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x2-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x2-late-mutation.yaml: timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: build[1] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: judge[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x8-feature-skew.yaml: timeout",
+    "value": "30m",
     "basis": "unmeasured"
   },
   {

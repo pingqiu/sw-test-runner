@@ -438,6 +438,13 @@ type Decode struct {
 	Result           map[string]string `json:"result,omitempty"`
 	ResultOK         map[string]string `json:"result_ok,omitempty"`
 	Detail           string            `json:"detail,omitempty"`
+	// StderrMarks (error_body only) maps a result field to a marker: the
+	// line a product command prints about itself on stderr (its guard, say),
+	// decoded where the answer is, never grepped from a log by a checker.
+	// Once the command ran, the field holds, for every stderr line that
+	// carries the marker and in order, the first word after it (a list,
+	// empty when no line carries it: the command ran and said nothing).
+	StderrMarks map[string]string `json:"stderr_marks,omitempty"`
 }
 
 // Retry declares the rerun of the same command, as the documented operator
@@ -883,6 +890,12 @@ func (a *Action) check(keys, run map[string]bool) error {
 					return fmt.Errorf("%s: result_ok %q -> %q: a field (not detail, effect or %s) and a dotted path", at, k, path, okBodyUnread)
 				}
 			}
+			for k, m := range d.StderrMarks {
+				_, clash := d.ResultOK[k]
+				if k == "" || k == "detail" || k == "code" || k == "effect" || k == okBodyUnread || clash || strings.TrimSpace(m) == "" {
+					return fmt.Errorf("%s: stderr_marks %q -> %q: a field of its own (not detail, code, effect, %s or a result_ok field) and a marker", at, k, m, okBodyUnread)
+				}
+			}
 			switch d.Answer {
 			case "":
 			case "http_status_last_line":
@@ -893,6 +906,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 				return fmt.Errorf("%s: answer %q", at, d.Answer)
 			}
 		case "self_reported":
+			if len(d.StderrMarks) != 0 {
+				return fmt.Errorf("%s: stderr_marks belong to an error_body decoding", at)
+			}
 			if _, ok := d.Exits[tr.OutcomeOK]; !ok || d.Fields[d.OutcomeField] != "string" {
 				return fmt.Errorf("%s: self_reported needs a string outcome_field and the ok exit", at)
 			}
@@ -1753,6 +1769,9 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if out == tr.OutcomeOK && len(d.ResultOK) > 0 {
 			okBody(res, d.ResultOK, stdout)
 		}
+		for k, m := range d.StderrMarks {
+			res[k] = stderrMarks(stderr, m)
+		}
 		return out, res, false
 	case "self_reported":
 		if err != nil {
@@ -1797,6 +1816,25 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		return out, res, false
 	}
 	return tr.OutcomeUnknown, map[string]any{"detail": "decode kind " + d.Kind}, false
+}
+
+// stderrMarks is, for every line of stderr that carries marker and in
+// order, the first word after it ("" when none follows): never nil.
+func stderrMarks(stderr, marker string) []string {
+	out := []string{}
+	for _, line := range strings.Split(stderr, "\n") {
+		i := strings.Index(line, marker)
+		if i < 0 {
+			continue
+		}
+		w := strings.Fields(line[i+len(marker):])
+		if len(w) == 0 {
+			out = append(out, "")
+			continue
+		}
+		out = append(out, w[0])
+	}
+	return out
 }
 
 // okBodyUnread is the result field of an ok error_body answer whose body

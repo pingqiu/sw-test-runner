@@ -1,0 +1,270 @@
+# Chaos cell X2: a mutation lands after its caller's deadline (the filer row
+# E2, an RPC lands after its timeout), the CLI row.
+#
+# The filer fault proxy (packs/v3block/filerproxy) stands between the product
+# and the real weed filer: the master, the holder and every read reach it on
+# its shared front; the CLI's snapshot deletes on their own front, labeled
+# cli. Every step is a typed action; nothing is decided from a log.
+#
+#   setup    v001 created and attached, written, snapshots s1 and s2 cut
+#            through the typed actions; the observation after them names
+#            s1's incarnation (its publishing generation G); the holder's
+#            chunk status (metadata_guard) read once
+#   inject   (fault hold) the proxy armed: hold count 1, UpdateEntry on
+#            v001's HEAD entry (its volume directory and HEAD) from the cli
+#            caller only. The CLI's startup guard probe writes another entry
+#            and the holder's own HEAD writes come in on the shared front:
+#            neither matches. A call with no deadline does not spend the hold.
+#   delete   the typed snapshot delete of s1 through the CLI, --request-id R
+#            and --gen G: its HEAD update is applied by the proxy and the
+#            reply held until the CLI's own deadline (its --timeout, 30 s)
+#   settle   the proxy disarmed; the typed observation of v001 (HEAD's
+#            snapshot list) and the holder's chunk status
+#   repeat   the same delete, the same R and G (never a fresh one: without
+#            the generation a repeat whose receipt retired resolves the name
+#            again); then the typed observation, a read of every written
+#            block and the store verify of v001
+#   record   the proxy's record (one line per touched call) read as a typed
+#            observation
+#
+# fault none is the twin: the same steps with the proxy unarmed (the first
+# delete answers ok). The judge (checkers/x2_judge.py) reads the history
+# alone, with the checkers' verdicts (C0, VF) as the safety oracle:
+#
+#   python3 checkers/x2_judge.py history.jsonl --mode hold --checks checks.json
+#
+# One host, run as root (kernel NVMe/TCP). Inputs: product_src (a checkout of
+# the product under test), runner_src (this checkout), weed (the pinned
+# SeaweedFS binary).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env fault=hold scenarios/v3block/x2-late-mutation.yaml
+#
+# The proxy forwards one call at a time and holds an applied write's reply up
+# to the caller's deadline: its timings are not production timings.
+
+name: v3block-x2-late-mutation
+timeout: 30m
+always_timeout: 5m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  work: "/root/x2-run"
+  fault: "hold"
+  base_port: "21200"
+  weed_master_port: "19733"
+  weed_volume_port: "19780"
+  weed_filer_port: "19788"
+  weed_filer_grpc_port: "29788"   # the filer port + 10000, SeaweedFS's convention
+  master_port: "19800"
+  proxy_port: "19690"
+  proxy_cli_port: "19691"
+  proxy_control_port: "19692"
+  chunk_path: "/x2"
+  lock_dirs_test_only: "true"
+  lbas: "0 2048 4095"
+  checkers: "C0,VF"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  # The holder, the master and every read go through the proxy's shared front.
+  filer: "127.0.0.1:{{ proxy_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  fault: ["hold", "none"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" claim "$WORK"
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          bash "$RUNNER/scenarios/v3block/build-filerproxy.sh" "$SRC" "$RUNNER" "$WORK/bin/filerproxy"
+          cat "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP -- "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/x2-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  # The proxy in front of the real filer, owned by the run (its pid and start
+  # time in the ledger): unarmed until the inject step.
+  - name: proxy
+    actions:
+      - action: v3_op_filer_proxy_start
+        node: host
+        listen: "127.0.0.1:{{ proxy_port }}"
+        cli_listen: "127.0.0.1:{{ proxy_cli_port }}"
+        control: "127.0.0.1:{{ proxy_control_port }}"
+        upstream: "127.0.0.1:{{ weed_filer_grpc_port }}"
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v001"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ base_port }}"
+        nqn_prefix: "nqn.2026-11.io.seaweedfs:x2-{{ run_id }}-"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.PF: "127.0.0.1:{{ proxy_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer "$PF" --chunk-path "$CP"
+
+  - name: setup
+    actions:
+      - {action: v3_op_format_level, node: host}
+      - {action: v3_op_create, node: host, volume: v001}
+      - {action: v3_op_attach, node: host, volume: v001}
+      - {action: v3_op_observe, node: host, volume: v001}
+      - {action: v3_op_write, node: host, volume: v001, lbas: "{{ lbas }}", round: r1}
+      - {action: v3_op_snapshot, node: host, volume: v001, name: s1}
+      - {action: v3_op_write, node: host, volume: v001, lbas: "{{ lbas }}", round: r2}
+      - {action: v3_op_snapshot, node: host, volume: v001, name: s2}
+      - {action: v3_op_observe, node: host, volume: v001}
+      # G, s1's incarnation, from the typed observation just recorded (HEAD's
+      # snapshot s1, its Gen): the delete pins it. The judge checks the
+      # delete's gen against that observation, never this line.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: s1_gen
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        cmd: |
+          python3 -I - "$HIST" <<'PY'
+          import json, sys
+          gen = None
+          for line in open(sys.argv[1], encoding="utf-8"):
+              try:
+                  r = json.loads(line)
+              except ValueError:
+                  continue
+              if r.get("kind") == "observe" and r.get("verb") == "observe" and r.get("volume") == "v001":
+                  s1 = (((r.get("result") or {}).get("head_diag") or {}).get("snapshots") or {}).get("s1") or {}
+                  gen = s1.get("Gen")
+          if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
+              sys.exit("no observed incarnation of s1 (Gen %r)" % (gen,))
+          print(gen)
+          PY
+      - {action: v3_op_chunk_usage, node: host, volume: v001}
+
+  - name: inject
+    actions:
+      - {action: v3_op_filer_proxy_arm_hold, node: host, volume: v001, peer: cli, control: "127.0.0.1:{{ proxy_control_port }}", when: {var: fault, equals: hold}}
+      - {action: v3_op_snapshot_delete_cli, node: host, volume: v001, name: s1, request_id: "x2-{{ run_id }}", gen: "{{ s1_gen }}", chunk_filer: "127.0.0.1:{{ proxy_cli_port }}"}
+      - {action: v3_op_filer_proxy_disarm, node: host, control: "127.0.0.1:{{ proxy_control_port }}"}
+      # The typed settle read, then the precondition of the repeat (the
+      # holder's typed guard; the CLI's printed guard line, in each delete's record, is an observation only).
+      - {action: v3_op_observe, node: host, volume: v001}
+      - {action: v3_op_chunk_usage, node: host, volume: v001}
+      - {action: v3_op_snapshot_delete_cli, node: host, volume: v001, name: s1, request_id: "x2-{{ run_id }}", gen: "{{ s1_gen }}", chunk_filer: "127.0.0.1:{{ proxy_cli_port }}"}
+      - {action: v3_op_observe, node: host, volume: v001}
+      - {action: v3_op_read, node: host, volume: v001, lbas: written}
+      - {action: v3_op_verify, node: host, volume: v001}
+
+  - name: record
+    always: true
+    actions:
+      - {action: v3_op_filer_proxy_record, node: host}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "nqn.2026-11.io.seaweedfs:x2-{{ run_id }}-"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+        ignore_error: true
+      - action: exec
+        node: host
+        timeout: 1m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.CHECKS: "{{ artifacts_dir }}/checks.json"
+        env.OUT: "{{ artifacts_dir }}/x2.json"
+        env.JUDGE: "{{ runner_src }}/checkers/x2_judge.py"
+        cmd: python3 -I "$JUDGE" "$HIST" --mode "{{ fault }}" --checks "$CHECKS" --gating "{{ checkers }}" --json "$OUT"

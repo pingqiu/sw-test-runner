@@ -53,7 +53,8 @@ var freeMaps = map[string]bool{"derived": true, "lines": true, "fields": true, "
 	"absent": true, "one": true, "map": true, "exits": true, "ok_length": true, "result": true, "result_ok": true,
 	"result_failure": true, "result_not_run": true, "result_answered": true, "result_launched": true, "result_ready": true,
 	"result_unanswered": true, "aliases": true, "device_resolvers": true, "failure_body": true, "on_unreadable": true,
-	"on_failure": true, "on_not_run": true, "object": true, "files": true, "record_fields": true, "text_values": true}
+	"on_failure": true, "on_not_run": true, "object": true, "files": true, "record_fields": true, "text_values": true,
+	"stderr_marks": true}
 
 // typesOnly are maps of names (to types, or to maps of names) with no
 // vocabulary below them.
@@ -96,7 +97,7 @@ var vocabulary = map[string][]string{
 	".actions[].variants[].command[]":      word,
 	".actions[].variants[].command[].when": when,
 	".actions[].variants[].decode": {"kind", "action", "path", "answer", "transport_failure", "fields", "outcome_field",
-		"exits", "match", "ok_length", "result", "result_ok", "detail"},
+		"exits", "match", "ok_length", "result", "result_ok", "detail", "stderr_marks"},
 	".actions[].steps[]":                {"name", "when", "when_all", "netns", "command", "runner_deadline_seconds", "plus_param", "cite", "read"},
 	".actions[].steps[].plus_param":     {"name", "default", "unit_seconds"},
 	".actions[].steps[].when":           when,

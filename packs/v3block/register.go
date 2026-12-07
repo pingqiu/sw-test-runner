@@ -95,7 +95,7 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),
 		"v3_op_snapshot": driven("v3_op_snapshot"), "v3_op_snapshot_delete": driven("v3_op_snapshot_delete"), "v3_op_restore": driven("v3_op_restore"),
 		"v3_op_release": driven("v3_op_release"), "v3_op_retain": driven("v3_op_retain"), "v3_op_retain_policy": driven("v3_op_retain_policy"), "v3_op_stop": driven("v3_op_stop"), "v3_op_move": driven("v3_op_move"), "v3_op_move_same": driven("v3_op_move_same"), "v3_op_delete": driven("v3_op_delete"),
-		"v3_op_observe": driven("v3_op_observe"), "v3_op_cut": driven("v3_op_cut"), "v3_op_verify": driven("v3_op_verify"), "v3_op_verify_orphans": driven("v3_op_verify_orphans"), "v3_op_flush": driven("v3_op_flush"), "v3_op_fill": driven("v3_op_fill"), "v3_op_maintenance": driven("v3_op_maintenance"), "v3_op_ready": driven("v3_op_ready"), "v3_op_format_level": driven("v3_op_format_level"),
+		"v3_op_observe": driven("v3_op_observe"), "v3_op_cut": driven("v3_op_cut"), "v3_op_verify": driven("v3_op_verify"), "v3_op_verify_orphans": driven("v3_op_verify_orphans"), "v3_op_flush": driven("v3_op_flush"), "v3_op_fill": driven("v3_op_fill"), "v3_op_maintenance": driven("v3_op_maintenance"), "v3_op_ready": driven("v3_op_ready"), "v3_op_chunk_usage": driven("v3_op_chunk_usage"), "v3_op_format_level": driven("v3_op_format_level"),
 		// Process faults (faults.go): kill and restart by recorded identity, and the healthy observation.
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_await_maintenance": v3OpAwaitMaintenance, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
 		// The format gate's operator commands (formatgate.go): finalize-format and retire-host.
@@ -110,6 +110,12 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).
 		"v3_op_fault_apply_net": driven("v3_op_fault_apply_net"), "v3_op_fault_restore_net": driven("v3_op_fault_restore_net"),
+		// Chaos cells X2 and X8 (actions.json): the CLI snapshot delete with its own request id, incarnation
+		// and filer front, its guard line a typed field; the filer fault proxy's start, arms, disarm and record.
+		"v3_op_snapshot_delete_cli": driven("v3_op_snapshot_delete_cli"),
+		"v3_op_filer_proxy_start":   driven("v3_op_filer_proxy_start"), "v3_op_filer_proxy_arm_hold": driven("v3_op_filer_proxy_arm_hold"),
+		"v3_op_filer_proxy_arm_strip": driven("v3_op_filer_proxy_arm_strip"), "v3_op_filer_proxy_disarm": driven("v3_op_filer_proxy_disarm"),
+		"v3_op_filer_proxy_record": driven("v3_op_filer_proxy_record"),
 	} {
 		r.RegisterFunc(name, tr.TierBlock, f)
 	}
