@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -1115,26 +1116,60 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 
 // supervise is the unit: every held volume whose holder (not one the runner
 // killed) exited by itself with a restartable status is launched again with
-// its recorded command line, RestartSec after the exit. Each relaunch is an
-// observe record "unit_restart". A holder whose status is not written yet is
-// looked at again at the next step.
+// its recorded command line, RestartSec after the exit. As the unit does,
+// each due holder is relaunched at its own exit + RestartSec, concurrently
+// with the others: a serial relaunch would make the last of N holders that
+// exited together late by N launch times, and that lateness would be the
+// runner's, not the product's. Each relaunch is an observe record
+// "unit_restart" carrying, on the history's clock (ns), exit_ts (the exit:
+// the look's time minus the exit's age on the host's clock, an upper-bound
+// estimate from one remote age sample, not an exact event time across the
+// two clocks), due_ts (exit_ts + RestartSec) and launch_ts (when the launch
+// command was dispatched: after its session permit and the launch's
+// preparation, so a delay there is the runner's and shows as launch_ts -
+// due_ts), next to exited_ms_before and restart_sec. Every volume of the
+// spec is read before any holder is relaunched: a bad volume state stops the
+// step with no launch made, never with a launch left unrecorded. The records
+// are written in spec order once every launch returned. A holder whose
+// status is not written yet is looked at again at the next step.
 func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runner) error {
 	pol, err := loadUnitPolicy(ctx, actx, node, e)
 	if err != nil {
 		return err
 	}
+	lim := newSessionLimit(node, superviseSessions)
+	type relaunch struct {
+		v                     *opVolume
+		status                int
+		ago                   time.Duration
+		argv                  []string
+		exitTS, dueTS         int64
+		launchTS              int64
+		oldPID, oldStart, out string
+		res                   map[string]any
+		launched              bool
+	}
+	var vols []*opVolume
 	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
 		v, err := loadVolume(actx, n)
 		if err != nil {
 			return err
 		}
+		vols = append(vols, v)
+	}
+	var due []*relaunch
+	var wg sync.WaitGroup
+	for _, v := range vols {
 		if !held(v) || v.PID == "" || v.Extra["exit_file"] == "" || v.Extra["killed_pid"] == v.PID {
 			continue
 		}
-		if procState(ctx, node, v.PID, v.PIDStart) != procGone {
+		if procState(ctx, lim, v.PID, v.PIDStart) != procGone {
 			continue
 		}
-		status, ago, why := readExit(ctx, node, v.Extra["exit_file"])
+		status, ago, why := readExit(ctx, lim, v.Extra["exit_file"])
+		// Read after the host's clock was: the exit is never placed earlier
+		// than it was.
+		now := actx.History.Now()
 		if why != "" || !pol.restartable(status) {
 			continue
 		}
@@ -1142,30 +1177,105 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		if json.Unmarshal([]byte(v.Extra["launch_argv"]), &argv) != nil || len(argv) == 0 {
 			continue
 		}
-		if wait := pol.restartSec() - ago; wait > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
+		r := &relaunch{v: v, status: status, ago: ago, argv: argv, exitTS: now - ago.Nanoseconds(), oldPID: v.PID, oldStart: v.PIDStart}
+		r.dueTS = r.exitTS + pol.restartSec().Nanoseconds()
+		due = append(due, r)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
 			}
+			stamp := func() { r.launchTS = actx.History.Now() }
+			r.out, r.res = e.launchHolder(ctx, lim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
+			r.launched = true
+		}()
+	}
+	wg.Wait()
+	for _, x := range due {
+		if !x.launched {
+			continue
 		}
-		oldPID, oldStart := v.PID, v.PIDStart
-		out, res := e.launchHolder(ctx, node, v, v.Hosts[v.Cur], argv, 0, true)
+		v := x.v
 		saveVolume(actx, v)
-		r := map[string]any{"volume": n, "exit_status": status, "exited_ms_before": ago.Milliseconds(), "restart_sec": pol.RestartSec,
-			"old_pid": oldPID, "old_start": oldStart, "launch": out}
-		if v.PID != oldPID {
+		r := map[string]any{"volume": v.Name, "exit_status": x.status, "exited_ms_before": x.ago.Milliseconds(), "restart_sec": pol.RestartSec,
+			"old_pid": x.oldPID, "old_start": x.oldStart, "launch": x.out, "exit_ts": x.exitTS, "due_ts": x.dueTS, "launch_ts": x.launchTS}
+		if v.PID != x.oldPID {
 			r["new_pid"], r["new_start"] = v.PID, v.PIDStart
 		}
-		if d, ok := res["detail"]; ok {
+		if d, ok := x.res["detail"]; ok {
 			r["detail"] = d
 		}
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "unit_restart", Result: r}); err != nil {
 			return err
 		}
-		actx.Log("  unit_restart(%s): exit %d, pid %s -> %s (%s)", n, status, oldPID, v.PID, out)
+		actx.Log("  unit_restart(%s): exit %d, pid %s -> %s (%s), launched %.3f s after due", v.Name, x.status, x.oldPID, v.PID, x.out,
+			float64(x.launchTS-x.dueTS)/1e9)
 	}
-	return nil
+	return ctx.Err()
+}
+
+// superviseSessions bounds the remote commands the concurrent relaunches
+// run at once over the node's one connection: sshd allows 10 sessions per
+// connection by default (MaxSessions), and the run's other work shares it.
+const superviseSessions = 6
+
+// sessionLimit is a runner that runs at most cap commands at once.
+type sessionLimit struct {
+	inner runner
+	sem   chan struct{}
+}
+
+func newSessionLimit(inner runner, n int) sessionLimit {
+	return sessionLimit{inner: inner, sem: make(chan struct{}, n)}
+}
+
+func (s sessionLimit) acquire(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s sessionLimit) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if err := s.acquire(ctx); err != nil {
+		return "", "", -1, err
+	}
+	defer func() { <-s.sem }()
+	dispatching(ctx)
+	return s.inner.Run(ctx, cmd)
+}
+
+func (s sessionLimit) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	if err := s.acquire(ctx); err != nil {
+		return "", "", -1, err
+	}
+	defer func() { <-s.sem }()
+	dispatching(ctx)
+	return s.inner.RunRoot(ctx, cmd)
+}
+
+// dispatchKey carries, for one command, the function a runner that holds a
+// command back (sessionLimit) calls when it lets the command go: the caller's
+// own stamp before the call is then moved past the wait.
+type dispatchKey struct{}
+
+// atDispatch is ctx carrying f for the command run with it.
+func atDispatch(ctx context.Context, f func()) context.Context {
+	return context.WithValue(ctx, dispatchKey{}, f)
+}
+
+// dispatching calls the function ctx carries, if any.
+func dispatching(ctx context.Context) {
+	if f, ok := ctx.Value(dispatchKey{}).(func()); ok {
+		f()
+	}
 }
 
 // v3OpRestart starts a killed daemon again (product/actions.json lists it

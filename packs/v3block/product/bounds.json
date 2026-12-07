@@ -3688,5 +3688,10 @@
     "id": "volset.go: waitServing 250 * time.Millisecond",
     "value": "250ms",
     "basis": "unmeasured"
+  },
+  {
+    "id": "history_check.py: UNIT_LAUNCH_ALLOWANCE_S",
+    "value": "2s",
+    "basis": "unmeasured"
   }
 ]
