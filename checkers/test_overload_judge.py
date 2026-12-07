@@ -1230,6 +1230,38 @@ class Failover(unittest.TestCase):
         out = fjudge(run_failover())
         self.assertTrue(any("the cut's heal (fault_restore of net_cut:host0) ok seq" in n for n in out['lines']['L4']['findings']), out['lines']['L4'])
 
+    # The v1.1.3 known issue (the re-grant's busy-writer refusal): counted
+    # under known_issues, never an L3 FAIL; exact text only.
+    def busy_answer(self, detail):
+        def edit(s):
+            s.op(FSTEPS['2x'][0] + 150 * S, 'write', 'v003', 2 * MS, outcome='unknown', result={'detail': detail},
+                 args={'lba': 900, 'sha256': 'busy'})
+        return fjudge(run_failover(edit=edit))
+
+    def test_the_regrant_busy_text_is_counted_as_the_known_issue_not_an_l3_fail(self):
+        out = self.busy_answer('workspace lease: authority writer busy; retry')
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        known = out['known_issues']['regrant_writer_busy']
+        self.assertEqual(known['count'], 1, known)
+        self.assertEqual(len(known['seqs']), 1, known)
+        self.assertTrue(any('known issue' in n for n in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    def test_red_the_regrant_busy_text_with_a_suffix_fails_l3(self):
+        out = self.busy_answer('workspace lease: authority writer busy; retry later')
+        self.assertOnly(out, 'L3', 'FAIL')
+        self.assertEqual(out['known_issues']['regrant_writer_busy'], {'count': 0, 'seqs': []})
+
+    def test_red_a_part_of_the_regrant_busy_text_fails_l3(self):
+        out = self.busy_answer('authority writer busy')
+        self.assertOnly(out, 'L3', 'FAIL')
+        self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 0)
+
+    def test_the_green_reports_no_known_issue(self):
+        self.assertEqual(fjudge(run_failover())['known_issues'], {'regrant_writer_busy': {'count': 0, 'seqs': []}})
+
+    def test_the_snapshot_cell_does_not_exempt_the_regrant_busy_text(self):
+        self.assertNotIn('known_issues', judge(run_failover(), step='2x', cell='snapshot', safety=safety_pass_na))
+
     def test_red_a_heal_not_completed_ok_leaves_l4_unknown(self):
         def edit(s):
             for e in s.ev:

@@ -164,6 +164,20 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       until its first ok answer after the heal (at most RECOVERY_S after
       it) are FENCE's and L4's, not L3's (a fenced or restarting holder's
       answer carries no code); the rest as above, the latency bound too.
+      One known issue of v1.1.3 is counted, not failed: an untyped answer
+      (no code) whose result.detail is exactly REGRANT_BUSY (string
+      equality: no prefix, suffix or substring match; no window), the
+      error of the workspace lease re-grant when the authority writer is
+      held (seaweed-block core/authority/workspace_lease_view.go:376-382
+      at d0504edd4, regrantWorkspaceLease: a TryLock miss;
+      INV-WS-RENEW-NONBLOCKING-001). It is reported under
+      known_issues.regrant_writer_busy (count and seqs, every step of the
+      cell, the baseline included) and never moves a verdict; any other
+      untyped answer still FAILs L3. result.detail is the one field of a
+      completion that carries an answer's text (the decoded command's
+      own detail); the re-grant error reaches the holder as its renewal
+      RPC's status, so the count is 0 unless a product answer relays
+      that text verbatim.
   L4 (failover cell)  from the ok completion of the heal CUT validates
       (the first fault_restore of the cut's key after it; never another
       fault's restore, whatever --recovery-from names), the probes of the
@@ -265,6 +279,8 @@ CUT_KEY = 'net_cut:host0'
 CUT_RELAYS = {'1x': 1, '2x': 2}
 LEASE_EXPIRED_EXIT = 75
 HOLD_MIN_S = 30 + 20
+# The v1.1.3 known issue L3 counts in the failover cell (exact text only).
+REGRANT_BUSY = 'workspace lease: authority writer busy; retry'
 NON_PRODUCT_MODULES = ('Env', 'Runner')
 
 BUDGET_KEYS = {
@@ -708,7 +724,9 @@ def ok_latencies(ops_, lo, hi):
     return out
 
 
-def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None):
+def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=None):
+    """known: a list (the failover cell) that collects the seqs of untyped
+    answers whose result.detail is exactly REGRANT_BUSY, counted, not failed."""
     fails, unknowns, notes = [], [], []
     contradicted = [] if contradicted is None else contradicted
     ops_ = product_ops(recs)
@@ -727,6 +745,9 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None):
         if c['outcome'] == 'ok':
             continue
         code = code_of(c)
+        if code is None and known is not None and (c.get('result') or {}).get('detail') == REGRANT_BUSY:
+            known.append(c['seq'])
+            continue
         if code is None:
             fails.append('%s %s seq %d answered %s with no code: %s' % (i['verb'], i['volume'], c['seq'], c['outcome'],
                                                                       ((c.get('result') or {}).get('detail') or '')[:100]))
@@ -744,6 +765,9 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None):
                     contradicted.append({'row': '%s|%s|%s' % (row.get('action'), row.get('path'), row.get('code')),
                                          'verb': i['verb'], 'code': code, 'seq': c['seq']})
             typed['%s/%s' % (i['verb'], code)] = typed.get('%s/%s' % (i['verb'], code), 0) + 1
+    if known:
+        notes.append('%d untyped answers %r counted as the v1.1.3 known issue (known_issues.regrant_writer_busy), not failed'
+                     % (len(known), REGRANT_BUSY))
     if typed:
         notes.append('typed answers: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
     if step == LATENCY_STEP:
@@ -1286,8 +1310,11 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             out['lines']['L2'] = l2_failover(recs, lo, hi, budgets, interval, cut)
         else:
             out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
+        known = [] if cell == 'failover' else None
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'],
-                                fence_skip(recs, cut) if cell == 'failover' and applies else None)
+                                fence_skip(recs, cut) if cell == 'failover' and applies else None, known)
+        if known is not None:
+            out['known_issues'] = {'regrant_writer_busy': {'count': len(known), 'seqs': known}}
         w = hi
         if applies and cell == 'failover':
             if cut is None:
