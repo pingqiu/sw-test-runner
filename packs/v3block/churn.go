@@ -1,0 +1,574 @@
+package v3block
+
+// v3_snapshot_churn: the stepped-rate snapshot churn load of the L-8
+// overload cell (checkers/overload_judge.py judges the step around it).
+// For duration (a Go duration, at most sampleMaxSeconds), on the volumes
+// given (volumes, space separated, each in the run's cluster spec), it
+// issues snapshot create then delete through the typed handlers of every
+// scripted step (v3_op_snapshot and v3_op_snapshot_delete): each operation
+// is an invoke and complete in the history with the product's typed
+// outcome. Nothing is decided from a log.
+//
+// One of two modes:
+//   inflight N   closed loop: N workers, each issuing its next operation as
+//                soon as its last one answered (the baseline: inflight 1).
+//   rate R       open loop: operations started at R x rate_factor (default 1)
+//                per second across all volumes, slot k due at k / target from
+//                the start, paced by the clock. max_inflight (required) caps
+//                the operations in flight: a slot due while the cap is
+//                reached is shed (counted, never started late).
+// rate_factor and max_inflight belong to the open loop only.
+//
+// Which operation: volumes in turn; on a volume with no delete in flight
+// and a snapshot to delete, the delete of the oldest one; otherwise the
+// create of a new snapshot. A snapshot is to delete only once its create
+// answered ok. Names are churn-<tag>-<step>-<seq>-<n>: the run's tag
+// (run_tag, else the run id), the step, the history's next seq at the
+// action's start (two churns of one history never share a name), and a
+// counter. A delete answering busy (churnBusyCodes, the overload judge's
+// BUSY_CODES) is re-issued as that volume's next delete, the same name,
+// until it answers ok or has answered busy churnBusyBudget times (the
+// judge's BUSY_BUDGET): then it is left, counted as delete_budget_spent.
+// Any other answer is not re-issued. An operation's code is read from its
+// complete record in the history.
+//
+// At the end (the window over and every operation in flight answered: each
+// runs to its own runner deadline), one observe record load_summary, from
+// the history's records of this churn's operations:
+//   step, mode (inflight | rate), inflight or (rate, rate_factor,
+//   max_inflight), target_rate (rate x rate_factor; null in the closed
+//   loop), duration_seconds, volumes, name_prefix,
+//   started / completed (operations invoked / completed),
+//   achieved_rate (completed / duration_seconds),
+//   by_outcome {verb: {outcome[/code]: count}}, shed,
+//   delete_budget_spent, busy_clear_s_max.
+// busy_clear_s_max is the storm's REFUSALS measure (checkers/storm_check.py
+// check_refusals, busy_clear_s) on the typed codes: per volume, operations
+// in invoke order, a run of busy answers lasts from the first one's invoke
+// to the last one's completion, any other answer (or no completion) ends
+// it; the longest run, in seconds. The action answers achieved_rate (a
+// step's save_as: the 1x and 2x steps' rate).
+//
+// A runner error of an operation (a handler error, never a product answer)
+// stops new starts; the summary is still written, then the error answered.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+const (
+	// churnBusyBudget is the overload judge's BUSY_BUDGET: busy answers of
+	// one delete before it is left (a test holds the two equal).
+	churnBusyBudget = 3
+	// churnMaxInflight caps inflight and max_inflight: a guard on the
+	// runner's own goroutines, not a product bound.
+	churnMaxInflight = 4096
+	// churnMinPeriod is the open loop's shortest clock tick; slots due
+	// faster are started in the same tick.
+	churnMinPeriod = time.Millisecond
+)
+
+var (
+	// churnBusyCodes are the overload judge's BUSY_CODES (a test holds the
+	// two equal).
+	churnBusyCodes = []string{"layout_busy", "queue_full"}
+	// churnHandler is the typed operation the churn runs: a scripted step's
+	// handler (read when called, so a test's installed handlers count).
+	churnHandler = func(name string) tr.ActionHandlerFunc { return driven(name) }
+)
+
+type churnConfig struct {
+	step        string
+	vols        []string
+	duration    time.Duration
+	inflight    int     // closed loop; 0 in the open loop
+	rate        float64 // open loop
+	factor      float64
+	maxInflight int
+}
+
+func (c churnConfig) target() float64 { return c.rate * c.factor }
+
+func churnParse(act tr.Action) (churnConfig, error) {
+	get := func(k string) string { return optionalParam(act, k) }
+	c := churnConfig{step: get("step")}
+	if !slices.Contains(loadStepNames, c.step) {
+		return c, fmt.Errorf("step %q: one of %v", c.step, loadStepNames)
+	}
+	c.vols = strings.Fields(get("volumes"))
+	if len(c.vols) == 0 {
+		return c, errors.New("no volumes")
+	}
+	for i, v := range c.vols {
+		if slices.Contains(c.vols[:i], v) {
+			return c, fmt.Errorf("volume %s is repeated", v)
+		}
+	}
+	d, err := time.ParseDuration(get("duration"))
+	if err != nil || d <= 0 || d > sampleMaxSeconds*time.Second {
+		return c, fmt.Errorf("duration %q: a Go duration above 0, at most %d s", get("duration"), sampleMaxSeconds)
+	}
+	c.duration = d
+	count := func(k string) (int, error) {
+		n, err := strconv.Atoi(get(k))
+		if err != nil || n < 1 || n > churnMaxInflight {
+			return 0, fmt.Errorf("%s %q: 1..%d", k, get(k), churnMaxInflight)
+		}
+		return n, nil
+	}
+	switch in, rate := get("inflight"), get("rate"); {
+	case in != "" && rate != "":
+		return c, errors.New("inflight and rate: one mode, closed loop (inflight) or open loop (rate)")
+	case in != "":
+		if get("rate_factor") != "" || get("max_inflight") != "" {
+			return c, errors.New("rate_factor and max_inflight belong to the open loop (rate)")
+		}
+		if c.inflight, err = count("inflight"); err != nil {
+			return c, err
+		}
+	case rate != "":
+		pos := func(k, raw string) (float64, error) {
+			f, err := strconv.ParseFloat(raw, 64)
+			if err != nil || !(f > 0) || math.IsInf(f, 0) {
+				return 0, fmt.Errorf("%s %q: a number above 0", k, raw)
+			}
+			return f, nil
+		}
+		if c.rate, err = pos("rate", rate); err != nil {
+			return c, err
+		}
+		c.factor = 1
+		if raw := get("rate_factor"); raw != "" {
+			if c.factor, err = pos("rate_factor", raw); err != nil {
+				return c, err
+			}
+		}
+		if c.maxInflight, err = count("max_inflight"); err != nil {
+			return c, err
+		}
+	default:
+		return c, errors.New("no mode: inflight (closed loop) or rate with max_inflight (open loop)")
+	}
+	return c, nil
+}
+
+func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if actx.History == nil {
+		return nil, errors.New("v3_snapshot_churn: no history (typed operations run only with a run bundle)")
+	}
+	cfg, err := churnParse(act)
+	if err != nil {
+		return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
+	}
+	for _, v := range cfg.vols {
+		if _, err := loadVolume(actx, v); err != nil {
+			return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
+		}
+	}
+	create, del := churnHandler("v3_op_snapshot"), churnHandler("v3_op_snapshot_delete")
+	if create == nil || del == nil {
+		return nil, errors.New("v3_snapshot_churn: no handler for v3_op_snapshot or v3_op_snapshot_delete")
+	}
+	tag := actx.Vars["run_tag"]
+	if tag == "" {
+		tag = strings.ReplaceAll(actx.Vars["run_id"], "-", "")
+	}
+	if tag == "" {
+		tag = "run"
+	}
+	prefix := fmt.Sprintf("churn-%s-%s-%d", tag, cfg.step, actx.History.NextSeq())
+	log, err := newChurnLog(actx.History.Path(), prefix)
+	if err != nil {
+		return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
+	}
+	c := &churner{actx: actx, node: act.Node, create: create, del: del, log: log, prefix: prefix, fail: make(chan struct{})}
+	for _, v := range cfg.vols {
+		c.vols = append(c.vols, &churnVol{name: v})
+	}
+
+	octx := context.WithoutCancel(ctx) // an operation runs to its own runner deadline
+	start := time.Now()
+	end := start.Add(cfg.duration)
+	var wg sync.WaitGroup
+	if cfg.inflight > 0 {
+		for i := 0; i < cfg.inflight; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for time.Now().Before(end) && ctx.Err() == nil && !c.failed() {
+					c.do(octx, c.next())
+				}
+			}()
+		}
+	} else {
+		c.openLoop(ctx, octx, cfg, start, &wg)
+	}
+	// The window is the step's duration, however fast the operations.
+	if wait := time.Until(end); wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+		case <-c.fail:
+		}
+		t.Stop()
+	}
+	wg.Wait()
+
+	ops, lerr := log.ops()
+	res := churnSummary(cfg, prefix, ops)
+	res["shed"] = c.shed.Load()
+	res["delete_budget_spent"] = c.spent.Load()
+	if len(c.errs) > 0 || lerr != nil {
+		errs := slices.Clone(c.errs)
+		if lerr != nil {
+			errs = append(errs, "history read: "+lerr.Error())
+		}
+		sort.Strings(errs)
+		res["errors"] = errs
+	}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_summary", Result: res}); err != nil {
+		return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
+	}
+	if errs, ok := res["errors"].([]string); ok {
+		return nil, fmt.Errorf("v3_snapshot_churn: %s", strings.Join(errs, "; "))
+	}
+	achieved := strconv.FormatFloat(res["achieved_rate"].(float64), 'f', 6, 64)
+	actx.Log("  v3_snapshot_churn: %s %v started, %v completed, achieved %s/s, shed %v", cfg.step, res["started"], res["completed"], achieved, res["shed"])
+	return map[string]string{"value": achieved}, nil
+}
+
+// openLoop starts slot k at start + k / target for every slot inside the
+// window, each in its own goroutine while fewer than max_inflight are in
+// flight, shed otherwise. Slots missed by a late tick are taken in the next
+// one (started or shed by the same rule): none is silently dropped.
+func (c *churner) openLoop(ctx, octx context.Context, cfg churnConfig, start time.Time, wg *sync.WaitGroup) {
+	target := cfg.target()
+	slots := int64(math.Ceil(cfg.duration.Seconds() * target))
+	period := time.Duration(float64(time.Second) / target)
+	if period < churnMinPeriod {
+		period = churnMinPeriod
+	}
+	tick := time.NewTicker(period)
+	defer tick.Stop()
+	var inflight atomic.Int64
+	for k := int64(0); k < slots; {
+		due := int64(time.Since(start).Seconds()*target) + 1
+		if due > slots {
+			due = slots
+		}
+		for ; k < due; k++ {
+			if inflight.Load() >= int64(cfg.maxInflight) {
+				c.shed.Add(1)
+				continue
+			}
+			inflight.Add(1)
+			wg.Add(1)
+			op := c.next()
+			go func() {
+				defer wg.Done()
+				defer inflight.Add(-1)
+				c.do(octx, op)
+			}()
+		}
+		if k >= slots {
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return
+		case <-c.fail:
+			return
+		}
+	}
+}
+
+// churner is one churn's state shared by its operations.
+type churner struct {
+	actx   *tr.ActionContext
+	node   string
+	create tr.ActionHandlerFunc
+	del    tr.ActionHandlerFunc
+	log    *churnLog
+	prefix string
+
+	shed  atomic.Int64
+	spent atomic.Int64
+
+	mu   sync.Mutex
+	vols []*churnVol
+	turn int
+	n    int
+	errs []string
+	fail chan struct{} // closed at the first runner error
+}
+
+type churnVol struct {
+	name     string
+	toDelete []churnSnap // oldest first; a busy re-issue goes first
+	deleting bool        // a delete in flight: one per volume
+}
+
+type churnSnap struct {
+	name string
+	busy int // busy answers so far
+}
+
+type churnOp struct {
+	vol    *churnVol
+	delete bool
+	snap   churnSnap
+}
+
+func (c *churner) failed() bool {
+	select {
+	case <-c.fail:
+		return true
+	default:
+		return false
+	}
+}
+
+// next is the next operation: the next volume in turn, its oldest snapshot
+// to delete when no delete of it is in flight, else a create of a new one.
+func (c *churner) next() churnOp {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.vols[c.turn%len(c.vols)]
+	c.turn++
+	if !v.deleting && len(v.toDelete) > 0 {
+		s := v.toDelete[0]
+		v.toDelete = v.toDelete[1:]
+		v.deleting = true
+		return churnOp{vol: v, delete: true, snap: s}
+	}
+	c.n++
+	return churnOp{vol: v, snap: churnSnap{name: fmt.Sprintf("%s-%d", c.prefix, c.n)}}
+}
+
+// do runs one operation with its own copy of the run's vars (the volume
+// state an operation updates stays the churn's own) and books its answer.
+func (c *churner) do(ctx context.Context, op churnOp) {
+	local := *c.actx
+	c.mu.Lock()
+	local.Vars = make(map[string]string, len(c.actx.Vars))
+	for k, v := range c.actx.Vars {
+		local.Vars[k] = v
+	}
+	c.mu.Unlock()
+	h, action, verb := c.create, "v3_op_snapshot", "snapshot"
+	if op.delete {
+		h, action, verb = c.del, "v3_op_snapshot_delete", "snapshot_delete"
+	}
+	out, err := h(ctx, &local, tr.Action{Action: action, Node: c.node, Params: map[string]string{"volume": op.vol.name, "name": op.snap.name}})
+	code := ""
+	if err == nil && out["value"] != tr.OutcomeOK && op.delete {
+		code, err = c.log.code(verb, op.snap.name)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if op.delete {
+		op.vol.deleting = false
+	}
+	if err != nil {
+		c.errs = append(c.errs, fmt.Sprintf("%s %s %s: %v", action, op.vol.name, op.snap.name, err))
+		if !c.failed() {
+			close(c.fail)
+		}
+		return
+	}
+	switch {
+	case !op.delete && out["value"] == tr.OutcomeOK:
+		op.vol.toDelete = append(op.vol.toDelete, op.snap)
+	case op.delete && slices.Contains(churnBusyCodes, code):
+		op.snap.busy++
+		if op.snap.busy < churnBusyBudget {
+			op.vol.toDelete = append([]churnSnap{op.snap}, op.vol.toDelete...)
+		} else {
+			c.spent.Add(1)
+		}
+	}
+}
+
+// churnOpRec is one operation of this churn as the history holds it.
+type churnOpRec struct {
+	verb, volume, name string
+	invNs, compNs      int64
+	done               bool
+	outcome, code      string
+}
+
+// churnLog reads this churn's operations from the history file as it
+// grows: invokes of snapshot and snapshot_delete naming a snapshot with
+// the churn's prefix, and their completes.
+type churnLog struct {
+	mu     sync.Mutex
+	path   string
+	prefix string
+	off    int64
+	skip   bool // the first line read may be cut: dropped (none of ours)
+	recs   map[uint64]*churnOpRec
+	order  []uint64
+	latest map[string]uint64 // verb+" "+name -> its latest invoke's seq
+}
+
+func newChurnLog(path, prefix string) (*churnLog, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	l := &churnLog{path: path, prefix: prefix + "-", recs: map[uint64]*churnOpRec{}, latest: map[string]uint64{}}
+	// From the byte before the file's end then: through the first newline
+	// is a line written before this churn started (or the newline ending
+	// the last one), never one of ours.
+	if st.Size() > 0 {
+		l.off, l.skip = st.Size()-1, true
+	}
+	return l, nil
+}
+
+// catchUp reads every whole line appended since the last read.
+func (l *churnLog) catchUp() error {
+	f, err := os.Open(l.path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Seek(l.off, io.SeekStart); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	last := bytes.LastIndexByte(b, '\n')
+	if last < 0 {
+		return nil
+	}
+	b = b[:last+1]
+	l.off += int64(len(b))
+	if l.skip {
+		i := bytes.IndexByte(b, '\n')
+		b, l.skip = b[i+1:], false
+	}
+	for _, line := range bytes.Split(bytes.TrimSuffix(b, []byte("\n")), []byte("\n")) {
+		if len(line) == 0 || !bytes.Contains(line, []byte(`"kind":"complete"`)) && !bytes.Contains(line, []byte(l.prefix)) {
+			continue
+		}
+		var r tr.HistoryRecord
+		if err := json.Unmarshal(line, &r); err != nil {
+			return fmt.Errorf("history line at %d: %w", l.off, err)
+		}
+		switch r.Kind {
+		case tr.HistoryInvoke:
+			name, _ := r.Args["name"].(string)
+			if (r.Verb != "snapshot" && r.Verb != "snapshot_delete") || !strings.HasPrefix(name, l.prefix) {
+				continue
+			}
+			l.recs[r.Seq] = &churnOpRec{verb: r.Verb, volume: r.Volume, name: name, invNs: r.MonoNs}
+			l.order = append(l.order, r.Seq)
+			l.latest[r.Verb+" "+name] = r.Seq
+		case tr.HistoryComplete:
+			if o, ok := l.recs[r.Of]; ok {
+				o.done, o.compNs, o.outcome = true, r.MonoNs, r.Outcome
+				o.code, _ = r.Result["code"].(string)
+			}
+		}
+	}
+	return nil
+}
+
+// code is the code of the latest completed operation of verb on name.
+func (l *churnLog) code(verb, name string) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.catchUp(); err != nil {
+		return "", err
+	}
+	seq, ok := l.latest[verb+" "+name]
+	if !ok || !l.recs[seq].done {
+		return "", fmt.Errorf("no completed %s of %s in the history", verb, name)
+	}
+	return l.recs[seq].code, nil
+}
+
+// ops is every operation of this churn, in invoke order.
+func (l *churnLog) ops() ([]churnOpRec, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	err := l.catchUp()
+	out := make([]churnOpRec, 0, len(l.order))
+	for _, s := range l.order {
+		out = append(out, *l.recs[s])
+	}
+	return out, err
+}
+
+// churnSummary is the load_summary's fields from the churn's operations.
+func churnSummary(cfg churnConfig, prefix string, ops []churnOpRec) map[string]any {
+	res := map[string]any{"step": cfg.step, "volumes": cfg.vols, "duration_seconds": cfg.duration.Seconds(), "name_prefix": prefix}
+	if cfg.inflight > 0 {
+		res["mode"], res["inflight"], res["target_rate"] = "inflight", cfg.inflight, nil
+	} else {
+		res["mode"], res["rate"], res["rate_factor"], res["max_inflight"], res["target_rate"] = "rate", cfg.rate, cfg.factor, cfg.maxInflight, cfg.target()
+	}
+	by := map[string]map[string]int{}
+	completed := 0
+	for _, o := range ops {
+		if !o.done {
+			continue
+		}
+		completed++
+		k := o.outcome
+		if o.code != "" {
+			k += "/" + o.code
+		}
+		if by[o.verb] == nil {
+			by[o.verb] = map[string]int{}
+		}
+		by[o.verb][k]++
+	}
+	res["started"], res["completed"], res["by_outcome"] = len(ops), completed, by
+	res["achieved_rate"] = float64(completed) / cfg.duration.Seconds()
+	res["busy_clear_s_max"] = churnBusyClear(ops)
+	return res
+}
+
+// churnBusyClear is the longest run of busy answers of one volume, s: ops
+// in invoke order (as given), a run from its first busy answer's invoke to
+// its last busy answer's completion, any other answer ending it.
+func churnBusyClear(ops []churnOpRec) float64 {
+	var worst int64
+	start := map[string]int64{}
+	in := map[string]bool{}
+	for _, o := range ops {
+		if !o.done || !slices.Contains(churnBusyCodes, o.code) {
+			in[o.volume] = false
+			continue
+		}
+		if !in[o.volume] {
+			start[o.volume], in[o.volume] = o.invNs, true
+		}
+		if d := o.compNs - start[o.volume]; d > worst {
+			worst = d
+		}
+	}
+	return float64(worst) / 1e9
+}

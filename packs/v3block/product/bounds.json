@@ -700,6 +700,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "churn.go: (*churner).openLoop float64(time.Second) / target",
+    "value": "derived",
+    "basis": "param: rate"
+  },
+  {
+    "id": "churn.go: churnBusyBudget time.Millisecond",
+    "value": "1ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "churn.go: churnParse sampleMaxSeconds * time.Second",
+    "value": "168h0m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cloud-pack.py: deadline end = time.monotonic()+300",
     "value": "300s",
     "basis": "unmeasured"

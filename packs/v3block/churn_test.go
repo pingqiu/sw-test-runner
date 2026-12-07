@@ -540,7 +540,7 @@ func TestSnapshotChurnRefusesBadParams(t *testing.T) {
 		"repeated volume":       {"volumes": "v1 v1"},
 		"no duration":           {"duration": "-"},
 		"bad duration":          {"duration": "soon"},
-		"duration past the cap": {"duration": "100h"},
+		"duration past the cap": {"duration": "200h"},
 	} {
 		params := map[string]string{}
 		for k, v := range base {

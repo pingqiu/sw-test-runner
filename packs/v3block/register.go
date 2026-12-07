@@ -92,6 +92,9 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_load_step", tr.TierBlock, v3LoadStep)
 	r.RegisterFunc("v3_probe_series", tr.TierBlock, v3ProbeSeries)
 	r.RegisterFunc("v3_background", tr.TierBlock, v3Background)
+	// The L-8 load: stepped-rate snapshot create and delete churn through the
+	// typed handlers, one load_summary at its end (churn.go).
+	r.RegisterFunc("v3_snapshot_churn", tr.TierBlock, v3SnapshotChurn)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).
