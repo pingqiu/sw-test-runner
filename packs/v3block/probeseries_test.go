@@ -31,6 +31,7 @@ type probeFake struct {
 	answer func(vol string) string
 	after  func(actx *tr.ActionContext, name string, params map[string]string)
 	during func(actx *tr.ActionContext, name string, params map[string]string) // after each invoke, before its completion
+	before func(actx *tr.ActionContext, name string, params map[string]string) // before each invoke (a stall after the plan)
 }
 
 func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
@@ -73,6 +74,9 @@ func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
 				if verb == "write" {
 					args["sha256"] = act.Params["round"] + "-" + l // the cut tests' C0 places an unknown write by it
 				}
+			}
+			if f.before != nil {
+				f.before(actx, name, act.Params)
 			}
 			seq, err := actx.History.Invoke(tr.HistoryRecord{Client: act.Params["client"], Op: op, Verb: verb, Volume: act.Params["volume"], Args: args})
 			if err != nil {
@@ -400,5 +404,53 @@ func TestBackgroundStartsAndStopsAProbeSeries(t *testing.T) {
 	}
 	if end == nil || end["stopped_by"] != "context" {
 		t.Fatalf("end %v", end)
+	}
+}
+
+// The real declared read and write (the executor, on a fake node) record
+// planned_mono_ns exactly as supplied, an int in the invoke args, and leave
+// it out when the step gives none: the probe fake records it on its own, so
+// this is what shows a real device step carries it.
+func TestDeclaredReadAndWriteRecordPlannedMonoNs(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	head := eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":4711}]}`}}}
+	cases := map[string]devCase{
+		"v3_op_read": {eqCase: eqCase{params: map[string]string{"volume": "v1", "lbas": "7"},
+			rules: []eqRule{scan, {"skip=", []eqAnswer{{out: strings.Repeat("ab", 32) + "\n"}}}}}},
+		"v3_op_write": {eqCase: eqCase{params: map[string]string{"volume": "v1", "round": "r1", "lbas": "7"},
+			rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{}}}, head)}},
+	}
+	const planned = 1234567890123
+	for action, c := range cases {
+		for _, give := range []bool{true, false} {
+			c := c
+			c.name = action
+			c.params = map[string]string{}
+			for k, v := range cases[action].params {
+				c.params[k] = v
+			}
+			if give {
+				c.params["planned_mono_ns"] = strconv.Itoa(planned)
+			}
+			r := runDev(t, blockActions.Handler(action), c)
+			if r.err != nil {
+				t.Fatalf("%s: %v", action, r.err)
+			}
+			var args map[string]any
+			for _, rec := range r.records {
+				if rec.Kind == tr.HistoryInvoke {
+					args = rec.Args
+				}
+			}
+			got, has := args["planned_mono_ns"]
+			switch {
+			case args == nil:
+				t.Errorf("%s: no invoke recorded", action)
+			case give && got != float64(planned):
+				t.Errorf("%s: planned_mono_ns %#v, want the int %d (args %v)", action, got, planned, args)
+			case !give && has:
+				t.Errorf("%s: planned_mono_ns %#v recorded when none was given (args %v)", action, got, args)
+			}
+		}
 	}
 }
