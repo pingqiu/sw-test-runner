@@ -38,10 +38,12 @@ remaining validity", with the reasons.
            attempt can hang up to MinConnectTimeout, 5 s (link.go:74), and B
            is 5 s lower; this B is for a restart only. The history does not
            record connect durations, so the verdict states the assumption.
-           The renewal after the reconnect must still fit: (2/3)(V_min - W -
-           2.4) >= R, R the renewal's round trip. B is the R ~ 0 budget
-           (9.6 s at the defaults); budget_slow, R = the 2 s renewal timeout,
-           is 6.6 s. Only a fence with W < budget_slow is called a product
+           The renewal after the reconnect must still fit, and the renewal
+           in flight during the connect burns its round trip too:
+           (2/3)(V_min - W - 2.4 - R) >= R, R the renewal's round trip. B is
+           the R ~ 0 budget (9.6 s at the defaults); budget_slow, R = the 2 s
+           renewal timeout, is 4.6 s. With a stalled connect (+5 s) there is
+           no safe restart time at R = 2 s. Only a fence with W < budget_slow is called a product
            defect; with budget_slow <= W < B it is past the budget at a slow
            renewal. The floor holds at format level 1 only (level 0 caps a
            renewal at the persisted horizon): at any other level, or none
@@ -147,7 +149,7 @@ def judge(recs, c1_s=None, margin_s=MARGIN_S):
     ttl_s, skew_s, source = lease_settings(recs)
     v_min_s = v_min(ttl_s, skew_s)
     budget_s = round(v_min_s - RECONNECT_S, 3)
-    budget_slow_s = round(v_min_s - RECONNECT_S - 1.5 * RENEW_RPC_S, 3)
+    budget_slow_s = round(v_min_s - RECONNECT_S - 2.5 * RENEW_RPC_S, 3)
     out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'budget_s': budget_s,
            'budget_slow_s': budget_slow_s, 'format_level': None, 'format_level_why': '',
            'connect_assumption': CONNECT_ASSUMPTION, 'ttl_s': ttl_s, 'skew_s': skew_s,
