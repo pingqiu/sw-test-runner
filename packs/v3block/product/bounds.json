@@ -4630,11 +4630,6 @@
     "basis": "param: judge_timeout"
   },
   {
-    "id": "l3-renewal-load.yaml: judge[1] exec cmd timeout present=$(timeout 5 sh -c 'ls \"$1\"/vol/*.log 2>/dev/null | wc -l' _ \"$WORK\")",
-    "value": "5s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "l3-renewal-load.yaml: judge[1] exec cmd unclassified timeout -k 2 \"$STEP\" \"$@\"; rc=$?",
     "value": "2",
     "basis": "unmeasured"

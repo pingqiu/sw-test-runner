@@ -725,11 +725,12 @@ phases:
       # The evidence a stalled read needs, beside the daemons' logs: the
       # host's kernel log of the run (NVMe/TCP controller resets, keep-alive
       # timeouts) and the holders' own logs (written under the volumes'
-      # root). Best effort, never the run's verdict: each part runs under
-      # its own budget (STEP_S seconds, coreutils timeout, which ends the
-      # part's whole process group), five parts at most 5 x (20 + 2) s, well
-      # inside the action's 2m; log/evidence.txt says per part ok, timeout
-      # (partial) or failed, and the step always exits 0.
+      # root). Best effort, never the run's verdict: every command that may
+      # block runs through part, under its own budget (STEP_S seconds,
+      # coreutils timeout, which ends the part's whole process group); six
+      # parts at most 6 x (15 + 2) s, well inside the action's 2m;
+      # log/evidence.txt says per part ok, timeout (partial) or failed, and
+      # the step always exits 0.
       - action: exec
         node: host
         timeout: 2m
@@ -737,7 +738,7 @@ phases:
         env.SINCE: "{{ run_start_epoch }}"
         cmd: |
           set -u
-          STEP=${STEP_S:-20}
+          STEP=${STEP_S:-15}
           mkdir -p "$WORK/log/holders"
           ev="$WORK/log/evidence.txt"
           : > "$ev"
@@ -759,7 +760,7 @@ phases:
             part kernel_dmesg $S dmesg -T >> "$WORK/log/kernel.log" 2>&1
           part holders $S sh -c 'for f in "$1"/vol/*.log; do [ -e "$f" ] || continue; cp -p "$f" "$1/log/holders/" || exit 1; done' _ "$WORK"
           [ -z "$S" ] || part chown $S chown -R "$(id -u):$(id -g)" "$WORK/log/holders"
-          present=$(timeout 5 sh -c 'ls "$1"/vol/*.log 2>/dev/null | wc -l' _ "$WORK")
+          present=$(part inventory sh -c 'ls "$1"/vol/*.log 2>/dev/null | wc -l' _ "$WORK")
           echo "holders: $(ls "$WORK/log/holders" | wc -l) of ${present:-?} copied" >> "$ev"
           cat "$ev"
           exit 0
