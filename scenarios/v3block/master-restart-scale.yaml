@@ -139,6 +139,9 @@ env:
   attach_ready_seconds: "120"
   healthy_wait: "180"
   checkers: "C0"
+  # The X7 cell's C1 bound on the not-serving window, seconds ("" for none;
+  # 10 at declared 999 on an isolated filesystem).
+  x7_c1: ""
   chunk_path: "/mr"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
@@ -435,3 +438,14 @@ phases:
         env.TABLE: "{{ runner_src }}/scenarios/v3block/mr-table.py"
         env.OUT: "{{ artifacts_dir }}"
         cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/mr-table.json" --md "$OUT/mr-table.md"
+      # The X7 cell's verdict (checkers/x7_judge.py): PASS, FAIL or UNKNOWN in
+      # x7.json, from the history alone; x7_c1 is the cell's C1 bound in
+      # seconds ("" for none). The verdict is the file, not this step's exit.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.JUDGE: "{{ runner_src }}/checkers/x7_judge.py"
+        env.OUT: "{{ artifacts_dir }}"
+        env.C1: "{{ x7_c1 }}"
+        cmd: python3 -I "$JUDGE" "$HIST" ${C1:+--c1 "$C1"} --json "$OUT/x7.json"; echo "x7 judge exit $?"
