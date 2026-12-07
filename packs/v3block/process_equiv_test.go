@@ -846,9 +846,10 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 	}
 	// The master's lease settings (X7 derives the holders' validity floor
 	// from them): recorded in ns when given; a value that is not a positive
-	// duration refuses the step; none given, none recorded.
+	// duration refuses the step; none given, none recorded. (The history
+	// reads numbers back as JSON floats.)
 	if recs, err := run(map[string]string{"product_loop_interval": "", "workspace_ttl": "30s", "workspace_max_clock_skew": "20s"}); err != nil || len(recs) != 1 ||
-		recs[0].Result["workspace_ttl_ns"] != int64(30e9) || recs[0].Result["workspace_max_clock_skew_ns"] != int64(20e9) {
+		recs[0].Result["workspace_ttl_ns"] != float64(30e9) || recs[0].Result["workspace_max_clock_skew_ns"] != float64(20e9) {
 		t.Errorf("a header with the lease settings: %+v %v", recs, err)
 	}
 	for _, bad := range []string{"0s", "-5s", "20"} {
