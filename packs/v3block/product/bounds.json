@@ -1541,16 +1541,26 @@
   },
   {
     "id": "l7-capacity-storm.yaml: build[6] exec timeout",
-    "value": "30s",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {
     "id": "l7-capacity-storm.yaml: build[7] exec timeout",
-    "value": "2m",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {
     "id": "l7-capacity-storm.yaml: build[8] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[9] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[10] exec timeout",
     "value": "20m",
     "basis": "unmeasured"
   },
