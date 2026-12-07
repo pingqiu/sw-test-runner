@@ -844,6 +844,23 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 	} else if _, ok := recs[0].Result["master_same_host"]; ok {
 		t.Errorf("master_same_host recorded that no step gave: %+v", recs[0].Result)
 	}
+	// The master's lease settings (X7 derives the holders' validity floor
+	// from them): recorded in ns when given; a value that is not a positive
+	// duration refuses the step; none given, none recorded.
+	if recs, err := run(map[string]string{"product_loop_interval": "", "workspace_ttl": "30s", "workspace_max_clock_skew": "20s"}); err != nil || len(recs) != 1 ||
+		recs[0].Result["workspace_ttl_ns"] != int64(30e9) || recs[0].Result["workspace_max_clock_skew_ns"] != int64(20e9) {
+		t.Errorf("a header with the lease settings: %+v %v", recs, err)
+	}
+	for _, bad := range []string{"0s", "-5s", "20"} {
+		if recs, err := run(map[string]string{"product_loop_interval": "", "workspace_max_clock_skew": bad}); err == nil || len(recs) != 0 {
+			t.Errorf("a header with skew %q: %+v %v, want refused", bad, recs, err)
+		}
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["workspace_ttl_ns"]; ok {
+		t.Errorf("a ttl recorded that no step gave: %+v", recs[0].Result)
+	}
 	// The upgrade scenario's cell, recorded as given (UP reads which gate
 	// rows the run exercises from it); none given, none recorded.
 	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_cell": "rolling"}); err != nil || len(recs) != 1 || recs[0].Result["upgrade_cell"] != "rolling" {
