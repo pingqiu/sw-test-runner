@@ -1223,6 +1223,18 @@ class Failover(unittest.TestCase):
         for k in ('CUT', 'L4', 'FENCE'):
             self.assertEqual(out['lines'][k]['verdict'], 'UNKNOWN', out['lines'][k])
 
+    def test_heal_to_serve_is_observed_per_cut_volume_and_decides_nothing(self):
+        out = fjudge(run_failover())
+        h = out['observations']['heal_to_serve']
+        self.assertEqual(sorted(h), ['v001', 'v002'])
+        # the cut volumes answer ok again 12 s after the heal's completion:
+        # the first ok after it is the next probe or load answer from there
+        for v in ('v001', 'v002'):
+            self.assertTrue(12 <= h[v]['seconds'] <= 22, h)
+        slow = fjudge(run_failover(recover=50 * S))
+        self.assertTrue(all(slow['observations']['heal_to_serve'][v]['seconds'] >= 50 for v in ('v001', 'v002')), slow['observations'])
+        self.assertEqual(slow['verdict'], 'PASS', slow['lines'])
+
     def test_the_other_cells_are_unchanged(self):
         out = judge(run_seed())
         self.assertEqual(sorted(out['lines']), ['COVERAGE', 'L1', 'L2', 'L3', 'L4'])

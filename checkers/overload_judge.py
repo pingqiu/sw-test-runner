@@ -164,6 +164,9 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       answer carries no code); the rest as above, the latency bound too.
   L4 (failover cell)  from the heal's ok record, the probes of the cut
       volumes only; the intent check only with a delete in the step.
+  observations.heal_to_serve (failover cell; not a line: it moves no
+      verdict)  per cut volume, the seconds from the heal's ok completion
+      to its first ok answer after it, and that answer's seq.
   The failover cell's baseline step gets L1, L2, L3, CUT and COVERAGE; L4
   and FENCE do not apply (no cut) and are printed under not_applicable.
 
@@ -1136,11 +1139,34 @@ def fence_skip(recs, cut):
     return skip
 
 
+def heal_to_serve(recs, cut):
+    """observations.heal_to_serve (never decides): per cut volume, the
+    seconds from the heal's ok completion to the volume's first ok answer
+    after it, and that answer's seq; null when none came in the history."""
+    if cut is None or cut['heal_comp'] is None or cut['heal_comp']['outcome'] != 'ok':
+        return {}
+    heal = cut['heal_comp']['mono_ns']
+    out = {}
+    for vol in cut['volumes']:
+        first = min(((c['mono_ns'], c['seq']) for i, c in product_ops(recs) if i['volume'] == vol and c is not None
+                     and c['outcome'] == 'ok' and i['mono_ns'] > heal), default=None)
+        out[vol] = None if first is None else {'seconds': round((first[0] - heal) / 1e9, 3), 'seq': first[1]}
+    return out
+
+
 def l2_failover(recs, lo, hi, budgets, interval, cut):
     """L2 split: a cut volume's holder exits LEASE_EXPIRED_EXIT and is
     relaunched by its unit once per cut (the step's cut record lists them);
     a second relaunch is a FAIL. Any other exit, a bystander's included,
-    needs a declared kill."""
+    needs a declared kill.
+
+    Why once (R3a, chunk-backed holders only): the restarted chunk holder
+    has no start-wait deadline until blockmaster's first reply
+    (seaweed-block core/host/volume/master_wait.go:245-248 at d0504edd4,
+    wired as the chunk start path), so it stays up waiting while the cut
+    holds and does not exit again. A walstore holder burns its start limit
+    instead (#13422, fixed in v1.1.4): a known issue, not this cell, which
+    runs chunk-backed holders only."""
     fails, unknowns, notes = [], [], []
     vols = set(cut['volumes']) if cut else set()
     start = cut['inv']['mono_ns'] if cut else None
@@ -1228,6 +1254,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             else:
                 out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, only=cut['volumes'])
             out['lines']['FENCE'] = fence_line(recs, cut, serving_bound(product_dir))
+            out['observations']['heal_to_serve'] = heal_to_serve(recs, cut)
         elif applies:
             out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
         if cell == 'capacity':
