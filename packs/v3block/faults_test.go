@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -764,6 +766,98 @@ func TestSuperviseWaitsRestartSecAfterTheExit(t *testing.T) {
 	}
 	if vol1(t, actx).PID != "5555" {
 		t.Error("not relaunched")
+	}
+}
+
+// slowLaunch is a fake node whose holder launch (the setsid line) takes
+// delay, and that notes when each launch was issued.
+type slowLaunch struct {
+	*fakeNode
+	delay time.Duration
+	mu    sync.Mutex
+	at    []time.Time
+}
+
+func (s *slowLaunch) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "setsid") {
+		s.mu.Lock()
+		s.at = append(s.at, time.Now())
+		s.mu.Unlock()
+		time.Sleep(s.delay)
+	}
+	return s.fakeNode.Run(ctx, cmd)
+}
+
+// Red control: N holders that exited at once are each relaunched at their
+// own exit + RestartSec, concurrently, as the unit does, not one after
+// another (a serial relaunch makes the last one late by N launch times).
+// Each unit_restart record carries the exit, due and launch times on the
+// history's clock.
+func TestSuperviseRelaunchesDueHoldersConcurrently(t *testing.T) {
+	const n = 6
+	const launch = 400 * time.Millisecond
+	const allowance = 600 * time.Millisecond
+	actx, p, e := faultSetup(t)
+	exited(t, actx)
+	base := vol1(t, actx)
+	var names []string
+	for i := 1; i <= n; i++ {
+		v := *base
+		v.Name = fmt.Sprintf("v%d", i)
+		v.Extra = maps.Clone(base.Extra)
+		saveVolume(actx, &v)
+		names = append(names, v.Name)
+	}
+	actx.Vars[specOrderVar] = strings.Join(names, " ")
+	// Every exit 4.6 s before the look, RestartSec 5 s: each is due 0.4 s
+	// after the look. Each launch fails after its setsid (no listener ever
+	// shows), so a launch costs about its setsid's delay.
+	f := &slowLaunch{fakeNode: (&fakeNode{}).
+		on("ss -Hltnp", ok("")).
+		on("setsid", ok("5555\n")).
+		on("/proc/4242", ok("absent\n")).
+		on(oldExit, exitAnswer(75, 4600*time.Millisecond)).
+		on("mkdir -p", ok("")).
+		on("/proc/5555", ok("start 200\n")).
+		on("/own.sh record", ok("")).
+		on("/status?volume=", ok(statusAt(3, true))), delay: launch}
+	start := time.Now()
+	if err := e.supervise(context.Background(), actx, f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.at) != n {
+		t.Fatalf("%d launches, want %d", len(f.at), n)
+	}
+	due := start.Add(400 * time.Millisecond)
+	for i, at := range f.at {
+		if late := at.Sub(due); late > allowance {
+			t.Errorf("launch %d issued %s after it was due (allowance %s): relaunched serially", i+1, late, allowance)
+		}
+		if at.Before(due.Add(-50 * time.Millisecond)) {
+			t.Errorf("launch %d issued %s before it was due", i+1, due.Sub(at))
+		}
+	}
+	us := unitRecords(closeRecords(t, actx, p))
+	if len(us) != n {
+		t.Fatalf("unit records %+v", us)
+	}
+	for _, r := range us {
+		ex, ok1 := r.Result["exit_ts"].(float64)
+		du, ok2 := r.Result["due_ts"].(float64)
+		la, ok3 := r.Result["launch_ts"].(float64)
+		if !ok1 || !ok2 || !ok3 {
+			t.Errorf("unit_restart without exit_ts, due_ts, launch_ts: %+v", r.Result)
+			continue
+		}
+		if d := time.Duration(du - ex); d != 5*time.Second {
+			t.Errorf("due %s after the exit, want RestartSec 5 s: %+v", d, r.Result)
+		}
+		if d := time.Duration(la - du); d < -50*time.Millisecond || d > allowance {
+			t.Errorf("launched %s after due: %+v", d, r.Result)
+		}
+		if r.Result["exited_ms_before"] == nil || r.Result["restart_sec"] == nil {
+			t.Errorf("old fields dropped: %+v", r.Result)
+		}
 	}
 }
 
