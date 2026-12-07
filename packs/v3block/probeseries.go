@@ -48,10 +48,9 @@ import (
 )
 
 const (
-	// probeEverySeconds is the default period of the probe series (the spec's 10 s).
+	// probeEverySeconds is the default period of the probe series (the
+	// spec's 10 s); the series looks for its until verbs at the same period.
 	probeEverySeconds = 10
-	// probePollMillis is how often the series looks for its until verbs.
-	probePollMillis = 1000
 )
 
 var (
@@ -171,7 +170,7 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	}
 	hard := time.NewTimer(time.Duration(duration) * probeSecond)
 	defer hard.Stop()
-	poll := time.NewTicker(min(time.Duration(probePollMillis)*time.Millisecond, time.Duration(every)*probeSecond))
+	poll := time.NewTicker(time.Duration(every) * probeSecond)
 	defer poll.Stop()
 	stoppedBy := ""
 	for stoppedBy == "" {

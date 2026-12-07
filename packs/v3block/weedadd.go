@@ -36,7 +36,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/declared"
@@ -115,9 +114,9 @@ func v3OpWeedVolumeAdd(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		stdout, stderr, code, err := node.Run(octx, cmd)
 		res := map[string]any{}
 		pid := lastLine(stdout)
-		// The ledger is read again whatever the launch answered, under a
-		// bound of its own (the operation's may be spent).
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(octx), 30*time.Second)
+		// The ledger is read again whatever the launch answered, under the
+		// ownership calls' own bound (the operation's may be spent).
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(octx), declared.OwnershipBound)
 		defer cancel()
 		if err == nil && code == 0 && digits.MatchString(pid) {
 			out, _, lcode, lerr := declared.Call(rctx, node.Run, fmt.Sprintf("awk -v p=%s -v n=%s '$1 == p && $3 == n { s = $2 } END { print s }' %s", pid, shellQuote(name), shellQuote(ledger)))

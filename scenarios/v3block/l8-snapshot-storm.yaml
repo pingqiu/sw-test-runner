@@ -9,7 +9,12 @@
 #   - the load: one v3_loop_run of that step's loop (load_loop_<step>) for
 #     step_duration, snapshot create and delete churn on every volume, its
 #     writes inside lbas 0..load_blocks-1;
+#   - at 2x only, the declared crash: the crash_process holder SIGKILLed
+#     after the load (its probe writes are flushed: DUR judges them), its
+#     relaunch and a healthy point;
 #   - v3_load_step stop;
+# Each start record declares the step's crash (baseline and 1x: none, so the
+# judge reports DUR as N/A there; 2x: the kill).
 #   then the step's end: every live volume's probe lbas read (the typed read
 #   that settles an unknown probe write, probe true, the probe's client),
 #   observed (placement) and verified, and a hold of recovery_hold so the
@@ -82,6 +87,14 @@ env:
   rss_slope_mib_h_max: "2"
   host_mem_pct_max: "80"
   fds_max: "1024"
+  # The 2x step's declared crash: the holder killed after its load
+  # (blockvolume:<i>, the holder of the i-th pool name), and the healthy
+  # point's wait after its relaunch (as M2's: the lease re-grant, at most
+  # 65 s after the stop, plus the start wait, 30 s).
+  crash_process: "blockvolume:0"
+  healthy_wait: "95"
+  # Each judge step's bound.
+  judge_timeout: "10m"
   # The history checkers on the whole run.
   checkers: "C0,C1"
   chunk_path: "/l8"
@@ -264,7 +277,7 @@ phases:
 
   - name: step-baseline
     actions:
-      - {action: v3_load_step, node: host, step: baseline, edge: start}
+      - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
       - {action: v3_loop_run, node: host, loop: "{{ load_loop_baseline }}", seed: "{{ load_seed }}", iterations: "{{ load_iterations }}", duration: "{{ step_duration }}", blocks: "{{ load_blocks }}", pool: "{{ pool }}"}
       - {action: v3_load_step, node: host, step: baseline, edge: stop}
   - name: step-baseline-end
@@ -297,7 +310,7 @@ phases:
 
   - name: step-1x
     actions:
-      - {action: v3_load_step, node: host, step: 1x, edge: start}
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
       - {action: v3_loop_run, node: host, loop: "{{ load_loop_1x }}", seed: "{{ load_seed }}", iterations: "{{ load_iterations }}", duration: "{{ step_duration }}", blocks: "{{ load_blocks }}", pool: "{{ pool }}"}
       - {action: v3_load_step, node: host, step: 1x, edge: stop}
   - name: step-1x-end
@@ -305,8 +318,15 @@ phases:
 
   - name: step-2x
     actions:
-      - {action: v3_load_step, node: host, step: 2x, edge: start}
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: "kill {{ crash_process }}"}
       - {action: v3_loop_run, node: host, loop: "{{ load_loop_2x }}", seed: "{{ load_seed }}", iterations: "{{ load_iterations }}", duration: "{{ step_duration }}", blocks: "{{ load_blocks }}", pool: "{{ pool }}"}
+      # The declared crash, after the load and inside the window: SIGKILL of
+      # the named holder by its recorded identity (a declared kill: L2 does
+      # not count its exit), its relaunch with its recorded command line,
+      # and a healthy point before the stop record.
+      - {action: v3_op_kill, node: host, process: "{{ crash_process }}"}
+      - {action: v3_op_restart, node: host, process: "{{ crash_process }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_load_step, node: host, step: 2x, edge: stop}
   - name: step-2x-end
     actions: *step_end
@@ -346,14 +366,14 @@ phases:
         name: "daemon-logs"
       - action: exec
         node: host
-        timeout: 10m
+        timeout: "{{ judge_timeout }}"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
       - action: exec
         node: host
-        timeout: 10m
+        timeout: "{{ judge_timeout }}"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.WORK: "{{ work }}"
         env.OUT: "{{ artifacts_dir }}"
@@ -362,7 +382,7 @@ phases:
         cmd: python3 -I "$JUDGE" "$HIST" --step baseline --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
       - action: exec
         node: host
-        timeout: 10m
+        timeout: "{{ judge_timeout }}"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.WORK: "{{ work }}"
         env.OUT: "{{ artifacts_dir }}"
@@ -371,7 +391,7 @@ phases:
         cmd: python3 -I "$JUDGE" "$HIST" --step 1x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
       - action: exec
         node: host
-        timeout: 10m
+        timeout: "{{ judge_timeout }}"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.WORK: "{{ work }}"
         env.OUT: "{{ artifacts_dir }}"

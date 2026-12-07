@@ -18,7 +18,11 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       typed read after each step and verifies each volume, with placement
       observations at the step ends; an unknown left unsettled is UNKNOWN,
       never PASS. A violation FAIL there is FAIL; a coverage FAIL (not
-      exercised) or UNKNOWN is UNKNOWN.
+      exercised) or UNKNOWN is UNKNOWN, with one exception: DUR's "not
+      exercised" (a coverage FAIL that judged nothing) is N/A, listed under
+      not_applicable, when the step's start record declares crash "none"
+      and no kill is invoked in the step's window; with a kill there, a
+      declared crash, or no declaration, it is UNKNOWN as above.
   L2  no crash, inside the step: no process exit without a declared kill (an
       exit record whose process's latest event before it is a kill that
       reaches it; a launch in between makes the exit undeclared); no
@@ -65,14 +69,15 @@ The judge's numbers are constants of the rule, not parameters: no run can
 loosen them. The budgets (BUDGET_KEYS) are the scenario's.
 
 Records the judge reads (observe records unless named):
-  load_step        {step: baseline | 1x | 2x, edge: start | stop}: one start
-                   and one stop per step; the step is the invocations in
-                   between (EXPECTED SHAPE: no producer writes it yet)
+  load_step        {step: baseline | 1x | 2x, edge: start | stop, crash}: one
+                   start and one stop per step; the step is the invocations
+                   in between; the start's optional crash is "none" or the
+                   declared kill ("kill <process>...") (v3_load_step)
   probe_series     {every_seconds, volumes: [names]}: the probe series'
                    declaration, written before its first probe; a probe is
                    an invoke and complete of verb write or read whose
                    invoke args carry "probe": true, of its volume
-                   (EXPECTED SHAPE: no producer writes it yet)
+                   (v3_probe_series)
   unit_restart     {volume, exit_status, ...}: the unit relaunched a holder
                    that exited by itself (an exit and a relaunch)
   holder_exit      {volume, exit_status, ...}: a holder's exit (an exit)
@@ -81,8 +86,7 @@ Records the judge reads (observe records unless named):
   resource_sampling_start {interval_seconds}: the samples' every
   resource_sample  kind holder {tick, holder, pid, rss_bytes, fds, state,
                    unread}; kind host {tick, mem_total, mem_available}
-                   (kind host: EXPECTED SHAPE, the history's sampler does
-                   not record host memory yet)
+                   (v3_sample_resources)
   snapshot_delete (invoke and complete): the intent check, by result.code
 
 Standard library only; run with python3 -I.
@@ -100,6 +104,7 @@ BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
 LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind
 MIN_BASELINE = 100           # baseline ok completions of a kind needed for its p99
+NO_CRASH = 'none'            # a step's declaration that it has no crash (load_step start crash)
 RELAUNCH_MAX = 3             # more relaunches of one process in the step is a loop
 RECOVERY_S = 60              # the probe series answers ok within this, s
 BUSY_BUDGET = 3              # the runner's retry budget: busy answers of one delete
@@ -167,25 +172,39 @@ def worst(verdicts):
 
 # --- L1 ----------------------------------------------------------------------
 
-def safety_line(results):
+def not_exercised(v):
+    """A checker's answer that it judged nothing: a coverage FAIL with judged 0."""
+    return v.get('verdict') == 'FAIL' and v.get('fail_kind') == 'coverage' and v.get('judged') == 0
+
+
+def safety_line(results, na=()):
     """L1 from the history checkers' verdicts: a violation FAIL is FAIL; a
-    coverage FAIL or an UNKNOWN is UNKNOWN; all PASS is PASS."""
-    fails, unknowns = [], []
+    coverage FAIL or an UNKNOWN is UNKNOWN; all PASS is PASS. A checker in
+    na (only DUR, by crash_na) whose answer is "not exercised" does not
+    apply: it is listed under not_applicable and neither fails nor leaves
+    the line UNKNOWN."""
+    fails, unknowns, notes, skipped = [], [], [], []
     for name in SAFETY_CHECKERS:
         v = results.get(name)
         if v is None:
             unknowns.append('%s: no verdict' % name)
             continue
         first = '; '.join(str(f) for f in (v.get('findings') or [])[:3])
-        if v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage':
+        if name in na and not_exercised(v):
+            skipped.append(name)
+            notes.append('%s N/A: the step declares no crash and no kill is in its window (%s)' % (name, first))
+        elif v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage':
             fails.append('%s FAIL: %s' % (name, first))
         elif v['verdict'] != 'PASS':
             unknowns.append('%s %s%s: %s' % (name, v['verdict'], ' (coverage)' if v['verdict'] == 'FAIL' else '', first))
-    return combine(fails, unknowns)
+    out = combine(fails, unknowns, notes)
+    if skipped:
+        out['not_applicable'] = skipped
+    return out
 
 
-def run_safety(lines):
-    return safety_line(hc.check(lines))
+def run_safety(lines, na=()):
+    return safety_line(hc.check(lines), na)
 
 
 def lbas_of(args):
@@ -251,15 +270,38 @@ def probe_history(recs):
     return [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
 
 
-def l1(recs, safety):
+def crash_na(recs, step):
+    """The checkers whose "not exercised" does not apply to the step: DUR,
+    only when the step's load_step start record declares crash "none" and
+    no kill is invoked in the step's window; otherwise none."""
+    if step is None:
+        return ()
+    starts = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'load_step'
+              and (r.get('result') or {}).get('step') == step and r['result'].get('edge') == 'start']
+    if len(starts) != 1 or starts[0]['result'].get('crash') != NO_CRASH:
+        return ()
+    try:
+        lo, hi = step_window(recs, step)
+    except Unjudged:
+        return ()
+    if any(r['kind'] == 'invoke' and r.get('verb') == 'kill' and lo <= r['mono_ns'] <= hi for r in recs):
+        return ()
+    return ('DUR',)
+
+
+def l1(recs, safety, step=None):
     """L1 on the probe series only: the load traffic is judged by L2 and L3.
     The scenario settles every unknown by a typed read after each step and
     verifies each volume, with placement observations at the step ends; an
-    unknown left unsettled is UNKNOWN (C0 coverage), never PASS."""
+    unknown left unsettled is UNKNOWN (C0 coverage), never PASS. DUR's "not
+    exercised" is N/A for a step that declares crash none with no kill in
+    its window (crash_na)."""
     why = probe_isolation(recs)
     if why:
         return line(UNKNOWN, ['safety not judged: %s' % why])
-    return safety([json.dumps(r) for r in probe_history(recs)])
+    lines = [json.dumps(r) for r in probe_history(recs)]
+    na = crash_na(recs, step)
+    return safety(lines, na=na) if na else safety(lines)
 
 
 # --- reading -----------------------------------------------------------------
@@ -605,7 +647,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
     out = {'step': step, 'lines': {}, 'outcomes_row_contradicted': []}
     try:
         recs = hc.read_history(lines)
-        out['lines']['L1'] = l1(recs, safety)
+        out['lines']['L1'] = l1(recs, safety, step)
     except (hc.Malformed, KeyError, TypeError) as e:
         out['lines']['L1'] = line(UNKNOWN, ['safety not judged: the history does not read: %r' % (e,)])
     try:

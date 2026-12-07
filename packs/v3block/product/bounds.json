@@ -1280,54 +1280,59 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l8-snapshot-storm.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "param: judge_timeout"
+  },
+  {
     "id": "l8-snapshot-storm.yaml: env probe_every_seconds",
     "value": "10s",
-    "basis": "unmeasured"
+    "basis": "param: probe_every_seconds"
   },
   {
     "id": "l8-snapshot-storm.yaml: env probe_lead unclassified 60s",
     "value": "60",
-    "basis": "unmeasured"
+    "basis": "param: probe_lead"
   },
   {
     "id": "l8-snapshot-storm.yaml: env recovery_hold unclassified 90s",
     "value": "90",
-    "basis": "unmeasured"
+    "basis": "param: recovery_hold"
   },
   {
     "id": "l8-snapshot-storm.yaml: env sample_seconds",
     "value": "10s",
-    "basis": "unmeasured"
+    "basis": "param: sample_seconds"
   },
   {
     "id": "l8-snapshot-storm.yaml: env series_cap_seconds",
     "value": "10800s",
-    "basis": "unmeasured"
+    "basis": "param: series_cap_seconds"
   },
   {
     "id": "l8-snapshot-storm.yaml: env step_duration unclassified 10m",
     "value": "10",
-    "basis": "unmeasured"
+    "basis": "param: step_duration"
   },
   {
     "id": "l8-snapshot-storm.yaml: judge[2] exec timeout",
-    "value": "10m",
-    "basis": "unmeasured"
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
   },
   {
     "id": "l8-snapshot-storm.yaml: judge[3] exec timeout",
-    "value": "10m",
-    "basis": "unmeasured"
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
   },
   {
     "id": "l8-snapshot-storm.yaml: judge[4] exec timeout",
-    "value": "10m",
-    "basis": "unmeasured"
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
   },
   {
     "id": "l8-snapshot-storm.yaml: judge[5] exec timeout",
-    "value": "10m",
-    "basis": "unmeasured"
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
   },
   {
     "id": "l8-snapshot-storm.yaml: master[1] exec timeout",
@@ -1962,22 +1967,12 @@
   {
     "id": "probeseries.go: probeEverySeconds const probeEverySeconds",
     "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "probeseries.go: probeEverySeconds const probePollMillis",
-    "value": "1000ms",
-    "basis": "unmeasured"
+    "basis": "param: every_seconds"
   },
   {
     "id": "probeseries.go: probeSecond time.Second",
     "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "probeseries.go: v3ProbeSeries time.Duration(probePollMillis) * time.Millisecond",
-    "value": "1s",
-    "basis": "unmeasured"
+    "basis": "param: every_seconds"
   },
   {
     "id": "r4-node-loss.yaml: always_timeout",
@@ -3817,11 +3812,6 @@
   {
     "id": "volset.go: waitServing 250 * time.Millisecond",
     "value": "250ms",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "weedadd.go: v3OpWeedVolumeAdd 30 * time.Second",
-    "value": "30s",
     "basis": "unmeasured"
   }
 ]
