@@ -1,11 +1,15 @@
 package v3block
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -159,5 +163,191 @@ func TestL3BlockmasterStartsAsTheProductAccepts(t *testing.T) {
 	strayN := `"$WORK/bin/blockmaster" --listen 127.0.0.1:$MP --chunk-path "$CP" \n            --chunk-collection "$CC" --chunk-replication "$CR"`
 	if err := checkBlockmasterArgv(blockmasterArgv(strayN), want[:2]...); err == nil || !strings.Contains(err.Error(), "not a flag") {
 		t.Fatalf("a literal backslash-n before the collection flags: %v; want refused (a stray argument stops flag parsing)", err)
+	}
+}
+
+// l3ActionOrder is the scenario's actions in order, each as its action name
+// and (for an exec) its cmd.
+func l3ActionOrder(t *testing.T) []struct{ action, cmd string } {
+	t.Helper()
+	_, acts := l3Scenario(t)
+	var out []struct{ action, cmd string }
+	for _, a := range acts {
+		name, _ := a["action"].(string)
+		cmd, _ := a["cmd"].(string)
+		out = append(out, struct{ action, cmd string }{name, cmd})
+	}
+	return out
+}
+
+// Listening is not serving: the first create must not race blockmaster's
+// startup. Between the blockmaster spawn and the first v3_op_create there is
+// a wait that retries until the master answers a call under the runner's
+// certificate (v3ctl resolve: exit 0 or 1 answered, 3 a transport failure).
+func TestL3WaitsForTheMasterToServeBeforeTheFirstCreate(t *testing.T) {
+	order := l3ActionOrder(t)
+	spawn, wait, create := -1, -1, -1
+	for i, a := range order {
+		switch {
+		case a.action == "exec" && strings.Contains(a.cmd, "/bin/blockmaster") && spawn < 0:
+			spawn = i
+		case a.action == "exec" && strings.Contains(a.cmd, `/bin/v3ctl" resolve`) && strings.Contains(a.cmd, "SW_BLOCK_TLS_CERT") && strings.Contains(a.cmd, "0|1)") && wait < 0:
+			wait = i
+		case a.action == "v3_op_create" && create < 0:
+			create = i
+		}
+	}
+	if spawn < 0 || create < 0 {
+		t.Fatalf("no blockmaster spawn (%d) or no create (%d) in the scenario", spawn, create)
+	}
+	if !(spawn < wait && wait < create) {
+		t.Fatalf("blockmaster spawn at %d, serving wait at %d, first create at %d: the first create must wait until the master answers", spawn, wait, create)
+	}
+}
+
+// serveWaitCmd is the scenario's serving-wait command.
+func serveWaitCmd(t *testing.T) string {
+	t.Helper()
+	for _, a := range l3ActionOrder(t) {
+		if a.action == "exec" && strings.Contains(a.cmd, `/bin/v3ctl" resolve`) {
+			return a.cmd
+		}
+	}
+	t.Fatal("no serving wait in the scenario")
+	return ""
+}
+
+// serveWaitBash is the POSIX bash the serving-wait controls run under.
+func serveWaitBash(t *testing.T) string {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX bash")
+	}
+	return bash
+}
+
+// runServeWait runs the scenario's serving wait under bash in a fresh work
+// directory with the fake v3ctl script fake and bound seconds. The child runs
+// in its own process group, owned by a watchdog: past watchdog its context
+// kills the whole group (bash and whatever it started, a fake v3ctl in
+// flight included; with wholeGroup false, bash only: the negative control),
+// WaitDelay bounds the wait for the pipes, and Cleanup kills the group again
+// before the work directory is removed. killed reports the watchdog firing.
+func runServeWait(t *testing.T, bash, fake string, bound int, watchdog time.Duration, wholeGroup bool) (work string, out []byte, err error, took time.Duration, killed bool) {
+	t.Helper()
+	work = t.TempDir()
+	for _, d := range []string{"bin", "log", "tls"} {
+		if e := os.MkdirAll(filepath.Join(work, d), 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := os.WriteFile(filepath.Join(work, "bin", "v3ctl"), []byte("#!/bin/sh\n"+fake+"\n"), 0o755); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), watchdog)
+	defer cancel()
+	run := exec.CommandContext(ctx, bash, "-c", serveWaitCmd(t))
+	ownGroup(run)
+	run.Cancel = func() error { return killGroup(run) }
+	if !wholeGroup { // the negative control: the watchdog kills bash only
+		run.Cancel = func() error { return run.Process.Kill() }
+	}
+	run.WaitDelay = 2 * time.Second
+	run.Env = append(os.Environ(), "WORK="+work, "MP=1", fmt.Sprintf("BOUND=%d", bound))
+	t.Cleanup(func() { killGroup(run) }) // registered after TempDir: runs before its removal
+	start := time.Now()
+	out, err = run.CombinedOutput()
+	return work, out, err, time.Since(start), ctx.Err() != nil
+}
+
+// The serving wait, run as written with a fake v3ctl and a 3 s bound: a
+// prompt answer passes; an answer that arrives after the bound is refused; a
+// master that never answers is refused at the bound, within it plus one
+// clamped call, never at the exec's outer timeout.
+func TestL3ServingWaitHonorsItsBound(t *testing.T) {
+	bash := serveWaitBash(t)
+	for _, c := range []struct {
+		name, fake string
+		wantOK     bool
+		within     time.Duration
+	}{
+		{"prompt answer", "exit 1", true, 3 * time.Second},
+		{"late answer", "sleep 4; exit 1", false, 6 * time.Second},
+		{"never answers", "exit 3", false, 6 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, out, err, took, killed := runServeWait(t, bash, c.fake, 3, 20*time.Second, true)
+			if killed {
+				t.Fatalf("the wait was killed by its 20 s watchdog after %s: it did not honor its 3 s bound: %s", took, out)
+			}
+			if (err == nil) != c.wantOK {
+				t.Fatalf("exit %v, want ok=%v: %s", err, c.wantOK, out)
+			}
+			if took > c.within {
+				t.Fatalf("took %s, want within %s: %s", took, c.within, out)
+			}
+			if c.name == "late answer" && !strings.Contains(string(out), "after the 3 s bound") {
+				t.Fatalf("a late answer must be refused for arriving after the bound: %s", out)
+			}
+		})
+	}
+}
+
+// blockingFake records its pid and blocks forever (exec keeps the pid).
+const blockingFake = `echo $$ > "$WORK/fake.pid"; exec sleep 1000`
+
+func fakePid(t *testing.T, work string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(work, "fake.pid"))
+	if err != nil {
+		t.Fatalf("the fake v3ctl never ran: %v", err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); err != nil || pid <= 0 {
+		t.Fatalf("fake pid %q", raw)
+	}
+	return pid
+}
+
+// The watchdog reaches every process of the wait, not only bash: a fake
+// v3ctl that blocks forever is killed with its group when the watchdog fires,
+// before the work directory is removed. Dead means its /proc entry is gone or
+// a zombie (state Z): an unreaped zombie is dead, though kill(pid, 0) still
+// succeeds on it.
+func TestL3ServingWaitWatchdogKillsAnInFlightCall(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	work, out, _, took, killed := runServeWait(t, bash, blockingFake, 60, 2*time.Second, true)
+	if !killed {
+		t.Fatalf("a blocking v3ctl under a 60 s bound: the 2 s watchdog did not fire (took %s): %s", took, out)
+	}
+	pid := fakePid(t, work)
+	deadline := time.Now().Add(5 * time.Second)
+	for processAlive(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the in-flight fake v3ctl (pid %d) outlived the watchdog: only bash was killed", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The negative control: a watchdog that kills bash only leaves the in-flight
+// fake v3ctl running, and the witness sees it alive (the Cleanup's group
+// kill then ends it). A witness that called every process dead would pass
+// the test above vacuously.
+func TestL3ServingWaitWitnessSeesASurvivorOfABashOnlyKill(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	work, out, _, took, killed := runServeWait(t, bash, blockingFake, 60, 2*time.Second, false)
+	if !killed {
+		t.Fatalf("the 2 s watchdog did not fire (took %s): %s", took, out)
+	}
+	if pid := fakePid(t, work); !processAlive(pid) {
+		t.Fatalf("after a bash-only kill the fake v3ctl (pid %d) reads as dead: the witness cannot see a survivor", pid)
 	}
 }
