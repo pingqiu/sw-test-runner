@@ -600,6 +600,153 @@ class HolderChunkStatus(unittest.TestCase):
         self.assertNotEqual(ch["error"], "")
 
 
+class FakeProxyControl:
+    """The filer proxy's control endpoint (POST /arm, POST /disarm, GET
+    /state) on a port of this process: each answer is (HTTP status, body)
+    from answer(method, path, query); it records the requests."""
+
+    def __init__(self, answer):
+        outer = self
+        self.requests = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, method):
+                u = urllib.parse.urlparse(self.path)
+                q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+                outer.requests.append((method, u.path, q))
+                c, b = answer(method, u.path, q)
+                raw = b if isinstance(b, bytes) else json.dumps(b).encode()
+                self.send_response(c)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                self.reply("GET")
+
+            def do_POST(self):
+                self.reply("POST")
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def proxy_echo(method, path, q):
+    """The proxy's own answers (packs/v3block/filerproxy/main.go control)."""
+    if path == "/arm":
+        if method != "POST":
+            return 405, {"error": "POST only"}
+        if q.get("mode") not in ("hold", "strip_condition"):
+            return 400, {"error": "mode must be hold or strip_condition"}
+        return 200, {"outcome": "ok", "mode": q["mode"], "n": int(q["n"]), "dir": q.get("dir", ""),
+                     "name": q.get("name", ""), "peer": q.get("peer", "")}
+    if path == "/disarm":
+        return 200, {"outcome": "ok"}
+    if path == "/state":
+        return 200, {"arms": [], "touched": {"hold": 1}}
+    return 404, b"404 page not found\n"
+
+
+class FilerProxyControl(unittest.TestCase):
+    """filer_proxy.py arm|disarm|state|record: the filer fault proxy's control
+    and record as typed answers, one JSON object {"proxy": {...}} and exit 0
+    always. An arm is ok only when the proxy answered 200 with outcome ok and
+    echoed what was asked; refused when it refused the arm (a 4xx with its
+    error: nothing armed); unknown otherwise (no answer, an answer that does
+    not echo the request)."""
+
+    def control(self, answer=proxy_echo):
+        f = FakeProxyControl(answer)
+        self.addCleanup(f.close)
+        return f
+
+    def proxy(self, *args):
+        code, out, err = run("filer_proxy.py", *args)
+        self.assertEqual(code, 0, err)
+        lines = [l for l in out.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, out)
+        return json.loads(lines[0])["proxy"]
+
+    def test_arm_a_hold_on_a_path_for_one_caller(self):
+        f = self.control()
+        p = self.proxy("arm", f.addr, "hold", "1", "UpdateEntry", "/x2/v001-0a1b2c3d", "HEAD", "cli")
+        self.assertEqual((p["outcome"], p["http_status"], p["mode"], p["n"], p["dir"], p["name"], p["peer"], p["error"]),
+                         ("ok", 200, "hold", 1, "/x2/v001-0a1b2c3d", "HEAD", "cli", ""))
+        self.assertEqual(f.requests, [("POST", "/arm", {"mode": "hold", "n": "1", "methods": "UpdateEntry",
+                                                        "dir": "/x2/v001-0a1b2c3d", "name": "HEAD", "peer": "cli"})])
+
+    def test_arm_strip_every_condition_sends_no_filter(self):
+        f = self.control()
+        p = self.proxy("arm", f.addr, "strip_condition", "0", "", "", "", "")
+        self.assertEqual((p["outcome"], p["mode"], p["n"], p["dir"], p["name"], p["peer"]), ("ok", "strip_condition", 0, "", "", ""))
+        self.assertEqual(f.requests, [("POST", "/arm", {"mode": "strip_condition", "n": "0"})])
+
+    def test_red_an_arm_the_proxy_refused_is_refused(self):
+        f = self.control(lambda m, p, q: (400, {"error": "hold needs n >= 1"}))
+        p = self.proxy("arm", f.addr, "hold", "0", "UpdateEntry", "", "", "")
+        self.assertEqual((p["outcome"], p["http_status"]), ("refused", 400))
+        self.assertIn("hold needs n >= 1", p["error"])
+
+    def test_red_an_answer_that_does_not_echo_the_arm_is_unknown(self):
+        f = self.control(lambda m, p, q: (200, {"outcome": "ok", "mode": "hold", "n": 1, "dir": "/other", "name": "HEAD", "peer": "cli"}))
+        p = self.proxy("arm", f.addr, "hold", "1", "UpdateEntry", "/x2/v001-0a1b2c3d", "HEAD", "cli")
+        self.assertEqual(p["outcome"], "unknown")
+        self.assertIn("echo", p["error"])
+
+    def test_red_no_answer_is_unknown(self):
+        f = FakeProxyControl(proxy_echo)
+        addr = f.addr
+        f.close()
+        p = self.proxy("arm", addr, "hold", "1", "UpdateEntry", "", "", "")
+        self.assertEqual((p["outcome"], p["http_status"]), ("unknown", None))
+        self.assertNotEqual(p["error"], "")
+
+    def test_disarm(self):
+        f = self.control()
+        p = self.proxy("disarm", f.addr)
+        self.assertEqual((p["outcome"], p["http_status"]), ("ok", 200))
+        self.assertEqual(f.requests, [("POST", "/disarm", {})])
+
+    def test_red_a_disarm_not_answered_ok_is_unknown(self):
+        f = self.control(lambda m, p, q: (500, b"boom"))
+        self.assertEqual(self.proxy("disarm", f.addr)["outcome"], "unknown")
+
+    def test_state(self):
+        f = self.control()
+        p = self.proxy("state", f.addr)
+        self.assertEqual((p["answered"], p["arms"], p["touched"]), (True, [], {"hold": 1}))
+
+    def test_record_lines_as_written(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        rec = os.path.join(d.name, "proxy.jsonl")
+        a = {"mode": "hold", "method": "UpdateEntry", "directory": "/x2/v001-0a1b2c3d", "name": "HEAD", "peer": "cli",
+             "held": True, "applied_grpc_error": "", "applied_reply_error": "", "landed": True}
+        b = {"mode": "strip_condition", "method": "UpdateEntry", "directory": "/d", "name": "HEAD", "peer": "",
+             "applied_grpc_error": "", "applied_reply_error": "", "landed": True}
+        wr(rec, (json.dumps(a) + "\n" + "not json\n" + json.dumps(b) + "\n").encode())
+        p = self.proxy("record", rec)
+        self.assertEqual((p["read"], p["lines"], p["count"], p["bad_lines"], p["truncated"]), (True, [a, b], 2, 1, False))
+        p = self.proxy("record", rec, "1")
+        self.assertEqual((p["read"], p["lines"], p["count"], p["truncated"]), (True, [a], 2, True))
+
+    def test_red_a_missing_record_is_not_an_empty_one(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = self.proxy("record", os.path.join(d.name, "no-such-record.jsonl"))
+        self.assertEqual((p["read"], p["lines"]), (False, None))
+        self.assertNotEqual(p["error"], "")
+
+
 BS = 4096
 
 
