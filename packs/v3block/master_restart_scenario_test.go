@@ -59,7 +59,7 @@ func TestMasterRestartScaleLoadsWithOneParallelRestartPhase(t *testing.T) {
 	if !strings.Contains(string(raw), "# Prediction, stated before any run: at declared 999, all 8 holders fence\n# 20 to 30 s after the stop.") {
 		t.Error("the header does not state the prediction")
 	}
-	for k, want := range map[string]string{"declared": "999", "live": "8", "every_seconds": "1", "exclusive": "true", "checkers": "C0"} {
+	for k, want := range map[string]string{"declared": "999", "live": "8", "every_seconds": "1", "exclusive": "true", "checkers": "C0,VF"} {
 		if s.Env[k] != want {
 			t.Errorf("env %s = %q, want %q", k, s.Env[k], want)
 		}
@@ -73,13 +73,34 @@ func TestMasterRestartScaleLoadsWithOneParallelRestartPhase(t *testing.T) {
 		t.Fatalf("before %d (parallel %v), master-restart %d (parallel %v)", idx["before"], before.Parallel, idx["master-restart"], restart.Parallel)
 	}
 	stops, writes, awaits := 0, map[string]tr.Action{}, map[string]tr.Action{}
+	// The injection is chosen by env fault (X7: restart; X3: pause_master,
+	// pause_holder; the X3 twin: none): exactly one step of each kind per
+	// fault, each gated on it.
+	faultSteps := map[string]int{}
 	for _, a := range restart.Actions {
 		switch a.Action {
 		case "v3_op_stop_master":
 			stops++
-			if a.Params["restart"] != "true" || a.Params["delay"] != "{{ stop_delay }}" || a.Params["restart_ready_seconds"] != "{{ restart_ready_seconds }}" || a.When != nil {
+			if a.Params["restart"] != "true" || a.Params["delay"] != "{{ stop_delay }}" || a.Params["restart_ready_seconds"] != "{{ restart_ready_seconds }}" ||
+				a.When == nil || a.When.Var != "fault" || a.When.Equals != "restart" {
 				t.Errorf("the stop %+v", a)
 			}
+		case "v3_op_fault_apply_store", "v3_op_fault_restore_store":
+			if a.When == nil || a.When.Var != "fault" || (a.When.Equals != "pause_master" && a.When.Equals != "pause_holder") {
+				t.Errorf("a pause step not gated on its fault: %+v", a)
+				continue
+			}
+			want := map[string]string{"pause_master": "blockmaster", "pause_holder": "blockvolume-a-v001"}[a.When.Equals]
+			if a.Params["store"] != want {
+				t.Errorf("%s pauses %q, want %q", a.When.Equals, a.Params["store"], want)
+			}
+			if a.Action == "v3_op_fault_apply_store" && (a.Params["bound_seconds"] != "{{ pause_seconds }}" || a.Params["delay"] != "{{ stop_delay }}") {
+				t.Errorf("the pause %+v", a)
+			}
+			if a.Action == "v3_op_fault_restore_store" && a.Params["delay"] != "{{ restore_delay }}" {
+				t.Errorf("the restore %+v", a)
+			}
+			faultSteps[a.When.Equals+" "+a.Action]++
 		case "v3_op_write":
 			writes[a.Params["volume"]] = a
 		case "v3_op_await":
@@ -88,8 +109,13 @@ func TestMasterRestartScaleLoadsWithOneParallelRestartPhase(t *testing.T) {
 			t.Errorf("master-restart runs %s", a.Action)
 		}
 	}
-	if stops != 1 || len(writes) != 8 || len(awaits) != 8 || len(restart.Actions) != 17 {
-		t.Fatalf("master-restart: %d stops, %d writes, %d awaits, %d steps", stops, len(writes), len(awaits), len(restart.Actions))
+	if stops != 1 || len(writes) != 8 || len(awaits) != 8 || len(faultSteps) != 4 || len(restart.Actions) != 21 {
+		t.Fatalf("master-restart: %d stops, %d writes, %d awaits, pause steps %v, %d steps", stops, len(writes), len(awaits), faultSteps, len(restart.Actions))
+	}
+	for k, n := range faultSteps {
+		if n != 1 {
+			t.Errorf("%s: %d steps, want 1", k, n)
+		}
 	}
 	readies := map[string]tr.Action{}
 	for _, a := range before.Actions {
