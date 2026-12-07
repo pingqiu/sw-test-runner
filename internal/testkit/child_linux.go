@@ -138,6 +138,9 @@ func StartChild(f *Fixture, ctx context.Context, grace time.Duration, command Co
 	return c, nil
 }
 
+// Pgid is the child's process group: the leader's PID.
+func (c *Child) Pgid() int { return c.pgid }
+
 // Join reports watchdog expiry even if the leader exited successfully.
 // Otherwise it returns the leader exit and group cleanup results.
 func (c *Child) Join(ctx context.Context) error {
@@ -197,6 +200,16 @@ func processStat(pid int) (bool, int, error) {
 	}
 	group, err := strconv.Atoi(fields[2])
 	return fields[0] != "Z" && fields[0] != "X" && fields[0] != "x", group, err
+}
+
+// GroupAlive reports whether any live process (not a zombie) is a member of
+// process group pgid, by procfs: for a group a test owns but did not start
+// with StartChild (one a child put its descendants in).
+func GroupAlive(pgid int) (bool, error) {
+	if pgid <= 0 {
+		return false, errors.New("testkit: invalid process group")
+	}
+	return groupAlive(pgid)
 }
 
 func groupAlive(pgid int) (bool, error) {

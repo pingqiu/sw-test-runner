@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // slowOn delays every command holding match by d before its inner node
@@ -330,7 +331,7 @@ func TestDeviceIOPartsRecordWhyTheLookupWaited(t *testing.T) {
 	// absent scans are waited through.
 	desc := strings.ReplaceAll(partsDesc(t, parts), `"within_seconds": 0`, `"within_seconds": 5`)
 	x, actx, p := deviceSetupDesc(t, desc, &SimHost{Inner: node}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := testkit.Deadline(t, context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := x.Handler("p_write")(ctx, actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "0"}})
 	if err != nil || out["value"] != tr.OutcomeOK {

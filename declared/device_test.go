@@ -53,17 +53,6 @@ func (r *ruleNode) Run(ctx context.Context, cmd string) (string, string, int, er
 			a := ru.answers[min(ru.n, len(ru.answers)-1)]
 			ru.n++
 			r.mu.Unlock()
-			if a.delay > 0 {
-				// Cancel-aware: the caller's deadline ends the wait, as it
-				// would end a real command; nothing outlives the call.
-				t := time.NewTimer(a.delay)
-				select {
-				case <-t.C:
-				case <-ctx.Done():
-					t.Stop()
-					return "", "", -1, ctx.Err()
-				}
-			}
 			return a.out, a.errOut, a.code, a.err
 		}
 	}

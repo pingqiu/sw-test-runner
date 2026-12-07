@@ -33,7 +33,6 @@ type answer struct {
 	out, errOut string
 	code        int
 	err         error
-	delay       time.Duration // ruleNode: the answer comes after this long
 }
 
 func (n *node) Run(_ context.Context, cmd string) (string, string, int, error) {

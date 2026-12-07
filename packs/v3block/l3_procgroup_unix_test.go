@@ -24,9 +24,6 @@ func killGroup(cmd *exec.Cmd) error {
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
 
-// killPgid kills process group pgid (one the test recorded, not its own).
-func killPgid(pgid int) { _ = syscall.Kill(-pgid, syscall.SIGKILL) }
-
 // processAlive reports whether pid still runs: its /proc/<pid>/stat exists
 // and its state is neither Z (a zombie, dead but not reaped: a PID 1 that
 // does not reap leaves one, and kill(pid, 0) still succeeds on it) nor X.
