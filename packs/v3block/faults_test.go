@@ -1151,7 +1151,7 @@ func TestUnitPolicyReadFromTheProductTree(t *testing.T) {
 	actx.Vars["product_src"] = "/src"
 	f := (&fakeNode{}).
 		on("cat /w/product.sha", ok(productSHA+"\n")).
-		on("git -C /src show "+productSHA+":deploy/systemd/sw-blockvolume.service", ok(testUnit))
+		on("git -C /src show "+productSHA+":./deploy/systemd/sw-blockvolume.service", ok(testUnit))
 	p, err := loadUnitPolicy(context.Background(), actx, f, e)
 	if err != nil || p.File != "deploy/systemd/sw-blockvolume.service" || p.Commit != productSHA || p.RestartSec != 5 {
 		t.Fatalf("%+v %v", p, err)
@@ -1475,7 +1475,7 @@ func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
 		f := (&fakeNode{}).
 			on("/w/bin/host/blockvolume | cut -c1-64", ok(tc.build+"\n")).
 			on("cat "+tc.build+"/product.sha", ok(tc.sha+"\n")).
-			on("git -C "+tc.src+" show "+tc.sha+":deploy/systemd/sw-blockvolume.service", ok(testUnit))
+			on("git -C "+tc.src+" show "+tc.sha+":./deploy/systemd/sw-blockvolume.service", ok(testUnit))
 		p, err := loadUnitPolicy(context.Background(), actx, f, e)
 		if err != nil || p.Commit != tc.sha || actx.Vars[unitPolicyVar+"@"+tc.build] == "" {
 			t.Fatalf("%s: %+v %v", tc.build, p, err)

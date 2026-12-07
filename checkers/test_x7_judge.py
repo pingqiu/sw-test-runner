@@ -76,16 +76,26 @@ class Judge(unittest.TestCase):
         self.assertIn('not below V_min', ' '.join(j['fail']))
 
     def test_red_a_fence_inside_validity_is_a_product_defect(self):
-        h = level(run(6.0, vols=7), 1)
+        h = level(run(4.0, vols=7), 1)
         h.lost('v008', 102 * S, 103 * S)
         j = xj.judge(h.recs)
         self.assertEqual(j['verdict'], 'FAIL')
         self.assertIn('v008 fenced inside the restart budget (a product defect', ' '.join(j['fail']))
 
-    def test_restart_budget_at_a_slow_renewal_is_6_6_s(self):
-        # (2/3)(V_min - S - 2.4) >= R: at R = 2 s (the renewal call's
-        # timeout) S <= 12 - 2.4 - 3 = 6.6 s
-        self.assertEqual(xj.judge(run(5.9).recs)['budget_slow_s'], 6.6)
+    def test_restart_budget_at_a_slow_renewal_is_4_6_s(self):
+        # (2/3)(V_min - S - 2.4 - R) >= R, the renewal in flight during the
+        # connect burning R: at R = 2 s (the renewal call's timeout)
+        # S <= 12 - 2.4 - 5 = 4.6 s
+        self.assertEqual(xj.judge(run(5.9).recs)['budget_slow_s'], 4.6)
+
+    def test_red_a_fence_between_4_6_and_6_6_s_is_not_called_a_product_defect(self):
+        h = level(run(6.0, vols=7), 1)
+        h.lost('v008', 102 * S, 103 * S)
+        j = xj.judge(h.recs)
+        self.assertEqual(j['verdict'], 'FAIL')
+        fails = ' '.join(j['fail'])
+        self.assertIn('v008 fenced past the restart budget at a slow renewal', fails)
+        self.assertNotIn('product defect', fails)
 
     def test_red_a_fence_past_the_slow_renewal_budget_is_not_called_a_product_defect(self):
         h = level(run(8.0, vols=7), 1)
