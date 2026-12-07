@@ -199,8 +199,12 @@ class ExpectRecovering(unittest.TestCase):
 
     HEAL = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 30)
 
+    MISSING = object()
+
     def probe(self, n, verb, outcome, gap, expect='recovering', lba=4095, sha=NEW, host='host0'):
-        a = {'lba': lba, 'probe': True, 'host': host}
+        a = {'lba': lba, 'probe': True}
+        if host is not self.MISSING:
+            a['host'] = host
         if verb == 'write':
             a['sha256'] = sha
         if expect:
@@ -345,6 +349,41 @@ class ExpectRecovering(unittest.TestCase):
     def test_not_ok_inside_cut_bs_own_window_passes(self):
         v = self.c0([self.HEAL, self.CUT_B, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'),
                      self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    # Review (round 4): not_ok needs an explicit host; a whole-host cut
+    # binds recovering only by the step's own host, never by falling back to
+    # an older explicit cut's heal.
+    def not_ok_inside(self, host):
+        return self.c0([self.probe('p1', 'read', 'unknown', 5, expect='not_ok', host=host), self.HEAL,
+                        self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+
+    def test_red_not_ok_with_the_host_missing_is_a_finding(self):
+        self.assertFinding(self.not_ok_inside(self.MISSING), 'expect not_ok declared with no host (args.host None): read v2')
+
+    def test_red_not_ok_with_a_null_host_is_a_finding(self):
+        self.assertFinding(self.not_ok_inside(None), 'expect not_ok declared with no host (args.host None): read v2')
+
+    def test_not_ok_with_its_host_passes(self):
+        v = self.not_ok_inside('host0')
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    CUT_W = ('cutw', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'timeout'}, '', 5)
+    HEAL_W = ('healw', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 20)
+
+    def test_red_recovering_after_an_old_heal_under_a_newer_whole_host_cut_is_a_finding(self):
+        v = self.c0([self.HEAL, self.CUT_W, self.probe('p1', 'read', 'refused', 5), self.HEAL_W,
+                     self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, 'no proven heal of the latest cut naming v2')
+
+    def test_red_recovering_with_no_host_under_a_whole_host_cut_is_ambiguous(self):
+        v = self.c0([self.HEAL, self.CUT_W, self.probe('p1', 'read', 'refused', 5, host=self.MISSING), self.HEAL_W,
+                     self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, 'names no volumes (the whole host host0) and the step names no host: its scope is ambiguous')
+
+    def test_recovering_after_the_whole_host_cuts_own_heal_passes(self):
+        v = self.c0([self.HEAL, self.CUT_W, self.HEAL_W, self.probe('p1', 'read', 'refused', 5),
+                     self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
         self.assertEqual(v['verdict'], 'PASS', v)
 
     # the not_ok window runs to the heal's ok completion

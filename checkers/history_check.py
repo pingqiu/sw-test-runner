@@ -877,7 +877,8 @@ def c0(recs):
     (args.expect == "refused", one step of the scenario), never by verb.
     An I/O expected NOT to answer ok (args.expect == "not_ok", a device
     step of the scenario: a read or write to a holder past its fence) is
-    accepted only on a cut-off host: its args.host is the host of a
+    accepted only on a cut-off host (its args.host must name one: absent or
+    null is a finding, the step judged as undeclared): its args.host is the host of a
     net_cut fault (fault_key "net_cut:<host>") and its invocation lies
     inside that fault's proven window, bound to the latest cut naming the
     host and the step's volume invoked before it (after that cut's ok
@@ -954,6 +955,9 @@ def c0(recs):
         if (not_ok or recovering) and inv['verb'] not in DECLARED_IO_VERBS:
             f.append('expect %s declared on a step that is not a device read or write: %s' % ((inv.get('args') or {}).get('expect'), name))
             not_ok = recovering = False   # judged as undeclared
+        if not_ok and not host_name((inv.get('args') or {}).get('host')):
+            f.append('expect not_ok declared with no host (args.host %r): %s' % ((inv.get('args') or {}).get('host'), name))
+            not_ok = False   # judged as undeclared: a cut's window is a host's, and no host names none
         if not_ok:
             declared_not_ok.append((inv, comp))
         if recovering:
@@ -1076,21 +1080,49 @@ def net_cuts(ops_):
     return out
 
 
-def latest_cut(inv, cuts, host=None):
-    """The latest net cut whose fault_apply was invoked before inv and that
-    names inv's volume (and, given, host): proven or not, a cut whose proof
-    is pending may already be in effect. A cut naming no volumes names every
-    volume of its host. None when there is none."""
+def host_name(host):
+    """Whether args.host names a host: a non-empty string (absent or null
+    names none)."""
+    return isinstance(host, str) and host != ''
+
+
+def latest_cut(inv, cuts, host):
+    """The latest net cut of host whose fault_apply was invoked before inv
+    and that names inv's volume: proven or not, a cut whose proof is pending
+    may already be in effect. A cut naming no volumes (a whole-host cut)
+    names every volume of its host. None when there is none, or when host
+    names no host (fail closed: no host is no filter for nothing)."""
+    if not host_name(host):
+        return None
     vol = inv.get('volume')
-    mine = [c for c in cuts if c['inv_seq'] < inv['seq'] and (host is None or c['host'] == host)
-            and ((not c['volumes'] and host is not None) or vol in c['volumes'])]
+    mine = [c for c in cuts if c['inv_seq'] < inv['seq'] and c['host'] == host and (not c['volumes'] or vol in c['volumes'])]
     return mine[-1] if mine else None
+
+
+def recovering_cut(inv, cuts):
+    """The cut a step declared recovering binds to, and why there is none:
+    the latest net cut invoked before it that covers its volume. A cut
+    naming the volume covers it; a whole-host cut (no volume list) covers it
+    when the step's args.host is that cut's host, does not when it names
+    another host, and leaves the scope ambiguous when it names none (no
+    binding: fail closed, never an older cut's heal instead)."""
+    vol, host = inv.get('volume'), (inv.get('args') or {}).get('host')
+    for c in reversed([c for c in cuts if c['inv_seq'] < inv['seq']]):
+        if vol in c['volumes']:
+            return c, ''
+        if not c['volumes']:
+            if not host_name(host):
+                return None, ('the latest cut before it (fault_apply seq %d) names no volumes (the whole host %s) and the step names no host: '
+                              'its scope is ambiguous' % (c['inv_seq'], c['host']))
+            if host == c['host']:
+                return c, ''
+    return None, 'no cut naming %s before it' % vol
 
 
 def not_recovering(inv, ops_, cuts):
     """Why a step declared recovering is not in its volume's recovery, from
     the history alone; '' when it is. It binds to the latest cut naming its
-    volume invoked before it (latest_cut, proven or not); that same cut's
+    volume invoked before it (recovering_cut, proven or not); that same cut's
     heal must have completed ok before it, it must be invoked at most net_cut
     recovering_seconds after that heal, and no ok answer on the volume may
     have completed between them. An older cut's heal never counts."""
@@ -1098,9 +1130,9 @@ def not_recovering(inv, ops_, cuts):
     if not isinstance(bound, (int, float)) or isinstance(bound, bool) or bound <= 0 or not (NET_CUT or {}).get('recovering_cite'):
         return 'checks.json net_cut states no cited recovering_seconds'
     vol = inv.get('volume')
-    c = latest_cut(inv, cuts)
+    c, why = recovering_cut(inv, cuts)
     if c is None:
-        return 'no cut naming %s before it' % vol
+        return why
     if c['heal_seq'] is None or c['heal_seq'] > inv['seq']:
         return 'no proven heal of the latest cut naming %s (fault_apply seq %d%s) before it' % (
             vol, c['inv_seq'], '' if c['proof_seq'] is not None and c['proof_seq'] < inv['seq'] else ', not proven')
@@ -1115,7 +1147,8 @@ def not_recovering(inv, ops_, cuts):
 
 def in_cut_window(inv, cuts):
     """Whether a not_ok step is on a cut-off host: it binds to the latest
-    cut naming its args.host and its volume invoked before it (latest_cut),
+    cut of its args.host (which must name a host) naming its volume invoked
+    before it (latest_cut),
     and lies inside that cut's own window: after its proof, before its own
     heal's ok completion. An older cut's window never counts."""
     c = latest_cut(inv, cuts, host=(inv.get('args') or {}).get('host'))
