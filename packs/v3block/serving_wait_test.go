@@ -124,9 +124,91 @@ func launchFlags(name string) []string {
 	return want
 }
 
-// checkLaunchedArgv judges blockmaster's argv as the product parses it.
+// blockmasterFlagKinds is the kind of each blockmaster flag a scenario may
+// pass, as the product declares it (cmd/blockmaster/main.go and the chunk
+// store's flags): true for a boolean, which takes no following token, false
+// for a flag that takes a value. A flag missing here is refused: add it with
+// its declared kind.
+var blockmasterFlagKinds = map[string]bool{
+	"workspace-rpc": true, "insecure-external-bind": true, "failback-runtime-rpc": true,
+	"strict-journal-isolation": true, "frontend-publication-runtime-http": true, "version": true,
+	"listen": false, "authority-store": false, "lifecycle-store": false, "cluster-spec": false,
+	"tls-cert": false, "tls-key": false, "tls-client-ca": false, "role-file": false, "audit-log": false,
+	"expected-slots-per-volume": false, "workspace-max-clock-skew": false, "status-listen": false,
+	"log-level": false, "topology": false, "freshness-window": false, "pending-grace": false,
+	"chunk-filer": false, "chunk-path": false, "chunk-collection": false, "chunk-replication": false,
+}
+
+// parseBlockmasterArgv parses argv as Go's flag package does: "-f" or "--f";
+// a boolean takes no following token (only "=value"); any other flag takes
+// "=value" or the next token, whatever it is; parsing stops at "--" or at the
+// first token that is not a flag, and nothing may follow there.
+func parseBlockmasterArgv(argv []string) (map[string]string, error) {
+	val := map[string]string{}
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" || len(a) < 2 || a[0] != '-' {
+			if a == "--" {
+				i++
+			}
+			if i < len(argv) {
+				return nil, fmt.Errorf("argument %q at %d is not a flag: flag parsing stops there, the flags after it (%q) are not applied", argv[i], i, argv[i+1:])
+			}
+			break
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		v, inline := "", false
+		if k := strings.IndexByte(name, '='); k >= 0 {
+			name, v, inline = name[:k], name[k+1:], true
+		}
+		isBool, known := blockmasterFlagKinds[name]
+		switch {
+		case !known:
+			return nil, fmt.Errorf("flag %q at %d is not in the table of blockmaster's flags", a, i)
+		case isBool && !inline:
+			v = "true"
+		case !isBool && !inline:
+			if i+1 >= len(argv) {
+				return nil, fmt.Errorf("flag %q at %d needs a value", a, i)
+			}
+			i++
+			v = argv[i]
+		}
+		val["--"+name] = v
+	}
+	return val, nil
+}
+
+// checkLaunchedArgv judges blockmaster's argv as the product parses it: it
+// parses whole (parseBlockmasterArgv), a listener off loopback carries the
+// four mutual-TLS flags (the product refuses a plaintext one there), and
+// every wanted flag reaches the product.
 func checkLaunchedArgv(argv []string, want ...string) error {
-	return checkBlockmasterArgv(argv, want...)
+	if argv == nil {
+		return fmt.Errorf("no blockmaster command")
+	}
+	val, err := parseBlockmasterArgv(argv)
+	if err != nil {
+		return err
+	}
+	listen := val["--listen"]
+	host := listen
+	if k := strings.LastIndex(listen, ":"); k >= 0 {
+		host = listen[:k]
+	}
+	if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+		for _, f := range []string{"--tls-cert", "--tls-key", "--tls-client-ca", "--role-file"} {
+			if val[f] == "" {
+				return fmt.Errorf("--listen %s is off loopback without %s: the product refuses a plaintext control listener there", listen, f)
+			}
+		}
+	}
+	for _, f := range want {
+		if _, ok := val[f]; !ok {
+			return fmt.Errorf("%s does not reach blockmaster's argv", f)
+		}
+	}
+	return nil
 }
 
 // The stray-token negatives: a continuation lost to a literal backslash-n
@@ -232,7 +314,7 @@ func TestMasterPhasesLaunchedArgvAsBashBuildsIt(t *testing.T) {
 }
 
 // serveFixture owns one run of the wait: its work dir and its process
-// group. The teardown kills the group and removes the dir.
+// group. The teardown removes the dir only once the group is proven gone.
 type serveFixture struct {
 	tb      cleanupTB
 	work    string
@@ -258,10 +340,30 @@ func newServeFixture(tb cleanupTB, fake string) *serveFixture {
 	return &serveFixture{tb: tb, work: work, members: liveGroupMembers, settle: 5 * time.Second}
 }
 
-// teardown ends the run's process group and removes the work dir.
+// teardown kills the run's process group and waits, bounded by settle,
+// until procfs shows none of its processes alive (a zombie is dead); only
+// then is the work dir removed. A group that does not settle fails the
+// fixture and keeps the dir, logged: nothing is removed under a live process.
 func (fx *serveFixture) teardown(run *exec.Cmd) {
+	if run.Process == nil {
+		os.RemoveAll(fx.work)
+		return
+	}
+	pgid := run.Process.Pid
 	killGroup(run)
-	os.RemoveAll(fx.work)
+	deadline := time.Now().Add(fx.settle)
+	for {
+		live := fx.members(pgid)
+		if len(live) == 0 {
+			os.RemoveAll(fx.work)
+			return
+		}
+		if time.Now().After(deadline) {
+			fx.tb.Errorf("the wait's process group %d did not settle within %s of its kill (alive: %v): left %s in place", pgid, fx.settle, live, fx.work)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // run runs servingWaitCmd under bash in the fixture's work dir with bound
