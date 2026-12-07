@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -118,5 +119,29 @@ func TestGroupAliveSeesAMemberUntilTheGroupStops(t *testing.T) {
 	}
 	if _, err := GroupAlive(0); err == nil {
 		t.Fatal("process group 0 accepted")
+	}
+}
+
+func TestReadProcStatFailsClosed(t *testing.T) {
+	st, exists, err := ReadProcStat(os.Getpid())
+	if err != nil || !exists || !st.Alive || st.Group != syscall.Getpgrp() || st.Start == "" {
+		t.Fatalf("own process: %+v exists %v err %v", st, exists, err)
+	}
+	if _, _, err := ReadProcStat(0); err == nil {
+		t.Fatal("PID 0 accepted")
+	}
+	f := NewFixture(t)
+	ctx, cancel := Deadline(t, context.Background(), 5*time.Second)
+	defer cancel()
+	child, err := StartChild(f, ctx, time.Second, Command{Name: "sh", Args: []string{"-c", "exit 0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := child.Pgid()
+	if err := child.Join(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, exists, err := ReadProcStat(pid); err != nil || (exists && st.Alive) {
+		t.Fatalf("a reaped child reads as %+v exists %v err %v", st, exists, err)
 	}
 }

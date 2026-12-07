@@ -178,6 +178,48 @@ func ProcessAlive(pid int) (bool, error) {
 	return alive, err
 }
 
+// ProcStat is one process's procfs state: alive (not a zombie or dead),
+// its process group and its start time (clock ticks after boot, field 22
+// of /proc/PID/stat): a PID reused by another process has another start.
+type ProcStat struct {
+	Alive bool
+	Group int
+	Start string
+}
+
+// ReadProcStat reads pid's procfs state. It fails closed: exists is false
+// only when /proc/PID/stat does not exist; any other read or parse failure
+// is an error, never "gone".
+func ReadProcStat(pid int) (st ProcStat, exists bool, err error) {
+	if pid <= 0 {
+		return ProcStat{}, false, errors.New("testkit: invalid PID")
+	}
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if errors.Is(err, os.ErrNotExist) {
+		return ProcStat{}, false, nil
+	}
+	if err != nil {
+		return ProcStat{}, true, err
+	}
+	s := string(raw)
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 {
+		return ProcStat{}, true, fmt.Errorf("testkit: malformed proc stat for PID %d", pid)
+	}
+	fields := strings.Fields(s[end+1:]) // fields[0] is field 3: field N is fields[N-3]
+	if len(fields) < 20 {
+		return ProcStat{}, true, fmt.Errorf("testkit: incomplete proc stat for PID %d", pid)
+	}
+	group, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return ProcStat{}, true, fmt.Errorf("testkit: proc stat group for PID %d: %w", pid, err)
+	}
+	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
+		return ProcStat{}, true, fmt.Errorf("testkit: proc stat start for PID %d: %w", pid, err)
+	}
+	return ProcStat{Alive: fields[0] != "Z" && fields[0] != "X" && fields[0] != "x", Group: group, Start: fields[19]}, true, nil
+}
+
 func processStat(pid int) (bool, int, error) {
 	if pid <= 0 {
 		return false, 0, errors.New("testkit: invalid PID")
