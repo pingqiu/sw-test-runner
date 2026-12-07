@@ -78,9 +78,11 @@ env:
   loader_product_src: ""
   loader_product_sha: ""
   loader_work: "/root/l3-load-{{ run_tag }}"
-  # The address the loader dials blockmaster at (the host's address and the
-  # master's port: blockmaster listens on every address in this cell).
-  master_addr_for_loader: ""
+  # The address the loader dials blockmaster at: the host's address as the
+  # loader reaches it, and the run's master port (v3_run_plan: port_base + 3;
+  # blockmaster listens on every address in this cell).
+  host_addr: ""
+  master_addr_for_loader: "{{ host_addr }}:{{ master_port }}"
   # The synthetic holders: N at baseline and 1x, 2N at 2x (the spec declares
   # 2N), their control and data ports on loader_addr from synthetic_base_port
   # (two each, never listened on).
