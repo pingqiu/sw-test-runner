@@ -281,6 +281,34 @@ func TestDeclaredCreateEquivalent(t *testing.T) {
 	checkEquivalent(t, "v3_op_create", v3OpCreateFrozen, cases)
 }
 
+// TestDeclaredCreateRecordsCode: a create that is not ok records the code
+// v3ctl prints (the gRPC status code, v3ctl/main.go: a.Code) in its result,
+// so a refused create is typed in the history.
+func TestDeclaredCreateRecordsCode(t *testing.T) {
+	h := blockActions.Handler("v3_op_create")
+	for _, c := range []struct {
+		out  string
+		exit int
+		want string
+	}{
+		{`{"outcome":"refused","volume":"tgt","code":"FailedPrecondition","error":"x","call_ns":7}`, 1, "FailedPrecondition"},
+		{`{"outcome":"unknown","volume":"tgt","code":"DeadlineExceeded","error":"x","call_ns":7}`, 3, "DeadlineExceeded"},
+	} {
+		run := runEq(t, h, eqCase{name: c.want, params: map[string]string{"volume": "tgt"},
+			rules: []eqRule{{"v3ctl", []eqAnswer{{out: c.out, code: c.exit}}}}}, true)
+		var got any
+		n := 0
+		for _, r := range run.records {
+			if r.Kind == tr.HistoryComplete {
+				got, n = r.Result["code"], n+1
+			}
+		}
+		if n != 1 || got != c.want {
+			t.Errorf("%s: %d completions, result.code %v; want one with %s", c.want, n, got, c.want)
+		}
+	}
+}
+
 func TestDeclaredSnapshotEquivalent(t *testing.T) {
 	p := map[string]string{"volume": "v1", "name": "s1"}
 	on := func(a eqAnswer) []eqRule { return []eqRule{{"ops chunk snapshot", []eqAnswer{a}}} }
