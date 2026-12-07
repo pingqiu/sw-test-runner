@@ -270,23 +270,28 @@ def probe_history(recs):
     return [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
 
 
+def crash_na_rule(crash, killed):
+    """DUR's "not exercised" is N/A for a step when this holds: the step
+    declares crash "none" (crash: its start record's declaration, None when
+    absent) and no kill is invoked in its window (killed)."""
+    return crash == NO_CRASH and not killed
+
+
 def crash_na(recs, step):
-    """The checkers whose "not exercised" does not apply to the step: DUR,
-    only when the step's load_step start record declares crash "none" and
-    no kill is invoked in the step's window; otherwise none."""
+    """The checkers whose "not exercised" does not apply to the step: DUR
+    when crash_na_rule holds for the step; otherwise none."""
     if step is None:
         return ()
     starts = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'load_step'
               and (r.get('result') or {}).get('step') == step and r['result'].get('edge') == 'start']
-    if len(starts) != 1 or starts[0]['result'].get('crash') != NO_CRASH:
+    if len(starts) != 1:
         return ()
     try:
         lo, hi = step_window(recs, step)
     except Unjudged:
         return ()
-    if any(r['kind'] == 'invoke' and r.get('verb') == 'kill' and lo <= r['mono_ns'] <= hi for r in recs):
-        return ()
-    return ('DUR',)
+    killed = any(r['kind'] == 'invoke' and r.get('verb') == 'kill' and lo <= r['mono_ns'] <= hi for r in recs)
+    return ('DUR',) if crash_na_rule(starts[0]['result'].get('crash'), killed) else ()
 
 
 def l1(recs, safety, step=None):
