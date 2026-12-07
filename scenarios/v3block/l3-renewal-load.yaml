@@ -432,6 +432,27 @@ phases:
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
             --chunk-collection "$CC" --chunk-replication "$CR"
+      # Listening is not serving: blockmaster accepts connections before it
+      # answers (its startup census, the spec's load), and a TLS handshake to
+      # it can time out meanwhile. Wait, bounded, until it answers a call
+      # under the runner's certificate: v3ctl resolve of a volume not created
+      # yet answers refused (NotFound, exit 1) once it serves; a transport
+      # failure is unknown (exit 3) and is retried.
+      - action: exec
+        node: host
+        timeout: 4m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        cmd: |
+          set -u
+          export SW_BLOCK_TLS_CERT="$WORK/tls/runner.crt" SW_BLOCK_TLS_KEY="$WORK/tls/runner.key" SW_BLOCK_TLS_CA="$WORK/tls/ca.crt"
+          end=$(( $(date +%s) + 180 ))
+          while :; do
+            "$WORK/bin/v3ctl" resolve --master 127.0.0.1:$MP --volume v001 > "$WORK/log/serve-wait.json" 2>&1; rc=$?
+            case $rc in 0|1) echo "blockmaster serves (v3ctl resolve exit $rc)"; exit 0 ;; esac
+            [ "$(date +%s)" -lt "$end" ] || { echo "blockmaster did not answer within 180 s: $(tail -c 300 "$WORK/log/serve-wait.json")" >&2; exit 1; }
+            sleep 2
+          done
 
   # Every live volume created and attached (v00k when count >= k).
   - name: volumes

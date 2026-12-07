@@ -161,3 +161,42 @@ func TestL3BlockmasterStartsAsTheProductAccepts(t *testing.T) {
 		t.Fatalf("a literal backslash-n before the collection flags: %v; want refused (a stray argument stops flag parsing)", err)
 	}
 }
+
+// l3ActionOrder is the scenario's actions in order, each as its action name
+// and (for an exec) its cmd.
+func l3ActionOrder(t *testing.T) []struct{ action, cmd string } {
+	t.Helper()
+	_, acts := l3Scenario(t)
+	var out []struct{ action, cmd string }
+	for _, a := range acts {
+		name, _ := a["action"].(string)
+		cmd, _ := a["cmd"].(string)
+		out = append(out, struct{ action, cmd string }{name, cmd})
+	}
+	return out
+}
+
+// Listening is not serving: the first create must not race blockmaster's
+// startup. Between the blockmaster spawn and the first v3_op_create there is
+// a wait that retries until the master answers a call under the runner's
+// certificate (v3ctl resolve: exit 0 or 1 answered, 3 a transport failure).
+func TestL3WaitsForTheMasterToServeBeforeTheFirstCreate(t *testing.T) {
+	order := l3ActionOrder(t)
+	spawn, wait, create := -1, -1, -1
+	for i, a := range order {
+		switch {
+		case a.action == "exec" && strings.Contains(a.cmd, "/bin/blockmaster") && spawn < 0:
+			spawn = i
+		case a.action == "exec" && strings.Contains(a.cmd, `/bin/v3ctl" resolve`) && strings.Contains(a.cmd, "SW_BLOCK_TLS_CERT") && strings.Contains(a.cmd, "0|1)") && wait < 0:
+			wait = i
+		case a.action == "v3_op_create" && create < 0:
+			create = i
+		}
+	}
+	if spawn < 0 || create < 0 {
+		t.Fatalf("no blockmaster spawn (%d) or no create (%d) in the scenario", spawn, create)
+	}
+	if !(spawn < wait && wait < create) {
+		t.Fatalf("blockmaster spawn at %d, serving wait at %d, first create at %d: the first create must wait until the master answers", spawn, wait, create)
+	}
+}

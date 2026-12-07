@@ -4413,5 +4413,15 @@
     "id": "l3-renewal-load.yaml: build[9] exec timeout",
     "value": "15m",
     "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified sleep 2",
+    "value": "2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
   }
 ]
