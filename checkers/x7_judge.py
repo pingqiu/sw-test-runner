@@ -29,13 +29,33 @@ remaining validity", with the reasons.
            workspace_max_clock_skew_ns; a header without them gets the
            product's defaults (TTL 30 s, skew 20 s: V_min 12 s), by the same
            formula, and the verdict says so.
+  B        the restart budget: V_min less the holder link's reconnect
+           back-off (base 1 s, x1.6, cap 2 s, jitter 0.2: up to 2.4 s after
+           the master answers again, core/rpc/link/link.go:73), assuming a
+           prompt connect: a restarted master queues connections and serves
+           them once Serve starts. Where the port accepts but no handshake
+           completes (a stopped master, an accept backlog overflow) an
+           attempt can hang up to MinConnectTimeout, 5 s (link.go:74), and B
+           is 5 s lower; this B is for a restart only. The history does not
+           record connect durations, so the verdict states the assumption.
+           The renewal after the reconnect must still fit: (2/3)(V_min - W -
+           2.4) >= R, R the renewal's round trip. B is the R ~ 0 budget
+           (9.6 s at the defaults); budget_slow, R = the 2 s renewal timeout,
+           is 6.6 s. Only a fence with W < budget_slow is called a product
+           defect; with budget_slow <= W < B it is past the budget at a slow
+           renewal. The floor holds at format level 1 only (level 0 caps a
+           renewal at the persisted horizon): at any other level, or none
+           shown at the stop, a fence is not attributed. B only
+           attributes a fence; it moves no verdict.
   C1       the bound on W (CAP C1: 10 s at 999 declared volumes on an
            isolated filesystem), when the cell declares one.
 
   FAIL     the master did not answer within its restart bound; or W >= V_min
            (the rule is violated); or W > C1; or a live holder lost readiness
-           in [stop, answered + margin] (with W < V_min: fenced inside its
-           validity, a product defect).
+           in [stop, answered + margin] (with W < B: fenced inside the
+           restart budget, a product defect, a prompt connect assumed; with
+           B <= W: fenced past the restart budget, the master too slow for
+           the holder's reconnect).
   UNKNOWN  no stop, no restart or no live holder in the history; or a holder
            whose window is not covered from the stop to answered + margin
            (coverage complete, every try readable, none ambiguous, the largest
@@ -56,11 +76,19 @@ _TABLE = Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'mr-
 _spec = importlib.util.spec_from_file_location('mr_table', _TABLE)
 mt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mt)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import history_check as hc   # noqa: E402  the product reader's format level
 
 DEFAULT_TTL_S = 30.0     # core/authority/authority.go workspaceTTL
 DEFAULT_SKEW_S = 20.0    # cmd/blockmaster --workspace-max-clock-skew default
 RENEW_RPC_S = 2.0        # core/host/volume/workspace_lease.go renewalRPCTimeout
 MARGIN_S = 5.0
+FLOOR_LEVEL = 1          # V_min holds at format level 1 only: level 0 caps a renewal at the persisted horizon
+RECONNECT_S = 2.4        # core/rpc/link/link.go:73 back-off: base 1 s, x1.6, cap 2 s, jitter 0.2
+CONNECT_ASSUMPTION = ('a prompt connect (core/rpc/link/link.go:73-74): a restart queues connections and serves them once '
+                      'Serve starts. Where the port accepts but no handshake completes (a stopped master, an accept '
+                      'backlog overflow) an attempt can hang up to the 5 s MinConnectTimeout and B is 5 s lower; '
+                      'connect durations are not recorded')
 
 
 def v_min(ttl_s, skew_s):
@@ -103,13 +131,30 @@ def _covered(res, from_ns, to_ns):
     return ''
 
 
+def cluster_level(recs, seq):
+    """(the cluster's format level at record seq or None, why), from the
+    product reader (history_check.format_levels over checks.json)."""
+    try:
+        if getattr(hc, 'PRODUCT', None) is None or not hasattr(hc.PRODUCT, 'format_levels'):
+            hc.load_product(hc.DEFAULT_PRODUCT)
+        return hc.format_levels(recs)(seq)
+    except Exception as e:   # the reader failing is no level, stated
+        return None, 'the format level could not be read: %r' % (e,)
+
+
 def judge(recs, c1_s=None, margin_s=MARGIN_S):
     t = mt.table(recs)
     ttl_s, skew_s, source = lease_settings(recs)
     v_min_s = v_min(ttl_s, skew_s)
-    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'ttl_s': ttl_s, 'skew_s': skew_s,
+    budget_s = round(v_min_s - RECONNECT_S, 3)
+    budget_slow_s = round(v_min_s - RECONNECT_S - 1.5 * RENEW_RPC_S, 3)
+    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'budget_s': budget_s,
+           'budget_slow_s': budget_slow_s, 'format_level': None, 'format_level_why': '',
+           'connect_assumption': CONNECT_ASSUMPTION, 'ttl_s': ttl_s, 'skew_s': skew_s,
            'lease_source': source, 'c1_s': c1_s, 'margin_s': margin_s, 'fail': [], 'unknown': [], 'volumes': []}
     stops = mt.master_ops(recs, 'kill')
+    if stops:
+        out['format_level'], out['format_level_why'] = cluster_level(recs, stops[-1][0]['seq'])
     if not stops:
         out['unknown'].append('no stop of the blockmaster in the history')
     if t['restart']['outcome'] == mt.NR:
@@ -141,7 +186,18 @@ def judge(recs, c1_s=None, margin_s=MARGIN_S):
                         row['volume'], lo, row.get('lost_s_hi')))
                 else:
                     v['judged'] = 'fail'
-                    kind = 'fenced inside its validity (a product defect)' if w < v_min_s else 'lost readiness'
+                    if out['format_level'] != FLOOR_LEVEL and w < v_min_s:
+                        kind = ('fenced, format level %s at the stop (%s): the floor holds at level 1 only, '
+                                'so not attributed' % (out['format_level'], out['format_level_why']))
+                    elif w < budget_slow_s:
+                        kind = 'fenced inside the restart budget (a product defect, a prompt connect assumed)'
+                    elif w < budget_s:
+                        kind = ('fenced past the restart budget at a slow renewal (W >= %s s: a renewal answered '
+                                'at its %g s timeout leaves too little; not attributed to the product)' % (budget_slow_s, RENEW_RPC_S))
+                    elif w < v_min_s:
+                        kind = 'fenced past the restart budget (W >= B = %s s: the master too slow for the reconnect)' % budget_s
+                    else:
+                        kind = 'lost readiness'
                     out['fail'].append('%s %s at (%s, %s] s: %s; fence %s' % (
                         row['volume'], kind, lo, row.get('lost_s_hi'), row.get('at_change', mt.NR), row.get('fence')))
             elif res.get('from') != 'true':
@@ -170,8 +226,9 @@ def main(argv):
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as f:
             json.dump(j, f, indent=1)
-    sys.stdout.write('X7 %s: W = %s s, V_min = %s s (TTL %s s, skew %s s: %s), C1 = %s\n' % (
-        j['verdict'], j['w_s'], j['v_min_s'], j['ttl_s'], j['skew_s'], j['lease_source'], j['c1_s']))
+    sys.stdout.write('X7 %s: W = %s s, V_min = %s s (TTL %s s, skew %s s: %s), B = %s s, C1 = %s\n' % (
+        j['verdict'], j['w_s'], j['v_min_s'], j['ttl_s'], j['skew_s'], j['lease_source'], j['budget_s'], j['c1_s']))
+    sys.stdout.write('  assumes %s\n' % j['connect_assumption'])
     for r in j['fail']:
         sys.stdout.write('  FAIL: %s\n' % r)
     for r in j['unknown']:
