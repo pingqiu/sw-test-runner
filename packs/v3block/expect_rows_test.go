@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -224,9 +225,18 @@ func TestExpectRowOnEveryProposal(t *testing.T) {
 	for _, o := range ops {
 		add(xCheckOp(rows, fmt.Sprintf("spares op %d", o.No), o.Action, o.Params, o.Negative, seen))
 	}
+	// Every limit: a run with a high negative share, and one that mostly
+	// takes snapshots (ten live snapshots).
+	for i, cfg := range []GenConfig{{Seed: 1, Ops: 4000, Pool: pool(120), Blocks: 8, Negative: 0.3},
+		{Seed: 1, Ops: 400, Pool: pool(4), Blocks: 8, Negative: 0.3, Weights: map[string]int{"v3_op_create": 1, "v3_op_attach": 1, "v3_op_snapshot": 40}}} {
+		ops, _ = run(t, cfg)
+		for _, o := range ops {
+			add(xCheckOp(rows, fmt.Sprintf("negatives %d op %d", i, o.No), o.Action, o.Params, o.Negative, seen))
+		}
+	}
 	// Every handler call of a full run, the runner's own observations,
 	// looks, sweeps and fault follow-ups included.
-	calls := func(name string, install func(*testing.T), act tr.Action) {
+	calls := func(name string, install func(*testing.T), act tr.Action, vars ...string) {
 		install(t)
 		for n, inner := range genHandlers {
 			n, inner := n, inner
@@ -236,6 +246,9 @@ func TestExpectRowOnEveryProposal(t *testing.T) {
 			}
 		}
 		actx, _ := genRunCtx(t)
+		for i := 0; i+1 < len(vars); i += 2 {
+			actx.Vars[vars[i]] = vars[i+1]
+		}
 		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
 			t.Fatal(err)
 		}
@@ -246,6 +259,14 @@ func TestExpectRowOnEveryProposal(t *testing.T) {
 	calls("in-op faults", func(t *testing.T) { (&faultFake{opDelay: fakeOpDelay}).install(t) }, inOpAct("2"))
 	outage := outageAct("200")
 	calls("master outage", func(t *testing.T) { (&faultFake{}).install(t) }, outage)
+	deps := genAct("1500")
+	deps.Params["pool"] = strings.Join(pool(12), " ")
+	calls("dependents", func(t *testing.T) { (&fakeProduct{dependents: true}).install(t) }, deps)
+	for _, seed := range []string{"1", "2"} {
+		cut := tr.Action{Action: "v3_gen_run", Node: "host", Params: map[string]string{"seed": seed, "ops": "80", "blocks": "8",
+			"pool": "g1 g2 g3 g4 g5 g6", "fault_net_cut": "0.05", "fault_net_cut_host": "host0", "cut_volumes": "g1", "fault_restart_within": "4"}}
+		calls("net cut", func(t *testing.T) { (&netCutProduct{}).install(t, time.Duration(genNetCut.servingSeconds)*time.Second) }, cut, cutSpecVar, "cut-x")
+	}
 	if len(errs) > 0 {
 		t.Fatalf("%d or more proposals off the table:\n%s", len(errs), strings.Join(errs, "\n"))
 	}
@@ -256,7 +277,9 @@ func TestExpectRowOnEveryProposal(t *testing.T) {
 		}
 	}
 	sort.Strings(never)
-	t.Logf("rows seen %d, proposed rows not reached by this corpus: %v", len(seen), never)
+	if len(never) > 0 {
+		t.Errorf("proposed rows no path of the corpus reached (a row nothing proposes is stale): %v", never)
+	}
 }
 
 // (d) The row reaches the invoke args, at each place expect does: a declared

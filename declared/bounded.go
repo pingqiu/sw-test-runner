@@ -142,6 +142,9 @@ func (x *Executor) recordOf(s *scope, a *Action, expect string) (string, map[str
 	if expect != "" {
 		args["expect"] = expect
 	}
+	if row := s.params[ExpectRowParam]; row != "" {
+		args[ExpectRowParam] = row
+	}
 	return vol, args, nil
 }
 

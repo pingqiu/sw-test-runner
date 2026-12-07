@@ -1,0 +1,186 @@
+package v3block
+
+// The expected outcome class of each generated operation (soak condition
+// V2): every operation the random run proposes carries Params["expect_row"],
+// the id of the product rule row in product/expectations.json that gives
+// its class, set when it is proposed. The expect param (refused) is derived
+// from the row, never set by hand. The typed actions record expect_row in
+// the invoke args as they record expect (declared.ExpectRowParam), so the
+// verdict reads the expectation from the history and never reconstructs it.
+//
+// One function per proposal path names the row (ordinaryRow, negativeRow,
+// forcedRow; the tail, the sweep, the observations and the fault follow-ups
+// name theirs at their one site each), and withRow applies it. A path
+// without a row is a generator defect: withRow panics, and the tests run
+// every path over a seed corpus.
+
+import (
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
+)
+
+//go:embed product/expectations.json
+var expectationsJSON []byte
+
+// expectRow is one row of product/expectations.json (the fields the
+// generator needs; the table carries the rest for the verdict).
+type expectRow struct {
+	ID       string   `json:"id"`
+	Action   []string `json:"action"`
+	Expect   string   `json:"expect"`
+	Codes    []string `json:"codes"`
+	Limit    string   `json:"limit"`
+	Proposed *bool    `json:"proposed"`
+	Why      string   `json:"why"`
+}
+
+func (r expectRow) proposed() bool { return r.Proposed == nil || *r.Proposed }
+
+// expectParam is the expect param the row gives a proposal: refused for a
+// refusal, with or without a documented effect; none otherwise (a random
+// run never declares not_ok).
+func (r expectRow) expectParam() string {
+	if r.Expect == "refused" || r.Expect == "refused_effect" {
+		return tr.OutcomeRefused
+	}
+	return ""
+}
+
+// expectRows is the table by id; negRows the negatives' rows by the
+// operations.json limit name they probe.
+var expectRows, negRows = mustExpectations(expectationsJSON)
+
+func mustExpectations(b []byte) (map[string]expectRow, map[string]string) {
+	var f struct {
+		Rows []expectRow `json:"rows"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		panic("v3block: product/expectations.json: " + err.Error())
+	}
+	rows, neg := map[string]expectRow{}, map[string]string{}
+	for _, r := range f.Rows {
+		if _, dup := rows[r.ID]; dup || r.ID == "" || len(r.Action) == 0 || r.Expect == "" {
+			panic(fmt.Sprintf("v3block: product/expectations.json: row %q repeated, or without action or expect", r.ID))
+		}
+		if !r.proposed() && r.Why == "" {
+			panic("v3block: product/expectations.json: row " + r.ID + " not proposed, without why")
+		}
+		rows[r.ID] = r
+		if r.Limit != "" && r.proposed() && strings.HasPrefix(r.ID, "neg.") {
+			l := genLimit(r.Limit)
+			if neg[l.Name] != "" {
+				panic("v3block: product/expectations.json: two negative rows probe " + r.Limit)
+			}
+			neg[l.Name] = r.ID
+		}
+	}
+	return rows, neg
+}
+
+// withRow sets o's row and the expect param the row gives.
+func withRow(o GenOp, id string) GenOp {
+	r, ok := expectRows[id]
+	if !ok || !r.proposed() {
+		panic(fmt.Sprintf("v3block: %s %v: no proposed expectation row %q", o.Action, o.Params, id))
+	}
+	if verb := strings.TrimPrefix(o.Action, "v3_op_"); !slices.Contains(r.Action, verb) {
+		panic(fmt.Sprintf("v3block: %s under expectation row %s of %v", o.Action, id, r.Action))
+	}
+	if o.Params == nil {
+		o.Params = map[string]string{}
+	}
+	o.Params[declared.ExpectRowParam] = id
+	if e := r.expectParam(); e != "" {
+		o.Params["expect"] = e
+	} else {
+		delete(o.Params, "expect")
+	}
+	return o
+}
+
+// ordinaryRow is the row of an ordinary proposal (Ordinary), by its action
+// and its volume's state.
+func (m *blockModel) ordinaryRow(o GenOp) string {
+	v := m.vols[o.Volume]
+	switch o.Action {
+	case "v3_op_create":
+		return "create.fresh"
+	case "v3_op_attach":
+		if v.state == stMoved {
+			return "attach.moved"
+		}
+		return "attach.created"
+	case "v3_op_delete":
+		if v.state == stReserved {
+			return "delete.rerun"
+		}
+		return "delete.free"
+	case "v3_op_write":
+		if o.Params["io_seconds"] != "" {
+			return "write.fence_probe"
+		}
+		return "write.attached"
+	case "v3_op_read":
+		return "read.attached"
+	case "v3_op_snapshot":
+		return "snapshot.under_cap"
+	case "v3_op_snapshot_delete":
+		return "snapdel.free"
+	case "v3_op_restore":
+		return "restore.fresh"
+	case "v3_op_stop":
+		return "stop.clean"
+	case "v3_op_move":
+		return "move.free"
+	}
+	return ""
+}
+
+// negativeRow is the row of a negative (Negatives), by the limit it probes.
+func negativeRow(limit string) string { return negRows[limit] }
+
+// forcedRow is the row of a forced step, by its reason (Forced) and action:
+// the steps owed after a learnt outcome, the readbacks, the pair windows
+// and the release probe, the lease looks.
+func forcedRow(o GenOp) string {
+	switch o.Forced {
+	case "release":
+		return "forced.release_owed"
+	case "pair-attach":
+		return "forced.pair_attach"
+	case "inherited":
+		return "forced.read_inherited"
+	case "attach-check", "readback":
+		return "forced.read_check"
+	case "pair":
+		return "pair.io"
+	case "lease":
+		return "observe.lease"
+	case "tail":
+		if o.Action == "v3_op_observe" {
+			return "observe.tail"
+		}
+		return "forced.read_check"
+	case "probe":
+		switch o.Action {
+		case "v3_op_delete":
+			return "probe.delete_source"
+		case "v3_op_release":
+			return negativeRow(limReleaseLive)
+		}
+		return "probe.stop"
+	}
+	return ""
+}
+
+// forced sets o's reason and the row it gives.
+func forced(o GenOp, reason string) GenOp {
+	o.Forced = reason
+	return withRow(o, forcedRow(o))
+}

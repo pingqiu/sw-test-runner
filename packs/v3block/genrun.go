@@ -255,13 +255,16 @@ func (m *blockModel) AfterStorePause(o GenOp) []GenOp {
 	if len(v.snaps) < MaxSnapshots-1 {
 		out = append(out, op("v3_op_snapshot", o.Volume, "name", fmt.Sprintf("%s-after%d", o.Volume, o.No)))
 	}
-	if m.held(v) && !oldPairs {
+	if !m.held(v) || oldPairs {
+		out = append(out, m.readsOf(v, sortedLBAs(v.dirty), "readback")...)
+		out = append(out, op("v3_op_stop", o.Volume))
+	} else {
 		m.hold.faults++ // the store pause's detach, deflected
-		return out
 	}
-	stop := op("v3_op_stop", o.Volume)
-	out = append(out, m.readsOf(v, sortedLBAs(v.dirty), "readback")...)
-	return append(out, stop)
+	for i := range out {
+		out[i] = withRow(out[i], "fault.after_store_pause")
+	}
+	return out
 }
 
 var (
@@ -285,10 +288,10 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 		}
 		switch action {
 		case "v3_op_write":
-			return op("v3_op_write", n, "lbas", "0", "round", fmt.Sprintf("f%d", m.drawn)), true
+			return withRow(op("v3_op_write", n, "lbas", "0", "round", fmt.Sprintf("f%d", m.drawn)), "fault.inop_write"), true
 		case "v3_op_snapshot":
 			if len(v.snaps) < MaxSnapshots-1 {
-				return op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), true
+				return withRow(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), "fault.inop_write"), true
 			}
 		}
 	}

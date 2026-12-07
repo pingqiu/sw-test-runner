@@ -77,8 +77,10 @@ import (
 // delete leaves its source's dependent pending, the release of the target
 // from the source is owed at once (forced "release"), and until it
 // answers ok neither the source nor that snapshot is deleted (and the
-// source is not moved).
-const GenVersion = "m1-gen/13"
+// source is not moved). m1-gen/14: every proposal carries its expected
+// outcome row (expect_row, product/expectations.json; expect_rows.go), the
+// expect param derived from it.
+const GenVersion = "m1-gen/14"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -94,8 +96,9 @@ const GenVersion = "m1-gen/13"
 // each with its target operation forced (TargetOp), and the follow-ups of
 // the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
 // m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
-// before: a spare draws nothing). m2-gen/14: as m1-gen/13.
-const GenVersionFaults = "m2-gen/14"
+// before: a spare draws nothing). m2-gen/14: as m1-gen/13. m2-gen/15: as
+// m1-gen/14.
+const GenVersionFaults = "m2-gen/15"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -129,10 +132,12 @@ var DefaultWeights = genTable.DefaultWeights()
 var OpCost = genTable.Costs()
 
 // MaxSnapshots is the per-volume snapshot limit (the "eleventh snapshot"
-// limit's value). No operator page states it: it is a design invariant. An
-// eleventh is still a negative operation; what the product answers to it
-// (not a typed refusal, and HEAD advances) is a product result, not the
-// generator's to settle.
+// limit's value: HEAD names at most this many snapshots). Without a
+// retention policy an eleventh is refused, snapshot_limit, and nothing
+// changes (outcomes.json; row neg.eleventh_snapshot); with retention an
+// eleventh can succeed by pruning the oldest. The generator's pool volumes
+// have no retention policy, so for every volume it proposes an eleventh on,
+// the refusal is the rule.
 var MaxSnapshots = genLimit("eleventh_snapshot").Value
 
 // Volume lifecycle states of the generator's shadow.
@@ -581,6 +586,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	withheld := 0
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
+		o = withRow(o, m.ordinaryRow(o))
 		if m.cutBlocks(o) || m.endsLastCutVolume(o) {
 			withheld++
 			return
@@ -726,7 +732,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 }
 
 // Negatives lists operations that must be refused now, each tagged with the
-// limit it probes; they carry expect=refused. Each is proposed only where no
+// limit it probes; they carry their row, and expect=refused from it. Each is proposed only where no
 // other documented refusal would answer first, so the limit names the cause.
 func (m *blockModel) Negatives() []GenOp {
 	if m.probesOnly() || m.cutOpening() {
@@ -736,7 +742,7 @@ func (m *blockModel) Negatives() []GenOp {
 	withheld := 0 // held candidates, counted once per enumeration
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp, limit string) {
-		o.Params["expect"] = "refused"
+		o = withRow(o, negativeRow(limit))
 		o.Negative = limit
 		if m.cutBlocks(o) {
 			withheld++
@@ -1009,9 +1015,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		t.inherited, t.rewrote = len(v.snapLBAs[o.Params["snapshot"]]) > 0, false
 		t.inheritedLBAs = slices.Clone(v.snapLBAs[o.Params["snapshot"]])
 		// The target's first attach, forced soon, while the source serves.
-		at := op("v3_op_attach", t.name, "host", strconv.Itoa(placementHost))
-		at.Forced = "pair-attach"
-		m.due = append(m.due, at)
+		m.due = append(m.due, forced(op("v3_op_attach", t.name, "host", strconv.Itoa(placementHost)), "pair-attach"))
 		v.targets[o.Params["snapshot"]] = t.name
 	case "v3_op_stop":
 		v.state, v.leaseLapsed, v.leaseObsAt = stStopped, false, m.drawn
@@ -1034,9 +1038,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 						m.depPending[src.name] = map[string]string{}
 					}
 					m.depPending[src.name][v.name] = s
-					rel := op("v3_op_release", src.name, "target_volume", v.name)
-					rel.Forced = "release"
-					m.due = append(m.due, rel)
+					m.due = append(m.due, forced(op("v3_op_release", src.name, "target_volume", v.name), "release"))
 				}
 			}
 		}
@@ -1068,18 +1070,14 @@ func (m *blockModel) readsOf(v *genVol, lbas []int, reason string) []GenOp {
 		for _, b := range lbas[i:min(i+sweepReadSize, len(lbas))] {
 			f = append(f, strconv.Itoa(b))
 		}
-		o := op("v3_op_read", v.name, "lbas", strings.Join(f, " "))
-		o.Forced = reason
-		out = append(out, o)
+		out = append(out, forced(op("v3_op_read", v.name, "lbas", strings.Join(f, " ")), reason))
 	}
 	return out
 }
 
 // pairWrite is the pair window's forced write of one lba on v.
 func (m *blockModel) pairWrite(v *genVol, lba int, round string) GenOp {
-	o := op("v3_op_write", v.name, "lbas", strconv.Itoa(lba), "round", "p-"+strings.ReplaceAll(round, "|", "-"))
-	o.Forced = "pair"
-	return o
+	return forced(op("v3_op_write", v.name, "lbas", strconv.Itoa(lba), "round", "p-"+strings.ReplaceAll(round, "|", "-")), "pair")
 }
 
 // sameOp says two proposals are the same operation (number aside).
@@ -1194,9 +1192,7 @@ func (m *blockModel) Due() []GenOp {
 	for _, n := range m.order {
 		v := m.vols[n]
 		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
-			o := m.Observe(n)
-			o.Forced = "lease"
-			return []GenOp{o}
+			return []GenOp{forced(m.Observe(n), "lease")}
 		}
 	}
 	return nil
@@ -1224,7 +1220,7 @@ func (m *blockModel) Sweep() []GenOp {
 		switch v.state {
 		case stServing:
 			if v.fenced || v.killed {
-				out = append(out, m.Observe(n))
+				out = append(out, withRow(m.Observe(n), "observe.sweep"))
 				continue
 			}
 			have := sortedLBAs(v.lbas)
@@ -1233,13 +1229,13 @@ func (m *blockModel) Sweep() []GenOp {
 				for _, b := range have[i:min(i+sweepReadSize, len(have))] {
 					f = append(f, strconv.Itoa(b))
 				}
-				out = append(out, op("v3_op_read", n, "lbas", strings.Join(f, " ")))
+				out = append(out, withRow(op("v3_op_read", n, "lbas", strings.Join(f, " ")), "forced.read_check"))
 			}
-			out = append(out, m.Observe(n))
+			out = append(out, withRow(m.Observe(n), "observe.sweep"))
 		case stCreated, stStopped, stMoved, stReserved, stDeleted, stUnsettled, stUnknown:
 			// A volume out of the run is observed too (always safe): it lets
 			// C6 place its unknown.
-			out = append(out, m.Observe(n))
+			out = append(out, withRow(m.Observe(n), "observe.sweep"))
 		}
 	}
 	return out
@@ -1374,9 +1370,7 @@ func (m *blockModel) Tail() (GenOp, bool) {
 		n := t.outVols[0]
 		t.outVols, t.outCheck = t.outVols[1:], n
 		m.vols[n].obsServing = false
-		o := m.Observe(n)
-		o.Forced = "tail"
-		return o, true
+		return forced(m.Observe(n), "tail"), true
 	}
 	for i := 0; i < len(m.due); i++ {
 		switch m.dueState(m.due[i]) {
@@ -1410,25 +1404,25 @@ func (m *blockModel) Tail() (GenOp, bool) {
 				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == ""
 			}); n != "" {
 				t.deleted = append(t.deleted, n)
-				return op("v3_op_delete", n), true
+				return withRow(op("v3_op_delete", n), "tail.delete"), true
 			}
 		case 1:
 			stopped := func(v *genVol) bool { return v.state == stStopped && m.free(v) }
 			if n := m.firstName(func(v *genVol) bool { return stopped(v) && v.leaseLapsed }); n != "" {
 				t.stage = 3
 				t.deleted = append(t.deleted, n)
-				return op("v3_op_delete", n), true
+				return withRow(op("v3_op_delete", n), "tail.delete"), true
 			}
 			t.stage = 3
 			if n := m.firstName(stopped); n != "" {
 				t.stage, t.stoppedC = 2, n
-				return m.Observe(n), true
+				return withRow(m.Observe(n), "observe.tail"), true
 			}
 		case 2:
 			t.stage = 3
 			if v := m.vols[t.stoppedC]; v.state == stStopped && v.leaseLapsed {
 				t.deleted = append(t.deleted, v.name)
-				return op("v3_op_delete", v.name), true
+				return withRow(op("v3_op_delete", v.name), "tail.delete"), true
 			}
 		case 3:
 			t.stage, t.observe = 4, nil
@@ -1441,12 +1435,12 @@ func (m *blockModel) Tail() (GenOp, bool) {
 			if len(t.observe) > 0 {
 				n := t.observe[0]
 				t.observe = t.observe[1:]
-				return m.Observe(n), true
+				return withRow(m.Observe(n), "observe.tail"), true
 			}
 			t.stage = 5
 			if n := m.firstName(func(v *genVol) bool { return v.state == stDeleted }); n != "" {
-				o := op("v3_op_create", n)
-				o.Params["expect"], o.Negative = "refused", limCreateDeleted
+				o := withRow(op("v3_op_create", n), "tail.create_deleted")
+				o.Negative = limCreateDeleted
 				return o, true
 			}
 		default:
@@ -1513,7 +1507,7 @@ func (m *blockModel) Calls(o GenOp) []map[string]string {
 
 // Observe is v3_op_observe of one volume (it answers "observed", no outcome).
 func (m *blockModel) Observe(vol string) GenOp {
-	return GenOp{Action: "v3_op_observe", Volume: vol, Params: map[string]string{"volume": vol}}
+	return withRow(GenOp{Action: "v3_op_observe", Volume: vol, Params: map[string]string{"volume": vol}}, "observe.volume")
 }
 
 // Resolution (kb C6): an unknown write is resolved by reading its lbas, any
@@ -1524,7 +1518,8 @@ func (m *blockModel) Resolution(o GenOp) (*GenOp, []string) {
 	case "v3_op_read":
 		return nil, nil
 	case "v3_op_write":
-		return &GenOp{Action: "v3_op_read", Volume: o.Volume, Params: map[string]string{"volume": o.Volume, "lbas": o.Params["lbas"]}}, nil
+		r := withRow(GenOp{Action: "v3_op_read", Volume: o.Volume, Params: map[string]string{"volume": o.Volume, "lbas": o.Params["lbas"]}}, "forced.read_check")
+		return &r, nil
 	}
 	return nil, []string{o.Volume, o.Params["target_volume"]}
 }
@@ -1556,7 +1551,7 @@ func (m *blockModel) Healthy(wait string) GenOp {
 	if wait != "" {
 		p["wait_seconds"] = wait
 	}
-	return GenOp{Action: "v3_op_healthy", Params: p}
+	return withRow(GenOp{Action: "v3_op_healthy", Params: p}, "observe.healthy")
 }
 
 func (m *blockModel) ValidProcess(p string) bool { return ValidFaultProcess(p) }
@@ -1569,7 +1564,7 @@ func (m *blockModel) MasterOutage() (string, int, bool) {
 
 // Look is v3_op_healthy look=single: one look, no wait.
 func (m *blockModel) Look() GenOp {
-	return GenOp{Action: "v3_op_healthy", Params: map[string]string{"look": "single"}}
+	return withRow(GenOp{Action: "v3_op_healthy", Params: map[string]string{"look": "single"}}, "observe.healthy")
 }
 
 // cutLookSeconds bounds the look inside a cut's fence hold (CutLook): a
@@ -1584,7 +1579,7 @@ const cutLookSeconds = 10
 // continuity through the cut is observed (NH V2), and the cut-off
 // volumes asked of those hosts, so a second holder is observed (NH V3).
 func (m *blockModel) CutLook(host string) (GenOp, time.Duration) {
-	return GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, cutLookSeconds * time.Second
+	return withRow(GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, "observe.cut_look"), cutLookSeconds * time.Second
 }
 
 // OutageRestart is v3_op_restart of the master, ready within the outage bound.
@@ -1664,7 +1659,7 @@ func (m *blockModel) OutageWrites(after int) []GenOp {
 	var out []GenOp
 	for _, n := range m.order {
 		if v := m.vols[n]; v.state == stServing && !v.killed && !m.probeTarget(v) {
-			out = append(out, op("v3_op_write", n, "lbas", strconv.Itoa(after%m.blocks), "round", fmt.Sprintf("o%d", after)))
+			out = append(out, withRow(op("v3_op_write", n, "lbas", strconv.Itoa(after%m.blocks), "round", fmt.Sprintf("o%d", after)), "fault.outage_write"))
 		}
 	}
 	return out
