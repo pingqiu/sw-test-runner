@@ -1155,6 +1155,31 @@
     "basis": "unmeasured"
   },
   {
+    "id": "holderexit.go: holderExitWaitSeconds const holderExitMaxSeconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: holderExitWaitSeconds const holderExitWaitSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: v3OpHolderExit 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: v3OpHolderExit 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: v3OpHolderExit time.Duration(secs) * time.Second",
+    "value": "derived",
+    "basis": "param: wait_seconds"
+  },
+  {
     "id": "hostreturn.go: holderStatusAt string -m curl -s -m 2",
     "value": "2s",
     "basis": "unmeasured"
@@ -3705,8 +3730,108 @@
     "basis": "unmeasured"
   },
   {
+    "id": "x5-store-full.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[4] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env cut_timeout_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env holder_exit_wait_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env restart_ready_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env sample_cap_seconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env sample_interval_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env supervise_seconds",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
     "id": "history_check.py: UNIT_LAUNCH_ALLOWANCE_S",
     "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5_judge.py: X5_FULL_WINDOW_S",
+    "value": "900s",
     "basis": "unmeasured"
   }
 ]
