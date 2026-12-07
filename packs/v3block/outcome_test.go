@@ -564,3 +564,40 @@ func TestV3ctlCreateKeepsUnshownCodesUnknown(t *testing.T) {
 		t.Error("v3ctl create does not refuse the reserved name (a checker requires that refusal)")
 	}
 }
+
+// The chunk-control answers of a full or busy store (remote_full,
+// queue_full, layout_busy, cut_stalled) are typed and retryable, but no
+// product line states that the call changed nothing, so each decodes
+// unknown. The test asks for more than unknown by absence: each (call,
+// code) the product can answer has its own explicit unknown row, the code
+// recorded on purpose with its reason (outcomes.json).
+func TestChunkStoreFullAndBusyAnswersAreExplicitUnknown(t *testing.T) {
+	chunkCut := opPath{"cut", "ops chunk cut"}
+	body := func(code, msg string) string {
+		return `{"code":"` + code + `","message":"` + msg + `","retryable":true}`
+	}
+	for _, c := range []struct {
+		op        opPath
+		code, msg string
+	}{
+		{chunkCut, "remote_full", "storage: chunk store full: chunkstore: assign: no free volumes left"},
+		{chunkSnapshot, "remote_full", "storage: chunk store full: chunkstore: assign: no free volumes left"},
+		{chunkCut, "cut_stalled", "storage: cut_stalled"},
+		{chunkSnapshot, "cut_stalled", "storage: cut_stalled"},
+		{chunkCut, "layout_busy", "layout: another transaction is open: clean(c-1)"},
+		{chunkSnapshot, "layout_busy", "layout: another transaction is open: clean(c-1)"},
+		{chunkCut, "queue_full", "layout: another transaction is open: pending list queue is full"},
+		{chunkSnapshot, "queue_full", "layout: another transaction is open: pending list queue is full"},
+		{chunkSnapDelHolder, "layout_busy", "layout: another transaction is open"},
+		{chunkSnapDelStore, "layout_busy", "layout: another transaction is open"},
+		{chunkSnapDelHolder, "queue_full", "layout: another transaction is open: pending list queue is full"},
+		{chunkSnapDelStore, "queue_full", "layout: another transaction is open: pending list queue is full"},
+	} {
+		if got, _ := chunkOutcome(c.op, body(c.code, c.msg), 1); got != tr.OutcomeUnknown {
+			t.Errorf("%s from %s: %s, want unknown", c.code, c.op, got)
+		}
+		if !outcomes.hasRow(c.op.action, c.op.path, c.code, "unknown") {
+			t.Errorf("%s from %s: no explicit unknown row (unknown only by absence)", c.code, c.op)
+		}
+	}
+}
