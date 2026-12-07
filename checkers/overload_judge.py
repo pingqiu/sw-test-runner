@@ -178,6 +178,27 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       own detail); the re-grant error reaches the holder as its renewal
       RPC's status, so the count is 0 unless a product answer relays
       that text verbatim.
+  observations.regrant_writer_busy_log (failover cell; an observation, never
+      an input to a verdict)  {step: {volume: count}} of the holder log lines
+      CONTAINING REGRANT_BUSY (a log scrape, not an answer match). The holder
+      logs a failed renewal as "workspace lease: renewal failed after D
+      volume=V epoch=E (...): ERR" (seaweed-block core/host/volume/
+      workspace_lease.go:288-289 at origin/main), ERR the renewal RPC's
+      status, "rpc error: code = FailedPrecondition desc = " + the text
+      (core/host/master/workspace_service.go workspaceError). The logs are
+      --holder-logs DIR (the scenario's WORK/vol): one file per launch,
+      SERVER.NS.log (packs/v3block/ops.go:697, the attach action's log), a
+      file's volume the one whose attach names that server (args.server).
+      Each line starts with Go's default log stamp, the holder host's local
+      wall clock to the second; the judge runs on that host and reads it in
+      its local zone. The history's clock is mono_ns; a record carrying
+      from_wall_ns (the runner's wall clock, taken with from_mono_ns or, on a
+      resource sample, at mono_ns) maps one to the other (the median offset
+      of all such records): this assumes the runner's and the holder host's
+      wall clocks agree. A line stamped T (its moment in [T, T+1 s)) counts in
+      the step when that second meets the step's window. A volume with no
+      log file, no DIR, or no wall anchor is "not_collected" (coverage), never
+      a 0.
   L4 (failover cell)  from the ok completion of the heal CUT validates
       (the first fault_restore of the cut's key after it; never another
       fault's restore, whatever --recovery-from names), the probes of the
@@ -225,6 +246,7 @@ Records the judge reads (observe records unless named):
 Standard library only; run with python3 -I.
 """
 import argparse
+import time
 import importlib.util
 import json
 import os
@@ -1219,6 +1241,42 @@ def heal_to_serve(recs, cut):
     return out
 
 
+LOG_STAMP = re.compile(r'^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)')
+
+
+def regrant_busy_log(recs, step, lo, hi, logs):
+    """observations.regrant_writer_busy_log: logs is {file name: text} of
+    the holder log directory, or None when none was given."""
+    vols = {}
+    for i, _ in hc.operations(recs):
+        server = (i.get('args') or {}).get('server')
+        if i['verb'] in LAUNCH_VERBS and i.get('volume') and isinstance(server, str) and server:
+            vols.setdefault(i['volume'], server)
+    offs = sorted(r['from_wall_ns'] - r.get('from_mono_ns', r['mono_ns']) for r in recs
+                  if isinstance(r.get('from_wall_ns'), int) and not isinstance(r.get('from_wall_ns'), bool))
+    why = ('no holder log directory given' if logs is None else
+           'no wall-clock anchor (from_wall_ns) in the history' if not offs else None)
+    counts, missing = {}, []
+    for vol, server in sorted(vols.items()):
+        files = [n for n in (logs or {}) if re.fullmatch(re.escape(server) + r'\.\d+\.log', n)]
+        if why or not files:
+            counts[vol] = 'not_collected'
+            missing.append(vol)
+            continue
+        off, n = offs[len(offs) // 2], 0
+        for name in files:
+            for ln in logs[name].splitlines():
+                m = LOG_STAMP.match(ln)
+                if REGRANT_BUSY not in ln or not m:
+                    continue
+                t = int(time.mktime(time.strptime(m.group(1), '%Y/%m/%d %H:%M:%S'))) * 10**9 - off
+                n += lo - 10**9 < t <= hi
+        counts[vol] = n
+    note = (why or ('no log file for %s' % ', '.join(missing) if missing else "every launched volume's log read")) + \
+        '; an observation, never a verdict input'
+    return {step: counts, 'coverage': {'not_collected': missing, 'note': note}}
+
+
 def l2_failover(recs, lo, hi, budgets, interval, cut):
     """L2 split: a cut volume's holder exits LEASE_EXPIRED_EXIT and is
     relaunched by its unit once per cut (the step's cut record lists them);
@@ -1264,7 +1322,8 @@ def l2_failover(recs, lo, hi, budgets, interval, cut):
 
 # --- the judge ---------------------------------------------------------------
 
-def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety, cell='snapshot'):
+def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety, cell='snapshot',
+          holder_logs=None):
     if step not in STEPS:
         raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
     if cell not in CELLS:
@@ -1323,6 +1382,8 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
                 out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, only=cut['volumes'], anchor_at=cut_heal(cut))
             out['lines']['FENCE'] = fence_line(recs, cut, serving_bound(product_dir))
             out['observations']['heal_to_serve'] = heal_to_serve(recs, cut)
+        if cell == 'failover':
+            out['observations']['regrant_writer_busy_log'] = regrant_busy_log(recs, step, lo, hi, holder_logs)
         elif applies:
             out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
         if cell == 'capacity':
@@ -1352,7 +1413,16 @@ def main(argv):
     ap.add_argument('--product', default=DEFAULT_PRODUCT, help='the product description directory (checks.json, outcomes.json)')
     ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default), capacity (L-7: L4 on the next cut, the U5 line) '
                     'or failover (L-6: L2 split into cut volumes and bystanders, L4 on the cut volumes, the CUT and FENCE lines)')
+    ap.add_argument('--holder-logs', help='the failover cell: the holder log directory (SERVER.NS.log files), for the '
+                    'regrant_writer_busy_log observation only')
     a = ap.parse_args(argv)
+    logs = None
+    if a.holder_logs and os.path.isdir(a.holder_logs):
+        logs = {}
+        for n in os.listdir(a.holder_logs):
+            if n.endswith('.log'):
+                with open(os.path.join(a.holder_logs, n), encoding='utf-8', errors='replace') as f:
+                    logs[n] = f.read()
     with open(a.budgets, encoding='utf-8') as f:
         budgets = json.load(f)
     hc.load_product(a.product)
@@ -1363,7 +1433,8 @@ def main(argv):
         with open(a.baseline_history, encoding='utf-8') as f:
             base = f.read().splitlines()
     try:
-        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product, cell=a.cell)
+        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product, cell=a.cell,
+                    holder_logs=logs)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2

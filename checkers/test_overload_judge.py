@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -1261,6 +1262,75 @@ class Failover(unittest.TestCase):
 
     def test_the_snapshot_cell_does_not_exempt_the_regrant_busy_text(self):
         self.assertNotIn('known_issues', judge(run_failover(), step='2x', cell='snapshot', safety=safety_pass_na))
+
+    # observations.regrant_writer_busy_log: a holder-log scrape, never a
+    # verdict input.
+    W0 = 1_700_000_000 * S   # the runner's wall clock at mono 0
+
+    def logged(self, wall_anchor=True):
+        def edit(s):
+            for k, v in enumerate(FVOLS):
+                s.op(1 * S + k * MS, 'attach', v, 100 * MS, args={'server': 'srv-%s' % v}, op='VolumeHost.Attach')
+            if wall_anchor:
+                for e in s.ev:
+                    if e[2].get('verb') == 'resource_sample':
+                        e[2]['from_wall_ns'] = self.W0 + e[0]
+        return run_failover(edit=edit)
+
+    def stamp(self, mono):
+        return time.strftime('%Y/%m/%d %H:%M:%S', time.localtime((self.W0 + mono) // S))
+
+    def busy_line(self, mono, vol, text='workspace lease: authority writer busy; retry'):
+        return ('%s workspace lease: renewal failed after 3ms volume=%s epoch=2 (no limit reached; lease valid until '
+                '2023-11-14T22:13:20Z): rpc error: code = FailedPrecondition desc = %s' % (self.stamp(mono), vol, text))
+
+    def logs(self):
+        b, x2 = FSTEPS['1x'][0], FSTEPS['2x'][0]
+        return {
+            'srv-v001.111.log': '\n'.join([self.busy_line(b + 100 * S, 'v001'), self.busy_line(x2 + 100 * S, 'v001'),
+                                           self.stamp(x2 + 101 * S) + ' workspace lease: first grant volume=v001']),
+            'srv-v001.222.log': '\n'.join([self.busy_line(x2 + 140 * S, 'v001'),
+                                           self.busy_line(x2 + 141 * S, 'v001', 'workspace lease: authority writer busy')]),
+            'srv-v002.333.log': self.busy_line(x2 + 150 * S, 'v002'),
+            'srv-v003.444.log': '', 'srv-v004.555.log': self.busy_line(b + 120 * S, 'v004'),
+        }
+
+    def test_the_busy_log_lines_are_counted_per_step_and_volume(self):
+        recs = self.logged()
+        out2, out1 = fjudge(recs, holder_logs=self.logs()), fjudge(recs, step='1x', holder_logs=self.logs())
+        obs2, obs1 = out2['observations']['regrant_writer_busy_log'], out1['observations']['regrant_writer_busy_log']
+        self.assertEqual(obs2['2x'], {'v001': 2, 'v002': 1, 'v003': 0, 'v004': 0}, obs2)
+        self.assertEqual(obs1['1x'], {'v001': 1, 'v002': 0, 'v003': 0, 'v004': 1}, obs1)
+        self.assertEqual(obs2['coverage']['not_collected'], [])
+
+    def test_the_busy_log_lines_leave_every_verdict_as_it_was(self):
+        recs = self.logged()
+        for step in FSTEPS:
+            plain, logged = fjudge(recs, step=step), fjudge(recs, step=step, holder_logs=self.logs())
+            self.assertEqual({k: v['verdict'] for k, v in plain['lines'].items()},
+                             {k: v['verdict'] for k, v in logged['lines'].items()}, step)
+            self.assertEqual(plain['lines'], logged['lines'], step)
+            self.assertEqual(plain['verdict'], logged['verdict'], step)
+
+    def test_red_a_near_miss_busy_text_is_not_counted(self):
+        logs = {n: '' for n in self.logs()}
+        logs['srv-v002.333.log'] = self.busy_line(FSTEPS['2x'][0] + 150 * S, 'v002', 'workspace lease: authority writer busy')
+        obs = fjudge(self.logged(), holder_logs=logs)['observations']['regrant_writer_busy_log']
+        self.assertEqual(obs['2x']['v002'], 0, obs)
+
+    def test_red_a_missing_holder_log_is_not_collected_never_0(self):
+        logs = self.logs()
+        del logs['srv-v003.444.log']
+        obs = fjudge(self.logged(), holder_logs=logs)['observations']['regrant_writer_busy_log']
+        self.assertEqual(obs['2x']['v003'], 'not_collected', obs)
+        self.assertEqual(obs['coverage']['not_collected'], ['v003'], obs)
+        self.assertEqual(obs['2x']['v001'], 2, obs)
+
+    def test_red_no_log_directory_or_no_wall_anchor_is_not_collected(self):
+        for out in (fjudge(self.logged()), fjudge(self.logged(wall_anchor=False), holder_logs=self.logs())):
+            obs = out['observations']['regrant_writer_busy_log']
+            self.assertEqual(set(obs['2x'].values()), {'not_collected'}, obs)
+            self.assertEqual(obs['coverage']['not_collected'], list(FVOLS), obs)
 
     def test_red_a_heal_not_completed_ok_leaves_l4_unknown(self):
         def edit(s):

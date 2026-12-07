@@ -513,7 +513,8 @@ phases:
   # The run's declared deviation in the history, the history closed, then
   # judged: the history checkers on the whole run, and the overload judge's
   # failover cell on baseline, 1x and 2x (each its own verdict file; exit 0
-  # PASS, 1 FAIL, 3 UNKNOWN).
+  # PASS, 1 FAIL, 3 UNKNOWN). The holder logs (WORK/vol, collected below
+  # as volume-logs) feed observations.regrant_writer_busy_log only.
   - name: judge
     always: true
     actions:
@@ -546,7 +547,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
+        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-baseline.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -555,7 +556,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-1x.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -564,4 +565,4 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-2x.json"
