@@ -59,7 +59,7 @@
 # the store, so 1x starts with room to fill.
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
-#     -env weed=/path/weed-4.56 -env port_base=24000 -env run_tag=l7a -env recorded_rate=<ops/s> \
+#     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l7a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l7-capacity-storm.yaml
 
 name: v3block-l7-capacity-storm
@@ -73,7 +73,7 @@ env:
   # The store's declared version: U5 and the put refused just after the
   # add were measured on 4.52 and 4.56; this cell runs 4.56.
   weed_version: "4.56"
-  port_base: "24000"
+  port_base: "20000"
   run_tag: ""
   # The overload judge times recovery and latency: the host alone.
   exclusive: "true"

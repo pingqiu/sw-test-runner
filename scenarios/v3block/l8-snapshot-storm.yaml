@@ -54,7 +54,7 @@
 # rule bounds a busy run (the pending list clears when it drains, CAP C7).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
-#     -env weed=/path/weed -env port_base=23000 -env run_tag=l8a -env recorded_rate=<ops/s> \
+#     -env weed=/path/weed -env port_base=22000 -env run_tag=l8a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l8-snapshot-storm.yaml
 
 name: v3block-l8-snapshot-storm
@@ -65,7 +65,7 @@ env:
   product_src: ""
   runner_src: ""
   weed: ""
-  port_base: "23000"
+  port_base: "22000"
   run_tag: ""
   # The overload judge times recovery and latency: the host alone.
   exclusive: "true"
