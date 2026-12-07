@@ -25,6 +25,11 @@ type probeFake struct {
 	calls  []tr.Action
 	writes map[string]int // volume -> writes issued
 	fail   string         // an action that answers a runner error
+	// The cut tests': each volume's host label (args.host); the outcome of
+	// one operation (nil: ok); a hook run after each call's records.
+	hosts  map[string]string
+	answer func(vol string) string
+	after  func(actx *tr.ActionContext, name string, params map[string]string)
 }
 
 func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
@@ -52,13 +57,32 @@ func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
 			if act.Params["probe"] == "true" {
 				args["probe"] = true
 			}
+			if e := act.Params["expect"]; e != "" {
+				args["expect"] = e
+			}
+			if h := f.hosts[act.Params["volume"]]; h != "" {
+				args["host"] = h
+				if verb == "write" {
+					args["sha256"] = act.Params["round"] + "-" + l // the cut tests' C0 places an unknown write by it
+				}
+			}
 			seq, err := actx.History.Invoke(tr.HistoryRecord{Client: act.Params["client"], Op: op, Verb: verb, Volume: act.Params["volume"], Args: args})
 			if err != nil {
 				return nil, err
 			}
-			if err := actx.History.Complete(seq, tr.OutcomeOK, map[string]any{}); err != nil {
+			out, res := tr.OutcomeOK, map[string]any{}
+			if f.answer != nil {
+				out = f.answer(act.Params["volume"])
+			}
+			if out != tr.OutcomeOK {
+				res["detail"] = "fenced"
+			}
+			if err := actx.History.Complete(seq, out, res); err != nil {
 				return nil, err
 			}
+		}
+		if f.after != nil {
+			f.after(actx, name, act.Params)
 		}
 		return map[string]string{"value": tr.OutcomeOK}, nil
 	}

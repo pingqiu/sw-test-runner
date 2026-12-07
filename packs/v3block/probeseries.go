@@ -31,9 +31,27 @@ package v3block
 // any runner error. A runner error of a probe (a handler error, never a
 // product answer: the operation's outcome is the history's) stops that
 // volume's rounds and the series answers it after the end record.
+//
+// Around host 0's net cut (the failover cell, L-6) the series reads the
+// cut from the history before each probe of a cut volume: the ok
+// fault_apply of net_cut:host0 (its volumes: args.cut_set, else
+// args.volumes) proven at its completion, until the fault_restore of the
+// key is invoked. checks.json net_cut: a cut holder serves at most
+// serving_bound_seconds (20 s) after its last renewal, which lies up to one
+// renewal_interval_seconds (8.7 s) before the cut. So a probe of a cut
+// volume is issued as usual before the cut + 20 - 8.7 s; none is issued
+// from there to the cut + 20 s (the probe waits for the bound: the holder
+// may fence at any time in that band, and an undeclared refusal there is
+// C0's finding); from the cut + 20 s until the heal is invoked it declares
+// expect not_ok (on host 0: args.host, the action's not_ok_when), so C0
+// takes a refusal or no answer as the declared outcome and an ok as its
+// finding (and FENCE's), with io_seconds half the period so the round fits
+// its tick. After the heal is invoked the probes run as usual again. The
+// end record counts each volume's band waits and declared probes.
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -45,6 +63,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 const (
@@ -60,6 +79,132 @@ var (
 	// so a test's installed handlers count).
 	probeHandler = func(name string) tr.ActionHandlerFunc { return genHandlers[name] }
 )
+
+// probeFence is how the series plans a cut volume's probes around its
+// fence (checks.json net_cut): the serving bound and the renewal interval
+// before it, in seconds.
+var probeFence, probeFenceOK = readProbeFence(checksJSON)
+
+type probeFenceFacts struct{ boundSeconds, bandSeconds float64 }
+
+func readProbeFence(checks []byte) (probeFenceFacts, bool) {
+	var c struct {
+		NetCut struct {
+			ServingBoundSeconds    float64 `json:"serving_bound_seconds"`
+			ServingBoundCite       string  `json:"serving_bound_cite"`
+			RenewalIntervalSeconds float64 `json:"renewal_interval_seconds"`
+			RenewalIntervalCite    string  `json:"renewal_interval_cite"`
+		} `json:"net_cut"`
+	}
+	if json.Unmarshal(checks, &c) != nil {
+		return probeFenceFacts{}, false
+	}
+	n := c.NetCut
+	f := probeFenceFacts{boundSeconds: n.ServingBoundSeconds, bandSeconds: n.RenewalIntervalSeconds}
+	return f, n.ServingBoundCite != "" && n.RenewalIntervalCite != "" && f.bandSeconds > 0 && f.bandSeconds < f.boundSeconds
+}
+
+// probeCutKey is the cut the series plans around (the failover cell's).
+const probeCutKey = "net_cut:host0"
+
+// probePlan is what the series does with one probe of a volume.
+type probePlan int
+
+const (
+	probeAsUsual probePlan = iota // no cut of the volume, before the band, or healed
+	probeWait                     // inside the band: none issued until the bound
+	probeNotOK                    // past the bound, before the heal: declared expect not_ok
+)
+
+// probeCut is one proven cut of host 0 as the history shows it.
+type probeCut struct {
+	vols   map[string]bool
+	at     int64 // the ok completion's mono_ns: the cut proven
+	healed bool  // its fault_restore was invoked
+}
+
+// cutView reads host 0's cuts from the history as it grows.
+type cutView struct {
+	mu      sync.Mutex
+	tail    historyTail
+	pending map[uint64]map[string]bool // fault_apply invoked, not completed: its volumes
+	cuts    []*probeCut
+}
+
+func newCutView(path string) (*cutView, error) {
+	t, err := newHistoryTail(path)
+	if err != nil {
+		return nil, err
+	}
+	return &cutView{tail: t, pending: map[uint64]map[string]bool{}}, nil
+}
+
+func cutVolumes(args map[string]any) map[string]bool {
+	raw, _ := args["cut_set"].(string)
+	if strings.TrimSpace(raw) == "" {
+		raw, _ = args["volumes"].(string)
+	}
+	out := map[string]bool{}
+	for _, v := range strings.Fields(raw) {
+		out[v] = true
+	}
+	return out
+}
+
+// read takes in every record appended since the last read.
+func (c *cutView) read() error {
+	lines, err := c.tail.lines()
+	if err != nil {
+		return err
+	}
+	for _, l := range lines {
+		var r tr.HistoryRecord
+		if json.Unmarshal(l, &r) != nil {
+			continue
+		}
+		switch {
+		case r.Kind == tr.HistoryInvoke && r.Verb == "fault_apply" && r.Args["fault_key"] == probeCutKey:
+			c.pending[r.Seq] = cutVolumes(r.Args)
+		case r.Kind == tr.HistoryComplete && c.pending[r.Of] != nil:
+			if r.Outcome == tr.OutcomeOK {
+				c.cuts = append(c.cuts, &probeCut{vols: c.pending[r.Of], at: r.MonoNs})
+			}
+			delete(c.pending, r.Of)
+		case r.Kind == tr.HistoryInvoke && r.Verb == "fault_restore" && r.Args["fault_key"] == probeCutKey:
+			for _, k := range c.cuts {
+				k.healed = true
+			}
+		}
+	}
+	return nil
+}
+
+// plan is what to do with a probe of vol at now (the history's clock):
+// the latest proven cut of vol decides; for probeWait, how long until its
+// bound.
+func (c *cutView) plan(vol string, now int64, bound, band time.Duration) (probePlan, time.Duration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.read(); err != nil {
+		return probeAsUsual, 0, err
+	}
+	for i := len(c.cuts) - 1; i >= 0; i-- {
+		k := c.cuts[i]
+		if !k.vols[vol] {
+			continue
+		}
+		since := time.Duration(now - k.at)
+		switch {
+		case k.healed || since < bound-band:
+			return probeAsUsual, 0, nil
+		case since < bound:
+			return probeWait, bound - since, nil
+		default:
+			return probeNotOK, 0, nil
+		}
+	}
+	return probeAsUsual, 0, nil
+}
 
 // probeLBAs reads the probe lbas: integers 0 or more, space or comma
 // separated, none repeated, at least one.
@@ -146,6 +291,13 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	for i, l := range lbas {
 		lbaList[i] = strconv.Itoa(l)
 	}
+	if !probeFenceOK {
+		return nil, errors.New("v3_probe_series: product/checks.json net_cut states no cited serving_bound_seconds and renewal_interval_seconds (0 < interval < bound)")
+	}
+	cuts, err := newCutView(actx.History.Path())
+	if err != nil {
+		return nil, fmt.Errorf("v3_probe_series: %w", err)
+	}
 	token := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 	watch := newSampleWatch(sessionHistorySize(actx.History), until)
 	watch.startToken, watch.startVerb = token, "probe_series"
@@ -159,7 +311,9 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 
 	stop := make(chan struct{})
 	p := &prober{actx: actx, node: act.Node, client: client, lbas: strings.Join(lbaList, " "), every: time.Duration(every) * probeSecond, stop: stop,
-		rounds: map[string]int{}, skipped: map[string]int{}, fail: make(chan struct{})}
+		rounds: map[string]int{}, skipped: map[string]int{}, fail: make(chan struct{}),
+		cuts: cuts, notOKSeconds: max(1, every/2), waits: map[string]int{}, notOK: map[string]int{},
+		bound: time.Duration(probeFence.boundSeconds * float64(probeSecond)), band: time.Duration(probeFence.bandSeconds * float64(probeSecond))}
 	var wg sync.WaitGroup
 	for _, v := range vols {
 		wg.Add(1)
@@ -194,6 +348,12 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		total += n
 	}
 	res := map[string]any{"stopped_by": stoppedBy, "rounds": p.rounds, "skipped_ticks": p.skipped, "start_token": token}
+	if len(p.waits) > 0 {
+		res["fence_band_waits"] = p.waits
+	}
+	if len(p.notOK) > 0 {
+		res["declared_not_ok"] = p.notOK
+	}
 	if len(p.errs) > 0 {
 		sort.Strings(p.errs)
 		res["errors"] = p.errs
@@ -222,6 +382,12 @@ type prober struct {
 	skipped map[string]int
 	errs    []string
 	fail    chan struct{} // closed at the first runner error (made with the prober)
+
+	cuts         *cutView
+	bound, band  time.Duration // the serving bound and the renewal interval before it
+	notOKSeconds int           // io_seconds of a declared probe: half the period
+	waits        map[string]int
+	notOK        map[string]int
 }
 
 func (p *prober) failed() <-chan struct{} { return p.fail }
@@ -250,6 +416,36 @@ func (p *prober) op(ctx context.Context, actx *tr.ActionContext, action, vol str
 	return nil
 }
 
+// probe runs one probe of vol as host 0's cut allows (cutView.plan): as
+// usual; past the band's start and before the bound, after waiting for the
+// bound; past the bound and before the heal, declared expect not_ok.
+func (p *prober) probe(ctx context.Context, actx *tr.ActionContext, action, vol string, extra map[string]string) error {
+	for {
+		plan, wait, err := p.cuts.plan(vol, p.actx.History.Now(), p.bound, p.band)
+		if err != nil {
+			return fmt.Errorf("%s %s: the cut's records: %w", action, vol, err)
+		}
+		switch plan {
+		case probeWait:
+			p.mu.Lock()
+			p.waits[vol]++
+			p.mu.Unlock()
+			time.Sleep(wait)
+			continue
+		case probeNotOK:
+			e := map[string]string{"expect": declared.ExpectNotOK, "io_seconds": strconv.Itoa(p.notOKSeconds)}
+			for k, v := range extra {
+				e[k] = v
+			}
+			p.mu.Lock()
+			p.notOK[vol]++
+			p.mu.Unlock()
+			return p.op(ctx, actx, action, vol, e)
+		}
+		return p.op(ctx, actx, action, vol, extra)
+	}
+}
+
 // run is one volume's rounds: read, then write, every every; at the stop,
 // the round in flight ends and the probe lbas are read once more. Its
 // operations run to their own runner deadlines, whatever the series'
@@ -264,11 +460,11 @@ func (p *prober) run(ctx context.Context, vol string) {
 	ticks := time.NewTicker(p.every)
 	defer ticks.Stop()
 	for n := 1; ; n++ {
-		if err := p.op(octx, &local, "v3_op_read", vol, nil); err != nil {
+		if err := p.probe(octx, &local, "v3_op_read", vol, nil); err != nil {
 			p.failWith(err)
 			return
 		}
-		if err := p.op(octx, &local, "v3_op_write", vol, map[string]string{"round": "p" + strconv.Itoa(n)}); err != nil {
+		if err := p.probe(octx, &local, "v3_op_write", vol, map[string]string{"round": "p" + strconv.Itoa(n)}); err != nil {
 			p.failWith(err)
 			return
 		}
@@ -296,7 +492,7 @@ func (p *prober) run(ctx context.Context, vol string) {
 			case <-p.stop:
 			}
 		}
-		if err := p.op(octx, &local, "v3_op_read", vol, nil); err != nil {
+		if err := p.probe(octx, &local, "v3_op_read", vol, nil); err != nil {
 			p.failWith(err)
 		}
 		return

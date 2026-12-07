@@ -252,9 +252,10 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 // ok (an I/O to a holder that has fenced: it hangs to its runner deadline
 // or fails): recorded as args.expect, judged by C0 (an ok answer is the
 // finding; an unknown or a refusal is the expected outcome, not an
-// unresolved one). Its limits: a written scenario step's param only,
-// declared in the plan before the run, never generated (randomrun refuses
-// it at its execution boundary); a device action's only, and only where
+// unresolved one). Its limits: a written scenario step's param, declared
+// in the plan before the run, or the probe series' past a proven cut's
+// serving bound (packs/v3block/probeseries.go), never generated (randomrun
+// refuses it at its execution boundary); a device action's only, and only where
 // the action's not_ok_when holds (the step's host is the cut one); C0
 // accepts it only inside a proven cut of that host.
 const ExpectNotOK = "not_ok"
