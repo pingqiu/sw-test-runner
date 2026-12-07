@@ -112,10 +112,16 @@ type IO struct {
 // Only io is required; before needs after_ok's before, after needs after_ok.
 type IOParts struct {
 	Resolve string `json:"resolve,omitempty"`
-	Before  string `json:"before,omitempty"`
-	IO      string `json:"io"`
-	IOWait  string `json:"io_wait,omitempty"`
-	After   string `json:"after,omitempty"`
+	// ResolveScans names the result field of the device lookup's scan
+	// states, run-length (ScanSummary: "absent*12,one"), and ResolveSlowest
+	// the field of its slowest scan, ns: why a lookup waited, an absent or
+	// incomplete device versus a present one found by a slow scan.
+	ResolveScans   string `json:"resolve_scans,omitempty"`
+	ResolveSlowest string `json:"resolve_slowest,omitempty"`
+	Before         string `json:"before,omitempty"`
+	IO             string `json:"io"`
+	IOWait         string `json:"io_wait,omitempty"`
+	After          string `json:"after,omitempty"`
 }
 
 // checkParts refuses parts that time a read the I/O does not make, or whose
@@ -144,7 +150,7 @@ func checkParts(io *IO) error {
 			taken[r.Before], taken[r.Before+"_unread"] = true, true
 		}
 	}
-	for _, n := range []string{p.Resolve, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After} {
+	for _, n := range []string{p.Resolve, p.ResolveScans, p.ResolveSlowest, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After} {
 		if n == "" || n == "_unread" {
 			continue
 		}
@@ -543,8 +549,14 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		pn = *io.Parts
 	}
 	t0 := time.Now()
-	dev, why := x.DeviceOf(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	dev, why, scans := x.DeviceOfTrace(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
 	timed(pn.Resolve, t0)
+	if pn.ResolveScans != "" {
+		parts[pn.ResolveScans] = ScanSummary(scans)
+	}
+	if pn.ResolveSlowest != "" {
+		parts[pn.ResolveSlowest] = SlowestScan(scans)
+	}
 	if why != "" {
 		return tr.OutcomeUnknown, map[string]any{"detail": why}
 	}

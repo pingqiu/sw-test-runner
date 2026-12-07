@@ -790,7 +790,8 @@
         "cite": "declared/detached.go:103-198 (the I/O runs detached under its runner deadline); iflag=direct is dd(1)'s",
         "ok_stdout": "^[0-9a-f]{64}$",
         "failure": "read exit {{exit}}: {{stderr_first_line}}",
-        "result": {"sha256": "{{io.stdout}}"}
+        "result": {"sha256": "{{io.stdout}}"},
+        "parts": {"resolve": "resolve_ns", "resolve_scans": "resolve_scans", "resolve_slowest": "resolve_slowest_ns", "io": "read_ns", "io_wait": "read_wait_ns"}
       },
       "note": "one operation per lba; records the sha256 it read and compares nothing. Nothing to read (written, before any write) is the runner's error, never a silent empty answer"
     },

@@ -850,7 +850,11 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
                     unknowns.append('latency of %s: %d ok completions in the baseline, %d needed for its p99' % (kind, len(b), MIN_BASELINE))
                     continue
                 b99, s99 = sc.pct(b, 0.99), sc.pct(lats, 0.99)
-                text = 'latency of %s: p99 %.3f ms against the baseline p99 %.3f ms (bound %d x)' % (kind, s99 / 1e6, b99 / 1e6, LATENCY_RATIO)
+                # n and the count over the bound: a few stalled operations
+                # (one shared cause) read apart from a slow distribution.
+                over = sum(1 for x in lats if x > LATENCY_RATIO * b99)
+                text = ('latency of %s: p99 %.3f ms against the baseline p99 %.3f ms (bound %d x = %.3f ms); n %d ok completions, %d over the bound'
+                        % (kind, s99 / 1e6, b99 / 1e6, LATENCY_RATIO, LATENCY_RATIO * b99 / 1e6, len(lats), over))
                 (fails if s99 > LATENCY_RATIO * b99 else notes).append(text)
     else:
         notes.append('latency not judged at step %s (the bound applies at %s only)' % (step, LATENCY_STEP))
