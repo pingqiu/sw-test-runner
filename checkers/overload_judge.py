@@ -1245,8 +1245,11 @@ LOG_STAMP = re.compile(r'^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)')
 
 
 def regrant_busy_log(recs, step, lo, hi, logs):
-    """observations.regrant_writer_busy_log: logs is {file name: text} of
-    the holder log directory, or None when none was given."""
+    """observations.regrant_writer_busy_log: logs is {file name: text, or
+    None when the file could not be read} of the holder log directory, a
+    string naming why the directory could not be read, or None when none
+    was given. A volume with an unreadable file, or with a busy line whose
+    stamp does not parse, is not_collected: its count would be partial."""
     vols = {}
     for i, _ in hc.operations(recs):
         server = (i.get('args') or {}).get('server')
@@ -1254,25 +1257,37 @@ def regrant_busy_log(recs, step, lo, hi, logs):
             vols.setdefault(i['volume'], server)
     offs = sorted(r['from_wall_ns'] - r.get('from_mono_ns', r['mono_ns']) for r in recs
                   if isinstance(r.get('from_wall_ns'), int) and not isinstance(r.get('from_wall_ns'), bool))
-    why = ('no holder log directory given' if logs is None else
+    why = ('no holder log directory given' if logs is None else logs if isinstance(logs, str) else
            'no wall-clock anchor (from_wall_ns) in the history' if not offs else None)
-    counts, missing = {}, []
+    counts, missing, reasons = {}, [], []
     for vol, server in sorted(vols.items()):
-        files = [n for n in (logs or {}) if re.fullmatch(re.escape(server) + r'\.\d+\.log', n)]
-        if why or not files:
+        files = [] if why else [n for n in logs if re.fullmatch(re.escape(server) + r'\.\d+\.log', n)]
+        bad = (None if why else 'no log file' if not files else
+               'an unreadable log file' if any(logs[n] is None for n in files) else None)
+        n = 0
+        if not why and not bad:
+            off = offs[len(offs) // 2]
+            for name in files:
+                for ln in logs[name].splitlines():
+                    m = LOG_STAMP.match(ln)
+                    if REGRANT_BUSY not in ln or not m:
+                        continue
+                    try:
+                        t = int(time.mktime(time.strptime(m.group(1), '%Y/%m/%d %H:%M:%S'))) * 10**9 - off
+                    except (ValueError, OverflowError):
+                        bad = 'a busy line whose stamp does not parse'
+                        break
+                    n += lo - 10**9 < t <= hi
+                if bad:
+                    break
+        if why or bad:
             counts[vol] = 'not_collected'
             missing.append(vol)
+            if bad:
+                reasons.append('%s: %s' % (vol, bad))
             continue
-        off, n = offs[len(offs) // 2], 0
-        for name in files:
-            for ln in logs[name].splitlines():
-                m = LOG_STAMP.match(ln)
-                if REGRANT_BUSY not in ln or not m:
-                    continue
-                t = int(time.mktime(time.strptime(m.group(1), '%Y/%m/%d %H:%M:%S'))) * 10**9 - off
-                n += lo - 10**9 < t <= hi
         counts[vol] = n
-    note = (why or ('no log file for %s' % ', '.join(missing) if missing else "every launched volume's log read")) + \
+    note = (why or ('; '.join(reasons) if reasons else "every launched volume's log read")) + \
         '; an observation, never a verdict input'
     return {step: counts, 'coverage': {'not_collected': missing, 'note': note}}
 
@@ -1416,13 +1431,23 @@ def main(argv):
     ap.add_argument('--holder-logs', help='the failover cell: the holder log directory (SERVER.NS.log files), for the '
                     'regrant_writer_busy_log observation only')
     a = ap.parse_args(argv)
+    # The holder logs feed an observation only: a read failure is recorded
+    # as not_collected there, never an exit of this tool.
     logs = None
     if a.holder_logs and os.path.isdir(a.holder_logs):
-        logs = {}
-        for n in os.listdir(a.holder_logs):
-            if n.endswith('.log'):
-                with open(os.path.join(a.holder_logs, n), encoding='utf-8', errors='replace') as f:
-                    logs[n] = f.read()
+        try:
+            names = os.listdir(a.holder_logs)
+        except OSError as e:
+            logs = 'the holder log directory could not be listed (%s)' % type(e).__name__
+        else:
+            logs = {}
+            for n in names:
+                if n.endswith('.log'):
+                    try:
+                        with open(os.path.join(a.holder_logs, n), encoding='utf-8', errors='replace') as f:
+                            logs[n] = f.read()
+                    except OSError:
+                        logs[n] = None
     with open(a.budgets, encoding='utf-8') as f:
         budgets = json.load(f)
     hc.load_product(a.product)

@@ -1326,6 +1326,52 @@ class Failover(unittest.TestCase):
         self.assertEqual(obs['coverage']['not_collected'], ['v003'], obs)
         self.assertEqual(obs['2x']['v001'], 2, obs)
 
+    def test_red_an_unreadable_log_or_a_bad_stamp_is_not_collected_and_moves_no_verdict(self):
+        recs, x2 = self.logged(), FSTEPS['2x'][0]
+        plain = fjudge(recs)
+        for name, text, why in (('srv-v001.222.log', None, 'v001: an unreadable log file'),
+                                ('srv-v002.333.log', self.busy_line(x2 + 150 * S, 'v002').replace(self.stamp(x2 + 150 * S), '2026/13/45 25:61:61'),
+                                 'v002: a busy line whose stamp does not parse')):
+            logs = self.logs()
+            logs[name] = text
+            out = fjudge(recs, holder_logs=logs)
+            obs = out['observations']['regrant_writer_busy_log']
+            vol = why.split(':')[0]
+            self.assertEqual(obs['2x'][vol], 'not_collected', obs)
+            self.assertEqual(obs['coverage']['not_collected'], [vol], obs)
+            self.assertIn(why, obs['coverage']['note'], obs)
+            self.assertEqual(plain['lines'], out['lines'], name)
+            self.assertEqual(plain['verdict'], out['verdict'], name)
+
+    def test_red_the_cli_survives_an_unreadable_log_and_a_bad_stamp(self):
+        # Through the real CLI (the real safety line): a holder log that
+        # cannot be opened (a directory under a .log name) and a busy line
+        # with an impossible stamp leave the exit code and every line as
+        # with no log at all.
+        recs = self.logged()
+        with tempfile.TemporaryDirectory() as d:
+            h, b, logs = os.path.join(d, 'history.jsonl'), os.path.join(d, 'budgets.json'), os.path.join(d, 'vol')
+            with open(h, 'w', encoding='utf-8', newline='') as f:
+                f.write(''.join(json.dumps(r) + '\n' for r in recs))
+            with open(b, 'w', encoding='utf-8', newline='') as f:
+                f.write(json.dumps(BUDGETS))
+            os.makedirs(os.path.join(logs, 'srv-v001.111.log'))
+            x2 = FSTEPS['2x'][0]
+            with open(os.path.join(logs, 'srv-v002.333.log'), 'w', encoding='utf-8', newline='') as f:
+                f.write(self.busy_line(x2 + 150 * S, 'v002').replace(self.stamp(x2 + 150 * S), '2026/13/45 25:61:61') + '\n')
+
+            def run(extra):
+                p = subprocess.run([sys.executable, '-I', str(TOOL), h, '--step', '2x', '--budgets', b, '--cell', 'failover',
+                                    '--recovery-from', 'fault_restore'] + extra, capture_output=True, text=True)
+                return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None), p.stderr
+            code0, out0, err0 = run([])
+            code1, out1, err1 = run(['--holder-logs', logs])
+        self.assertIsNotNone(out1, err1)
+        self.assertEqual(code0, code1, err1)
+        self.assertEqual(out0['lines'], out1['lines'])
+        obs = out1['observations']['regrant_writer_busy_log']
+        self.assertEqual((obs['2x']['v001'], obs['2x']['v002']), ('not_collected', 'not_collected'), obs)
+
     def test_red_no_log_directory_or_no_wall_anchor_is_not_collected(self):
         for out in (fjudge(self.logged()), fjudge(self.logged(wall_anchor=False), holder_logs=self.logs())):
             obs = out['observations']['regrant_writer_busy_log']
