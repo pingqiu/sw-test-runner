@@ -407,15 +407,20 @@ class Red(unittest.TestCase):
 ADD_AT = 650 * S   # the capacity cell's store add, inside the 2x step
 
 
-def capacity_seed(cut_after=None, add_at=ADD_AT, store_full=True, end=None):
+def capacity_seed(cut_after=None, add_at=ADD_AT, store_full=True, end=None, version=('4.56', '4.56'), more=None):
     """The green run as a capacity cell: in the 2x step a store sample
     shows no writable volume at 405 s, the store add answers ok at add_at
     + 2 s, and each volume's next cut after it answers ok (cut_after(volume)
     gives a list of (seconds after the add's answer, outcome, code), empty or
-    None for no cut)."""
+    None for no cut). version is the weed_version record's (declared,
+    version), None for no record; more(seed) adds records."""
     def edit(s):
         if end is not None:
             s.end = end
+        if version is not None:
+            s.observe(0, 'weed_version', {'declared': version[0], 'version': version[1], 'output': 'version 30GB %s' % version[1]})
+        if more is not None:
+            more(s)
         if store_full:
             s.observe(405 * S, 'resource_sample', {'kind': 'store', 'tick': 1, 'max_volumes': 2, 'free_volumes': 0, 'writable_volumes': 0,
                                                    'used_bytes': 1, 'disk_free_bytes': 1, 'state': 'active'})
@@ -440,7 +445,7 @@ class Capacity(unittest.TestCase):
         out = capacity(capacity_seed())
         self.assertEqual(out['verdict'], 'PASS', out)
         self.assertEqual(out['cell'], 'capacity')
-        self.assertEqual(set(out['lines']), {'L1', 'L2', 'L3', 'L4', 'U5', 'COVERAGE'})
+        self.assertEqual(set(out['lines']), {'L1', 'L2', 'L3', 'L4', 'U5', 'START', 'VERSION', 'COVERAGE'})
         self.assertTrue(any('cut of v002 ok' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
 
     def test_the_capacity_cell_skips_the_intent_only_with_no_delete_in_the_step(self):
@@ -499,6 +504,47 @@ class Capacity(unittest.TestCase):
         self.assertEqual(out['lines']['U5']['verdict'], 'UNKNOWN', out['lines']['U5'])
         self.assertTrue(any('U5' in f and '900' in f for f in out['lines']['U5']['findings']), out['lines']['U5'])
 
+    def test_red_a_step_that_starts_on_a_full_store_is_u5_unknown(self):
+        # 2x starts on a store the 1x after-load refilled: the first full
+        # answer 0.5 s into the step, no ok load write before it
+        def full_at_start(s):
+            s.observe(STEP2X[0] + S // 2, 'resource_sample', {'kind': 'store', 'tick': 0, 'max_volumes': 2, 'free_volumes': 0,
+                                                              'writable_volumes': 0, 'used_bytes': 1, 'disk_free_bytes': 1, 'state': 'active'})
+
+        def no_early_load(recs):
+            early = {r['seq'] for r in recs if r['kind'] == 'invoke' and not (r.get('args') or {}).get('probe')
+                     and STEP2X[0] <= r['mono_ns'] < STEP2X[0] + 12 * S and r['verb'] in ('write', 'read', 'cut')}
+            return renumber(None, [r for r in recs if r['seq'] not in early and r.get('of') not in early])
+        out = capacity(no_early_load(capacity_seed(more=full_at_start)))
+        self.assertEqual(out['lines']['U5']['verdict'], 'UNKNOWN', out['lines']['U5'])
+        self.assertTrue(any('did not start from a non-full store' in f for f in out['lines']['U5']['findings']), out['lines']['U5'])
+
+    def test_a_step_whose_first_ok_write_precedes_the_full_answer_is_judged(self):
+        # the green seed: an ok load write at 401 s, the store full at 405 s
+        out = capacity(capacity_seed())
+        self.assertEqual(out['lines']['U5']['verdict'], 'PASS', out['lines']['U5'])
+
+    def test_the_capacity_baseline_gets_l1_to_l3_and_prints_l4_u5_not_applicable(self):
+        out = capacity(capacity_seed(), step='baseline')
+        self.assertEqual(set(out['lines']), {'L1', 'L2', 'L3', 'START', 'VERSION', 'COVERAGE'}, out['lines'])
+        self.assertEqual(set(out['not_applicable']), {'L4', 'U5'}, out)
+        self.assertTrue(all('baseline' in why for why in out['not_applicable'].values()), out['not_applicable'])
+        self.assertEqual(out['verdict'], 'PASS', out)
+
+    def test_red_a_weed_version_other_than_the_declared_one_is_unknown(self):
+        out = capacity(capacity_seed(version=('4.56', '4.52')))
+        self.assertEqual(out['lines']['VERSION']['verdict'], 'UNKNOWN', out['lines']['VERSION'])
+        self.assertTrue(any('environment: version' in f and '4.52' in f for f in out['lines']['VERSION']['findings']), out['lines']['VERSION'])
+        self.assertEqual(out['verdict'], 'UNKNOWN')
+
+    def test_red_no_weed_version_record_is_unknown(self):
+        out = capacity(capacity_seed(version=None))
+        self.assertEqual(out['lines']['VERSION']['verdict'], 'UNKNOWN', out['lines']['VERSION'])
+
+    def test_the_declared_weed_version_passes(self):
+        out = capacity(capacity_seed())
+        self.assertEqual(out['lines']['VERSION']['verdict'], 'PASS', out['lines']['VERSION'])
+
     def test_the_snapshot_cell_is_the_default_and_unchanged(self):
         out = judge(run_seed())
         self.assertEqual(out['cell'], 'snapshot')
@@ -507,6 +553,103 @@ class Capacity(unittest.TestCase):
     def test_an_unknown_cell_is_a_bad_invocation(self):
         with self.assertRaises(ValueError):
             judge(run_seed(), cell='other')
+
+
+P1 = '1234abc'   # a stand-in for the holder start fix's merge commit
+
+
+def relaunch(s, t, vol, old_pid, exit_status=75):
+    """A unit relaunch of vol recorded at t: the exit 6 s before, launched
+    at its due time (exit + 5 s RestartSec)."""
+    ex = t - 6 * S
+    s.observe(t, 'unit_restart', {'volume': vol, 'exit_status': exit_status, 'exited_ms_before': 6000, 'restart_sec': 5,
+                                  'old_pid': old_pid, 'old_start': '77', 'launch': 'started', 'new_pid': str(int(old_pid) + 1),
+                                  'new_start': '78', 'exit_ts': ex, 'due_ts': ex + 5 * S, 'launch_ts': ex + 5 * S}, volume=vol)
+
+
+def build(p1_in):
+    def more(s):
+        s.observe(0, 'run_header', {'product_loop_interval': '', 'product_sha': 'aaaaaaa', 'product_contains': [P1] if p1_in else []})
+    return more
+
+
+class Relaunch(unittest.TestCase):
+    """A holder relaunched during the capacity fill: before the holder
+    start fix (P1) is in the build, UNKNOWN naming it; once it is, a holder
+    that served and then exited is an L2 FAIL, and a start that never served
+    and exited 75 is the X5 start rule's (the START line)."""
+
+    def setUp(self):
+        self.saved = oj.P1_MERGE_COMMIT
+        oj.P1_MERGE_COMMIT = P1
+
+    def tearDown(self):
+        oj.P1_MERGE_COMMIT = self.saved
+
+    def serving_exit(self, p1_in):
+        def more(s):
+            build(p1_in)(s)
+            relaunch(s, 500 * S, 'v001', '100')   # v001 answered ok since the history's start
+        return capacity(capacity_seed(more=more))
+
+    def test_red_a_serving_holder_exiting_75_mid_fill_with_p1_in_fails(self):
+        out = self.serving_exit(True)
+        self.assertEqual(out['lines']['L2']['verdict'], 'FAIL', out['lines']['L2'])
+        self.assertTrue(any('served' in f and 'v001' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_red_the_same_exit_with_p1_not_in_is_unknown_naming_p1(self):
+        out = self.serving_exit(False)
+        self.assertEqual(out['lines']['L2']['verdict'], 'UNKNOWN', out['lines']['L2'])
+        self.assertTrue(any('P1' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_red_no_p1_merge_commit_known_is_p1_not_in(self):
+        oj.P1_MERGE_COMMIT = None
+        out = self.serving_exit(True)
+        self.assertEqual(out['lines']['L2']['verdict'], 'UNKNOWN', out['lines']['L2'])
+        self.assertTrue(any('P1' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def start_then_serve(self, exits=3, p1_in=True):
+        """v001's holder restarted at 450 s (declared), exits 75 at start
+        `exits` times (no ok answer of v001 in between), then serves: a
+        healthy look at 520 s."""
+        def more(s):
+            build(p1_in)(s)
+            s.op(450 * S, 'restart', '', 2 * S, result={'pid': '5001', 'pid_start': '77'}, args={'process': 'blockvolume:0', 'volume': 'v001'},
+                 op='Env.Restart')
+            s.observe(458 * S, 'holder_exit', {'volume': 'v001', 'host': 'host0', 'pid': '5001', 'start': '77', 'exit_status': 75}, volume='v001')
+            for k in range(exits):
+                relaunch(s, (464 + 14 * k) * S, 'v001', str(5001 + k))
+            s.observe(520 * S, 'healthy', {'healthy': True, 'holders': [], 'not_serving': []})
+
+        def quiet(recs):   # v001 answers nothing from the restart until it serves
+            gone = {r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('volume') == 'v001' and r['verb'] != 'restart'
+                    and 450 * S <= r['mono_ns'] < 520 * S}
+            return renumber(None, [r for r in recs if r['seq'] not in gone and r.get('of') not in gone])
+        return capacity(quiet(capacity_seed(more=more)))
+
+    def test_a_start_exiting_75_three_times_under_the_limit_then_serving_passes_l2_and_start(self):
+        out = self.start_then_serve()
+        self.assertEqual(out['lines']['L2']['verdict'], 'PASS', out['lines']['L2'])
+        self.assertEqual(out['lines']['START']['verdict'], 'PASS', out['lines']['START'])
+        self.assertTrue(any('start rule' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_red_a_start_reaching_the_unit_start_limit_fails_start_not_l2(self):
+        out = self.start_then_serve(exits=10)
+        self.assertEqual(out['lines']['START']['verdict'], 'FAIL', out['lines']['START'])
+        self.assertTrue(any('restart_loop' in f for f in out['lines']['START']['findings']), out['lines']['START'])
+        self.assertNotEqual(out['lines']['L2']['verdict'], 'FAIL', out['lines']['L2'])
+
+    def test_no_exit_in_the_step_passes_start(self):
+        out = capacity(capacity_seed(more=build(True)))
+        self.assertEqual(out['lines']['START']['verdict'], 'PASS', out['lines']['START'])
+
+    def test_the_snapshot_cell_keeps_its_l2(self):
+        # outside the capacity cell an undeclared exit stays an L2 FAIL
+        def edit(s):
+            relaunch(s, 500 * S, 'v001', '100')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L2']['verdict'], 'FAIL', out['lines']['L2'])
+        self.assertNotIn('START', out['lines'])
 
 
 def renumber(_, recs):
