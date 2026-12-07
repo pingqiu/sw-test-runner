@@ -1286,6 +1286,57 @@ class Failover(unittest.TestCase):
         out = judge(run_seed())
         self.assertEqual(sorted(out['lines']), ['COVERAGE', 'L1', 'L2', 'L3', 'L4'])
 
+class FencedProbeDeclaration(unittest.TestCase):
+    """The probe series' declaration past a cut volume's fence (v3_probe_series
+    around net_cut:host0), as the real C0 and FENCE read it: a probe write
+    to the cut volume invoked at the cut proven + the serving bound or later,
+    before the heal, carries expect not_ok and host host0. (a) declared and
+    refused: PASS; (b) the same refusal undeclared: C0 FAIL; (c) declared and
+    answered ok: C0's finding and FENCE FAIL."""
+
+    def history(self, outcome, declare=True):
+        s = Seed()
+        s.end = 200 * S
+        cut_at, lat = 50 * S, 4 * S
+        s.op(cut_at, 'fault_apply', '', lat, result={'probe': 'timeout'},
+             args={'fault_key': 'net_cut:host0', 'cut_set': 'v001', 'probe_ports': '20004'}, op='Env.NetCut')
+        args = {'probe': True, 'lba': 7, 'sha256': 'p1', 'host': 'host0'}
+        if declare:
+            args['expect'] = 'not_ok'
+        res = {} if outcome == 'ok' else {'detail': 'fenced: lease expired'}
+        s.op(cut_at + lat + FENCE_S * S + S, 'write', 'v001', 2 * MS, outcome=outcome, result=res, args=args)
+        s.op(cut_at + lat + 62 * S, 'fault_restore', '', S, result={'probe': 'open'},
+             args={'fault_key': 'net_cut:host0', 'probe_ports': '20004'}, op='Env.NetUncut')
+        return s.records()
+
+    def c0(self, recs):
+        return oj.hc.check([json.dumps(r) for r in recs])['C0']
+
+    def fence(self, recs):
+        return oj.fence_line(recs, oj.cut_of(recs, 0, 200 * S), FENCE_S)
+
+    def test_a_declared_fenced_refusal_past_the_bound_passes(self):
+        recs = self.history('refused')
+        self.assertEqual(self.c0(recs)['verdict'], 'PASS', self.c0(recs))
+        self.assertEqual(self.fence(recs)['verdict'], 'PASS', self.fence(recs))
+
+    def test_a_declared_no_answer_past_the_bound_passes(self):
+        recs = self.history('unknown')
+        self.assertEqual(self.c0(recs)['verdict'], 'PASS', self.c0(recs))
+
+    def test_red_b_the_same_refusal_undeclared_fails_c0(self):
+        v = self.c0(self.history('refused', declare=False))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith('refusal not expected: write v001') for x in v['findings']), v)
+
+    def test_red_c_a_declared_probe_answered_ok_fails_c0_and_fence(self):
+        recs = self.history('ok')
+        v = self.c0(recs)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith('declared not ok (expect not_ok) answered ok: write v001') for x in v['findings']), v)
+        self.assertEqual(self.fence(recs)['verdict'], 'FAIL', self.fence(recs))
+
+
 
 if __name__ == '__main__':
     unittest.main()
