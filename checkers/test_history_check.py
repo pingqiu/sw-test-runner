@@ -4412,6 +4412,49 @@ class C6UnitRestartTimingEvidence(unittest.TestCase):
         v = hc.check(dump(recs))['C6']
         self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
 
+    def mixed(self, spoil):
+        # v1's restart whole and on time; v2 a copy spoiled by spoil(result).
+        S = self.S
+        recs = self.twin().recs(120 * S, 25 * S)
+        u = next(r for r in recs if r.get('verb') == 'unit_restart')
+        u2 = json.loads(json.dumps(u))
+        u2['result'].update({'volume': 'v2', 'new_pid': '9', 'new_start': '3', 'old_pid': '8', 'old_start': '2'})
+        spoil(u2['result'])
+        u2['mono_ns'] = u['mono_ns'] + 1
+        u2['seq'] = u['seq'] + 0.5
+        end = recs.pop()
+        return renumber(sorted(recs + [u2], key=lambda r: r['seq']) + [end])
+
+    def test_red_a_timed_record_with_a_bad_exit_age_or_volume_is_never_dropped(self):
+        # A record carrying the timing keys whose supporting fields are bad
+        # (exited_ms_before missing, mistyped or negative; volume missing or
+        # empty) is invalid evidence, reported, not skipped while another
+        # restart earns the credit.
+        def put(k, v):
+            def f(res):
+                if v is KeyError:
+                    del res[k]
+                else:
+                    res[k] = v
+            return f
+        for k, v in (('exited_ms_before', KeyError), ('exited_ms_before', None), ('exited_ms_before', '1000'),
+                     ('exited_ms_before', -1), ('exited_ms_before', True), ('exited_ms_before', 1.5),
+                     ('volume', KeyError), ('volume', ''), ('volume', None)):
+            recs = self.mixed(put(k, v))
+            f, notes, timed = self.unit(recs)
+            self.assertEqual(([getattr(x, 'case', None) for x in f], timed), (['unit_restart_timing_invalid'], 1), (k, v, f, notes))
+            c6 = hc.check(dump(recs))['C6']
+            self.assertEqual((c6['verdict'], c6.get('fail_kind')), ('FAIL', 'coverage'), (k, v, c6))
+
+    def test_a_legacy_record_with_a_bad_exit_age_is_still_skipped(self):
+        # All three timing keys absent: the legacy reading, unchanged.
+        def legacy_bad(res):
+            for k in ('exit_ts', 'due_ts', 'launch_ts'):
+                del res[k]
+            res['exited_ms_before'] = None
+        f, notes, timed = self.unit(self.mixed(legacy_bad))
+        self.assertEqual((f, timed), ([], 1), notes)
+
     def test_a_whole_bundle_is_judged(self):
         S = self.S
         f, notes, timed = self.unit(self.twin().recs(120 * S, 25 * S))
