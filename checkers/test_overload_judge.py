@@ -426,14 +426,19 @@ class Red(unittest.TestCase):
 ADD_AT = 650 * S   # the capacity cell's store add, inside the 2x step
 
 
-def capacity_seed(cut_after=None, add_at=ADD_AT, store_full=True, end=None, version=('4.56', '4.56'), more=None):
+def capacity_seed(cut_after=None, add_at=ADD_AT, store_full=True, end=None, version=('4.56', '4.56'), more=None, room=(2, 0, 40)):
     """The green run as a capacity cell: in the 2x step a store sample
     shows no writable volume at 405 s, the store add answers ok at add_at
     + 2 s, and each volume's next cut after it answers ok (cut_after(volume)
     gives a list of (seconds after the add's answer, outcome, code), empty or
     None for no cut). version is the weed_version record's (declared,
-    version), None for no record; more(seed) adds records."""
+    version), None for no record; more(seed) adds records. room is the
+    (writable, free, max) of the 2x step's first store sample at 401 s,
+    None for no such sample."""
     def edit(s):
+        if room is not None:
+            s.observe(401 * S, 'resource_sample', {'kind': 'store', 'tick': 0, 'max_volumes': room[2], 'free_volumes': room[1],
+                                                   'writable_volumes': room[0], 'used_bytes': 1, 'disk_free_bytes': 1, 'state': 'active'})
         if end is not None:
             s.end = end
         if version is not None:
@@ -547,6 +552,51 @@ class Capacity(unittest.TestCase):
         out = capacity(no_early_load(capacity_seed(more=full_at_start)))
         self.assertEqual(out['lines']['U5']['verdict'], 'UNKNOWN', out['lines']['U5'])
         self.assertTrue(any('did not start from a non-full store' in f for f in out['lines']['U5']['findings']), out['lines']['U5'])
+
+    def test_red_a_step_whose_first_store_sample_is_full_is_unknown(self):
+        # the s3 shape: the 1x after-load refilled the add's slots and 2x
+        # opens on writable 0, free 0, max 40 (or a room add that failed:
+        # the sample still shows full). Fill-dependent lines are UNKNOWN.
+        out = capacity(capacity_seed(room=(0, 0, 40)))
+        for name in ('U5', 'L4'):
+            self.assertEqual(out['lines'][name]['verdict'], 'UNKNOWN', out['lines'][name])
+            self.assertTrue(any(f.startswith('step started on a full store') and 'writable 0, free 0, max 40' in f
+                                for f in out['lines'][name]['findings']), out['lines'][name])
+        # the probe half of L4 is still judged
+        self.assertTrue(any('ok' in f and 'after store_add' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+        self.assertEqual(out['room_at_start'], {'state': 'full', 'writable': 0, 'free': 0, 'max': 40, 'seq': out['room_at_start']['seq']})
+
+    def test_a_step_with_room_at_start_is_judged_and_prints_its_room(self):
+        for room in ((2, 0, 40), (1, 8, 48)):
+            out = capacity(capacity_seed(room=room))
+            self.assertEqual((out['lines']['U5']['verdict'], out['lines']['L4']['verdict']), ('PASS', 'PASS'), out['lines'])
+            self.assertTrue(any(f.startswith('room at start: writable %d, free %d, max %d' % room) for f in out['lines']['U5']['findings']),
+                            out['lines']['U5'])
+            self.assertEqual(out['room_at_start']['state'], 'room')
+
+    def test_red_no_store_sample_before_the_first_full_answer_is_unknown(self):
+        # no store sample in the step until after the first remote_full cut
+        # (407 s): room at the start is not proven, and missing proof never passes
+        out = capacity(capacity_seed(room=None, store_full=False))
+        for name in ('U5', 'L4'):
+            self.assertEqual(out['lines'][name]['verdict'], 'UNKNOWN', out['lines'][name])
+            self.assertTrue(any(f.startswith('room at start not proven') for f in out['lines'][name]['findings']), out['lines'][name])
+        self.assertEqual(out['room_at_start']['state'], 'unproven')
+
+    def test_red_a_first_store_sample_after_the_add_is_not_room_at_start(self):
+        # no remote_full cut in the step and the sampler's first store
+        # sample lands after the 2x add: the room it shows is the add's, not
+        # the start's
+        def drop_full(recs):
+            return renumber(None, [r for r in recs if not (r.get('verb') == 'cut' and r['kind'] == 'complete'
+                                                            and (r.get('result') or {}).get('code') == 'remote_full')])
+
+        def after_add(s):
+            s.observe(ADD_AT + 3 * S, 'resource_sample', {'kind': 'store', 'tick': 0, 'max_volumes': 48, 'free_volumes': 8,
+                                                          'writable_volumes': 1, 'used_bytes': 1, 'disk_free_bytes': 1, 'state': 'active'})
+        out = capacity(drop_full(capacity_seed(room=None, store_full=False, more=after_add)))
+        self.assertEqual(out['room_at_start']['state'], 'unproven', out.get('room_at_start'))
+        self.assertTrue(any(f.startswith('room at start not proven') for f in out['lines']['L4']['findings']), out['lines']['L4'])
 
     def test_a_step_whose_first_ok_write_precedes_the_full_answer_is_judged(self):
         # the green seed: an ok load write at 401 s, the store full at 405 s
