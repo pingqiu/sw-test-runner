@@ -94,12 +94,17 @@ def covered(res, from_ns, to_ns):
 def fold_checks(out, checks, gating):
     """The gating checkers' verdicts (history_check.py --json: one object per
     checker with its verdict); a gating checker missing from the file is
-    UNKNOWN."""
+    UNKNOWN, and so is the cell without a readable checks file: it never
+    passes without its safety oracle."""
     if checks is None:
+        out['unknown'].append('no readable checkers result: the safety oracle (verify, durability) was not read')
         return
     for name in gating:
-        v = (checks.get(name) or {}).get('verdict')
-        if v == 'FAIL':
+        c = checks.get(name) or {}
+        v = c.get('verdict')
+        if v == 'FAIL' and c.get('fail_kind') == 'coverage':
+            out['unknown'].append('checker %s FAIL (coverage): not exercised by this run' % name)
+        elif v == 'FAIL':
             out['fail'].append('checker %s FAIL' % name)
         elif v != 'PASS':
             out['unknown'].append('checker %s %s' % (name, v or 'missing'))
@@ -130,7 +135,13 @@ def judge(recs, fault, volume='v001', every_s=1.0, checks=None, gating=('C0',)):
         else:
             t_pause = step[1]['mono_ns']
             deadline = t_pause + int((h_s + slack_s) * 1e9)
-            out['pause_bound_seconds'] = (step[1].get('result') or {}).get('bound_seconds', mt.NR)
+            bound = (step[1].get('result') or {}).get('bound_seconds')
+            out['pause_bound_seconds'] = bound if bound is not None else mt.NR
+            step_s = (step[1]['mono_ns'] - step[0]['mono_ns']) / 1e9
+            if not isinstance(bound, (int, float)) or step_s + h_s + slack_s >= bound:
+                out['unknown'].append('pause shorter than the bound it judges: bound %s s, needs more than the step (%.3f s) + H + slack = %.3f s' % (
+                    bound, step_s, step_s + h_s + slack_s))
+                rows = []
             for row, raw in rows:
                 res = raw.get('result') or {}
                 ch = res.get('change') or {}
@@ -157,6 +168,13 @@ def judge(recs, fault, volume='v001', every_s=1.0, checks=None, gating=('C0',)):
             out['unknown'].append('no acknowledged pause of %s in the history' % name)
         else:
             t_pause = step[1]['mono_ns']
+            bound = (step[1].get('result') or {}).get('bound_seconds')
+            if not isinstance(bound, (int, float)) or bound <= h_s:
+                out['unknown'].append('pause shorter than the bound it judges: bound %s s, needs more than H = %s s (the lease must run out while stopped)' % (
+                    bound, h_s))
+                fold_checks(out, checks, gating)
+                out['verdict'] = 'FAIL' if out['fail'] else 'UNKNOWN'
+                return out
             before = [r for r in ready_reads(recs, volume) if r['mono_ns'] <= step[0]['mono_ns']]
             st0 = mt.status_of(before[-1]) if before else {}
             owner = (st0.get('owner_pid'), st0.get('owner_start'))
@@ -204,8 +222,11 @@ def main(argv):
     a = ap.parse_args(argv)
     checks = None
     if a.checks:
-        with open(a.checks, encoding='utf-8') as f:
-            checks = json.load(f)
+        try:
+            with open(a.checks, encoding='utf-8') as f:
+                checks = json.load(f)
+        except (OSError, ValueError):
+            checks = None  # judged UNKNOWN: no readable oracle
     j = judge(mt.load(a.history), a.fault, a.volume, a.every, checks, [g for g in a.gating.split(',') if g])
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as f:

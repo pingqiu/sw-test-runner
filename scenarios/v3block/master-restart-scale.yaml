@@ -138,7 +138,10 @@ env:
   restart_ready_seconds: "180"
   attach_ready_seconds: "120"
   healthy_wait: "180"
-  checkers: "C0"
+  # The gating checkers: C0 (every answer typed and expected) and VF (every
+  # store verify clean). DUR is not gating here: no holder is killed and
+  # every write is flushed, so it answers a coverage FAIL (not exercised).
+  checkers: "C0,VF"
   # The X7 cell's C1 bound on the not-serving window, seconds ("" for none;
   # 10 at declared 999 on an isolated filesystem).
   x7_c1: ""

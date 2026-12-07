@@ -59,7 +59,7 @@ func TestMasterRestartScaleLoadsWithOneParallelRestartPhase(t *testing.T) {
 	if !strings.Contains(string(raw), "# Prediction, stated before any run: at declared 999, all 8 holders fence\n# 20 to 30 s after the stop.") {
 		t.Error("the header does not state the prediction")
 	}
-	for k, want := range map[string]string{"declared": "999", "live": "8", "every_seconds": "1", "exclusive": "true", "checkers": "C0"} {
+	for k, want := range map[string]string{"declared": "999", "live": "8", "every_seconds": "1", "exclusive": "true", "checkers": "C0,VF"} {
 		if s.Env[k] != want {
 			t.Errorf("env %s = %q, want %q", k, s.Env[k], want)
 		}
