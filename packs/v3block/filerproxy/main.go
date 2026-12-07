@@ -10,27 +10,58 @@
 //	cp filerproxy/main.go <product>/.runner-filerproxy/main.go   (without the build line)
 //	(cd <product> && go build -o <bin>/filerproxy ./.runner-filerproxy)
 //
-//	filerproxy serve --listen ADDR --upstream FILER_GRPC --control ADDR --record FILE
+//	filerproxy serve --listen ADDR [--caller LABEL=ADDR ...] --upstream FILER_GRPC --control ADDR --record FILE
 //	filerproxy selftest
+//
+// Callers: --listen is the shared front (caller label ""); each --caller
+// LABEL=ADDR is one more front whose calls carry LABEL, so a scenario that
+// points each holder at its own front can arm a fault for one caller. A
+// label per front, not the gRPC peer address, names the caller: processes
+// on one host all reach the proxy from a loopback address with a random
+// port, which no address prefix tells apart.
 //
 // Control (HTTP on --control, loopback only), one JSON object per answer:
 //
-//	POST /arm?mode=hold&methods=CreateEntry,UpdateEntry,DeleteEntry&n=N
+//	POST /arm?mode=hold&methods=CreateEntry,UpdateEntry,DeleteEntry&n=N[&dir=D][&name=E][&peer=LABEL]
 //	    the next N matching mutations are applied under the proxy's own
 //	    context (30 s bound) and their reply is held until the caller's
 //	    context ends: the caller sees its deadline for a write that landed.
-//	POST /arm?mode=strip_condition&n=N
-//	    the next N UpdateEntry calls are forwarded with field 6 (condition,
-//	    the IF_CHUNKS_EQUAL write condition) cleared, as a filer without the
-//	    feature would ignore it; n=0 means every one until disarmed.
+//	    A matching call with no deadline is forwarded unheld (it would wait
+//	    forever), recorded, and does not consume the arm.
+//	POST /arm?mode=strip_condition&n=N[&dir=D][&name=E][&peer=LABEL]
+//	    the next N matching UpdateEntry calls that carry field 6 (condition,
+//	    the IF_CHUNKS_EQUAL write condition) are forwarded with it cleared,
+//	    as a filer without the feature would ignore it; n=0 means every one
+//	    until disarmed.
+//	    dir and name match the request's directory and entry name exactly,
+//	    peer the caller label exactly; an omitted one matches any. Only a
+//	    matching call consumes the arm; any other passes through untouched.
 //	POST /disarm      clears every arm.
 //	GET  /state       the arms left and the count of calls each mode touched.
 //
-// Record (--record, JSON lines, appended): one line per call a mode touched:
-// {"mono_ns", "wall_ns", "mode", "method", "directory", "name", "applied_error",
-// "caller_deadline_ns", "replied_ns"}. Forwarded calls no mode touched are not
-// recorded. Calls are forwarded one at a time (a read issued after a held
-// write's caller gave up waits until that write has landed).
+// Record (--record, JSON lines, appended): one line per call a mode touched,
+// written once the call's outcome is known:
+//
+//	mono_ns, wall_ns     when the line was written
+//	mode, method         hold or strip_condition; the RPC
+//	directory, name      the request's directory and entry name
+//	peer                 the caller label of the front the call came in on
+//	held                 hold: the reply was held (false: the caller had no
+//	                     deadline, reason "no_deadline", forwarded unheld)
+//	applied_grpc_error   the filer's gRPC error for the forwarded call, "" if none
+//	applied_reply_error  the refusal the filer reported in the reply body with
+//	                     a nil gRPC error ("" if none): CreateEntryResponse
+//	                     error and error_code, DeleteEntryResponse error.
+//	                     UpdateEntryResponse has no error field: the filer
+//	                     refuses an update (a failed condition or
+//	                     expected_extended) with a gRPC error.
+//	landed               both applied error fields are empty
+//	caller_deadline_ns, replied_ns   hold: the caller's deadline; when the
+//	                     held reply was sent
+//
+// Forwarded calls no mode touched are not recorded. Calls are forwarded one
+// at a time, and an arm is consumed under the same lock, so a read issued
+// after a held write's caller gave up waits until that write has landed.
 package main
 
 import (
@@ -59,15 +90,26 @@ import (
 
 type arm struct {
 	mode    string          // hold or strip_condition
-	methods map[string]bool // hold: the mutations it applies to
+	methods map[string]bool // the mutations it applies to
+	dir     string          // "" matches any directory
+	name    string          // "" matches any entry name
+	peer    string          // "" matches any caller label
 	left    int             // calls left; strip_condition with 0: every one
 	forever bool
 }
 
+func (a *arm) matches(mode string, c call) bool {
+	return a.mode == mode && a.methods[c.method] &&
+		(a.dir == "" || a.dir == c.dir) && (a.name == "" || a.name == c.name) && (a.peer == "" || a.peer == c.peer)
+}
+
+// call names one mutation: its RPC, its target and the caller label.
+type call struct{ method, dir, name, peer string }
+
 type proxy struct {
 	filerpb.UnimplementedSeaweedFilerServer
 	up      filerpb.SeaweedFilerClient
-	order   sync.Mutex // one forwarded call at a time
+	order   sync.Mutex // one forwarded call at a time; arms are consumed under it
 	mu      sync.Mutex
 	arms    []*arm
 	touched map[string]int
@@ -80,13 +122,17 @@ func newProxy(up filerpb.SeaweedFilerClient, rec io.Writer) *proxy {
 	return &proxy{up: up, touched: map[string]int{}, rec: rec, start: time.Now()}
 }
 
-// take answers whether a call of method is touched by mode, consuming one.
-func (p *proxy) take(mode, method string) bool {
+// take answers whether call c is touched by mode, consuming one arm count;
+// with peek it only answers whether an arm matches.
+func (p *proxy) take(mode string, c call, peek bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i, a := range p.arms {
-		if a.mode != mode || (a.methods != nil && !a.methods[method]) {
+		if !a.matches(mode, c) {
 			continue
+		}
+		if peek {
+			return true
 		}
 		if !a.forever {
 			a.left--
@@ -112,31 +158,79 @@ func (p *proxy) record(m map[string]any) {
 	_, _ = p.rec.Write(append(b, '\n'))
 }
 
-// mutate forwards one mutation; held, it is applied under a context the
-// caller cannot cancel and answered only after the caller's context ends.
-func mutate[R any](p *proxy, ctx context.Context, method, dir, name string, call func(context.Context) (R, error)) (R, error) {
-	if !p.take("hold", method) {
-		p.order.Lock()
-		defer p.order.Unlock()
-		return call(ctx)
+// callerKey carries the caller label of the front a call came in on.
+type callerKey struct{}
+
+func callerOf(ctx context.Context) string {
+	s, _ := ctx.Value(callerKey{}).(string)
+	return s
+}
+
+// labelCalls is the unary interceptor of a --caller front.
+func labelCalls(label string) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		return h(context.WithValue(ctx, callerKey{}, label), req)
 	}
-	dl, _ := ctx.Deadline()
+}
+
+// outcome is what the filer answered a forwarded mutation: its gRPC error
+// and the refusal its reply body reports with a nil gRPC error.
+func outcome(grpcErr error, replyErr string) map[string]any {
+	g := ""
+	if grpcErr != nil {
+		g = grpcErr.Error()
+	}
+	return map[string]any{"applied_grpc_error": g, "applied_reply_error": replyErr, "landed": g == "" && replyErr == ""}
+}
+
+func (c call) fields(mode string, more ...map[string]any) map[string]any {
+	m := map[string]any{"mode": mode, "method": c.method, "directory": c.dir, "name": c.name, "peer": c.peer}
+	for _, o := range more {
+		for k, v := range o {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+// mutate forwards one mutation under the order lock. strip, when set, is
+// run under the lock first and answers whether it cleared the request's
+// condition. Held, the mutation is applied under a context the caller
+// cannot cancel and answered only after the caller's context ends.
+func mutate[R any](p *proxy, ctx context.Context, c call, replyErr func(R) string, strip func() bool, fwd func(context.Context) (R, error)) (R, error) {
 	p.order.Lock()
-	applyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	_, err := call(applyCtx)
+	stripped := strip != nil && strip()
+	dl, hasDL := ctx.Deadline()
+	held, noDeadline := false, false
+	if hasDL {
+		held = p.take("hold", c, false)
+	} else {
+		noDeadline = p.take("hold", c, true)
+	}
+	applyCtx, cancel := ctx, context.CancelFunc(func() {})
+	if held {
+		applyCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	}
+	resp, err := fwd(applyCtx)
 	cancel()
 	p.order.Unlock()
+	re := ""
+	if err == nil {
+		re = replyErr(resp)
+	}
+	out := outcome(err, re)
+	if stripped {
+		p.record(c.fields("strip_condition", out))
+	}
+	if noDeadline {
+		p.record(c.fields("hold", out, map[string]any{"held": false, "reason": "no_deadline"}))
+	}
+	if !held {
+		return resp, err
+	}
 	<-ctx.Done()
-	applied := ""
-	if err != nil {
-		applied = err.Error()
-	}
-	var dlns int64
-	if !dl.IsZero() {
-		dlns = dl.UnixNano()
-	}
-	p.record(map[string]any{"mode": "hold", "method": method, "directory": dir, "name": name,
-		"applied_error": applied, "caller_deadline_ns": dlns, "replied_ns": time.Now().UnixNano()})
+	p.record(c.fields("hold", out, map[string]any{"held": true,
+		"caller_deadline_ns": dl.UnixNano(), "replied_ns": time.Now().UnixNano()}))
 	var zero R
 	return zero, status.FromContextError(ctx.Err()).Err()
 }
@@ -147,25 +241,43 @@ func forward[R any](p *proxy, ctx context.Context, call func(context.Context) (R
 	return call(ctx)
 }
 
+func createReplyError(r *filerpb.CreateEntryResponse) string {
+	switch {
+	case r.GetErrorCode() != filerpb.FilerError_OK:
+		return fmt.Sprintf("%s (%s)", r.GetError(), r.GetErrorCode())
+	default:
+		return r.GetError()
+	}
+}
+
 func (p *proxy) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
-	return mutate(p, ctx, "CreateEntry", r.GetDirectory(), r.GetEntry().GetName(), func(c context.Context) (*filerpb.CreateEntryResponse, error) {
-		return p.up.CreateEntry(c, r)
+	c := call{"CreateEntry", r.GetDirectory(), r.GetEntry().GetName(), callerOf(ctx)}
+	return mutate(p, ctx, c, createReplyError, nil, func(x context.Context) (*filerpb.CreateEntryResponse, error) {
+		return p.up.CreateEntry(x, r)
 	})
 }
 
 func (p *proxy) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequest) (*filerpb.UpdateEntryResponse, error) {
-	if r.GetCondition() != nil && p.take("strip_condition", "UpdateEntry") {
-		p.record(map[string]any{"mode": "strip_condition", "method": "UpdateEntry", "directory": r.GetDirectory(), "name": r.GetEntry().GetName()})
+	c := call{"UpdateEntry", r.GetDirectory(), r.GetEntry().GetName(), callerOf(ctx)}
+	strip := func() bool {
+		if r.GetCondition() == nil || !p.take("strip_condition", c, false) {
+			return false
+		}
 		r.Condition = nil
+		return true
 	}
-	return mutate(p, ctx, "UpdateEntry", r.GetDirectory(), r.GetEntry().GetName(), func(c context.Context) (*filerpb.UpdateEntryResponse, error) {
-		return p.up.UpdateEntry(c, r)
+	// The subset's UpdateEntryResponse has no error field: an update is
+	// refused with a gRPC error.
+	noBody := func(*filerpb.UpdateEntryResponse) string { return "" }
+	return mutate(p, ctx, c, noBody, strip, func(x context.Context) (*filerpb.UpdateEntryResponse, error) {
+		return p.up.UpdateEntry(x, r)
 	})
 }
 
 func (p *proxy) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) (*filerpb.DeleteEntryResponse, error) {
-	return mutate(p, ctx, "DeleteEntry", r.GetDirectory(), r.GetName(), func(c context.Context) (*filerpb.DeleteEntryResponse, error) {
-		return p.up.DeleteEntry(c, r)
+	c := call{"DeleteEntry", r.GetDirectory(), r.GetName(), callerOf(ctx)}
+	return mutate(p, ctx, c, (*filerpb.DeleteEntryResponse).GetError, nil, func(x context.Context) (*filerpb.DeleteEntryResponse, error) {
+		return p.up.DeleteEntry(x, r)
 	})
 }
 
@@ -256,11 +368,12 @@ func (p *proxy) control() http.Handler {
 			reply(w, 400, map[string]string{"error": "mode must be hold or strip_condition"})
 			return
 		}
+		a.dir, a.name, a.peer = q.Get("dir"), q.Get("name"), q.Get("peer")
 		a.left, a.forever = n, n == 0
 		p.mu.Lock()
 		p.arms = append(p.arms, a)
 		p.mu.Unlock()
-		reply(w, 200, map[string]any{"outcome": "ok", "mode": a.mode, "n": n})
+		reply(w, 200, map[string]any{"outcome": "ok", "mode": a.mode, "n": n, "dir": a.dir, "name": a.name, "peer": a.peer})
 	})
 	mux.HandleFunc("/disarm", func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
@@ -273,7 +386,7 @@ func (p *proxy) control() http.Handler {
 		defer p.mu.Unlock()
 		arms := []map[string]any{}
 		for _, a := range p.arms {
-			arms = append(arms, map[string]any{"mode": a.mode, "left": a.left, "forever": a.forever})
+			arms = append(arms, map[string]any{"mode": a.mode, "left": a.left, "forever": a.forever, "dir": a.dir, "name": a.name, "peer": a.peer})
 		}
 		touched := map[string]int{}
 		for k, v := range p.touched {
@@ -290,6 +403,18 @@ func serve(args []string) error {
 	upstream := fs.String("upstream", "", "the real filer's gRPC address")
 	ctl := fs.String("control", "127.0.0.1:0", "control HTTP address (loopback)")
 	recPath := fs.String("record", "", "record file (JSON lines, appended)")
+	callers := map[string]string{}
+	fs.Func("caller", "LABEL=ADDR: one more gRPC front whose calls carry LABEL (repeatable)", func(v string) error {
+		label, addr, ok := strings.Cut(v, "=")
+		if !ok || label == "" || addr == "" {
+			return fmt.Errorf("want LABEL=ADDR: %q", v)
+		}
+		if _, dup := callers[label]; dup {
+			return fmt.Errorf("caller label %q given twice", label)
+		}
+		callers[label] = addr
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -319,11 +444,26 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.MaxSendMsgSize(64<<20))
+	srvOpts := []grpc.ServerOption{grpc.MaxRecvMsgSize(64 << 20), grpc.MaxSendMsgSize(64 << 20)}
+	fronts := map[string]string{}
+	errc := make(chan error, 1+len(callers))
+	for label, addr := range callers {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		s := grpc.NewServer(append(srvOpts, grpc.UnaryInterceptor(labelCalls(label)))...)
+		filerpb.RegisterSeaweedFilerServer(s, p)
+		fronts[label] = l.Addr().String()
+		go func() { errc <- s.Serve(l) }()
+	}
+	srv := grpc.NewServer(srvOpts...)
 	filerpb.RegisterSeaweedFilerServer(srv, p)
 	go func() { _ = http.Serve(cl, p.control()) }()
-	fmt.Printf("{\"listen\":%q,\"control\":%q,\"upstream\":%q}\n", lis.Addr().String(), cl.Addr().String(), *upstream)
-	return srv.Serve(lis)
+	hello, _ := json.Marshal(map[string]any{"listen": lis.Addr().String(), "callers": fronts, "control": cl.Addr().String(), "upstream": *upstream})
+	fmt.Println(string(hello))
+	go func() { errc <- srv.Serve(lis) }()
+	return <-errc
 }
 
 // fakeFiler is selftest's upstream: entries by directory and name. Like the
@@ -429,6 +569,7 @@ type selftestRig struct {
 	ff      *fakeFiler
 	c       filerpb.SeaweedFilerClient
 	ctlURL  string
+	cb      filerpb.SeaweedFilerClient // through the front labeled "b"
 	recMu   sync.Mutex
 	rec     strings.Builder
 	seen    int
@@ -583,6 +724,22 @@ func startSelftestRig() (*selftestRig, error) {
 	}
 	s.cleanup = append(s.cleanup, func() { _ = pc.Close() })
 	s.c = filerpb.NewSeaweedFilerClient(pc)
+	bl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	bs := grpc.NewServer(grpc.UnaryInterceptor(labelCalls("b")))
+	filerpb.RegisterSeaweedFilerServer(bs, p)
+	go func() { _ = bs.Serve(bl) }()
+	s.cleanup = append(s.cleanup, bs.Stop)
+	bc, err := grpc.NewClient(bl.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	s.cleanup = append(s.cleanup, func() { _ = bc.Close() })
+	s.cb = filerpb.NewSeaweedFilerClient(bc)
 	return s, nil
 }
 
@@ -662,6 +819,27 @@ func selftest() error {
 				return fmt.Errorf("create on /d/x, armed for it: %v, want held (DeadlineExceeded)", err)
 			}
 			return s.wantRecord(map[string]any{"mode": "hold", "directory": "/d", "name": "x", "landed": true})
+		}},
+		{"hold_matches_peer", func() error {
+			if err := s.post("/arm?mode=hold&methods=CreateEntry&n=1&peer=b"); err != nil {
+				return err
+			}
+			ctx, cancel := deadline()
+			_, err := c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("p", "1")})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("create on the shared front, armed for caller b: %v, want passed through unheld", err)
+			}
+			if err := s.wantNoRecord(); err != nil {
+				return err
+			}
+			ctx, cancel = deadline()
+			_, err = s.cb.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("p", "2")})
+			cancel()
+			if status.Code(err) != codes.DeadlineExceeded {
+				return fmt.Errorf("create on caller b's front, armed for it: %v, want held (DeadlineExceeded)", err)
+			}
+			return s.wantRecord(map[string]any{"mode": "hold", "name": "p", "peer": "b", "held": true, "landed": true})
 		}},
 		{"hold_refused_in_body", func() error {
 			// An exclusive create of an existing entry and a delete of a
