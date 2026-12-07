@@ -79,8 +79,12 @@ import (
 // answers ok neither the source nor that snapshot is deleted (and the
 // source is not moved). m1-gen/14: every proposal carries its expected
 // outcome row (expect_row, product/expectations.json; expect_rows.go), the
-// expect param derived from it.
-const GenVersion = "m1-gen/14"
+// expect param derived from it. m1-gen/15: the snapshot delete proposed
+// right after an ok snapshot delete on the same volume carries the
+// pending-intent row (snapdel.intent_pending), and its busy answer
+// (unknown) is re-issued forced ("intent-retry") up to the row's bound
+// instead of taking the volume out.
+const GenVersion = "m1-gen/15"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -97,8 +101,8 @@ const GenVersion = "m1-gen/14"
 // the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
 // m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
 // before: a spare draws nothing). m2-gen/14: as m1-gen/13. m2-gen/15: as
-// m1-gen/14.
-const GenVersionFaults = "m2-gen/15"
+// m1-gen/14. m2-gen/16: as m1-gen/15.
+const GenVersionFaults = "m2-gen/16"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -279,6 +283,15 @@ type genVol struct {
 	// obsServing: its latest observation shows it still serving (a granted
 	// lease, HEAD neither detached nor deleted).
 	obsServing bool
+	// The pending delete intent (row snapdel.intent_pending): intentAt is
+	// the drawn count when a snapshot delete on it last answered ok (that
+	// delete left a delete intent cleaning settles later, in the volume's
+	// one pending list slot); intentBusy counts the busy answers (unknown)
+	// of the pending-intent delete of snapshot intentName, re-issued forced
+	// ("intent-retry") until it answers ok or reaches intentBusyBound.
+	intentAt   int
+	intentBusy int
+	intentName string
 }
 
 // leaseObserveEvery is how many drawn operations apart a stopped volume
@@ -667,7 +680,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				add(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)))
 			}
 			for _, s := range v.snaps {
-				if m.snapFree(v, s) {
+				if m.snapFree(v, s) && !(v.intentBusy > 0 && s == v.intentName) {
 					add(op("v3_op_snapshot_delete", n, "name", s))
 					// A snapshot of a restore target names its source's chunks
 					// and cannot be restored (SD:688, SD:693).
@@ -955,6 +968,20 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		v.state = stUnsettled
 		return
 	}
+	if outcome == "unknown" && o.Negative == "" && o.Params[declared.ExpectRowParam] == "snapdel.intent_pending" {
+		// The second delete while the first one's intent may be pending: a
+		// busy answer (layout_busy, queue_full: typed, retryable, nothing
+		// dropped) is re-issued forced, the same delete, until it answers
+		// ok; the bound's busy answer is a stuck intent, and the volume
+		// leaves the run as for any unknown.
+		v.intentBusy++
+		v.intentName = o.Params["name"]
+		if v.intentBusy < intentBusyBound {
+			m.due = append(m.due, forced(op("v3_op_snapshot_delete", o.Volume, "name", o.Params["name"]), "intent-retry"))
+			return
+		}
+		v.intentBusy, v.intentName = 0, ""
+	}
 	if outcome == "unknown" || (outcome == "ok" && o.Negative != "") {
 		v.state = stUnknown
 		if t := o.Params["target_volume"]; t != "" {
@@ -1003,6 +1030,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		v.snaps = slices.DeleteFunc(v.snaps, func(s string) bool { return s == o.Params["name"] })
 		delete(v.snapLBAs, o.Params["name"])
 		delete(v.snapRewrote, o.Params["name"])
+		v.intentAt, v.intentBusy, v.intentName = m.drawn, 0, ""
 	case "v3_op_restore":
 		// The target's content is the source's at the snapshot.
 		t := m.vols[o.Params["target_volume"]]

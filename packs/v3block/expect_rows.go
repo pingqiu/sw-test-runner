@@ -131,6 +131,9 @@ func (m *blockModel) ordinaryRow(o GenOp) string {
 	case "v3_op_snapshot":
 		return "snapshot.under_cap"
 	case "v3_op_snapshot_delete":
+		if m.intentWindow(v) {
+			return "snapdel.intent_pending"
+		}
 		return "snapdel.free"
 	case "v3_op_restore":
 		return "restore.fresh"
@@ -140,6 +143,17 @@ func (m *blockModel) ordinaryRow(o GenOp) string {
 		return "move.free"
 	}
 	return ""
+}
+
+// intentWindow says a snapshot delete on v now may meet the delete intent
+// its last ok snapshot delete left pending: no drawn operation was learnt
+// since (forced ones only: the observation before the delete, owed reads),
+// and the product's cleaning settles the intent after the delete answers
+// (through the holder it cleans right after such a delete). The generator
+// cannot see the pending list itself, so the row allows the ok at once
+// (cleaning already done) as well as busy answers within the bound.
+func (m *blockModel) intentWindow(v *genVol) bool {
+	return v.intentAt > 0 && v.intentAt == m.drawn
 }
 
 // negativeRow is the row of a negative (Negatives), by the limit it probes.
@@ -162,6 +176,8 @@ func forcedRow(o GenOp) string {
 		return "pair.io"
 	case "lease":
 		return "observe.lease"
+	case "intent-retry":
+		return "snapdel.intent_pending"
 	case "tail":
 		if o.Action == "v3_op_observe" {
 			return "observe.tail"
