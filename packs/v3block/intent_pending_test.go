@@ -126,3 +126,18 @@ func TestIntentPendingRetry(t *testing.T) {
 		}
 	})
 }
+
+// Only a busy answer is re-issued: an unknown with no busy code (a fault
+// hit, a transport failure) may have interrupted the delete, and resuming
+// one is not modelled (row snapdel.resume, not proposed): the volume leaves
+// the run as for any unknown, with no forced re-issue.
+func TestIntentPendingUnknownWithoutBusyCodeTakesTheVolumeOut(t *testing.T) {
+	g, o := intentStart(t)
+	g.Learn(o, "unknown")
+	if s := g.m.State(o.Volume); s != stUnknown {
+		t.Fatalf("after an unknown with no busy code %s is %s, want unknown", o.Volume, s)
+	}
+	if r, ok := nextRetry(t, g, o); ok && r.Forced == "intent-retry" {
+		t.Fatalf("re-issued after an unknown with no busy code: %+v", r)
+	}
+}
