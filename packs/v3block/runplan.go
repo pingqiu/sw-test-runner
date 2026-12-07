@@ -330,14 +330,29 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 // and cut_relay_port_b, group B's relay port (group A's is cut_relay_port).
 // Relay B's listener joins cut_listeners and its port cut_server_ports (a
 // whole-host cut drops both relays). Refused unless cut_volumes is half of
-// volumes, an even count.
+// volumes, an even count, each volume and each cut volume named once and
+// every cut volume one of volumes (the groups never overlap: a holder in
+// both would dial relay B and be cut with group A).
 func groupPlan(vars map[string]string, portBase int, pool, cut []string) error {
 	if len(cut)%2 != 0 || 2*len(cut) != len(pool) {
 		return fmt.Errorf("cut_groups 2 with %d cut volumes of %d: two groups of K = N/4 need cut_volumes to be half of volumes, an even count", len(cut), len(pool))
 	}
 	index := map[string]int{}
 	for i, n := range pool {
+		if _, dup := index[n]; dup {
+			return fmt.Errorf("cut_groups 2: volume %q is named twice in volumes", n)
+		}
 		index[n] = i
+	}
+	inCut := map[string]bool{}
+	for _, n := range cut {
+		if _, ok := index[n]; !ok {
+			return fmt.Errorf("cut_groups 2: cut volume %q is not in volumes", n)
+		}
+		if inCut[n] {
+			return fmt.Errorf("cut_groups 2: cut volume %q is named twice in cut_volumes: groups A and B must not overlap", n)
+		}
+		inCut[n] = true
 	}
 	root, k := vars["cut_root_addr"], len(cut)/2
 	for _, g := range []struct {

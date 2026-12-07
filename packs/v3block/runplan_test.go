@@ -240,6 +240,29 @@ func TestRunPlanRefusesABadGroupSplit(t *testing.T) {
 	}
 }
 
+// Review P2-a: overlapping groups (a cut volume named twice: the lengths
+// alone pass) are refused before any port is planned, with the reason.
+func TestRunPlanRefusesOverlappingGroups(t *testing.T) {
+	for name, cut := range map[string]string{
+		"both groups the same": "v001 v002 v001 v002",
+		"one shared holder":    "v001 v002 v003 v001",
+	} {
+		p := map[string]string{"port_base": "21000", "run_tag": "l6a", "volumes": "v001 v002 v003 v004 v005 v006 v007 v008", "cut_volumes": cut, "cut_groups": "2"}
+		vars, err := planVars(p)
+		if err == nil {
+			t.Errorf("%s: accepted (group A %q, group B %q)", name, vars["cut_group_a"], vars["cut_group_b"])
+			continue
+		}
+		if !strings.Contains(err.Error(), "named twice in cut_volumes") {
+			t.Errorf("%s: refused for another reason: %v", name, err)
+		}
+	}
+	vars := map[string]string{"cut_root_addr": "10.88.21.1"}
+	if err := groupPlan(vars, 21000, strings.Fields("v001 v002 v001 v004"), strings.Fields("v001 v002")); err == nil || !strings.Contains(err.Error(), "named twice in volumes") {
+		t.Errorf("a volume named twice in volumes: %v", err)
+	}
+}
+
 // v3_op_spec's group B: host 0 of each cut_volumes_b volume dials
 // cut_master_b (relay B); group A keeps cut_master; one without the other,
 // a loopback master, or a group B volume that is not cut are refused.
