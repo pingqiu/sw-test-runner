@@ -1417,8 +1417,10 @@ def fence_line(recs, cut, bound):
     for vol in cut['volumes']:
         mine = [(i, c) for i, c in product_ops(recs) if i['volume'] == vol and i['verb'] in PROBE_VERBS and i['mono_ns'] > cut['inv']['mono_ns']
                 and (end is None or i['mono_ns'] < end)]
-        before = [i for i, c in mine if i['mono_ns'] <= fence and c is not None and c['outcome'] == 'ok']
-        past = [(i, c) for i, c in mine if i['mono_ns'] > fence]
+        # By the invocation: an ok invoked before the fence and answered
+        # after it is not FENCE's; one invoked at or after the fence is.
+        before = [i for i, c in mine if i['mono_ns'] < fence and c is not None and c['outcome'] == 'ok']
+        past = [(i, c) for i, c in mine if i['mono_ns'] >= fence]
         for i, c in past:
             if c is not None and c['outcome'] == 'ok':
                 fails.append('%s: %s seq %d invoked %.3f s after the fence (the cut + the serving bound %g s) was answered ok'

@@ -1223,6 +1223,21 @@ class Failover(unittest.TestCase):
         self.assertOnly(out, 'FENCE', 'FAIL')
         self.assertTrue(any('v001' in f and 'after the fence' in f for f in out['lines']['FENCE']['findings']), out['lines']['FENCE'])
 
+    # FENCE judges an ok by its invocation: invoked 1 ms before the cut
+    # proven + 20 s and answered 2 s later is not a finding; invoked at it is.
+    def test_an_ok_invoked_just_before_the_fence_and_answered_after_it_is_not_fence_s(self):
+        def edit(s):
+            s.op(cut_proven('2x') + FENCE_S * S - MS, 'write', 'v001', 2 * S, args={'lba': 900, 'sha256': 'edge'})
+        out = fjudge(run_failover(edit=edit))
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+
+    def test_red_an_ok_invoked_at_the_fence_fails_fence(self):
+        def edit(s):
+            s.op(cut_proven('2x') + FENCE_S * S, 'write', 'v001', 2 * MS, args={'lba': 900, 'sha256': 'edge'})
+        out = fjudge(run_failover(edit=edit))
+        self.assertOnly(out, 'FENCE', 'FAIL')
+        self.assertTrue(any('v001' in f and 'invoked 0.000 s after the fence' in f for f in out['lines']['FENCE']['findings']), out['lines']['FENCE'])
+
     # control 4
     def test_red_an_untyped_timeout_on_a_bystander_write_in_2x_fails_l3(self):
         def edit(s):
