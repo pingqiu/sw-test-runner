@@ -43,6 +43,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,7 +170,9 @@ func (p *proxy) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) 
 }
 
 func (p *proxy) LookupDirectoryEntry(ctx context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
-	return forward(p, ctx, func(c context.Context) (*filerpb.LookupDirectoryEntryResponse, error) { return p.up.LookupDirectoryEntry(c, r) })
+	return forward(p, ctx, func(c context.Context) (*filerpb.LookupDirectoryEntryResponse, error) {
+		return p.up.LookupDirectoryEntry(c, r)
+	})
 }
 
 func (p *proxy) AssignVolume(ctx context.Context, r *filerpb.AssignVolumeRequest) (*filerpb.AssignVolumeResponse, error) {
@@ -181,7 +184,9 @@ func (p *proxy) LookupVolume(ctx context.Context, r *filerpb.LookupVolumeRequest
 }
 
 func (p *proxy) GetFilerConfiguration(ctx context.Context, r *filerpb.GetFilerConfigurationRequest) (*filerpb.GetFilerConfigurationResponse, error) {
-	return forward(p, ctx, func(c context.Context) (*filerpb.GetFilerConfigurationResponse, error) { return p.up.GetFilerConfiguration(c, r) })
+	return forward(p, ctx, func(c context.Context) (*filerpb.GetFilerConfigurationResponse, error) {
+		return p.up.GetFilerConfiguration(c, r)
+	})
 }
 
 func (p *proxy) ListEntries(r *filerpb.ListEntriesRequest, ss grpc.ServerStreamingServer[filerpb.ListEntriesResponse]) error {
@@ -321,24 +326,69 @@ func serve(args []string) error {
 	return srv.Serve(lis)
 }
 
-// fakeFiler is selftest's upstream: entries by directory and name, an
-// update conditional on the IF_CHUNKS_EQUAL field refused when the
-// condition is present and asks for chunks the entry does not have.
+// fakeFiler is selftest's upstream: entries by directory and name. Like the
+// real filer it reports some refusals in the reply body with a nil gRPC
+// error (an exclusive create of an existing entry, a delete of a missing
+// one) and refuses an update whose IF_CHUNKS_EQUAL condition is present
+// with gRPC FailedPrecondition. A mutation waits delay before it applies and
+// is dropped if its context ended meanwhile, so only a context the caller
+// cannot cancel lands a write slower than the caller's deadline.
 type fakeFiler struct {
 	filerpb.UnimplementedSeaweedFilerServer
 	mu      sync.Mutex
 	entries map[string]*filerpb.Entry
 	conds   int
+	delay   time.Duration
 }
 
-func (f *fakeFiler) CreateEntry(_ context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
+func (f *fakeFiler) setDelay(d time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.entries[r.GetDirectory()+"/"+r.GetEntry().GetName()] = r.GetEntry()
+	f.delay = d
+}
+
+func (f *fakeFiler) condCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.conds
+}
+
+// wait sleeps the mutation delay; it answers the context's error if the
+// context ended meanwhile.
+func (f *fakeFiler) wait(ctx context.Context) error {
+	f.mu.Lock()
+	d := f.delay
+	f.mu.Unlock()
+	if d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+		}
+	}
+	if ctx.Err() != nil {
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	return nil
+}
+
+func (f *fakeFiler) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := r.GetDirectory() + "/" + r.GetEntry().GetName()
+	if _, ok := f.entries[k]; ok && r.GetOExcl() {
+		return &filerpb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filerpb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
+	f.entries[k] = r.GetEntry()
 	return &filerpb.CreateEntryResponse{}, nil
 }
 
-func (f *fakeFiler) UpdateEntry(_ context.Context, r *filerpb.UpdateEntryRequest) (*filerpb.UpdateEntryResponse, error) {
+func (f *fakeFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequest) (*filerpb.UpdateEntryResponse, error) {
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.GetCondition() != nil {
@@ -347,6 +397,20 @@ func (f *fakeFiler) UpdateEntry(_ context.Context, r *filerpb.UpdateEntryRequest
 	}
 	f.entries[r.GetDirectory()+"/"+r.GetEntry().GetName()] = r.GetEntry()
 	return &filerpb.UpdateEntryResponse{}, nil
+}
+
+func (f *fakeFiler) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) (*filerpb.DeleteEntryResponse, error) {
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := r.GetDirectory() + "/" + r.GetName()
+	if _, ok := f.entries[k]; !ok {
+		return &filerpb.DeleteEntryResponse{Error: "not found"}, nil
+	}
+	delete(f.entries, k)
+	return &filerpb.DeleteEntryResponse{}, nil
 }
 
 func (f *fakeFiler) LookupDirectoryEntry(_ context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
@@ -359,88 +423,346 @@ func (f *fakeFiler) LookupDirectoryEntry(_ context.Context, r *filerpb.LookupDir
 	return &filerpb.LookupDirectoryEntryResponse{Entry: e}, nil
 }
 
-// selftest drives both modes against an in-process fake filer and checks
-// the effects; it exits 0 only when every check holds.
-func selftest() error {
-	ff := &fakeFiler{entries: map[string]*filerpb.Entry{}}
+// selftestRig is the proxy under test between a client and the fake filer,
+// armed through its control endpoint, with its record kept in memory.
+type selftestRig struct {
+	ff      *fakeFiler
+	c       filerpb.SeaweedFilerClient
+	ctlURL  string
+	recMu   sync.Mutex
+	rec     strings.Builder
+	seen    int
+	cleanup []func()
+}
+
+func (s *selftestRig) close() {
+	for i := len(s.cleanup) - 1; i >= 0; i-- {
+		s.cleanup[i]()
+	}
+}
+
+// post sends one control request and fails unless it answers 200.
+func (s *selftestRig) post(pathQuery string) error {
+	resp, err := http.Post(s.ctlURL+pathQuery, "application/json", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("control %s: %d %s", pathQuery, resp.StatusCode, b)
+	}
+	return nil
+}
+
+func (s *selftestRig) state() (map[string]any, error) {
+	resp, err := http.Get(s.ctlURL + "/state")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	return m, json.NewDecoder(resp.Body).Decode(&m)
+}
+
+// newRecords answers the record lines written since the last call.
+func (s *selftestRig) newRecords() ([]map[string]any, error) {
+	s.recMu.Lock()
+	all := s.rec.String()
+	s.recMu.Unlock()
+	var out []map[string]any
+	lines := strings.Split(strings.TrimSpace(all), "\n")
+	if strings.TrimSpace(all) == "" {
+		lines = nil
+	}
+	for _, l := range lines[min(s.seen, len(lines)):] {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			return nil, fmt.Errorf("record line %q: %v", l, err)
+		}
+		out = append(out, m)
+	}
+	s.seen = len(lines)
+	return out, nil
+}
+
+// wantRecord checks that exactly one line was recorded since the last call
+// and that it carries every field of want. A held call's line is written
+// when the proxy sees the caller's context end, which can be just after the
+// caller sees its deadline: it waits up to 2 s for the line.
+func (s *selftestRig) wantRecord(want map[string]any) error {
+	var recs []map[string]any
+	for end := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		more, err := s.newRecords()
+		if err != nil {
+			return err
+		}
+		recs = append(recs, more...)
+		if len(recs) > 0 || time.Now().After(end) {
+			break
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	more, err := s.newRecords()
+	if err != nil {
+		return err
+	}
+	recs = append(recs, more...)
+	if len(recs) != 1 {
+		return fmt.Errorf("record: %d new lines %v, want one carrying %v", len(recs), recs, want)
+	}
+	keys := make([]string, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := want[k]
+		got, ok := recs[0][k]
+		if !ok || fmt.Sprint(got) != fmt.Sprint(v) {
+			return fmt.Errorf("record %v: %s = %v (present %v), want %v", recs[0], k, got, ok, v)
+		}
+	}
+	return nil
+}
+
+func (s *selftestRig) wantNoRecord() error {
+	recs, err := s.newRecords()
+	if err != nil {
+		return err
+	}
+	if len(recs) != 0 {
+		return fmt.Errorf("record: %v, want no new line", recs)
+	}
+	return nil
+}
+
+func startSelftestRig() (*selftestRig, error) {
+	s := &selftestRig{ff: &fakeFiler{entries: map[string]*filerpb.Entry{}}}
 	ul, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	us := grpc.NewServer()
-	filerpb.RegisterSeaweedFilerServer(us, ff)
+	filerpb.RegisterSeaweedFilerServer(us, s.ff)
 	go func() { _ = us.Serve(ul) }()
-	defer us.Stop()
+	s.cleanup = append(s.cleanup, us.Stop)
 	conn, err := grpc.NewClient(ul.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return err
+		s.close()
+		return nil, err
 	}
-	defer conn.Close()
-	var rec strings.Builder
-	var recMu sync.Mutex
+	s.cleanup = append(s.cleanup, func() { _ = conn.Close() })
 	p := newProxy(filerpb.NewSeaweedFilerClient(conn), writerFunc(func(b []byte) (int, error) {
-		recMu.Lock()
-		defer recMu.Unlock()
-		return rec.Write(b)
+		s.recMu.Lock()
+		defer s.recMu.Unlock()
+		return s.rec.Write(b)
 	}))
 	pl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return err
+		s.close()
+		return nil, err
 	}
 	ps := grpc.NewServer()
 	filerpb.RegisterSeaweedFilerServer(ps, p)
 	go func() { _ = ps.Serve(pl) }()
-	defer ps.Stop()
+	s.cleanup = append(s.cleanup, ps.Stop)
+	cl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	hs := &http.Server{Handler: p.control()}
+	go func() { _ = hs.Serve(cl) }()
+	s.cleanup = append(s.cleanup, func() { _ = hs.Close() })
+	s.ctlURL = "http://" + cl.Addr().String()
 	pc, err := grpc.NewClient(pl.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	s.cleanup = append(s.cleanup, func() { _ = pc.Close() })
+	s.c = filerpb.NewSeaweedFilerClient(pc)
+	return s, nil
+}
+
+// selftest drives both modes against an in-process fake filer and checks
+// the effects and the record; it exits 0 only when every case holds. Each
+// case starts disarmed and reports its own failure.
+func selftest() error {
+	s, err := startSelftestRig()
 	if err != nil {
 		return err
 	}
-	defer pc.Close()
-	c := filerpb.NewSeaweedFilerClient(pc)
+	defer s.close()
+	c, ff, bg := s.c, s.ff, context.Background()
 	ent := func(name, v string) *filerpb.Entry {
 		return &filerpb.Entry{Name: name, Extended: map[string][]byte{"k": []byte(v)}}
 	}
-	bg := context.Background()
-	// 1. Unarmed: forwarded, nothing recorded.
-	if _, err := c.CreateEntry(bg, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("a", "1")}); err != nil {
-		return fmt.Errorf("unarmed create: %v", err)
+	deadline := func() (context.Context, context.CancelFunc) { return context.WithTimeout(bg, 200*time.Millisecond) }
+	lookup := func(name string) (string, error) {
+		r, err := c.LookupDirectoryEntry(bg, &filerpb.LookupDirectoryEntryRequest{Directory: "/d", Name: name})
+		return string(r.GetEntry().GetExtended()["k"]), err
 	}
-	// 2. Hold: the caller sees DeadlineExceeded, the write landed.
-	p.arms = append(p.arms, &arm{mode: "hold", methods: map[string]bool{"CreateEntry": true}, left: 1})
-	ctx, cancel := context.WithTimeout(bg, 200*time.Millisecond)
-	_, err = c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("b", "1")})
-	cancel()
-	if status.Code(err) != codes.DeadlineExceeded {
-		return fmt.Errorf("held create: caller saw %v, want DeadlineExceeded", err)
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"unarmed", func() error {
+			if _, err := c.CreateEntry(bg, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("a", "1")}); err != nil {
+				return fmt.Errorf("unarmed create: %v", err)
+			}
+			return s.wantNoRecord()
+		}},
+		{"hold_lands_after_deadline", func() error {
+			// The filer applies 400 ms after the call, past the caller's
+			// 200 ms deadline: only an apply context the caller cannot
+			// cancel lands it.
+			ff.setDelay(400 * time.Millisecond)
+			defer ff.setDelay(0)
+			if err := s.post("/arm?mode=hold&methods=CreateEntry&n=1"); err != nil {
+				return err
+			}
+			ctx, cancel := deadline()
+			_, err := c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("b", "1")})
+			cancel()
+			if status.Code(err) != codes.DeadlineExceeded {
+				return fmt.Errorf("held create: caller saw %v, want DeadlineExceeded", err)
+			}
+			if v, err := lookup("b"); err != nil || v != "1" {
+				return fmt.Errorf("held create: the read after the caller's deadline: %q %v, want the entry (applied)", v, err)
+			}
+			if err := s.wantRecord(map[string]any{"mode": "hold", "method": "CreateEntry", "directory": "/d", "name": "b",
+				"held": true, "applied_grpc_error": "", "applied_reply_error": "", "landed": true}); err != nil {
+				return err
+			}
+			// The hold was consumed: the next create is plain.
+			if _, err := c.CreateEntry(bg, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("c", "1")}); err != nil {
+				return fmt.Errorf("create after the hold was consumed: %v", err)
+			}
+			return s.wantNoRecord()
+		}},
+		{"hold_matches_path", func() error {
+			if err := s.post("/arm?mode=hold&methods=CreateEntry&n=1&dir=/d&name=x"); err != nil {
+				return err
+			}
+			ctx, cancel := deadline()
+			_, err := c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("y", "1")})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("create on /d/y, armed for /d/x: %v, want passed through unheld", err)
+			}
+			if err := s.wantNoRecord(); err != nil {
+				return err
+			}
+			ctx, cancel = deadline()
+			_, err = c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("x", "1")})
+			cancel()
+			if status.Code(err) != codes.DeadlineExceeded {
+				return fmt.Errorf("create on /d/x, armed for it: %v, want held (DeadlineExceeded)", err)
+			}
+			return s.wantRecord(map[string]any{"mode": "hold", "directory": "/d", "name": "x", "landed": true})
+		}},
+		{"hold_refused_in_body", func() error {
+			// An exclusive create of an existing entry and a delete of a
+			// missing one: the filer refuses in the reply body with a nil
+			// gRPC error; the held write did not land.
+			if err := s.post("/arm?mode=hold&methods=CreateEntry&n=1&dir=/d&name=a"); err != nil {
+				return err
+			}
+			ctx, cancel := deadline()
+			_, err := c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("a", "9"), OExcl: true})
+			cancel()
+			if status.Code(err) != codes.DeadlineExceeded {
+				return fmt.Errorf("held exclusive create: caller saw %v, want DeadlineExceeded", err)
+			}
+			if err := s.wantRecord(map[string]any{"mode": "hold", "method": "CreateEntry", "name": "a",
+				"applied_grpc_error": "", "applied_reply_error": "entry already exists (ENTRY_ALREADY_EXISTS)", "landed": false}); err != nil {
+				return err
+			}
+			if err := s.post("/arm?mode=hold&methods=DeleteEntry&n=1&dir=/d&name=gone"); err != nil {
+				return err
+			}
+			ctx, cancel = deadline()
+			_, err = c.DeleteEntry(ctx, &filerpb.DeleteEntryRequest{Directory: "/d", Name: "gone"})
+			cancel()
+			if status.Code(err) != codes.DeadlineExceeded {
+				return fmt.Errorf("held delete: caller saw %v, want DeadlineExceeded", err)
+			}
+			return s.wantRecord(map[string]any{"mode": "hold", "method": "DeleteEntry", "name": "gone",
+				"applied_grpc_error": "", "applied_reply_error": "not found", "landed": false})
+		}},
+		{"hold_needs_a_deadline", func() error {
+			// A caller with no deadline would wait forever: the call is
+			// forwarded unheld, recorded, and the arm is kept.
+			if err := s.post("/arm?mode=hold&methods=CreateEntry&n=1&dir=/d&name=nd"); err != nil {
+				return err
+			}
+			ctx, cancel := context.WithCancel(bg) // no deadline; the guard only bounds a broken proxy
+			guard := time.AfterFunc(3*time.Second, cancel)
+			_, err := c.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("nd", "1")})
+			guard.Stop()
+			cancel()
+			if err != nil {
+				return fmt.Errorf("create with no deadline, armed: %v, want forwarded unheld", err)
+			}
+			if err := s.wantRecord(map[string]any{"mode": "hold", "method": "CreateEntry", "name": "nd", "held": false,
+				"reason": "no_deadline", "applied_grpc_error": "", "applied_reply_error": "", "landed": true}); err != nil {
+				return err
+			}
+			st, err := s.state()
+			if err != nil {
+				return err
+			}
+			if arms, _ := st["arms"].([]any); len(arms) != 1 {
+				return fmt.Errorf("state %v: want the hold arm kept", st)
+			}
+			return nil
+		}},
+		{"condition_reaches_filer", func() error {
+			cond := &filerpb.WriteCondition{}
+			if _, err := c.UpdateEntry(bg, &filerpb.UpdateEntryRequest{Directory: "/d", Entry: ent("a", "2"), Condition: cond}); status.Code(err) != codes.FailedPrecondition {
+				return fmt.Errorf("conditional update, unarmed: %v, want the filer's refusal", err)
+			}
+			if n := ff.condCount(); n != 1 {
+				return fmt.Errorf("the filer saw %d conditions, want 1", n)
+			}
+			return s.wantNoRecord()
+		}},
+		{"strip_condition", func() error {
+			if err := s.post("/arm?mode=strip_condition&n=1&dir=/d&name=a"); err != nil {
+				return err
+			}
+			cond := &filerpb.WriteCondition{}
+			if _, err := c.UpdateEntry(bg, &filerpb.UpdateEntryRequest{Directory: "/d", Entry: ent("a", "3"), Condition: cond}); err != nil {
+				return fmt.Errorf("conditional update with its condition stripped: %v, want applied", err)
+			}
+			if v, err := lookup("a"); err != nil || v != "3" {
+				return fmt.Errorf("after the stripped update: %q %v, want k=3", v, err)
+			}
+			if n := ff.condCount(); n != 1 {
+				return fmt.Errorf("the filer saw %d conditions, want 1 (the stripped update carried none)", n)
+			}
+			return s.wantRecord(map[string]any{"mode": "strip_condition", "method": "UpdateEntry", "directory": "/d", "name": "a",
+				"applied_grpc_error": "", "applied_reply_error": "", "landed": true})
+		}},
 	}
-	if r, err := c.LookupDirectoryEntry(bg, &filerpb.LookupDirectoryEntryRequest{Directory: "/d", Name: "b"}); err != nil || string(r.GetEntry().GetExtended()["k"]) != "1" {
-		return fmt.Errorf("held create: the read after the caller's deadline: %v %v, want the entry (applied)", r, err)
+	var failed []string
+	for _, tc := range cases {
+		err := s.post("/disarm")
+		if err == nil {
+			_, _ = s.newRecords()
+			err = tc.run()
+		}
+		if err != nil {
+			failed = append(failed, tc.name)
+			fmt.Fprintf(os.Stderr, "selftest %s: FAIL: %v\n", tc.name, err)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "selftest %s: ok\n", tc.name)
 	}
-	// 3. The hold was consumed: the next create is plain.
-	if _, err := c.CreateEntry(bg, &filerpb.CreateEntryRequest{Directory: "/d", Entry: ent("c", "1")}); err != nil {
-		return fmt.Errorf("create after the hold was consumed: %v", err)
-	}
-	// 4. A conditional update reaches the filer with its condition (refused).
-	cond := &filerpb.WriteCondition{}
-	if _, err := c.UpdateEntry(bg, &filerpb.UpdateEntryRequest{Directory: "/d", Entry: ent("a", "2"), Condition: cond}); status.Code(err) != codes.FailedPrecondition {
-		return fmt.Errorf("conditional update, unarmed: %v, want the filer's refusal", err)
-	}
-	// 5. strip_condition: the same update applies unconditionally.
-	p.arms = append(p.arms, &arm{mode: "strip_condition", methods: map[string]bool{"UpdateEntry": true}, left: 1})
-	if _, err := c.UpdateEntry(bg, &filerpb.UpdateEntryRequest{Directory: "/d", Entry: ent("a", "3"), Condition: cond}); err != nil {
-		return fmt.Errorf("conditional update with its condition stripped: %v, want applied", err)
-	}
-	if r, err := c.LookupDirectoryEntry(bg, &filerpb.LookupDirectoryEntryRequest{Directory: "/d", Name: "a"}); err != nil || string(r.GetEntry().GetExtended()["k"]) != "3" {
-		return fmt.Errorf("after the stripped update: %v %v, want k=3", r, err)
-	}
-	if ff.conds != 1 {
-		return fmt.Errorf("the filer saw %d conditions, want 1 (the stripped update carried none)", ff.conds)
-	}
-	recMu.Lock()
-	lines := strings.Split(strings.TrimSpace(rec.String()), "\n")
-	recMu.Unlock()
-	if len(lines) != 2 || !strings.Contains(lines[0], `"mode":"hold"`) || !strings.Contains(lines[1], `"mode":"strip_condition"`) {
-		return fmt.Errorf("record: %q, want one hold line then one strip_condition line", lines)
+	if len(failed) > 0 {
+		return fmt.Errorf("selftest failed: %s", strings.Join(failed, ", "))
 	}
 	fmt.Println(`{"selftest":"ok"}`)
 	return nil
