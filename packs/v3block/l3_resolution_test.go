@@ -49,6 +49,16 @@ func l3Scenario(t *testing.T) (map[string]string, []map[string]any) {
 	return sc.Env, acts
 }
 
+// reservedActionField are the Action struct's own fields (types.go); every
+// other key of an action is a param (Params, yaml inline), the only values
+// engine.resolveAction substitutes. This helper models that substitution of
+// params alone: it does not prove how timeouts resolve, nor the order in
+// which save_as values are produced (checked in the scenario's own order).
+var reservedActionField = map[string]bool{
+	"action": true, "target": true, "replica": true, "node": true, "save_as": true,
+	"ignore_error": true, "retry": true, "timeout": true, "when": true,
+}
+
 // unresolvedAfterOnePass lists the params of the given actions that still
 // name a variable after the engine's one pass, with vars = the raw env, the
 // run plan's and the runner's variables, and every save_as, each concrete.
@@ -76,7 +86,7 @@ func unresolvedAfterOnePass(env map[string]string, acts []map[string]any, kinds 
 		}
 		for k, v := range a {
 			sv, ok := v.(string)
-			if !ok || k == "action" || k == "node" || k == "cmd" {
+			if !ok || reservedActionField[k] {
 				continue
 			}
 			if r := resolveOnce(sv, vars); strings.Contains(r, "{{") {

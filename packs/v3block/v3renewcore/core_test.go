@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -70,16 +71,40 @@ var clock atomic.Int64
 
 func tick() int64 { return clock.Add(1) }
 
-// within fails the test if f does not finish in d.
-func within(t *testing.T, d time.Duration, what string, f func()) {
+// settleBound bounds every settlement join.
+const settleBound = 10 * time.Second
+
+// settle is registered BEFORE a worker is launched: at cleanup (after a
+// pass, a failed assertion or a timeout) it runs stop (releasing whatever
+// the worker may wait on), then joins done within settleBound. A worker that
+// does not end is a stranded goroutine over a fixture about to be torn down:
+// the test binary stops there (panic), never continuing as if it settled.
+func settle(t *testing.T, what string, stop func(), done <-chan struct{}) {
 	t.Helper()
-	done := make(chan struct{})
-	go func() { f(); close(done) }()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(settleBound):
+			panic(fmt.Sprintf("%s did not settle within %s after its stop: stopping before teardown", what, settleBound))
+		}
+	})
+}
+
+// await waits for done within d; a timeout fails the test (the worker is
+// settled by its own registered settle, not by this wait).
+func await(t *testing.T, done <-chan struct{}, d time.Duration, what string) {
+	t.Helper()
 	select {
 	case <-done:
 	case <-time.After(d):
-		t.Fatalf("%s did not finish within %s", what, d)
+		t.Fatalf("%s did not happen within %s", what, d)
 	}
+}
+
+func onceCloser(ch chan struct{}) func() {
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }
 }
 
 // A real fence that latched first keeps its own cause when the stop arrives
@@ -107,28 +132,36 @@ func TestDeclaredReadsTheLatchedCauseNotTheContext(t *testing.T) {
 
 // With the writer witnessed inside a held Write (so the queue no longer
 // drains), filling the queue past its capacity drops: Put returns at once
-// each time, and Close answers the overload once the sink is released.
+// each time, and Close answers the overload once the sink is released. The
+// gate's release and the recorder's close are settled at cleanup whatever
+// happens before.
 func TestPutNeverBlocksOnAStalledSink(t *testing.T) {
 	const capacity = 4
 	s := &sink{gate: make(chan struct{}), entered: make(chan struct{}, 1)}
+	release := onceCloser(s.gate)
 	r := NewRecorder(s, capacity)
-	var once sync.Once
-	release := func() { once.Do(func() { close(s.gate) }) }
-	t.Cleanup(release)
+	closed := make(chan struct{})
+	var closeErr error
+	var closeOnce sync.Once
+	closeRecorder := func() { closeOnce.Do(func() { go func() { closeErr = r.Close(); close(closed) }() }) }
+	settle(t, "the recorder", func() { release(); closeRecorder() }, closed)
+
 	r.Put(Record{Op: "renew", Volume: "first"})
-	select {
-	case <-s.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the writer never entered the sink's Write")
-	}
-	within(t, 5*time.Second, "Put on a full queue", func() {
+	await(t, s.entered, 5*time.Second, "the writer's entry into the held Write")
+	puts := make(chan struct{})
+	go func() {
+		defer close(puts)
 		for i := 0; i < capacity+1; i++ {
 			r.Put(Record{Op: "renew", Volume: "s0001"})
 		}
-	})
+	}()
+	settle(t, "the putter", release, puts)
+	await(t, puts, 5*time.Second, "capacity+1 Puts on a full queue")
 	release()
-	if err := r.Close(); !errors.Is(err, ErrRecordOverload) {
-		t.Fatalf("Close after capacity+1 records behind a held write: %v; want ErrRecordOverload", err)
+	closeRecorder()
+	await(t, closed, settleBound, "the recorder's close")
+	if !errors.Is(closeErr, ErrRecordOverload) {
+		t.Fatalf("Close after capacity+1 records behind a held write: %v; want ErrRecordOverload", closeErr)
 	}
 }
 
@@ -147,32 +180,28 @@ func TestAFailingSinkFailsTheRun(t *testing.T) {
 	}
 }
 
-// Every producer is witnessed at its hold after the cancel before Run is
-// asserted not to have returned: a Run that closed the records without
-// joining them would have returned there. Release and settlement are
-// registered before launch, so a failed assertion never strands a producer.
-func TestStopPrecedesShutdownFencesAndEveryProducerIsJoined(t *testing.T) {
-	const holders = 3
+// joinControl runs the lifecycle with holders producers held after the
+// cancel and answers whether Run's join began before its records were about
+// to close (both witnessed by Run's own test hooks, no sleep). With the join
+// in place it then releases the producers and checks the records: start,
+// stop, then every producer's fence. Every worker is settled at cleanup.
+func joinControl(t *testing.T, holders int) error {
+	t.Helper()
 	s := &sink{}
 	r := NewRecorder(s, 64)
 	trigger, release := make(chan struct{}), make(chan struct{})
+	fireTrigger, letGo := onceCloser(trigger), onceCloser(release)
 	held := make(chan struct{}, holders)
-	returned := make(chan error, 1)
-	var once sync.Once
-	letGo := func() { once.Do(func() { close(release) }) }
+	joining, closing := make(chan struct{}, 1), make(chan struct{}, 1)
+	joinWitness = func() { joining <- struct{}{} }
+	beforeCloseWitness = func() { closing <- struct{}{} }
+	t.Cleanup(func() { joinWitness, beforeCloseWitness = nil, nil })
+	done := make(chan struct{})
 	var result error
-	settled := make(chan struct{})
-	t.Cleanup(func() {
-		letGo()
-		select {
-		case <-settled:
-		case <-time.After(10 * time.Second):
-			t.Error("Run did not settle after the release")
-		}
-	})
+	settle(t, "Run and its producers", func() { fireTrigger(); letGo() }, done)
 	go func() {
-		defer close(settled)
-		returned <- Run(trigger, r, holders, tick, &Setup{}, func(ctx context.Context, wg *sync.WaitGroup) {
+		defer close(done)
+		result = Run(trigger, r, holders, tick, &Setup{}, func(ctx context.Context, wg *sync.WaitGroup) {
 			for i := 0; i < holders; i++ {
 				wg.Add(2) // a holder and its heartbeat
 				go func() {
@@ -186,35 +215,52 @@ func TestStopPrecedesShutdownFencesAndEveryProducerIsJoined(t *testing.T) {
 			}
 		})
 	}()
-	close(trigger)
+	fireTrigger()
 	for i := 0; i < holders; i++ {
-		select {
-		case <-held:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%d of %d producers reached their hold after the cancel", i, holders)
-		}
+		await(t, held, settleBound, fmt.Sprintf("producer %d at its hold after the cancel", i+1))
 	}
 	select {
-	case err := <-returned:
-		t.Fatalf("Run returned (%v) with every producer held: the records closed before the join", err)
-	default:
+	case <-joining:
+	case <-closing:
+		return errors.New("Run reached its records' close with every producer still held: no join")
+	case <-time.After(settleBound):
+		t.Fatal("Run reached neither its join nor its close")
 	}
 	letGo()
-	within(t, 10*time.Second, "Run after the release", func() { result = <-returned })
+	await(t, done, settleBound, "Run after the release")
 	if result != nil {
-		t.Fatal(result)
+		return result
 	}
 	recs := s.records(t)
 	if len(recs) != 2+holders || recs[0].Op != "start" || recs[1].Op != "stop" {
-		t.Fatalf("records %+v: want start, stop, then %d fences", recs, holders)
+		return fmt.Errorf("records %+v: want start, stop, then %d fences", recs, holders)
 	}
 	for _, f := range recs[2:] {
 		if f.Op != "fence" || !f.Declared {
-			t.Fatalf("after the stop: %+v; want declared fences only", f)
+			return fmt.Errorf("after the stop: %+v; want declared fences only", f)
 		}
 	}
 	if !s.closed {
-		t.Fatal("the records were not closed")
+		return errors.New("the records were not closed")
+	}
+	return nil
+}
+
+// The stop record precedes every shutdown fence, and Run's join begins (and
+// holds) before its records close.
+func TestStopPrecedesShutdownFencesAndEveryProducerIsJoined(t *testing.T) {
+	if err := joinControl(t, 3); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The control is not vacuous: run with the producer join omitted (a mutant
+// of Run's join), it fails.
+func TestTheJoinControlCatchesAnOmittedJoin(t *testing.T) {
+	join = func(<-chan struct{}) {} // the mutant: no join
+	t.Cleanup(func() { join = joinProducers })
+	if err := joinControl(t, 3); err == nil {
+		t.Fatal("the join control passed with the producer join omitted")
 	}
 }
 
@@ -244,24 +290,45 @@ func steps(v string, assign func(ctx context.Context) (uint64, error), guard fun
 		Assign:     assign, Guard: guard}
 }
 
+// runOne runs the lifecycle with one scripted holder; the trigger fires when
+// ready closes. Run and the trigger's waiter are settled at cleanup.
+func runOne(t *testing.T, s *sink, setup *Setup, ready chan struct{}, h func(r *Recorder) HolderSteps) error {
+	t.Helper()
+	trigger := make(chan struct{})
+	fireTrigger := onceCloser(trigger)
+	abort := make(chan struct{})
+	stopWaiter := onceCloser(abort)
+	waiterDone, done := make(chan struct{}), make(chan struct{})
+	settle(t, "the trigger's waiter", stopWaiter, waiterDone)
+	settle(t, "Run", fireTrigger, done)
+	go func() {
+		defer close(waiterDone)
+		select {
+		case <-ready:
+			fireTrigger()
+		case <-abort:
+		}
+	}()
+	r := NewRecorder(s, 16)
+	var err error
+	go func() {
+		defer close(done)
+		err = Run(trigger, r, 1, tick, setup, func(ctx context.Context, wg *sync.WaitGroup) { StartHolder(ctx, wg, h(r), r, setup, tick) })
+	}()
+	await(t, done, settleBound, "Run")
+	return err
+}
+
 // The integration path through StartHolder and Run: the stop arrives while
 // the holder still waits for its first assignment. No guard ran and the
 // requested load never started for it: a setup failure, exit 1, never 0.
 func TestStopDuringTheAssignmentWaitIsASetupFailure(t *testing.T) {
-	trigger := make(chan struct{})
-	s := &sink{}
-	r := NewRecorder(s, 16)
-	setup := &Setup{}
-	waiting := make(chan struct{})
-	var err error
-	within(t, 10*time.Second, "Run", func() {
-		go func() { <-waiting; close(trigger) }()
-		err = Run(trigger, r, 1, tick, setup, func(ctx context.Context, wg *sync.WaitGroup) {
-			StartHolder(ctx, wg, steps("s0001",
-				func(ctx context.Context) (uint64, error) { close(waiting); <-ctx.Done(); return 0, ctx.Err() },
-				func(context.Context, uint64) (string, error, error) { t.Error("a guard ran"); return "", nil, nil }),
-				r, setup, tick)
-		})
+	s, setup, waiting := &sink{}, &Setup{}, make(chan struct{})
+	signal := onceCloser(waiting)
+	err := runOne(t, s, setup, waiting, func(*Recorder) HolderSteps {
+		return steps("s0001",
+			func(ctx context.Context) (uint64, error) { signal(); <-ctx.Done(); return 0, ctx.Err() },
+			func(context.Context, uint64) (string, error, error) { t.Error("a guard ran"); return "", nil, nil })
 	})
 	if err == nil || ExitCode(err) != 1 || setup.Count() != 1 {
 		t.Fatalf("stop during the assignment wait: err %v exit %d setup failures %d; want an error, exit 1, 1 failure", err, ExitCode(err), setup.Count())
@@ -280,23 +347,16 @@ func TestStopDuringTheAssignmentWaitIsASetupFailure(t *testing.T) {
 // A holder whose guard ran records its assignment and its fence, attributed
 // from the guard's latched cause; the run is whole (exit 0).
 func TestAHolderWhoseGuardRanRecordsItsFence(t *testing.T) {
-	trigger := make(chan struct{})
-	s := &sink{}
-	setup := &Setup{}
-	r := NewRecorder(s, 16)
-	running := make(chan struct{})
-	var err error
-	within(t, 10*time.Second, "Run", func() {
-		go func() { <-running; close(trigger) }()
-		err = Run(trigger, r, 1, tick, setup, func(ctx context.Context, wg *sync.WaitGroup) {
-			StartHolder(ctx, wg, steps("s0001",
-				func(context.Context) (uint64, error) { return 3, nil },
-				func(ctx context.Context, epoch uint64) (string, error, error) {
-					close(running)
-					<-ctx.Done()
-					return ShutdownInFlightCause, nil, nil
-				}), r, setup, tick)
-		})
+	s, setup, running := &sink{}, &Setup{}, make(chan struct{})
+	signal := onceCloser(running)
+	err := runOne(t, s, setup, running, func(*Recorder) HolderSteps {
+		return steps("s0001",
+			func(context.Context) (uint64, error) { return 3, nil },
+			func(ctx context.Context, epoch uint64) (string, error, error) {
+				signal()
+				<-ctx.Done()
+				return ShutdownInFlightCause, nil, nil
+			})
 	})
 	if err != nil || setup.Count() != 0 {
 		t.Fatalf("a holder whose guard ran: %v, setup failures %d; want nil, 0", err, setup.Count())

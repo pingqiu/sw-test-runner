@@ -159,6 +159,24 @@ func (s *Setup) Count() int64 { return s.n.Load() }
 // reached their guard are setup failures, which do fail the run.
 const EndedEarly = "every producer ended before the stop"
 
+// joinProducers is Run's join of every producer: it returns only once all of
+// them ended (all closed). joinWitness, when set (tests only), runs as the
+// join begins; beforeCloseWitness (tests only) runs after the join and
+// before the records close. Both are nil in the renewer. join is a variable
+// so a test can run the lifecycle with the join omitted (a mutant) and see
+// its control fail.
+func joinProducers(all <-chan struct{}) {
+	if joinWitness != nil {
+		joinWitness()
+	}
+	<-all
+}
+
+var (
+	join                            = joinProducers
+	joinWitness, beforeCloseWitness func()
+)
+
 // Run is the renewer's lifecycle. The start record; the producers, each
 // registered in wg by spawn before it starts, all on ctx; the stop trigger
 // (or every producer ending first, noted EndedEarly); the stop record, queued
@@ -183,7 +201,10 @@ func Run(trigger <-chan struct{}, rec *Recorder, count int, now func() int64, se
 	stop.StartNs = now()
 	rec.Put(stop)
 	cancel()
-	<-all
+	join(all)
+	if beforeCloseWitness != nil {
+		beforeCloseWitness()
+	}
 	var first error
 	if setup.Count() > 0 {
 		first = fmt.Errorf("%d holders failed their setup: the requested load was not run", setup.Count())
