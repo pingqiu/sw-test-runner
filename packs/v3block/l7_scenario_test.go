@@ -275,8 +275,43 @@ func TestL7ScenarioWiresTheCapacityStorm(t *testing.T) {
 			}
 		}
 	}
-	if !judged["1x"] || !judged["2x"] || judged["baseline"] {
-		t.Fatalf("the overload judge runs for %v, want 1x and 2x (the baseline measures the rate; it has no fill)", judged)
+	// The baseline too: L1-L3 apply to it (no unsafe state, no crash, the
+	// typed classes); the judge prints L4 and U5 not applicable.
+	if !judged["baseline"] || !judged["1x"] || !judged["2x"] {
+		t.Fatalf("the overload judge runs for %v, want baseline, 1x and 2x", judged)
+	}
+}
+
+// The store's version is read, not only stated: v3_weed_version reads the
+// run's weed binary against the declared weed_version (4.56, the version
+// U5 and the put-after-add were measured on) in the store phase, before
+// any step, so the judge's VERSION line has its record.
+func TestL7ReadsTheWeedVersion(t *testing.T) {
+	s, _ := l7Parse(t)
+	if s.Env["weed_version"] != "4.56" {
+		t.Errorf("weed_version %q, want 4.56", s.Env["weed_version"])
+	}
+	idx := map[string]int{}
+	for i, ph := range s.Phases {
+		idx[ph.Name] = i
+	}
+	n := 0
+	for i, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action != "v3_weed_version" {
+				continue
+			}
+			n++
+			if a.Params["weed"] != "{{ weed }}" || a.Params["declared"] != "{{ weed_version }}" {
+				t.Errorf("v3_weed_version params %v", a.Params)
+			}
+			if i != idx["store"] {
+				t.Errorf("v3_weed_version in phase %s, want store (before any step)", ph.Name)
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d v3_weed_version steps, want 1", n)
 	}
 }
 
