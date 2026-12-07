@@ -118,7 +118,7 @@ class Judge(unittest.TestCase):
         self.assertIn('prompt connect', j['connect_assumption'])
 
     def test_red_a_fence_past_the_restart_budget_is_not_called_a_product_defect(self):
-        h = run(10.5, vols=7)
+        h = level(run(10.5, vols=7), 1)
         h.lost('v008', 105 * S, 106 * S)
         j = xj.judge(h.recs)
         self.assertEqual(j['verdict'], 'FAIL')
