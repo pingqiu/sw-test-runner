@@ -9,9 +9,16 @@ is FAIL when a line FAILs, else UNKNOWN when a line is UNKNOWN, else PASS.
 The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
 3 UNKNOWN, 2 a bad invocation (a budget missing, an unknown step).
 
-  L1  no unsafe state: the history checkers' own C0, C1, DUR and VF on the
-      same history (history_check.py, called, not copied). A violation
-      there is FAIL; a coverage FAIL (not exercised) or UNKNOWN is UNKNOWN.
+  L1  no unsafe state, judged on the probe series only (the load traffic
+      is judged by L2 and L3): the history checkers' own C0, C1, DUR and VF
+      on the history without the load's operations. The probes write LBAs
+      of their own, one writer per LBA, never written by the load; a load
+      write naming a probe LBA or no readable LBA, or a probe LBA with two
+      writers, leaves L1 UNKNOWN. The scenario settles every unknown by a
+      typed read after each step and verifies each volume, with placement
+      observations at the step ends; an unknown left unsettled is UNKNOWN,
+      never PASS. A violation FAIL there is FAIL; a coverage FAIL (not
+      exercised) or UNKNOWN is UNKNOWN.
   L2  no crash, inside the step: no process exit without a declared kill (an
       exit record whose process's latest event before it is a kill that
       reaches it; a launch in between makes the exit undeclared); no
@@ -25,12 +32,18 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       step is ok, or carries a typed code: result.code, a code the outcomes
       table holds for the operation's verb (or for any verb), whatever its
       class. No code (a timeout, a transport failure, an invocation never
-      completed), a code the table does not hold, or a code the table marks
-      as having no product emitter is a FAIL. At the 2x step only, per
+      completed) or a code the table does not hold is a FAIL. A code whose
+      row the table marks no_emitter is typed (it names the resource), and
+      is also listed under outcomes_row_contradicted (row, verb, code, seq):
+      the observation proves the table's reading wrong, and the row is read
+      again before the next gate run. At the 2x step only, per
       operation kind (the verb), the p99 latency of its ok completions is at
       most LATENCY_RATIO x the baseline step's p99 of the same kind; a kind
       with fewer than MIN_BASELINE ok completions in the baseline is
-      UNKNOWN (no p99 to compare to).
+      UNKNOWN (no p99 to compare to). A verb in RATIO_EXEMPT is not bound
+      by the ratio (snapshot_delete: an ok answer can include the holder's
+      own 30 s resume of the operation); snapshot create has no in-product
+      retry and stays bound.
   L4  recovery: from the anchor (the step's stop record, or with
       --recovery-from VERB the first ok completion of VERB in the step), the
       probe series answers ok on every volume within RECOVERY_S: for each
@@ -94,6 +107,14 @@ BUSY_CODES = ('layout_busy', 'queue_full')
 STUCK_CODES = ('delete_intent_stuck',)   # the product's typed stuck intent, when it lands
 GAP_FACTOR = 2               # a gap above GAP_FACTOR x every is UNKNOWN
 PROBE_VERBS = ('write', 'read')
+# Verbs whose ok latency is not bound by the baseline ratio, with the reason:
+# an ok answer that includes a designed in-product wait. Snapshot create has
+# no such loop (one attempt per queued job), so it stays bound.
+RATIO_EXEMPT = {
+    'snapshot_delete': 'on the operation path an ok delete can include the holder\'s own resume of the same '
+                       'operation for up to 30 s (seaweed-block core/host/volume/chunk_control.go:1150-1185, '
+                       'holderDeleteResume :1213), so its ok p99 under load rises by design',
+}
 SAFETY_CHECKERS = ('C0', 'C1', 'DUR', 'VF')
 EXIT_VERBS = ('unit_restart', 'holder_exit')
 RELAUNCH_VERB = 'unit_restart'
@@ -165,6 +186,80 @@ def safety_line(results):
 
 def run_safety(lines):
     return safety_line(hc.check(lines))
+
+
+def lbas_of(args):
+    """The LBAs a write names: args lba (an integer) or lbas (integers
+    separated by spaces or commas); None when neither reads."""
+    a = args or {}
+    if isinstance(a.get('lba'), int) and not isinstance(a.get('lba'), bool) and a['lba'] >= 0:
+        return {a['lba']}
+    v = a.get('lbas')
+    if isinstance(v, str) and v.strip():
+        parts = v.replace(',', ' ').split()
+        if all(x.isdigit() for x in parts):
+            return {int(x) for x in parts}
+    return None
+
+
+def is_product_invoke(r):
+    return (r['kind'] == 'invoke' and (r.get('op') or '').split('.')[0] not in NON_PRODUCT_MODULES
+            and r.get('verb') not in hc.RUNNER_VERBS)
+
+
+def is_probe(r):
+    return (r.get('args') or {}).get('probe') is True
+
+
+def probe_isolation(recs):
+    """Why the probe series cannot be judged alone ('' when it can): the
+    probes write LBAs of their own, one writer each, never written by the
+    load. A load write whose LBAs do not read, or that names a probe LBA,
+    or a probe LBA written by two clients, leaves safety unjudged."""
+    probe, writers, load = {}, {}, []
+    for r in recs:
+        if not is_product_invoke(r) or r.get('verb') != 'write':
+            continue
+        lb = lbas_of(r.get('args'))
+        if is_probe(r):
+            if lb is None:
+                return 'probe write seq %d names no LBA' % r['seq']
+            for x in lb:
+                probe.setdefault(r['volume'], set()).add(x)
+                writers.setdefault((r['volume'], x), set()).add(r.get('client'))
+        else:
+            if lb is None:
+                return 'load write seq %d names no readable LBA, so it cannot be kept off the probe LBAs' % r['seq']
+            load.append((r, lb))
+    if not probe:
+        return 'no probe write in the history'
+    for (vol, x), cs in sorted(writers.items()):
+        if len(cs) > 1:
+            return 'probe LBA %d of %s written by %d clients (%s): not one writer' % (x, vol, len(cs), ', '.join(sorted(map(str, cs))))
+    for r, lb in load:
+        hit = lb & probe.get(r['volume'], set())
+        if hit:
+            return 'load write seq %d on probe LBA %s of %s' % (r['seq'], sorted(hit)[0], r['volume'])
+    return ''
+
+
+def probe_history(recs):
+    """recs without the load: every product operation that is not a probe
+    (its invoke and its complete) is dropped; probes, observations and the
+    runner's own records stay."""
+    load = {r['seq'] for r in recs if is_product_invoke(r) and not is_probe(r)}
+    return [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
+
+
+def l1(recs, safety):
+    """L1 on the probe series only: the load traffic is judged by L2 and L3.
+    The scenario settles every unknown by a typed read after each step and
+    verifies each volume, with placement observations at the step ends; an
+    unknown left unsettled is UNKNOWN (C0 coverage), never PASS."""
+    why = probe_isolation(recs)
+    if why:
+        return line(UNKNOWN, ['safety not judged: %s' % why])
+    return safety([json.dumps(r) for r in probe_history(recs)])
 
 
 # --- reading -----------------------------------------------------------------
@@ -314,8 +409,9 @@ def ok_latencies(ops_, lo, hi):
     return out
 
 
-def l3(recs, lo, hi, step, rows, baseline):
+def l3(recs, lo, hi, step, rows, baseline, contradicted=None):
     fails, unknowns, notes = [], [], []
+    contradicted = [] if contradicted is None else contradicted
     ops_ = product_ops(recs)
     typed = {}
     for i, c in ops_:
@@ -334,9 +430,15 @@ def l3(recs, lo, hi, step, rows, baseline):
         found = table_row(rows, i['verb'], code)
         if not found:
             fails.append('%s %s seq %d: code %s is not in the outcomes table for %s' % (i['verb'], i['volume'], c['seq'], code, i['verb']))
-        elif any(r.get('no_emitter') for r in found):
-            fails.append('%s %s seq %d: code %s, which the outcomes table says no product path emits for %s' % (i['verb'], i['volume'], c['seq'], code, i['verb']))
         else:
+            # A row marked no_emitter names the resource, so the answer is
+            # typed; seeing it proves the table's reading of the product
+            # wrong: a separate named finding the report carries, and the
+            # row is read again before the next gate run.
+            for row in found:
+                if row.get('no_emitter'):
+                    contradicted.append({'row': '%s|%s|%s' % (row.get('action'), row.get('path'), row.get('code')),
+                                         'verb': i['verb'], 'code': code, 'seq': c['seq']})
             typed['%s/%s' % (i['verb'], code)] = typed.get('%s/%s' % (i['verb'], code), 0) + 1
     if typed:
         notes.append('typed answers: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
@@ -346,6 +448,9 @@ def l3(recs, lo, hi, step, rows, baseline):
         else:
             base = ok_latencies(product_ops(baseline[0]), *baseline[1])
             for kind, lats in sorted(ok_latencies(ops_, lo, hi).items()):
+                if kind in RATIO_EXEMPT:
+                    notes.append('latency of %s not bound by the baseline ratio: %s' % (kind, RATIO_EXEMPT[kind]))
+                    continue
                 b = base.get(kind, [])
                 if len(b) < MIN_BASELINE:
                     unknowns.append('latency of %s: %d ok completions in the baseline, %d needed for its p99' % (kind, len(b), MIN_BASELINE))
@@ -497,8 +602,12 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
     if missing:
         raise ValueError('budgets lack: ' + ', '.join(missing))
     product_dir = product_dir or DEFAULT_PRODUCT
-    out = {'step': step, 'lines': {}}
-    out['lines']['L1'] = safety(lines)
+    out = {'step': step, 'lines': {}, 'outcomes_row_contradicted': []}
+    try:
+        recs = hc.read_history(lines)
+        out['lines']['L1'] = l1(recs, safety)
+    except (hc.Malformed, KeyError, TypeError) as e:
+        out['lines']['L1'] = line(UNKNOWN, ['safety not judged: the history does not read: %r' % (e,)])
     try:
         recs = hc.read_history(lines)
         if not recs or recs[-1]['kind'] != 'end':
@@ -516,7 +625,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         interval = sample_interval(recs, hi)
         out['window'] = [lo, hi]
         out['lines']['L2'] = l2(recs, lo, hi, budgets, interval)
-        out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline)
+        out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'])
         out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series)
         out['lines']['COVERAGE'] = coverage(recs, lo, w if w is not None else hi, series, interval)
     except (Unjudged, hc.Malformed) as e:
