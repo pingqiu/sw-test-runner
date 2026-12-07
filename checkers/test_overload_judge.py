@@ -815,8 +815,9 @@ class SafetyView(unittest.TestCase):
                              {k: v for k, v in r.items() if k not in ('seq', 'of', 'raw_seq')})
 
     def test_red_an_l1_finding_prints_the_history_seq(self):
-        recs, ph = self.view()
-        third = ph[2]
+        recs = run_seed()   # probes and the load interleaved: view seqs differ from the history's
+        ph = oj.probe_history(recs)
+        third = next(r for r in ph if r['raw_seq'] != r['seq'])
 
         def safety(lines, *rest):
             return {'verdict': 'FAIL', 'findings': ['C0 FAIL: a refusal at seq %d no step declared' % third['seq']]}
