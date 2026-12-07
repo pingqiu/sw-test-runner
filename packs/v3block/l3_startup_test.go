@@ -217,16 +217,53 @@ func serveWaitCmd(t *testing.T) string {
 	return ""
 }
 
+// serveWaitBash is the POSIX bash the serving-wait controls run under.
+func serveWaitBash(t *testing.T) string {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX bash")
+	}
+	return bash
+}
+
+// runServeWait runs the scenario's serving wait under bash in a fresh work
+// directory with the fake v3ctl script fake and bound seconds. The child runs
+// in its own process group, owned by a watchdog: past watchdog its context
+// kills the whole group (bash and whatever it started, a fake v3ctl in
+// flight included), WaitDelay bounds the wait for the pipes, and Cleanup
+// kills the group again before the work directory is removed. killed reports
+// the watchdog firing.
+func runServeWait(t *testing.T, bash, fake string, bound int, watchdog time.Duration) (work string, out []byte, err error, took time.Duration, killed bool) {
+	t.Helper()
+	work = t.TempDir()
+	for _, d := range []string{"bin", "log", "tls"} {
+		if e := os.MkdirAll(filepath.Join(work, d), 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := os.WriteFile(filepath.Join(work, "bin", "v3ctl"), []byte("#!/bin/sh\n"+fake+"\n"), 0o755); e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), watchdog)
+	defer cancel()
+	run := exec.CommandContext(ctx, bash, "-c", serveWaitCmd(t))
+	ownGroup(run)
+	run.Cancel = func() error { return killGroup(run) }
+	run.WaitDelay = 2 * time.Second
+	run.Env = append(os.Environ(), "WORK="+work, "MP=1", fmt.Sprintf("BOUND=%d", bound))
+	t.Cleanup(func() { killGroup(run) }) // registered after TempDir: runs before its removal
+	start := time.Now()
+	out, err = run.CombinedOutput()
+	return work, out, err, time.Since(start), ctx.Err() != nil
+}
+
 // The serving wait, run as written with a fake v3ctl and a 3 s bound: a
 // prompt answer passes; an answer that arrives after the bound is refused; a
 // master that never answers is refused at the bound, within it plus one
 // clamped call, never at the exec's outer timeout.
 func TestL3ServingWaitHonorsItsBound(t *testing.T) {
-	bash, err := exec.LookPath("bash")
-	if err != nil || runtime.GOOS == "windows" {
-		t.Skip("needs a POSIX bash")
-	}
-	cmd := serveWaitCmd(t)
+	bash := serveWaitBash(t)
 	for _, c := range []struct {
 		name, fake string
 		wantOK     bool
@@ -237,27 +274,8 @@ func TestL3ServingWaitHonorsItsBound(t *testing.T) {
 		{"never answers", "exit 3", false, 6 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			work := t.TempDir()
-			for _, d := range []string{"bin", "log", "tls"} {
-				if err := os.MkdirAll(filepath.Join(work, d), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.WriteFile(filepath.Join(work, "bin", "v3ctl"), []byte("#!/bin/sh\n"+c.fake+"\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			// The child is owned by a watchdog: past 20 s its context kills
-			// it, and WaitDelay bounds the wait for its output pipes (a
-			// grandchild holding them), so the join below always returns.
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			run := exec.CommandContext(ctx, bash, "-c", cmd)
-			run.WaitDelay = 2 * time.Second
-			run.Env = append(os.Environ(), "WORK="+work, "MP=1", "BOUND=3")
-			start := time.Now()
-			out, err := run.CombinedOutput()
-			took := time.Since(start)
-			if ctx.Err() != nil {
+			_, out, err, took, killed := runServeWait(t, bash, c.fake, 3, 20*time.Second)
+			if killed {
 				t.Fatalf("the wait was killed by its 20 s watchdog after %s: it did not honor its 3 s bound: %s", took, out)
 			}
 			if (err == nil) != c.wantOK {
@@ -270,5 +288,31 @@ func TestL3ServingWaitHonorsItsBound(t *testing.T) {
 				t.Fatalf("a late answer must be refused for arriving after the bound: %s", out)
 			}
 		})
+	}
+}
+
+// The watchdog reaches every process of the wait, not only bash: a fake
+// v3ctl that blocks forever (recording its pid) is killed with its group
+// when the watchdog fires, before the work directory is removed.
+func TestL3ServingWaitWatchdogKillsAnInFlightCall(t *testing.T) {
+	bash := serveWaitBash(t)
+	work, out, _, took, killed := runServeWait(t, bash, `echo $$ > "$WORK/fake.pid"; exec sleep 1000`, 60, 2*time.Second)
+	if !killed {
+		t.Fatalf("a blocking v3ctl under a 60 s bound: the 2 s watchdog did not fire (took %s): %s", took, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(work, "fake.pid"))
+	if err != nil {
+		t.Fatalf("the fake v3ctl never ran: %v", err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); err != nil || pid <= 0 {
+		t.Fatalf("fake pid %q", raw)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for processAlive(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the in-flight fake v3ctl (pid %d) outlived the watchdog: only bash was killed", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
