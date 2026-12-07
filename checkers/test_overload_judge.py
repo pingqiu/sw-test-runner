@@ -1331,7 +1331,11 @@ class Failover(unittest.TestCase):
         plain = fjudge(recs)
         for name, text, why in (('srv-v001.222.log', None, 'v001: an unreadable log file'),
                                 ('srv-v002.333.log', self.busy_line(x2 + 150 * S, 'v002').replace(self.stamp(x2 + 150 * S), '2026/13/45 25:61:61'),
-                                 'v002: a busy line whose stamp does not parse')):
+                                 'v002: a busy line whose stamp does not parse'),
+                                ('srv-v002.333.log', self.busy_line(x2 + 150 * S, 'v002').replace(self.stamp(x2 + 150 * S) + ' ', ''),
+                                 'v002: a busy line with no log stamp'),
+                                ('srv-v002.333.log', self.busy_line(x2 + 150 * S, 'v002').replace(self.stamp(x2 + 150 * S), '2026-12-07T10:00:00'),
+                                 'v002: a busy line with no log stamp')):
             logs = self.logs()
             logs[name] = text
             out = fjudge(recs, holder_logs=logs)

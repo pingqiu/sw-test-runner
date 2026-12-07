@@ -197,8 +197,9 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       of all such records): this assumes the runner's and the holder host's
       wall clocks agree. A line stamped T (its moment in [T, T+1 s)) counts in
       the step when that second meets the step's window. A volume with no
-      log file, no DIR, or no wall anchor is "not_collected" (coverage), never
-      a 0.
+      log file, an unreadable one, or a line with the text but no parseable
+      stamp, and every volume with no DIR, an unlistable one or no wall
+      anchor, is "not_collected" (coverage, with the reason), never a 0.
   L4 (failover cell)  from the ok completion of the heal CUT validates
       (the first fault_restore of the cut's key after it; never another
       fault's restore, whatever --recovery-from names), the probes of the
@@ -1248,8 +1249,9 @@ def regrant_busy_log(recs, step, lo, hi, logs):
     """observations.regrant_writer_busy_log: logs is {file name: text, or
     None when the file could not be read} of the holder log directory, a
     string naming why the directory could not be read, or None when none
-    was given. A volume with an unreadable file, or with a busy line whose
-    stamp does not parse, is not_collected: its count would be partial."""
+    was given. A volume with an unreadable file, or with a busy line with no
+    log stamp or a stamp that does not parse, is not_collected: its count
+    would be partial."""
     vols = {}
     for i, _ in hc.operations(recs):
         server = (i.get('args') or {}).get('server')
@@ -1269,9 +1271,12 @@ def regrant_busy_log(recs, step, lo, hi, logs):
             off = offs[len(offs) // 2]
             for name in files:
                 for ln in logs[name].splitlines():
-                    m = LOG_STAMP.match(ln)
-                    if REGRANT_BUSY not in ln or not m:
+                    if REGRANT_BUSY not in ln:
                         continue
+                    m = LOG_STAMP.match(ln)
+                    if not m:
+                        bad = 'a busy line with no log stamp'
+                        break
                     try:
                         t = int(time.mktime(time.strptime(m.group(1), '%Y/%m/%d %H:%M:%S'))) * 10**9 - off
                     except (ValueError, OverflowError):
