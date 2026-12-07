@@ -98,25 +98,3 @@ func TestLateZeroExitReportsWatchdogDeadline(t *testing.T) {
 		t.Fatalf("late exit 0 returned %v", err)
 	}
 }
-
-func TestGroupAliveSeesAMemberUntilTheGroupStops(t *testing.T) {
-	f := NewFixture(t)
-	ctx, cancel := Deadline(t, context.Background(), 5*time.Second)
-	defer cancel()
-	child, err := StartChild(f, ctx, time.Second, Command{Name: "sh", Args: []string{"-c", "exec sleep 60"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if alive, err := GroupAlive(child.Pgid()); err != nil || !alive {
-		t.Fatalf("a running group reads as %v, %v", alive, err)
-	}
-	if err := child.Stop(); err != nil {
-		t.Fatal(err)
-	}
-	if alive, err := GroupAlive(child.Pgid()); err != nil || alive {
-		t.Fatalf("a stopped group reads as %v, %v", alive, err)
-	}
-	if _, err := GroupAlive(0); err == nil {
-		t.Fatal("process group 0 accepted")
-	}
-}

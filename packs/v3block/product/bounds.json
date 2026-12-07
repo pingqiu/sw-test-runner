@@ -4440,6 +4440,21 @@
     "basis": "param: step_timeout"
   },
   {
+    "id": "l3-renewal-load.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
     "id": "l3-renewal-load.yaml: master[1] exec timeout",
     "value": "3m",
     "basis": "unmeasured"
@@ -4515,6 +4530,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l3-renewal-load.yaml: judge[6] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
     "id": "l3-renewal-load.yaml: teardown[4] exec timeout",
     "value": "30s",
     "basis": "unmeasured"
@@ -4535,32 +4555,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: master[2] exec timeout",
-    "value": "4m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
-    "value": "3,127.0,0.1,001,2,1",
-    "basis": "unmeasured"
-  },
-  {
     "id": "l3-renewal-load.yaml: build[0] exec timeout",
     "value": "10s",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: build[10] exec timeout",
+    "id": "l3-renewal-load.yaml: build[11] exec timeout",
     "value": "15m",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: build[12] exec timeout",
-    "value": "15m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[14] exec timeout",
+    "id": "l3-renewal-load.yaml: build[13] exec timeout",
     "value": "5m",
     "basis": "unmeasured"
   },
@@ -4571,67 +4576,47 @@
   },
   {
     "id": "l3-renewal-load.yaml: build[3] exec timeout",
-    "value": "10s",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {
     "id": "l3-renewal-load.yaml: build[4] exec timeout",
-    "value": "30s",
+    "value": "2m",
     "basis": "unmeasured"
   },
   {
     "id": "l3-renewal-load.yaml: build[5] exec timeout",
-    "value": "2m",
+    "value": "20m",
     "basis": "unmeasured"
   },
   {
     "id": "l3-renewal-load.yaml: build[6] exec timeout",
-    "value": "20m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[7] exec timeout",
     "value": "30s",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: build[8] exec timeout",
+    "id": "l3-renewal-load.yaml: build[7] exec timeout",
     "value": "20m",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: build[9] exec timeout",
+    "id": "l3-renewal-load.yaml: build[8] exec timeout",
     "value": "10s",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: judge[1] exec timeout",
-    "value": "2m",
+    "id": "l3-renewal-load.yaml: build[9] exec timeout",
+    "value": "15m",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: judge[4] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "param: judge_timeout"
+    "id": "l3-renewal-load.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: judge[5] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "param: judge_timeout"
-  },
-  {
-    "id": "l3-renewal-load.yaml: judge[6] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "param: judge_timeout"
-  },
-  {
-    "id": "l3-renewal-load.yaml: judge[7] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "param: judge_timeout"
-  },
-  {
-    "id": "l3-renewal-load.yaml: judge[1] exec cmd unclassified timeout -k 2 \"$STEP\" \"$@\"; rc=$?",
-    "value": "2",
+    "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
     "basis": "unmeasured"
   },
   {
