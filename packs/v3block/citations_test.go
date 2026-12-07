@@ -377,20 +377,147 @@ func TestCitationsAtThePin(t *testing.T) {
 // A cite may name its own read point: "read at product commit <sha>: ..."
 // is checked at that commit, not at the description's pin, so a row read
 // at a later product commit (the product moved into the seaweedfs
-// repository, under seaweed-block/) is verified where it was read.
+// repository, under seaweed-block/) is verified where it was read. The
+// commit is the full 40-hex id (CI fetches it by id); a cite that starts
+// declaring a read point in any other form is refused, never read as a
+// cite without one (that would check it at the description's pin).
 func TestCitationsReadPointParse(t *testing.T) {
+	full := "4e37567e568026957dba0d4f225ade9245158013"
 	for s, want := range map[string]string{
-		"read at product commit 4e37567e5: core/a.go:1":         "4e37567e5",
-		"read at product commit 4e37567e5d1c: core/a.go:1, :3":  "4e37567e5d1c",
-		"core/a.go:1 (read at product commit 4e37567e5: later)": "",
+		"read at product commit " + full + ": core/a.go:1":        full,
+		"read at product commit " + full + ":core/a.go:1, :3":     full,
+		"core/a.go:1 (read at product commit " + full + ": later)": "",
 		"core/a.go:1": "",
 	} {
-		got, rest := citeReadPoint(s)
-		if got != want {
-			t.Errorf("%q: read point %q, want %q", s, got, want)
+		got, rest, err := parseReadPoint(s)
+		if err != nil || got != want {
+			t.Errorf("%q: read point %q (%v), want %q", s, got, err, want)
 		}
 		if want != "" && strings.HasPrefix(rest, "read at") {
 			t.Errorf("%q: the rest %q keeps the prefix", s, rest)
 		}
 	}
+	// Red controls: a malformed leading declaration is refused.
+	for _, s := range []string{
+		"read at product commit 4e37567e5: core/a.go:1",                   // short
+		"read at product commit 4E37567E568026957DBA0D4F225ADE9245158013: core/a.go:1", // not lower hex
+		"read at product commit " + full + " core/a.go:1",                // no colon
+		"read at product commit: core/a.go:1",                            // no commit
+		"read at product commit zz: core/a.go:1",
+		"Read at product commit " + full + ": core/a.go:1",               // another spelling
+	} {
+		if sha, _, err := parseReadPoint(s); err == nil {
+			t.Errorf("red control %q: accepted (read point %q)", s, sha)
+		}
+	}
+}
+
+// no_emitter is source evidence: it is a citation field, and each value
+// names the read point it was read at.
+func TestCitationsNoEmitterIsChecked(t *testing.T) {
+	if !citeFields["no_emitter"] {
+		t.Fatal("no_emitter is not a citation field: its references escape the check")
+	}
+	cites, _ := descriptionCites(t)
+	n := 0
+	for k, s := range cites {
+		if !strings.HasSuffix(k, "/no_emitter") {
+			continue
+		}
+		n++
+		if sha, _, err := parseReadPoint(s); err != nil || sha == "" {
+			t.Errorf("%s: no_emitter names no read point (%v): %q", k, err, s)
+		}
+	}
+	if n == 0 {
+		t.Fatal("no no_emitter value found among the cites")
+	}
+}
+
+// A short pin in a diagnostic does not panic.
+func TestCitationsShortPinDiagnostics(t *testing.T) {
+	if got := shortPin("4e37567e5"); got != "4e37567e5" {
+		t.Errorf("shortPin of a 9-char id: %q", got)
+	}
+	if got := shortPin("4e37567e568026957dba0d4f225ade9245158013"); got != "4e37567e5680" {
+		t.Errorf("shortPin of a full id: %q", got)
+	}
+	c := &lineCounter{src: t.TempDir(), pin: "4e37567e5", root: t.TempDir(), cache: map[string]int{"core/x.go": -1, "core/y.go": 3}}
+	if err := c.check([]citeRef{{path: "core/x.go", lo: 1, hi: 1}}); err == nil || !strings.Contains(err.Error(), "4e37567e5") {
+		t.Errorf("a missing file at a short pin: %v", err)
+	}
+	if err := c.check([]citeRef{{path: "core/y.go", lo: 9, hi: 9}}); err == nil {
+		t.Error("a line past the end at a short pin: not caught")
+	}
+}
+
+// CI fetches every read point the description names by its id (a read
+// point may be a pull request's head that no branch keeps).
+func TestCitationsCIFetchesTheReadPoints(t *testing.T) {
+	ci, err := os.ReadFile("../../.github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cites, _ := descriptionCites(t)
+	for _, s := range cites {
+		sha, _, err := parseReadPoint(s)
+		if err != nil || sha == "" {
+			continue
+		}
+		if !strings.Contains(string(ci), "read at product commit") || !strings.Contains(string(ci), "fetch --quiet origin \"$sha\"") {
+			t.Fatalf("ci.yml does not fetch the read points by id (%s is one)", sha)
+		}
+	}
+}
+
+// The routing control: an override read point is resolved in the monorepo
+// under seaweed-block/, and that matters: some override reference does not
+// hold at the description's pin, and the same path at the monorepo's root
+// (without the prefix) does not exist.
+func TestCitationsReadPointRouting(t *testing.T) {
+	src, mono := os.Getenv("PRODUCT_SRC"), os.Getenv("PRODUCT_MONO_SRC")
+	if src == "" || mono == "" {
+		t.Skip("PRODUCT_SRC or PRODUCT_MONO_SRC is NOT SET: the read point routing is NOT checked (CI sets both).")
+	}
+	cites, readAt := descriptionCites(t)
+	pin := productPin(t, readAt)
+	root, _ := filepath.Abs("../..")
+	global := &lineCounter{src: src, pin: pin, root: root, cache: map[string]int{}}
+	points := map[string]*lineCounter{}
+	discriminating := 0
+	for _, s := range cites {
+		sha, rest, err := parseReadPoint(s)
+		if err != nil || sha == "" {
+			continue
+		}
+		pc, ok := points[sha]
+		if !ok {
+			pc, err = readPointCounter(src, mono, root, sha)
+			if err != nil {
+				t.Fatalf("read point %s: %v", sha, err)
+			}
+			points[sha] = pc
+		}
+		if pc.prefix != "seaweed-block/" || pc.src != mono {
+			t.Errorf("read point %s resolved in %s with prefix %q, want the monorepo under seaweed-block/", sha, pc.src, pc.prefix)
+		}
+		refs, err := parseCite(rest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bare := &lineCounter{src: mono, pin: sha, root: root, cache: map[string]int{}}
+		for _, r := range refs {
+			if isRunnerPath(r.path) {
+				continue
+			}
+			one := []citeRef{r}
+			if pc.check(one) == nil && global.check(one) != nil && bare.check(one) != nil {
+				discriminating++
+			}
+		}
+	}
+	if discriminating == 0 {
+		t.Error("no override reference holds at its read point while failing at the pin and at the monorepo root: the routing is not shown to matter")
+	}
+	t.Logf("%d override references hold only through the read point and its prefix", discriminating)
 }
