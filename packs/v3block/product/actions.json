@@ -1386,7 +1386,7 @@
             "--master", "{{config.master}}", "--chunk-filer", "{{chunk_filer}}", "--chunk-path", "{{config.chunk_path}}"
           ],
           "runner_deadline_seconds": 60,
-          "cite": "cmd/sw-block/chunk.go:87-88 (dispatch); cmd/sw-block/chunk_b.go:263 (--timeout 30s), :269-271 (--name; --request-id, the operation id reused on retry; --gen, only this incarnation of the name, refused if the name holds another), :132-135 (--chunk-filer, --chunk-path, --timeout, --master); core/frontend/chunkstore/startup_head_probe.go:156 (the catalog's startup probe prints the line chunkstore: metadata change guard: G on stderr, G the catalog's MetadataGuard), core/frontend/chunkstore/catalog_b.go:61-66 (G is filer_chunk_condition or page_reread_only)",
+          "cite": "read at product commit 7b52cf585ba32ccc2f98be28ae2b52c4985d939d: cmd/sw-block/chunk.go:111-112 (dispatch); cmd/sw-block/chunk_b.go:263 (--timeout 30s), :269-271 (--name; --request-id, the operation id reused on retry; --gen, only this incarnation of the name, refused if the name holds another), :132-135 (--chunk-filer, --chunk-path, --timeout, --master); core/frontend/chunkstore/startup_head_probe.go:156 (the catalog's startup probe prints the line chunkstore: metadata change guard: G on stderr, G the catalog's MetadataGuard), core/frontend/chunkstore/catalog_b.go:61-66 (G is filer_chunk_condition or page_reread_only)",
           "decode": {"kind": "error_body", "path": "ops chunk snapshot-delete", "stderr_marks": {"metadata_guards": "metadata change guard: "}}
         }
       ],
