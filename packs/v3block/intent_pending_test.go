@@ -273,4 +273,19 @@ func TestLastAnswerCodeReadsTheOpsOwnCompletion(t *testing.T) {
 	if got := lastAnswerCode(h, 6, "snapshot_delete", "v1"); got != "" {
 		t.Errorf("op 6, a competitor before its invoke: code %q, want none", got)
 	}
+	// A later run repeats op numbers; only the latest window of the op
+	// counts. A clean latest window gives its code, after an earlier clean
+	// window and after an earlier ambiguous one alike.
+	step(1)
+	e := invoke("snapshot_delete", "v1")
+	complete(e, map[string]any{"code": "layout_busy"})
+	if got := lastAnswerCode(h, 1, "snapshot_delete", "v1"); got != "layout_busy" {
+		t.Errorf("op 1 repeated, a clean latest window: code %q, want layout_busy", got)
+	}
+	step(5)
+	e = invoke("snapshot_delete", "v1")
+	complete(e, map[string]any{"code": "queue_full"})
+	if got := lastAnswerCode(h, 5, "snapshot_delete", "v1"); got != "queue_full" {
+		t.Errorf("op 5 repeated, earlier ambiguous, latest clean: code %q, want queue_full", got)
+	}
 }
