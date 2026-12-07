@@ -142,7 +142,9 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       field (m0-own.sh cut: the bare answer for one port, PORT:answer for
       each of a list) answers timeout for every relay port, CUT_RELAYS[step]
       of them; then one heal of the same ports, completed ok, each probe
-      open or refused; and the cut held at least HOLD_MIN_S (the lease 30 s
+      open or refused (a port declared twice, or a probe field naming a
+      port twice, an entry not PORT:answer or a port not declared, is
+      UNKNOWN: no relay proven by it); and the cut held at least HOLD_MIN_S (the lease 30 s
       plus the skew 20 s: every re-grant barrier has passed at the heal).
       Anything missing is UNKNOWN. At the baseline: no cut or heal in the
       step (one there is UNKNOWN: the latencies are no no-cut reference).
@@ -162,8 +164,11 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       until its first ok answer after the heal (at most RECOVERY_S after
       it) are FENCE's and L4's, not L3's (a fenced or restarting holder's
       answer carries no code); the rest as above, the latency bound too.
-  L4 (failover cell)  from the heal's ok record, the probes of the cut
-      volumes only; the intent check only with a delete in the step.
+  L4 (failover cell)  from the ok completion of the heal CUT validates
+      (the first fault_restore of the cut's key after it; never another
+      fault's restore, whatever --recovery-from names), the probes of the
+      cut volumes only; the intent check only with a delete in the step.
+      The same heal ends L3's exemption.
   observations.heal_to_serve (failover cell; not a line: it moves no
       verdict)  per cut volume, the seconds from the heal's ok completion
       to its first ok answer after it, and that answer's seq.
@@ -851,9 +856,11 @@ def u5(recs, lo, w):
     return line(PASS, ['L4\'s window ends %.0f s after the first full answer, within %d s' % (span, U5_WINDOW_S)])
 
 
-def l4(recs, lo, hi, recovery_from, series, cell='snapshot', only=None):
+def l4(recs, lo, hi, recovery_from, series, cell='snapshot', only=None, anchor_at=None):
+    """anchor_at: (mono_ns, what) given by the cell (the failover cell's
+    validated heal), in place of anchor_of(recovery_from)."""
     fails, unknowns, notes = [], [], []
-    anchor, what = anchor_of(recs, lo, hi, recovery_from)
+    anchor, what = anchor_at if anchor_at is not None else anchor_of(recs, lo, hi, recovery_from)
     if anchor is None:
         return line(UNKNOWN, ['recovery: %s' % what]), None
     w = anchor + RECOVERY_S * 1e9
@@ -997,16 +1004,27 @@ def busy(recs, lo, hi):
 def probe_answers(text, ports):
     """{port: answer} of a cut's or heal's probe field: m0-own.sh writes the
     bare answer for one probe port and PORT:answer, comma separated, for a
-    list of them (each relay proven by its own probe)."""
+    list of them (each relay proven by its own probe). None when the field
+    is ambiguous: a port declared twice, an entry that is not PORT:answer,
+    a port answered twice, or an answer for a port not declared."""
     if not isinstance(text, str) or not ports:
         return {}
+    if len(set(ports)) != len(ports):
+        return None
     if len(ports) == 1 and not text.startswith(ports[0] + ':'):
         return {ports[0]: text}
     out = {}
     for part in text.split(','):
-        p, _, a = part.partition(':')
+        p, sep, a = part.partition(':')
+        if not sep or p in out or p not in ports:
+            return None
         out[p] = a
     return out
+
+
+def dup_ports(ports):
+    """The ports a probe_ports list names more than once."""
+    return sorted({p for p in ports if ports.count(p) > 1})
 
 
 def port_list(v):
@@ -1048,6 +1066,8 @@ def cut_line(recs, lo, hi, step, cut):
         return line(UNKNOWN, ['the cut seq %d names no cut set (args.cut_set): its volumes are not known' % applies[0]])
     unknowns, ci, cc = [], cut['inv'], cut['comp']
     want, ports = CUT_RELAYS[step], cut['ports']
+    if dup_ports(ports):
+        unknowns.append('the cut seq %d declares relay ports %s more than once: each relay is proven by its own probe' % (ci['seq'], dup_ports(ports)))
     if len(ports) != want:
         unknowns.append('the cut seq %d proves relay ports %s; step %s cuts %d group(s), each relay proven by its own probe'
                         % (ci['seq'], ports, step, want))
@@ -1055,7 +1075,10 @@ def cut_line(recs, lo, hi, step, cut):
         unknowns.append('the cut seq %d is not proven: %s' % (ci['seq'], 'never completed' if cc is None else 'outcome ' + cc['outcome']))
     else:
         got = probe_answers((cc.get('result') or {}).get('probe'), ports)
-        for p in ports:
+        if got is None:
+            unknowns.append("the cut seq %d's probe field %r is ambiguous (a port declared or answered twice, an entry not PORT:answer, "
+                            "or a port not declared): no relay's cut is proven" % (ci['seq'], (cc.get('result') or {}).get('probe')))
+        for p in ports if got is not None else ():
             if got.get(p) != 'timeout':
                 unknowns.append('relay port %s: the cut\'s probe answered %r, not timeout: that relay\'s cut is not proven' % (p, got.get(p)))
     hinv, hcomp = cut['heal_inv'], cut['heal_comp']
@@ -1063,13 +1086,18 @@ def cut_line(recs, lo, hi, step, cut):
         unknowns.append('no heal (fault_restore of %s) after the cut seq %d in the step' % (CUT_KEY, ci['seq']))
     else:
         hports = port_list((hinv.get('args') or {}).get('probe_ports'))
+        if dup_ports(hports):
+            unknowns.append('the heal seq %d declares relay ports %s more than once: each relay is proven by its own probe' % (hinv['seq'], dup_ports(hports)))
         if hports != ports:
             unknowns.append('the heal seq %d proves relay ports %s, the cut %s' % (hinv['seq'], hports, ports))
         if hcomp is None or hcomp['outcome'] != 'ok':
             unknowns.append('the heal seq %d is not proven: %s' % (hinv['seq'], 'never completed' if hcomp is None else 'outcome ' + hcomp['outcome']))
         else:
             got = probe_answers((hcomp.get('result') or {}).get('probe'), hports)
-            for p in hports:
+            if got is None:
+                unknowns.append("the heal seq %d's probe field %r is ambiguous (a port declared or answered twice, an entry not PORT:answer, "
+                                "or a port not declared): no relay's heal is proven" % (hinv['seq'], (hcomp.get('result') or {}).get('probe')))
+            for p in hports if got is not None else ():
                 if got.get(p) not in ('open', 'refused'):
                     unknowns.append('relay port %s: the heal\'s probe answered %r, not open or refused: that relay\'s heal is not proven' % (p, got.get(p)))
     if unknowns:
@@ -1113,6 +1141,19 @@ def fence_line(recs, cut, bound):
     return combine(fails, unknowns, notes)
 
 
+def cut_heal(cut):
+    """The failover cell's recovery anchor: the ok completion of the heal
+    the CUT line validates (cut_of: the first fault_restore of CUT_KEY after
+    the step's cut), never another fault's restore (anchor_of's verb match).
+    (None, why) when that heal has not completed ok."""
+    hinv, hcomp = cut['heal_inv'], cut['heal_comp']
+    if hinv is None:
+        return None, 'no heal (fault_restore of %s) after the cut seq %d' % (CUT_KEY, cut['inv']['seq'])
+    if hcomp is None or hcomp['outcome'] != 'ok':
+        return None, "the cut's heal seq %d did not complete ok" % hinv['seq']
+    return hcomp['mono_ns'], "the cut's heal (fault_restore of %s) ok seq %d" % (CUT_KEY, hcomp['seq'])
+
+
 def fence_skip(recs, cut):
     """Whether an operation is the cut's to judge (FENCE and L4), not L3's: an
     operation of a cut volume invoked from the cut's invocation until the
@@ -1120,7 +1161,7 @@ def fence_skip(recs, cut):
     fenced or restarting holder's answer carries no code)."""
     if cut is None:
         return None
-    heal = cut['heal_comp']['mono_ns'] if cut['heal_comp'] is not None else None
+    heal = cut_heal(cut)[0]
     until = {}
     for vol in cut['volumes']:
         if heal is None:
@@ -1252,7 +1293,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             if cut is None:
                 out['lines']['L4'], w = line(UNKNOWN, ['no cut record in the step: the cut volumes are not known']), None
             else:
-                out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, only=cut['volumes'])
+                out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, only=cut['volumes'], anchor_at=cut_heal(cut))
             out['lines']['FENCE'] = fence_line(recs, cut, serving_bound(product_dir))
             out['observations']['heal_to_serve'] = heal_to_serve(recs, cut)
         elif applies:

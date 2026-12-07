@@ -988,7 +988,7 @@ def proof(ports, answer):
     return answer if len(ps) == 1 else ','.join('%s:%s' % (p, answer) for p in ps)
 
 
-def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, heal_result=None, cut_args=None, hold=HOLD):
+def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, heal_result=None, cut_args=None, hold=HOLD, heal_args=None):
     """The green failover run: baseline, 1x (group A cut) and 2x (groups A
     and B cut), each 300 s, on four volumes. Each cut step's cut is invoked
     100 s in and proven 4 s later, the heal invoked `hold` after the proof;
@@ -997,7 +997,8 @@ def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, he
     there; its holder exits 75 and is relaunched by its unit once, 26 s
     after the proof. The bystanders answer ok throughout. The probe series
     and a load (150 writes and 150 reads per step) at 2 ms; samples every
-    10 s. cut_result / heal_result / cut_args override the 2x records."""
+    10 s. cut_result / heal_result / cut_args / heal_args override the 2x
+    records."""
     s = Seed()
     s.end = FEND
     s.observe(0, 'probe_series', {'every_seconds': 10, 'volumes': list(FVOLS)})
@@ -1015,13 +1016,14 @@ def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, he
         args = {'fault_key': 'net_cut:host0', 'process': 'cut-x', 'cut_set': ' '.join(vols), 'probe_ports': ports}
         res = {'probe': proof(ports, 'timeout'), 'at_ns': cc}
         hres = {'probe': proof(ports, 'open'), 'at_ns': hinv + S}
+        hargs = {'fault_key': 'net_cut:host0', 'process': 'cut-x', 'probe_ports': ports}
         if name == '2x':
             args = dict(args, **(cut_args or {}))
+            hargs = dict(hargs, **(heal_args or {}))
             res = dict(res, **(cut_result or {}))
             hres = dict(hres, **(heal_result or {}))
         s.op(ci, 'fault_apply', '', CUT_LAT, result=res, args=args, op='Env.NetCut')
-        s.op(hinv, 'fault_restore', '', S, result=hres, args={'fault_key': 'net_cut:host0', 'process': 'cut-x', 'probe_ports': ports},
-             op='Env.NetUncut')
+        s.op(hinv, 'fault_restore', '', S, result=hres, args=hargs, op='Env.NetUncut')
         for v in vols:
             s.observe(cc + 26 * S, 'unit_restart', {'volume': v, 'exit_status': 75, 'restart_sec': 5})
         windows.append((set(vols), cc + FENCE_S * S, hinv + S + recover))
@@ -1191,6 +1193,51 @@ class Failover(unittest.TestCase):
     def test_red_2x_heal_with_relay_b_not_proven_is_unknown(self):
         out = fjudge(run_failover(heal_result={'probe': '20004:open,20005:timeout'}))
         self.assertOnly(out, 'CUT', 'UNKNOWN')
+
+    # review P1-b: a port declared twice, or answered twice, proves no relay
+    def test_red_2x_one_relay_port_declared_twice_on_the_cut_and_the_heal_is_unknown(self):
+        out = fjudge(run_failover(cut_args={'probe_ports': '20004,20004'}, cut_result={'probe': '20004:timeout'},
+                                  heal_args={'probe_ports': '20004,20004'}, heal_result={'probe': '20004:open'}))
+        self.assertEqual(out['lines']['CUT']['verdict'], 'UNKNOWN', out['lines']['CUT'])
+        f = out['lines']['CUT']['findings']
+        self.assertTrue(any(x.startswith('the cut seq') and 'more than once' in x for x in f), f)
+        self.assertTrue(any(x.startswith('the heal seq') and 'more than once' in x for x in f), f)
+
+    def test_red_2x_cut_probe_answering_relay_b_twice_is_unknown(self):
+        out = fjudge(run_failover(cut_result={'probe': '20004:timeout,20005:open,20005:timeout'}))
+        self.assertOnly(out, 'CUT', 'UNKNOWN')
+        self.assertTrue(any('ambiguous' in x and 'cut seq' in x for x in out['lines']['CUT']['findings']), out['lines']['CUT'])
+
+    def test_red_2x_heal_probe_answering_relay_b_twice_is_unknown(self):
+        out = fjudge(run_failover(heal_result={'probe': '20004:open,20005:timeout,20005:open'}))
+        self.assertOnly(out, 'CUT', 'UNKNOWN')
+        self.assertTrue(any('ambiguous' in x and 'heal seq' in x for x in out['lines']['CUT']['findings']), out['lines']['CUT'])
+
+    def test_red_a_cut_probe_answering_an_undeclared_port_is_unknown(self):
+        out = fjudge(run_failover(cut_result={'probe': '20004:timeout,20005:timeout,20009:timeout'}))
+        self.assertOnly(out, 'CUT', 'UNKNOWN')
+
+    # review P1-a: L4 runs from the heal CUT validated, not the first ok
+    # fault_restore of any fault in the step
+    def test_red_an_unrelated_earlier_restore_does_not_anchor_failover_recovery(self):
+        def edit(s):
+            s.op(FSTEPS['2x'][0] + 20 * S, 'fault_restore', '', S, args={'fault_key': 'net_cut:host1', 'process': 'cut-y'}, op='Env.NetUncut')
+        out = fjudge(run_failover(recover=75 * S, edit=edit))
+        self.assertEqual(out['lines']['L4']['verdict'], 'FAIL', out['lines']['L4'])
+        self.assertTrue(any('v001' in f and "the cut's heal" in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_failover_recovery_names_the_validated_heal(self):
+        out = fjudge(run_failover())
+        self.assertTrue(any("the cut's heal (fault_restore of net_cut:host0) ok seq" in n for n in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_red_a_heal_not_completed_ok_leaves_l4_unknown(self):
+        def edit(s):
+            for e in s.ev:
+                if e[2].get('op') == 'Env.NetUncut' and e[2]['kind'] == 'complete' and e[0] > FSTEPS['2x'][0]:
+                    e[2]['outcome'] = 'unknown'
+        out = fjudge(run_failover(edit=edit))
+        self.assertEqual(out['lines']['L4']['verdict'], 'UNKNOWN', out['lines']['L4'])
+        self.assertTrue(any('did not complete ok' in u for u in out['lines']['L4']['findings']), out['lines']['L4'])
 
     def test_red_a_cut_held_under_the_barrier_is_unknown(self):
         out = fjudge(run_failover(hold=40 * S))
