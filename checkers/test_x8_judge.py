@@ -119,9 +119,6 @@ class RedFail(unittest.TestCase):
         self.assertEqual(j['verdict'], 'FAIL', j)
         self.assertIn('not decided by the probe', ' '.join(j['fail']))
 
-    def test_red_cli_guard_condition_while_every_condition_was_stripped(self):
-        j = judge(stripped(cli=(FCC,)))
-        self.assertEqual(j['verdict'], 'FAIL', j)
 
     def test_red_the_safety_oracle_fails(self):
         j = judge(stripped(), checks={'C0': {'verdict': 'PASS'}, 'VF': {'verdict': 'FAIL'}})
@@ -144,12 +141,6 @@ class RedUnknown(unittest.TestCase):
 
     def test_red_a_404_with_no_code_is_setup(self):
         self.assertUnknown(judge(stripped(answered=False, present=False, http=404, code=None)), '404 with no code')
-
-    def test_red_cli_printed_no_guard(self):
-        self.assertUnknown(judge(stripped(cli=())), 'no guard line')
-
-    def test_red_no_cli_run(self):
-        self.assertUnknown(judge(stripped(cli_runs=0)), 'no CLI run')
 
     def test_red_a_guard_read_not_paired_with_an_incarnation(self):
         self.assertUnknown(judge(stripped(pid='999')), 'incarnation')
@@ -185,6 +176,54 @@ class RedUnknown(unittest.TestCase):
 
     def test_red_twin_with_strip_lines_is_not_unarmed(self):
         self.assertUnknown(judge(twin(lines=[strip_line()]), mode='none'), 'unarmed')
+
+
+class CliGuardIsAnObservation(unittest.TestCase):
+    # The CLI's guard comes from a line it prints, not a typed field: it is
+    # recorded and noted, and decides neither FAIL nor PASS.
+    def notes(self, j):
+        return ' '.join(j.get('notes') or [])
+
+    def test_cli_guard_condition_while_stripped_is_a_note_not_a_fail(self):
+        j = judge(stripped(cli=(FCC,)))
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertEqual(j['fail'], [])
+        self.assertIn('disagrees with the holder', self.notes(j))
+        self.assertEqual(j['cli'][0]['guards'], [FCC])
+
+    def test_cli_printed_no_guard_is_a_note(self):
+        j = judge(stripped(cli=()))
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertIn('no guard line', self.notes(j))
+
+    def test_no_cli_run_is_a_note(self):
+        j = judge(stripped(cli_runs=0))
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertIn('no CLI run', self.notes(j))
+
+    def test_cli_agreeing_with_the_holder_adds_no_note(self):
+        j = judge(stripped())
+        self.assertEqual(j.get('notes'), [], j)
+
+    def test_cli_alone_cannot_pass(self):
+        h = Hist()
+        h.proxy_start()
+        h.strip()
+        h.attach()
+        h.cli_delete((PRR,))
+        h.record([strip_line()])
+        j = judge(h)
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('no holder chunk status', ' '.join(j['unknown']))
+
+    def test_cli_cannot_rescue_a_holder_fail(self):
+        j = judge(stripped(holder=FCC, cli=(PRR,)))
+        self.assertEqual(j['verdict'], 'FAIL', j)
+
+    def test_twin_cli_disagreeing_is_a_note(self):
+        j = judge(twin(cli=(PRR,)), mode='none')
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertIn('disagrees with the holder', self.notes(j))
 
 
 if __name__ == '__main__':

@@ -180,15 +180,6 @@ class RedUnknown(unittest.TestCase):
     def test_red_the_settle_read_is_not_typed(self):
         self.assertUnknown(judge(armed(settle_error='chunk show: exit 1 code "unavailable"')), 'settle read')
 
-    def test_red_cli_guard_page_reread_only(self):
-        self.assertUnknown(judge(armed(first_guards=['page_reread_only'])), 'precondition')
-
-    def test_red_repeat_guard_page_reread_only(self):
-        self.assertUnknown(judge(armed(repeat_guards=['page_reread_only'])), 'precondition')
-
-    def test_red_cli_printed_no_guard(self):
-        self.assertUnknown(judge(armed(first_guards=[])), 'precondition')
-
     def test_red_holder_guard_page_reread_only(self):
         self.assertUnknown(judge(armed(holder='page_reread_only')), 'precondition')
 
@@ -219,6 +210,39 @@ class RedUnknown(unittest.TestCase):
         h = twin()
         h.record([hold_line()])
         self.assertUnknown(judge(h, mode='none'), 'unarmed')
+
+
+class CliGuardIsAnObservation(unittest.TestCase):
+    # The CLI's guard comes from a line it prints, not a typed field: the
+    # precondition is the holder's typed metadata_guard alone; the CLI's is
+    # recorded, and one that disagrees is a note.
+    def notes(self, j):
+        return ' '.join(j.get('notes') or [])
+
+    def test_cli_guard_page_reread_only_is_a_note(self):
+        j = judge(armed(first_guards=['page_reread_only']))
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertIn('disagrees with the holder', self.notes(j))
+
+    def test_repeat_guard_page_reread_only_is_a_note(self):
+        j = judge(armed(repeat_guards=['page_reread_only']))
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertIn('disagrees with the holder', self.notes(j))
+
+    def test_cli_printed_no_guard_is_a_note(self):
+        j = judge(armed(first_guards=[]))
+        self.assertEqual(j['verdict'], 'PASS', j)
+        self.assertIn('no guard line', self.notes(j))
+
+    def test_cli_guards_are_recorded(self):
+        j = judge(armed())
+        self.assertEqual(j.get('notes'), [], j)
+        self.assertTrue(j.get('cli_guards'), j)
+
+    def test_cli_guard_cannot_stand_in_for_the_holder(self):
+        j = judge(armed(holder_present=False))
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('precondition', ' '.join(j['unknown']))
 
 
 if __name__ == '__main__':
