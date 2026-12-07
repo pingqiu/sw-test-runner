@@ -114,7 +114,7 @@ func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg ch
 		return nil, fmt.Errorf("v3_snapshot_churn: drain: no load_summary of step %s in the history: no churn to drain", cfg.step)
 	}
 	// Every operation of the step's churn (and of earlier drains of it).
-	past := &churnLog{path: path, prefix: prefix + "-", recs: map[uint64]*churnOpRec{}, latest: map[string]uint64{}}
+	past := &churnLog{historyTail: historyTail{path: path}, prefix: prefix + "-", recs: map[uint64]*churnOpRec{}, latest: map[string]uint64{}}
 	ops, err := past.ops()
 	if err != nil {
 		return nil, fmt.Errorf("v3_snapshot_churn: drain: history read: %w", err)

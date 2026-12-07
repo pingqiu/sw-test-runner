@@ -118,9 +118,28 @@ func (c churnConfig) target() float64 { return c.rate * c.factor }
 // churnLoadParams are the load's own params, refused on a drain.
 var churnLoadParams = []string{"duration", "inflight", "rate", "measured_rate", "rate_factor", "max_inflight"}
 
+// loadStepVolumes reads a load's step and volumes (v3_snapshot_churn and
+// v3_capacity_load): a load step name, and volumes, none repeated.
+func loadStepVolumes(get func(string) string) (string, []string, error) {
+	step := get("step")
+	if !slices.Contains(loadStepNames, step) {
+		return "", nil, fmt.Errorf("step %q: one of %v", step, loadStepNames)
+	}
+	vols := strings.Fields(get("volumes"))
+	if len(vols) == 0 {
+		return "", nil, errors.New("no volumes")
+	}
+	for i, v := range vols {
+		if slices.Contains(vols[:i], v) {
+			return "", nil, fmt.Errorf("volume %s is repeated", v)
+		}
+	}
+	return step, vols, nil
+}
+
 func churnParse(act tr.Action) (churnConfig, error) {
 	get := func(k string) string { return optionalParam(act, k) }
-	c := churnConfig{step: get("step")}
+	var c churnConfig
 	switch m := get("mode"); m {
 	case "", "load":
 	case "drain":
@@ -128,17 +147,9 @@ func churnParse(act tr.Action) (churnConfig, error) {
 	default:
 		return c, fmt.Errorf("mode %q: load (the default) or drain", m)
 	}
-	if !slices.Contains(loadStepNames, c.step) {
-		return c, fmt.Errorf("step %q: one of %v", c.step, loadStepNames)
-	}
-	c.vols = strings.Fields(get("volumes"))
-	if len(c.vols) == 0 {
-		return c, errors.New("no volumes")
-	}
-	for i, v := range c.vols {
-		if slices.Contains(c.vols[:i], v) {
-			return c, fmt.Errorf("volume %s is repeated", v)
-		}
+	var err error
+	if c.step, c.vols, err = loadStepVolumes(get); err != nil {
+		return c, err
 	}
 	if c.drain {
 		for _, k := range churnLoadParams {
@@ -159,11 +170,27 @@ func churnParse(act tr.Action) (churnConfig, error) {
 	if get("retry_interval") != "" {
 		return c, errors.New("retry_interval belongs to the drain, not the load")
 	}
-	d, err := time.ParseDuration(get("duration"))
-	if err != nil || d <= 0 || d > sampleMaxSeconds*time.Second {
-		return c, fmt.Errorf("duration %q: a Go duration above 0, at most %d s", get("duration"), sampleMaxSeconds)
+	if c.duration, err = loadDuration(get, "duration"); err != nil {
+		return c, err
 	}
-	c.duration = d
+	return c, loadLoopParse(get, &c)
+}
+
+// loadDuration is the Go duration param k: above 0, at most
+// sampleMaxSeconds.
+func loadDuration(get func(string) string, k string) (time.Duration, error) {
+	d, err := time.ParseDuration(get(k))
+	if err != nil || d <= 0 || d > sampleMaxSeconds*time.Second {
+		return 0, fmt.Errorf("%s %q: a Go duration above 0, at most %d s", k, get(k), sampleMaxSeconds)
+	}
+	return d, nil
+}
+
+// loadLoopParse reads a load's loop (v3_snapshot_churn and
+// v3_capacity_load): inflight (the closed loop), or the open loop's base
+// rate (rate, else measured_rate), rate_factor and max_inflight.
+func loadLoopParse(get func(string) string, c *churnConfig) error {
+	var err error
 	count := func(k string) (int, error) {
 		n, err := strconv.Atoi(get(k))
 		if err != nil || n < 1 || n > churnMaxInflight {
@@ -181,38 +208,36 @@ func churnParse(act tr.Action) (churnConfig, error) {
 	if in := get("inflight"); in != "" {
 		for _, k := range []string{"rate", "measured_rate", "rate_factor", "max_inflight"} {
 			if get(k) != "" {
-				return c, fmt.Errorf("inflight and %s: %s belongs to the open loop", k, k)
+				return fmt.Errorf("inflight and %s: %s belongs to the open loop", k, k)
 			}
 		}
 		c.inflight, err = count("inflight")
-		return c, err
+		return err
 	}
 	// The open loop's base rate: the recorded baseline when given (never a
 	// fall back past a malformed one), else this run's measured baseline.
 	switch rate, measured := get("rate"), get("measured_rate"); {
 	case rate != "":
 		if c.rate, err = pos("rate", rate); err != nil {
-			return c, err
+			return err
 		}
 		c.source = "recorded"
 	case measured != "":
 		if c.rate, err = pos("measured_rate", measured); err != nil {
-			return c, err
+			return err
 		}
 		c.source = "this_run"
 	default:
-		return c, errors.New("no mode: inflight (closed loop), or rate or measured_rate with max_inflight (open loop)")
+		return errors.New("no mode: inflight (closed loop), or rate or measured_rate with max_inflight (open loop)")
 	}
 	c.factor = 1
 	if raw := get("rate_factor"); raw != "" {
 		if c.factor, err = pos("rate_factor", raw); err != nil {
-			return c, err
+			return err
 		}
 	}
-	if c.maxInflight, err = count("max_inflight"); err != nil {
-		return c, err
-	}
-	return c, nil
+	c.maxInflight, err = count("max_inflight")
+	return err
 }
 
 func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -247,39 +272,15 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	if err != nil {
 		return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
 	}
-	c := &churner{actx: actx, node: act.Node, create: create, del: del, log: log, prefix: prefix, fail: make(chan struct{})}
+	c := &churner{actx: actx, node: act.Node, create: create, del: del, log: log, prefix: prefix}
+	c.fail = make(chan struct{})
 	for _, v := range cfg.vols {
 		c.vols = append(c.vols, &churnVol{name: v})
 	}
-
-	octx := context.WithoutCancel(ctx) // an operation runs to its own runner deadline
-	start := time.Now()
-	end := start.Add(cfg.duration)
-	var wg sync.WaitGroup
-	if cfg.inflight > 0 {
-		for i := 0; i < cfg.inflight; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for time.Now().Before(end) && ctx.Err() == nil && !c.failed() {
-					c.do(octx, c.next())
-				}
-			}()
-		}
-	} else {
-		c.openLoop(ctx, octx, cfg, start, &wg)
-	}
-	// The window is the step's duration, however fast the operations.
-	if wait := time.Until(end); wait > 0 {
-		t := time.NewTimer(wait)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-		case <-c.fail:
-		}
-		t.Stop()
-	}
-	wg.Wait()
+	c.run(ctx, cfg, cfg.duration, func() func(context.Context) {
+		op := c.next()
+		return func(octx context.Context) { c.do(octx, op) }
+	})
 
 	ops, lerr := log.ops()
 	res := churnSummary(cfg, prefix, ops)
@@ -304,13 +305,83 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	return map[string]string{"value": achieved}, nil
 }
 
+// loadRun is a load's pacing (v3_snapshot_churn and v3_capacity_load):
+// the closed or the open loop over a window, the slots shed, and the
+// runner errors (the first one stops new starts).
+type loadRun struct {
+	shed atomic.Int64
+
+	errMu  sync.Mutex
+	errs   []string
+	closed bool
+	fail   chan struct{} // closed at the first runner error (made by the load)
+}
+
+func (l *loadRun) failed() bool {
+	select {
+	case <-l.fail:
+		return true
+	default:
+		return false
+	}
+}
+
+// runnerError books a runner error (never a product answer) and stops new
+// starts.
+func (l *loadRun) runnerError(msg string) {
+	l.errMu.Lock()
+	defer l.errMu.Unlock()
+	l.errs = append(l.errs, msg)
+	if !l.closed {
+		l.closed = true
+		close(l.fail)
+	}
+}
+
+// run runs the load from now for window: the closed loop (cfg.inflight
+// workers, each issuing its next operation as soon as its last one
+// answered) or the open loop (openLoop). next chooses the next operation
+// when called and returns its run. The window ends early when ctx ends or
+// at the first runner error; run returns once every operation started has
+// answered (each runs to its own runner deadline).
+func (l *loadRun) run(ctx context.Context, cfg churnConfig, window time.Duration, next func() func(context.Context)) {
+	octx := context.WithoutCancel(ctx) // an operation runs to its own runner deadline
+	start := time.Now()
+	end := start.Add(window)
+	var wg sync.WaitGroup
+	if cfg.inflight > 0 {
+		for i := 0; i < cfg.inflight; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for time.Now().Before(end) && ctx.Err() == nil && !l.failed() {
+					next()(octx)
+				}
+			}()
+		}
+	} else {
+		l.openLoop(ctx, octx, cfg, window, start, &wg, next)
+	}
+	// The window is its whole length, however fast the operations.
+	if wait := time.Until(end); wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+		case <-l.fail:
+		}
+		t.Stop()
+	}
+	wg.Wait()
+}
+
 // openLoop starts slot k at start + k / target for every slot inside the
 // window, each in its own goroutine while fewer than max_inflight are in
 // flight, shed otherwise. Slots missed by a late tick are taken in the next
 // one (started or shed by the same rule): none is silently dropped.
-func (c *churner) openLoop(ctx, octx context.Context, cfg churnConfig, start time.Time, wg *sync.WaitGroup) {
+func (l *loadRun) openLoop(ctx, octx context.Context, cfg churnConfig, window time.Duration, start time.Time, wg *sync.WaitGroup, next func() func(context.Context)) {
 	target := cfg.target()
-	slots := int64(math.Ceil(cfg.duration.Seconds() * target))
+	slots := int64(math.Ceil(window.Seconds() * target))
 	period := time.Duration(float64(time.Second) / target)
 	if period < churnMinPeriod {
 		period = churnMinPeriod
@@ -325,16 +396,16 @@ func (c *churner) openLoop(ctx, octx context.Context, cfg churnConfig, start tim
 		}
 		for ; k < due; k++ {
 			if inflight.Load() >= int64(cfg.maxInflight) {
-				c.shed.Add(1)
+				l.shed.Add(1)
 				continue
 			}
 			inflight.Add(1)
 			wg.Add(1)
-			op := c.next()
+			op := next()
 			go func() {
 				defer wg.Done()
 				defer inflight.Add(-1)
-				c.do(octx, op)
+				op(octx)
 			}()
 		}
 		if k >= slots {
@@ -344,7 +415,7 @@ func (c *churner) openLoop(ctx, octx context.Context, cfg churnConfig, start tim
 		case <-tick.C:
 		case <-ctx.Done():
 			return
-		case <-c.fail:
+		case <-l.fail:
 			return
 		}
 	}
@@ -358,16 +429,14 @@ type churner struct {
 	del    tr.ActionHandlerFunc
 	log    *churnLog
 	prefix string
+	loadRun
 
-	shed  atomic.Int64
 	spent atomic.Int64
 
 	mu   sync.Mutex
 	vols []*churnVol
 	turn int
 	n    int
-	errs []string
-	fail chan struct{} // closed at the first runner error
 }
 
 type churnVol struct {
@@ -385,15 +454,6 @@ type churnOp struct {
 	vol    *churnVol
 	delete bool
 	snap   churnSnap
-}
-
-func (c *churner) failed() bool {
-	select {
-	case <-c.fail:
-		return true
-	default:
-		return false
-	}
 }
 
 // next is the next operation: the next volume in turn, its oldest snapshot
@@ -438,10 +498,7 @@ func (c *churner) do(ctx context.Context, op churnOp) {
 		op.vol.deleting = false
 	}
 	if err != nil {
-		c.errs = append(c.errs, fmt.Sprintf("%s %s %s: %v", action, op.vol.name, op.snap.name, err))
-		if !c.failed() {
-			close(c.fail)
-		}
+		c.runnerError(fmt.Sprintf("%s %s %s: %v", action, op.vol.name, op.snap.name, err))
 		return
 	}
 	switch {
@@ -469,62 +526,90 @@ type churnOpRec struct {
 // grows: invokes of snapshot and snapshot_delete naming a snapshot with
 // the churn's prefix, and their completes.
 type churnLog struct {
-	mu     sync.Mutex
-	path   string
+	mu sync.Mutex
+	historyTail
 	prefix string
-	off    int64
-	skip   bool // the first line read may be cut: dropped (none of ours)
 	recs   map[uint64]*churnOpRec
 	order  []uint64
 	latest map[string]uint64 // verb+" "+name -> its latest invoke's seq
 }
 
 func newChurnLog(path, prefix string) (*churnLog, error) {
-	st, err := os.Stat(path)
+	t, err := newHistoryTail(path)
 	if err != nil {
 		return nil, err
 	}
-	l := &churnLog{path: path, prefix: prefix + "-", recs: map[uint64]*churnOpRec{}, latest: map[string]uint64{}}
-	// From the byte before the file's end then: through the first newline
-	// is a line written before this churn started (or the newline ending
-	// the last one), never one of ours.
-	if st.Size() > 0 {
-		l.off, l.skip = st.Size()-1, true
+	return &churnLog{historyTail: t, prefix: prefix + "-", recs: map[uint64]*churnOpRec{}, latest: map[string]uint64{}}, nil
+}
+
+// historyTail reads a history file's whole lines as it grows.
+type historyTail struct {
+	path string
+	off  int64
+	skip bool // the first line read may be cut: dropped
+}
+
+// newHistoryTail tails path from now: from the byte before the file's end,
+// so through the first newline is a line written before (or the newline
+// ending the last one), never a later one.
+func newHistoryTail(path string) (historyTail, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return historyTail{}, err
 	}
-	return l, nil
+	t := historyTail{path: path}
+	if st.Size() > 0 {
+		t.off, t.skip = st.Size()-1, true
+	}
+	return t, nil
+}
+
+// lines is every whole line appended since the last read.
+func (t *historyTail) lines() ([][]byte, error) {
+	f, err := os.Open(t.path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(t.off, io.SeekStart); err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	last := bytes.LastIndexByte(b, '\n')
+	if last < 0 {
+		return nil, nil
+	}
+	b = b[:last+1]
+	t.off += int64(len(b))
+	if t.skip {
+		i := bytes.IndexByte(b, '\n')
+		b, t.skip = b[i+1:], false
+	}
+	var out [][]byte
+	for _, line := range bytes.Split(bytes.TrimSuffix(b, []byte("\n")), []byte("\n")) {
+		if len(line) > 0 {
+			out = append(out, line)
+		}
+	}
+	return out, nil
 }
 
 // catchUp reads every whole line appended since the last read.
 func (l *churnLog) catchUp() error {
-	f, err := os.Open(l.path)
+	lines, err := l.lines()
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err := f.Seek(l.off, io.SeekStart); err != nil {
-		return err
-	}
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return err
-	}
-	last := bytes.LastIndexByte(b, '\n')
-	if last < 0 {
-		return nil
-	}
-	b = b[:last+1]
-	l.off += int64(len(b))
-	if l.skip {
-		i := bytes.IndexByte(b, '\n')
-		b, l.skip = b[i+1:], false
-	}
-	for _, line := range bytes.Split(bytes.TrimSuffix(b, []byte("\n")), []byte("\n")) {
-		if len(line) == 0 || !bytes.Contains(line, []byte(`"kind":"complete"`)) && !bytes.Contains(line, []byte(l.prefix)) {
+	for _, line := range lines {
+		if !bytes.Contains(line, []byte(`"kind":"complete"`)) && !bytes.Contains(line, []byte(l.prefix)) {
 			continue
 		}
 		var r tr.HistoryRecord
 		if err := json.Unmarshal(line, &r); err != nil {
-			return fmt.Errorf("history line at %d: %w", l.off, err)
+			return fmt.Errorf("history line before %d: %w", l.off, err)
 		}
 		switch r.Kind {
 		case tr.HistoryInvoke:

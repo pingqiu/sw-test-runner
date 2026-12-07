@@ -310,9 +310,11 @@ func TestL7WindowFitsU5(t *testing.T) {
 // baseline_min_ok ok completions of each verb, baseline_duration its cap.
 // The arithmetic, with baseline_op_seconds the slowest operation the sizing
 // allows (an assumption until the smoke measures it):
-//   operations  = baseline_duration / baseline_op_seconds
-//   cuts        = operations / (cut_every + 1)       >= MIN_BASELINE
-//   writes      = operations x cut_every / (cut_every + 1) >= MIN_BASELINE
+//
+//	operations  = baseline_duration / baseline_op_seconds
+//	cuts        = operations / (cut_every + 1)       >= MIN_BASELINE
+//	writes      = operations x cut_every / (cut_every + 1) >= MIN_BASELINE
+//
 // i.e. duration x cut rate x N >= MIN_BASELINE, with the cut rate per
 // volume 1 / (N x (cut_every + 1) x op_seconds). And the baseline must not
 // fill the store before 1x: its uploads, at most (baseline_min_ok + N)

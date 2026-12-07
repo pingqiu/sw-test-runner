@@ -168,15 +168,13 @@ func capSummaries(t *testing.T, p string) []map[string]any {
 }
 
 // storeSample records the sampler's store sample (kind store) with the
-// given writable volumes, as v3_sample_resources does; its seq.
-func storeSample(t *testing.T, actx *tr.ActionContext, writable int) uint64 {
+// given writable volumes, as v3_sample_resources does.
+func storeSample(t *testing.T, actx *tr.ActionContext, writable int) {
 	t.Helper()
-	before := actx.History.NextSeq()
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "sampler", Verb: "resource_sample",
 		Result: map[string]any{"kind": "store", "tick": 1, "max_volumes": 2, "free_volumes": 0, "writable_volumes": writable, "state": "active"}}); err != nil {
 		t.Fatal(err)
 	}
-	return before
 }
 
 // writeRound is the declared write's round pattern (product/actions.json
@@ -422,14 +420,13 @@ func TestCapacityLoadUntilFullByAStoreSample(t *testing.T) {
 	f := &capFake{latency: map[string]time.Duration{"write": time.Millisecond, "cut": time.Millisecond}}
 	actx, p := capCtx(t, f)
 	storeSample(t, actx, 0) // before the start: not this load's
-	var want uint64
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		time.Sleep(300 * time.Millisecond)
 		storeSample(t, actx, 3)
 		time.Sleep(300 * time.Millisecond)
-		want = storeSample(t, actx, 0)
+		storeSample(t, actx, 0)
 	}()
 	t0 := time.Now()
 	out, err := capRun(t, actx, capParams(map[string]string{"until": "full", "hold": "500ms", "fill_max": "20s", "inflight": "1"}))
@@ -438,6 +435,12 @@ func TestCapacityLoadUntilFullByAStoreSample(t *testing.T) {
 	}
 	<-done
 	_ = actx.History.Close()
+	var want uint64 // the last store sample with no writable volume: the one after the start
+	for _, r := range historyRecords(t, p) {
+		if r.Kind == tr.HistoryObserve && r.Verb == "resource_sample" && r.Result["writable_volumes"] == float64(0) {
+			want = r.Seq
+		}
+	}
 	s := capSummaries(t, p)[0]
 	full, _ := s["full"].(map[string]any)
 	if out["value"] != "full" || full == nil || full["by"] != "store_sample" || full["seq"] != float64(want) {

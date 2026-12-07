@@ -95,6 +95,8 @@ func RegisterPack(r *tr.Registry) {
 	// The L-8 load: stepped-rate snapshot create and delete churn through the
 	// typed handlers, one load_summary at its end (churn.go).
 	r.RegisterFunc("v3_snapshot_churn", tr.TierBlock, v3SnapshotChurn)
+	// The L-7 capacity storm's write load (capacity_load.go).
+	r.RegisterFunc("v3_capacity_load", tr.TierBlock, v3CapacityLoad)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).

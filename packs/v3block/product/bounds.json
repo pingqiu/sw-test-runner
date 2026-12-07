@@ -680,6 +680,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "capacity_load.go: capacityPoll const capacityCutTimeoutMax",
+    "value": "3600",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity_load.go: capacityPoll time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
     "value": "100ms",
     "basis": "unmeasured"
@@ -700,7 +710,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "churn.go: (*churner).openLoop float64(time.Second) / target",
+    "id": "churn.go: (*loadRun).openLoop float64(time.Second) / target",
     "value": "derived",
     "basis": "param: rate"
   },
@@ -710,7 +720,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "churn.go: churnParse sampleMaxSeconds * time.Second",
+    "id": "churn.go: loadDuration sampleMaxSeconds * time.Second",
     "value": "168h0m0s",
     "basis": "unmeasured"
   },
@@ -1282,6 +1292,156 @@
   {
     "id": "killstart.go: waitStopped 50 * time.Millisecond",
     "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[4] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[5] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[6] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[7] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[8] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env after_duration unclassified 300s",
+    "value": "300",
+    "basis": "param: after_duration"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env baseline_duration unclassified 15m",
+    "value": "15",
+    "basis": "param: baseline_duration"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env baseline_op_seconds",
+    "value": "2s",
+    "basis": "param: baseline_op_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env cut_timeout_seconds",
+    "value": "50s",
+    "basis": "param: cut_timeout_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env fill_max unclassified 30m",
+    "value": "30",
+    "basis": "param: fill_max"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env hold unclassified 300s",
+    "value": "300",
+    "basis": "param: hold"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "param: probe_lead"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "param: recovery_hold"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "param: sample_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "param: series_cap_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[2] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l7-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l7-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: timeout",
+    "value": "3h",
     "basis": "unmeasured"
   },
   {
