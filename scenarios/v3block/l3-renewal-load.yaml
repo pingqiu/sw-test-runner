@@ -725,8 +725,11 @@ phases:
       # The evidence a stalled read needs, beside the daemons' logs: the
       # host's kernel log of the run (NVMe/TCP controller resets, keep-alive
       # timeouts) and the holders' own logs (written under the volumes'
-      # root). Never fails the judge phase: what could not be gathered is
-      # said in the exec's output.
+      # root). Best effort, never the run's verdict: each part runs under
+      # its own budget (STEP_S seconds, coreutils timeout, which ends the
+      # part's whole process group), five parts at most 5 x (20 + 2) s, well
+      # inside the action's 2m; log/evidence.txt says per part ok, timeout
+      # (partial) or failed, and the step always exits 0.
       - action: exec
         node: host
         timeout: 2m
@@ -734,14 +737,31 @@ phases:
         env.SINCE: "{{ run_start_epoch }}"
         cmd: |
           set -u
+          STEP=${STEP_S:-20}
+          mkdir -p "$WORK/log/holders"
+          ev="$WORK/log/evidence.txt"
+          : > "$ev"
+          part() {
+            name=$1; shift
+            timeout -k 2 "$STEP" "$@"; rc=$?
+            case $rc in
+              0) echo "$name: ok" ;;
+              124|137) echo "$name: timeout after ${STEP}s (partial)" ;;
+              *) echo "$name: failed (exit $rc)" ;;
+            esac >> "$ev"
+            return $rc
+          }
           # The kernel log and the holders' logs may be root's: read them
           # with sudo when it needs no password, and hand the copies back.
-          S=""; sudo -n true 2>/dev/null && S="sudo -n"
-          mkdir -p "$WORK/log/holders"
-          $S journalctl -k --since "@$SINCE" -o short-iso-precise --no-pager > "$WORK/log/kernel.log" 2>&1 || { echo "journalctl -k failed; dmesg instead" >> "$WORK/log/kernel.log"; $S dmesg -T >> "$WORK/log/kernel.log" 2>&1; }
-          for f in "$WORK"/vol/*.log; do [ -e "$f" ] && $S cp -p "$f" "$WORK/log/holders/"; done
-          [ -z "$S" ] || $S chown -R "$(id -u):$(id -g)" "$WORK/log/holders"
-          echo "kernel log: $(wc -l < "$WORK/log/kernel.log") lines; holder logs: $(ls "$WORK/log/holders" | wc -l)"
+          S=""
+          part sudo sudo -n true 2>/dev/null && S="sudo -n"
+          part kernel $S journalctl -k --since "@$SINCE" -o short-iso-precise --no-pager > "$WORK/log/kernel.log" 2>&1 ||
+            part kernel_dmesg $S dmesg -T >> "$WORK/log/kernel.log" 2>&1
+          part holders $S sh -c 'for f in "$1"/vol/*.log; do [ -e "$f" ] || continue; cp -p "$f" "$1/log/holders/" || exit 1; done' _ "$WORK"
+          [ -z "$S" ] || part chown $S chown -R "$(id -u):$(id -g)" "$WORK/log/holders"
+          present=$(timeout 5 sh -c 'ls "$1"/vol/*.log 2>/dev/null | wc -l' _ "$WORK")
+          echo "holders: $(ls "$WORK/log/holders" | wc -l) of ${present:-?} copied" >> "$ev"
+          cat "$ev"
           exit 0
       - action: collect_path
         node: host

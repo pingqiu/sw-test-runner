@@ -188,7 +188,8 @@ func TestReadbackIsTheResolvers(t *testing.T) {
 // resets, or one at once), summarized run-length for the record.
 func TestDeviceOfTraceRecordsEveryScanState(t *testing.T) {
 	x := loopExecutor(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	n := (&ruleNode{}).on("looptab", answer{out: "done\n"}, answer{out: "done\n"}, answer{out: "dev loop3\ndev loop4\ndone\n"}, answer{out: "dev loop9\ndone\n"})
 	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", time.Second)
 	if dev != "/dev/loop9" || why != "" {
@@ -222,9 +223,29 @@ func TestDeviceOfTraceRecordsEveryScanState(t *testing.T) {
 // absent one by the scan's own duration.
 func TestDeviceOfTraceTellsASlowScanFromAnAbsentDevice(t *testing.T) {
 	x := loopExecutor(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	n := (&ruleNode{}).on("looptab", answer{out: "dev loop9\ndone\n", delay: 150 * time.Millisecond})
-	dev, _, scans := x.DeviceOfTrace(context.Background(), n, "loop", "s1", time.Second)
+	dev, _, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", time.Second)
 	if dev != "/dev/loop9" || ScanSummary(scans) != "one" || SlowestScan(scans) < int64(100*time.Millisecond) {
 		t.Fatalf("a slow scan of a present device: %q %q slowest %d ns", dev, ScanSummary(scans), SlowestScan(scans))
+	}
+}
+
+// A scan that stalls past the caller's deadline: the deadline reaches the
+// scan (through the node's context), the lookup returns at it, not at the
+// stall, and its trace names the unreadable scan.
+func TestDeviceOfTraceReturnsAtTheCallersDeadlineOnAStalledScan(t *testing.T) {
+	x := loopExecutor(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	n := (&ruleNode{}).on("looptab", answer{out: "dev loop9\ndone\n", delay: time.Hour})
+	start := time.Now()
+	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", 30*time.Second)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the lookup held %s past a 200 ms deadline", took)
+	}
+	if dev != "" || why == "" || ScanSummary(scans) != DeviceUnreadable {
+		t.Fatalf("a stalled scan: %q %q %q", dev, why, ScanSummary(scans))
 	}
 }

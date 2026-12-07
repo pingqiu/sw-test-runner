@@ -365,7 +365,7 @@ func TestL3BundleCarriesTheKernelLogAndTheHolderLogs(t *testing.T) {
 		switch {
 		case name == "exec" && a["save_as"] == "run_start_epoch" && saved < 0:
 			saved = i
-		case name == "exec" && strings.Contains(cmd, `journalctl -k --since "@$SINCE"`) && strings.Contains(cmd, `"$WORK"/vol/*.log`) && gather < 0:
+		case name == "exec" && strings.Contains(cmd, `journalctl -k --since "@$SINCE"`) && strings.Contains(cmd, `/vol/*.log`) && strings.Contains(cmd, `log/evidence.txt`) && gather < 0:
 			if a["env.SINCE"] != "{{ run_start_epoch }}" {
 				t.Fatalf("the kernel log's start is %v, want {{ run_start_epoch }}", a["env.SINCE"])
 			}
@@ -376,5 +376,113 @@ func TestL3BundleCarriesTheKernelLogAndTheHolderLogs(t *testing.T) {
 	}
 	if !(saved >= 0 && saved < gather && gather < collect) {
 		t.Fatalf("run start saved at %d, kernel and holder logs gathered at %d, the log directory collected at %d: want saved < gathered < collected", saved, gather, collect)
+	}
+}
+
+// gatherCmd is the scenario's judge-phase kernel and holder log gathering.
+func gatherCmd(t *testing.T) string {
+	t.Helper()
+	for _, a := range l3ActionOrder(t) {
+		if a.action == "exec" && strings.Contains(a.cmd, `journalctl -k --since "@$SINCE"`) {
+			return a.cmd
+		}
+	}
+	t.Fatal("no kernel and holder log gathering in the scenario")
+	return ""
+}
+
+// runGather runs the gathering as written under bash, in its own process
+// group, with fake journalctl, dmesg and sudo first on PATH, a per-part
+// budget of stepS seconds, and a watchdog that kills the group (and Cleanup
+// again, before the work directory is removed).
+func runGather(t *testing.T, bash, journalctl string, stepS int, watchdog time.Duration) (work string, out []byte, err error, took time.Duration) {
+	t.Helper()
+	if _, e := exec.LookPath("timeout"); e != nil {
+		t.Skip("needs coreutils timeout")
+	}
+	work = t.TempDir()
+	for _, d := range []string{"fake", "vol", "log"} {
+		if e := os.MkdirAll(filepath.Join(work, d), 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	fakes := map[string]string{
+		"journalctl": journalctl,
+		"dmesg":      `echo "[dmesg] nvme nvme3: fake line"`,
+		"sudo":       `exit 1`, // no passwordless sudo: the gathering runs as the user
+	}
+	for name, body := range fakes {
+		if e := os.WriteFile(filepath.Join(work, "fake", name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, f := range []string{"srv1.1.log", "srv2.2.log"} {
+		if e := os.WriteFile(filepath.Join(work, "vol", f), []byte("holder line\n"), 0o644); e != nil {
+			t.Fatal(e)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), watchdog)
+	defer cancel()
+	run := exec.CommandContext(ctx, bash, "-c", gatherCmd(t))
+	ownGroup(run)
+	run.Cancel = func() error { return killGroup(run) }
+	run.WaitDelay = 2 * time.Second
+	run.Env = append(os.Environ(), "PATH="+filepath.Join(work, "fake")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"WORK="+work, "SINCE=1", fmt.Sprintf("STEP_S=%d", stepS))
+	t.Cleanup(func() { killGroup(run) })
+	start := time.Now()
+	out, err = run.CombinedOutput()
+	return work, out, err, time.Since(start)
+}
+
+func readEvidence(t *testing.T, work string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(work, "log", "evidence.txt"))
+	if err != nil {
+		t.Fatalf("no evidence file: %v", err)
+	}
+	return string(b)
+}
+
+// The gathering is best effort under its own budget: a journalctl that never
+// returns is ended at the per-part budget (with the process it started), the
+// dmesg fallback and the holder copies still run, log/evidence.txt says the
+// kernel log timed out, and the step exits 0 well inside the action's 2m
+// timeout. The green twin: a prompt journalctl is ok and no fallback runs.
+func TestL3GatheringIsBestEffortUnderItsOwnBudget(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	work, out, err, took := runGather(t, bash, `echo $$ > "$WORK/journalctl.pid"; exec sleep 1000`, 1, 60*time.Second)
+	if err != nil || took > 20*time.Second {
+		t.Fatalf("a stalled journalctl: exit %v after %s (want 0 within the budget): %s", err, took, out)
+	}
+	ev := readEvidence(t, work)
+	for _, want := range []string{"kernel: timeout", "kernel_dmesg: ok", "holders: ok", "holders: 2 of 2 copied"} {
+		if !strings.Contains(ev, want) {
+			t.Fatalf("evidence %q lacks %q (%s)", ev, want, out)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(work, "log", "kernel.log")); !strings.Contains(string(b), "[dmesg] nvme nvme3: fake line") {
+		t.Fatalf("the dmesg fallback is not in the kernel log: %q", b)
+	}
+	raw, rerr := os.ReadFile(filepath.Join(work, "journalctl.pid"))
+	var pid int
+	if rerr != nil || func() bool { _, e := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); return e != nil }() {
+		t.Fatalf("the fake journalctl never ran: %v %q", rerr, raw)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for processAlive(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the stalled journalctl (pid %d) outlived its budget", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	work, out, err, _ = runGather(t, bash, `echo "kernel: fake line"`, 1, 60*time.Second)
+	ev = readEvidence(t, work)
+	if err != nil || !strings.Contains(ev, "kernel: ok") || strings.Contains(ev, "kernel_dmesg") || !strings.Contains(ev, "holders: 2 of 2 copied") {
+		t.Fatalf("a prompt journalctl: exit %v, evidence %q (%s)", err, ev, out)
 	}
 }
