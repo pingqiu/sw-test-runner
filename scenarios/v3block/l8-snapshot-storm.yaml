@@ -56,6 +56,11 @@
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed -env port_base=22000 -env run_tag=l8a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l8-snapshot-storm.yaml
+#
+# A baseline-only run (a measured rate toward the recorded_rate median,
+# Q3): the same command with -env steps=baseline and without
+# recorded_rate; the rated steps dispatch nothing and the judge reads
+# no 1x or 2x window (UNKNOWN), so the run never PASSes.
 
 name: v3block-l8-snapshot-storm
 timeout: 3h
@@ -82,6 +87,10 @@ env:
   # The 1x base rate, operations per second: the recorded baseline (see
   # the header). Empty: this run's measured baseline, rate_source this_run.
   recorded_rate: ""
+  # steps: all runs every step; baseline runs the baseline only (no rated
+  # load, add or crash), a measured rate toward the recorded_rate median
+  # (Q3). The judge then reads no 1x or 2x window (UNKNOWN).
+  steps: "all"
   # The probe series: its lbas (outside the load's range: refused
   # otherwise), its period (the spec's 10 s) and its client (never the
   # load's). The sampler's period. Both run at most series_cap_seconds.
@@ -126,6 +135,7 @@ env:
 
 env_enums:
   count: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  steps: ["all", "baseline"]
 
 topology:
   nodes:
@@ -329,26 +339,26 @@ phases:
 
   - name: step-1x
     actions:
-      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
-      - {action: v3_snapshot_churn, node: host, step: 1x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ churn_max_inflight }}"}
-      - {action: v3_load_step, node: host, step: 1x, edge: stop}
-      - {action: v3_snapshot_churn, node: host, mode: drain, step: 1x, volumes: "{{ pool }}"}
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, step: 1x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ churn_max_inflight }}", when: {var: steps, equals: all}}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop, when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, mode: drain, step: 1x, volumes: "{{ pool }}", when: {var: steps, equals: all}}
   - name: step-1x-end
     actions: *step_end
 
   - name: step-2x
     actions:
-      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: "kill {{ crash_process }}"}
-      - {action: v3_snapshot_churn, node: host, step: 2x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ churn_max_inflight }}"}
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: "kill {{ crash_process }}", when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, step: 2x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ churn_max_inflight }}", when: {var: steps, equals: all}}
       # The declared crash, after the load and inside the window: SIGKILL of
       # the named holder by its recorded identity (a declared kill: L2 does
       # not count its exit), its relaunch with its recorded command line,
       # and a healthy point before the stop record.
-      - {action: v3_op_kill, node: host, process: "{{ crash_process }}"}
-      - {action: v3_op_restart, node: host, process: "{{ crash_process }}"}
-      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
-      - {action: v3_load_step, node: host, step: 2x, edge: stop}
-      - {action: v3_snapshot_churn, node: host, mode: drain, step: 2x, volumes: "{{ pool }}"}
+      - {action: v3_op_kill, node: host, process: "{{ crash_process }}", when: {var: steps, equals: all}}
+      - {action: v3_op_restart, node: host, process: "{{ crash_process }}", when: {var: steps, equals: all}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: steps, equals: all}}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop, when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, mode: drain, step: 2x, volumes: "{{ pool }}", when: {var: steps, equals: all}}
   - name: step-2x-end
     actions: *step_end
 

@@ -61,6 +61,11 @@
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l7a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l7-capacity-storm.yaml
+#
+# A baseline-only run (a measured rate toward the recorded_rate median,
+# Q3): the same command with -env steps=baseline and without
+# recorded_rate; the rated steps dispatch nothing and the judge reads
+# no 1x or 2x window (UNKNOWN), so the run never PASSes.
 
 name: v3block-l7-capacity-storm
 timeout: 3h
@@ -107,6 +112,10 @@ env:
   # The 1x base rate, operations per second: the recorded baseline (see
   # the header). Empty: this run's measured baseline, rate_source this_run.
   recorded_rate: ""
+  # steps: all runs every step; baseline runs the baseline only (no rated
+  # load, add or crash), a measured rate toward the recorded_rate median
+  # (Q3). The judge then reads no 1x or 2x window (UNKNOWN).
+  steps: "all"
   # Each fill's answer (full or not_full), set by the step.
   full_1x: ""
   full_2x: ""
@@ -146,6 +155,7 @@ env:
 
 env_enums:
   count: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  steps: ["all", "baseline"]
 
 topology:
   nodes:
@@ -383,8 +393,8 @@ phases:
 
   - name: step-1x
     actions:
-      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
-      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", save_as: full_1x}
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", save_as: full_1x, when: {var: steps, equals: all}}
       # The capacity add, how an operator adds capacity: L4's anchor.
       - action: v3_op_weed_volume_add
         node: host
@@ -397,14 +407,14 @@ phases:
         max: "{{ add_max }}"
         when: {var: full_1x, equals: full}
       - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_duration }}", cut_first: "true", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", when: {var: full_1x, equals: full}}
-      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop, when: {var: steps, equals: all}}
   - name: step-1x-end
     actions: *step_end
 
   - name: step-2x
     actions:
-      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
-      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", save_as: full_2x}
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", save_as: full_2x, when: {var: steps, equals: all}}
       # The capacity add, how an operator adds capacity: L4's anchor.
       - action: v3_op_weed_volume_add
         node: host
@@ -417,7 +427,7 @@ phases:
         max: "{{ add_max }}"
         when: {var: full_2x, equals: full}
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_duration }}", cut_first: "true", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", when: {var: full_2x, equals: full}}
-      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop, when: {var: steps, equals: all}}
   - name: step-2x-end
     actions: *step_end
 
