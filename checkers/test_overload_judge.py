@@ -175,10 +175,37 @@ class Red(unittest.TestCase):
             s.op(STEP2X[0] + 100 * S, 'cut', 'v002', S, outcome='unknown', result={'code': 'disk_on_fire'}, op='HolderInterface.Commit')
         self.assertOnly(judge(run_seed(edit=edit)), 'L3', 'FAIL')
 
-    def test_red_a_code_with_no_product_emitter_fails(self):
-        # the outcomes table marks queue_full on a cut as having no emitter: a finding
+    def test_a_code_with_no_product_emitter_is_typed_and_contradicts_its_row(self):
+        # queue_full on a cut: the outcomes table says no product path emits
+        # it. It names the resource, so L3 takes it as typed; the observation
+        # proves the table's reading wrong, a separate named finding.
         def edit(s):
             s.op(STEP2X[0] + 100 * S, 'cut', 'v002', S, outcome='unknown', result={'code': 'queue_full'}, op='HolderInterface.Commit')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['verdict'], 'PASS', out)
+        rc = out['outcomes_row_contradicted']
+        self.assertEqual([(c['verb'], c['code']) for c in rc], [('cut', 'queue_full')], rc)
+        self.assertTrue(isinstance(rc[0]['seq'], int) and rc[0]['row'], rc)
+        self.assertEqual(judge(run_seed())['outcomes_row_contradicted'], [])
+
+    def test_snapshot_delete_is_not_bound_by_the_baseline_ratio(self):
+        # An ok delete on the operation path can include the holder's own
+        # resume of up to 30 s: a 2x step's ok p99 jumps by design.
+        def edit(s):
+            for j in range(120):
+                s.op(BASE[0] + S + j * 2 * S, 'snapshot_delete', 'v001', 2 * MS, args={'name': 'b%d' % j}, op='SnapshotRemoval.DeleteSnap')
+                s.op(STEP2X[0] + S + j * 2 * S, 'snapshot_delete', 'v001', 25 * S, args={'name': 'x%d' % j}, op='SnapshotRemoval.DeleteSnap')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+        self.assertTrue(any('snapshot_delete' in f and 'not bound' in f for f in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    def test_red_another_verb_is_still_bound_by_the_ratio(self):
+        # the same jump on snapshot (create): one attempt per queued job, no
+        # in-product retry, so it stays judged
+        def edit(s):
+            for j in range(120):
+                s.op(BASE[0] + S + j * 2 * S, 'snapshot', 'v001', 2 * MS, args={'name': 'b%d' % j}, op='SnapshotCreation.Create')
+                s.op(STEP2X[0] + S + j * 2 * S, 'snapshot', 'v001', 25 * S, args={'name': 'x%d' % j}, op='SnapshotCreation.Create')
         self.assertOnly(judge(run_seed(edit=edit)), 'L3', 'FAIL')
 
     def test_red_a_2x_p99_at_11x_the_baseline_fails(self):
@@ -362,6 +389,49 @@ class Safety(unittest.TestCase):
         self.assertEqual(oj.safety_line(res(C1={'verdict': 'UNKNOWN', 'findings': ['x']}))['verdict'], 'UNKNOWN')
         both = res(C0={'verdict': 'FAIL', 'fail_kind': 'violation', 'findings': ['a']}, VF={'verdict': 'FAIL', 'fail_kind': 'coverage', 'findings': ['b']})
         self.assertEqual(oj.safety_line(both)['verdict'], 'FAIL')
+
+    def captured(self, recs):
+        seen = []
+
+        def cap(lines):
+            seen.append([json.loads(l) for l in lines])
+            return {'verdict': 'PASS', 'findings': []}
+        out = judge(recs, safety=cap)
+        return out, (seen[0] if seen else None)
+
+    def test_safety_judges_the_probe_series_only(self):
+        # The load traffic is judged by L2 and L3; the safety checkers see
+        # the probes (their own LBAs, one writer each) and every observation.
+        out, seen = self.captured(run_seed())
+        self.assertEqual(out['lines']['L1']['verdict'], 'PASS', out['lines']['L1'])
+        ops = [r for r in seen if r['kind'] == 'invoke' and r['verb'] in ('write', 'read')]
+        self.assertTrue(ops and all((r.get('args') or {}).get('probe') is True for r in ops), [r for r in ops if not (r.get('args') or {}).get('probe')][:2])
+        self.assertTrue(any(r['kind'] == 'observe' and r.get('verb') == 'resource_sample' for r in seen))
+        self.assertFalse(any(r['kind'] == 'invoke' and r['verb'] in ('cut', 'snapshot_delete') for r in seen))
+        self.assertEqual(seen[-1]['kind'], 'end')
+
+    def test_red_a_load_write_on_a_probe_lba_is_unknown(self):
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'write', 'v001', 2 * MS, args={'lba': 7, 'sha256': 'load'})
+        out, seen = self.captured(run_seed(edit=edit))
+        self.assertIsNone(seen, 'the safety checkers ran on probes the load touched')
+        self.assertEqual(out['lines']['L1']['verdict'], 'UNKNOWN', out['lines']['L1'])
+        self.assertTrue(any('probe LBA' in f for f in out['lines']['L1']['findings']), out['lines']['L1'])
+
+    def test_red_a_load_write_with_no_readable_lba_is_unknown(self):
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'write', 'v001', 2 * MS, args={'sha256': 'load'})
+        out, seen = self.captured(run_seed(edit=edit))
+        self.assertIsNone(seen)
+        self.assertEqual(out['lines']['L1']['verdict'], 'UNKNOWN', out['lines']['L1'])
+
+    def test_red_two_probe_writers_on_one_lba_is_unknown(self):
+        def edit(s):
+            s._add(100 * S + 5 * MS, {'kind': 'invoke', 'client': 'c2', 'op': 'HolderInterface.Write', 'verb': 'write',
+                                      'volume': 'v001', 'args': {'probe': True, 'lba': 7, 'sha256': 'other'}})
+        out, seen = self.captured(run_seed(edit=edit))
+        self.assertIsNone(seen)
+        self.assertEqual(out['lines']['L1']['verdict'], 'UNKNOWN', out['lines']['L1'])
 
     def test_the_real_checkers_judge_a_real_history(self):
         lines = FIXTURE.read_text(encoding='utf-8').splitlines()
