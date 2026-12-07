@@ -3,7 +3,10 @@
 package v3block
 
 import (
+	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -21,5 +24,28 @@ func killGroup(cmd *exec.Cmd) error {
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
 
-// processAlive reports whether pid still names a running process.
-func processAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+// processAlive reports whether pid still runs: its /proc/<pid>/stat exists
+// and its state is neither Z (a zombie, dead but not reaped: a PID 1 that
+// does not reap leaves one, and kill(pid, 0) still succeeds on it) nor X.
+func processAlive(pid int) bool {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	s := string(raw)
+	i := strings.LastIndexByte(s, ')') // the command name may hold spaces or parens
+	if i < 0 || i+2 >= len(s) {
+		return false
+	}
+	switch s[i+2] {
+	case 'Z', 'X':
+		return false
+	}
+	return true
+}
+
+// procAvailable reports whether /proc carries process states here.
+func procAvailable() bool {
+	_, err := os.Stat("/proc/self/stat")
+	return err == nil
+}

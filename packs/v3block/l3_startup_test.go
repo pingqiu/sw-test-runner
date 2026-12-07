@@ -231,10 +231,10 @@ func serveWaitBash(t *testing.T) string {
 // directory with the fake v3ctl script fake and bound seconds. The child runs
 // in its own process group, owned by a watchdog: past watchdog its context
 // kills the whole group (bash and whatever it started, a fake v3ctl in
-// flight included), WaitDelay bounds the wait for the pipes, and Cleanup
-// kills the group again before the work directory is removed. killed reports
-// the watchdog firing.
-func runServeWait(t *testing.T, bash, fake string, bound int, watchdog time.Duration) (work string, out []byte, err error, took time.Duration, killed bool) {
+// flight included; with wholeGroup false, bash only: the negative control),
+// WaitDelay bounds the wait for the pipes, and Cleanup kills the group again
+// before the work directory is removed. killed reports the watchdog firing.
+func runServeWait(t *testing.T, bash, fake string, bound int, watchdog time.Duration, wholeGroup bool) (work string, out []byte, err error, took time.Duration, killed bool) {
 	t.Helper()
 	work = t.TempDir()
 	for _, d := range []string{"bin", "log", "tls"} {
@@ -250,6 +250,9 @@ func runServeWait(t *testing.T, bash, fake string, bound int, watchdog time.Dura
 	run := exec.CommandContext(ctx, bash, "-c", serveWaitCmd(t))
 	ownGroup(run)
 	run.Cancel = func() error { return killGroup(run) }
+	if !wholeGroup { // the negative control: the watchdog kills bash only
+		run.Cancel = func() error { return run.Process.Kill() }
+	}
 	run.WaitDelay = 2 * time.Second
 	run.Env = append(os.Environ(), "WORK="+work, "MP=1", fmt.Sprintf("BOUND=%d", bound))
 	t.Cleanup(func() { killGroup(run) }) // registered after TempDir: runs before its removal
@@ -274,7 +277,7 @@ func TestL3ServingWaitHonorsItsBound(t *testing.T) {
 		{"never answers", "exit 3", false, 6 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, out, err, took, killed := runServeWait(t, bash, c.fake, 3, 20*time.Second)
+			_, out, err, took, killed := runServeWait(t, bash, c.fake, 3, 20*time.Second, true)
 			if killed {
 				t.Fatalf("the wait was killed by its 20 s watchdog after %s: it did not honor its 3 s bound: %s", took, out)
 			}
@@ -291,15 +294,11 @@ func TestL3ServingWaitHonorsItsBound(t *testing.T) {
 	}
 }
 
-// The watchdog reaches every process of the wait, not only bash: a fake
-// v3ctl that blocks forever (recording its pid) is killed with its group
-// when the watchdog fires, before the work directory is removed.
-func TestL3ServingWaitWatchdogKillsAnInFlightCall(t *testing.T) {
-	bash := serveWaitBash(t)
-	work, out, _, took, killed := runServeWait(t, bash, `echo $$ > "$WORK/fake.pid"; exec sleep 1000`, 60, 2*time.Second)
-	if !killed {
-		t.Fatalf("a blocking v3ctl under a 60 s bound: the 2 s watchdog did not fire (took %s): %s", took, out)
-	}
+// blockingFake records its pid and blocks forever (exec keeps the pid).
+const blockingFake = `echo $$ > "$WORK/fake.pid"; exec sleep 1000`
+
+func fakePid(t *testing.T, work string) int {
+	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(work, "fake.pid"))
 	if err != nil {
 		t.Fatalf("the fake v3ctl never ran: %v", err)
@@ -308,11 +307,47 @@ func TestL3ServingWaitWatchdogKillsAnInFlightCall(t *testing.T) {
 	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); err != nil || pid <= 0 {
 		t.Fatalf("fake pid %q", raw)
 	}
+	return pid
+}
+
+// The watchdog reaches every process of the wait, not only bash: a fake
+// v3ctl that blocks forever is killed with its group when the watchdog fires,
+// before the work directory is removed. Dead means its /proc entry is gone or
+// a zombie (state Z): an unreaped zombie is dead, though kill(pid, 0) still
+// succeeds on it.
+func TestL3ServingWaitWatchdogKillsAnInFlightCall(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	work, out, _, took, killed := runServeWait(t, bash, blockingFake, 60, 2*time.Second, true)
+	if !killed {
+		t.Fatalf("a blocking v3ctl under a 60 s bound: the 2 s watchdog did not fire (took %s): %s", took, out)
+	}
+	pid := fakePid(t, work)
 	deadline := time.Now().Add(5 * time.Second)
 	for processAlive(pid) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the in-flight fake v3ctl (pid %d) outlived the watchdog: only bash was killed", pid)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The negative control: a watchdog that kills bash only leaves the in-flight
+// fake v3ctl running, and the witness sees it alive (the Cleanup's group
+// kill then ends it). A witness that called every process dead would pass
+// the test above vacuously.
+func TestL3ServingWaitWitnessSeesASurvivorOfABashOnlyKill(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	work, out, _, took, killed := runServeWait(t, bash, blockingFake, 60, 2*time.Second, false)
+	if !killed {
+		t.Fatalf("the 2 s watchdog did not fire (took %s): %s", took, out)
+	}
+	if pid := fakePid(t, work); !processAlive(pid) {
+		t.Fatalf("after a bash-only kill the fake v3ctl (pid %d) reads as dead: the witness cannot see a survivor", pid)
 	}
 }
