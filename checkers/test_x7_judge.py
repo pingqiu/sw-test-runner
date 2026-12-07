@@ -73,7 +73,23 @@ class Judge(unittest.TestCase):
         h.lost('v008', 102 * S, 103 * S)
         j = xj.judge(h.recs)
         self.assertEqual(j['verdict'], 'FAIL')
-        self.assertIn('v008 fenced inside its validity', ' '.join(j['fail']))
+        self.assertIn('v008 fenced inside the restart budget (a product defect', ' '.join(j['fail']))
+
+    def test_restart_budget_at_the_product_defaults_is_9_6_s(self):
+        # B = V_min - the link's reconnect back-off (up to 2.4 s), a prompt
+        # connect assumed
+        j = xj.judge(run(5.9).recs)
+        self.assertEqual(j['budget_s'], 9.6)
+        self.assertIn('prompt connect', j['connect_assumption'])
+
+    def test_red_a_fence_past_the_restart_budget_is_not_called_a_product_defect(self):
+        h = run(10.5, vols=7)
+        h.lost('v008', 105 * S, 106 * S)
+        j = xj.judge(h.recs)
+        self.assertEqual(j['verdict'], 'FAIL')
+        fails = ' '.join(j['fail'])
+        self.assertIn('v008 fenced past the restart budget', fails)
+        self.assertNotIn('product defect', fails)
 
     def test_red_master_not_answering_within_its_bound_fails(self):
         j = xj.judge(run(60.0, restart='timeout').recs)
