@@ -628,7 +628,7 @@ func portOf(addr string) string { return declared.PortOf(addr) }
 // restart: at it or above), AND the status and NVMe listeners are held by
 // it; a restart connects the kernel host only when no controller of the
 // volume's NQN is left.
-func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool) (string, map[string]any) {
+func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool, dispatched func()) (string, map[string]any) {
 	// A host in a namespace: its listeners, its launch and its status inside
 	// it; the guest (the scan, the connect, the device) stays in the root
 	// namespace and dials the host's NVMe address through the veth.
@@ -654,7 +654,15 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 	logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
 	// Through the unit wrapper (faults.go): the holder keeps its own pid, and
 	// its exit status lands in a per-launch file.
-	stdout, stderr, code, err := node.Run(ctx, holderLaunchCmd(argv, logPath))
+	// dispatched (if given) marks the launch's dispatch: called here, after
+	// the preparation, and again by a runner that holds the command for a
+	// session permit when it lets it go, so its last call is the dispatch.
+	lctx := ctx
+	if dispatched != nil {
+		dispatched()
+		lctx = atDispatch(ctx, dispatched)
+	}
+	stdout, stderr, code, err := node.Run(lctx, holderLaunchCmd(argv, logPath))
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
 		return fail("start: " + firstLine(stderr))

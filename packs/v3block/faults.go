@@ -1122,11 +1122,16 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 // exited together late by N launch times, and that lateness would be the
 // runner's, not the product's. Each relaunch is an observe record
 // "unit_restart" carrying, on the history's clock (ns), exit_ts (the exit:
-// the look's time minus the exit's age on the host's clock), due_ts (exit_ts
-// + RestartSec) and launch_ts (when the runner began the launch), next to
-// exited_ms_before and restart_sec. The records are written in spec order
-// once every launch returned. A holder whose status is not written yet is
-// looked at again at the next step.
+// the look's time minus the exit's age on the host's clock, an upper-bound
+// estimate from one remote age sample, not an exact event time across the
+// two clocks), due_ts (exit_ts + RestartSec) and launch_ts (when the launch
+// command was dispatched: after its session permit and the launch's
+// preparation, so a delay there is the runner's and shows as launch_ts -
+// due_ts), next to exited_ms_before and restart_sec. Every volume of the
+// spec is read before any holder is relaunched: a bad volume state stops the
+// step with no launch made, never with a launch left unrecorded. The records
+// are written in spec order once every launch returned. A holder whose
+// status is not written yet is looked at again at the next step.
 func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runner) error {
 	pol, err := loadUnitPolicy(ctx, actx, node, e)
 	if err != nil {
@@ -1144,14 +1149,17 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		res                   map[string]any
 		launched              bool
 	}
-	var due []*relaunch
-	var wg sync.WaitGroup
+	var vols []*opVolume
 	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
 		v, err := loadVolume(actx, n)
 		if err != nil {
-			wg.Wait()
 			return err
 		}
+		vols = append(vols, v)
+	}
+	var due []*relaunch
+	var wg sync.WaitGroup
+	for _, v := range vols {
 		if !held(v) || v.PID == "" || v.Extra["exit_file"] == "" || v.Extra["killed_pid"] == v.PID {
 			continue
 		}
@@ -1182,8 +1190,8 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 				case <-time.After(wait):
 				}
 			}
-			r.launchTS = actx.History.Now()
-			r.out, r.res = e.launchHolder(ctx, lim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true)
+			stamp := func() { r.launchTS = actx.History.Now() }
+			r.out, r.res = e.launchHolder(ctx, lim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
 			r.launched = true
 		}()
 	}
@@ -1240,6 +1248,7 @@ func (s sessionLimit) Run(ctx context.Context, cmd string) (string, string, int,
 		return "", "", -1, err
 	}
 	defer func() { <-s.sem }()
+	dispatching(ctx)
 	return s.inner.Run(ctx, cmd)
 }
 
@@ -1248,7 +1257,25 @@ func (s sessionLimit) RunRoot(ctx context.Context, cmd string) (string, string, 
 		return "", "", -1, err
 	}
 	defer func() { <-s.sem }()
+	dispatching(ctx)
 	return s.inner.RunRoot(ctx, cmd)
+}
+
+// dispatchKey carries, for one command, the function a runner that holds a
+// command back (sessionLimit) calls when it lets the command go: the caller's
+// own stamp before the call is then moved past the wait.
+type dispatchKey struct{}
+
+// atDispatch is ctx carrying f for the command run with it.
+func atDispatch(ctx context.Context, f func()) context.Context {
+	return context.WithValue(ctx, dispatchKey{}, f)
+}
+
+// dispatching calls the function ctx carries, if any.
+func dispatching(ctx context.Context) {
+	if f, ok := ctx.Value(dispatchKey{}).(func()); ok {
+		f()
+	}
 }
 
 // v3OpRestart starts a killed daemon again (product/actions.json lists it
