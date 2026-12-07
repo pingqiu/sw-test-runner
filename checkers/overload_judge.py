@@ -61,6 +61,17 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       budget is UNKNOWN (no record shows how many cleaning passes ran);
       no delete after the anchor is UNKNOWN; a typed stuck-intent answer
       (STUCK_CODES) is a FAIL.
+  BUSY  the storm's REFUSALS measure, on the history's typed codes: per
+      volume and verb (SNAPSHOT_VERBS: the pending slot refuses deletes and
+      nothing shows it refuses creates, so an ok create never ends a busy
+      delete run), the operations in invoke order over the whole history; a
+      busy run starts at the invoke of an answer with a code in BUSY_CODES
+      and lasts to the completion of the first later answered operation of
+      that volume and verb with another outcome: the clear is observed at
+      the answer that ends the run. Only runs that start in the step count. A run longer than the budget busy_clear_s_max is a
+      FAIL. A run that no later answer ends (busy at the history's end, or
+      followed only by operations never answered) is UNKNOWN, a FAIL once
+      it already lasts past the budget at the history's end.
   COVERAGE  a probe gap (per volume and kind) or a resource sample gap above
       GAP_FACTOR x its every, from the step's start to the end of L4's
       window, is UNKNOWN.
@@ -98,7 +109,7 @@ import os
 import sys
 
 PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
-LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
+LINES = ('L1', 'L2', 'L3', 'L4', 'BUSY', 'COVERAGE')
 STEPS = ('baseline', '1x', '2x')
 BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
@@ -110,6 +121,7 @@ RECOVERY_S = 60              # the probe series answers ok within this, s
 BUSY_BUDGET = 3              # the runner's retry budget: busy answers of one delete
 BUSY_CODES = ('layout_busy', 'queue_full')
 STUCK_CODES = ('delete_intent_stuck',)   # the product's typed stuck intent, when it lands
+SNAPSHOT_VERBS = ('snapshot', 'snapshot_delete')   # the operations a volume's pending slot blocks
 GAP_FACTOR = 2               # a gap above GAP_FACTOR x every is UNKNOWN
 PROBE_VERBS = ('write', 'read')
 # Verbs whose ok latency is not bound by the baseline ratio, with the reason:
@@ -133,6 +145,7 @@ BUDGET_KEYS = {
     'rss_slope_mib_h_max': "a holder's RSS growth after warm-up, MiB/h",
     'host_mem_pct_max': 'host memory in use, %',
     'fds_max': "any holder's open descriptors",
+    'busy_clear_s_max': "a volume's longest busy run of snapshot operations, s",
 }
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -640,6 +653,55 @@ def coverage(recs, lo, w, series, interval):
     return combine([], unknowns, notes)
 
 
+# --- BUSY --------------------------------------------------------------------
+
+def busy(recs, lo, hi, budgets):
+    """The longest busy run per volume of the runs that start in the step."""
+    budget = float(budgets['busy_clear_s_max'])
+    end = recs[-1]['mono_ns']
+    per = {}
+    for i, c in product_ops(recs):
+        if i['verb'] in SNAPSHOT_VERBS:
+            per.setdefault((i['volume'], i['verb']), []).append((i, c))
+    fails, unknowns, notes = [], [], []
+    for key in sorted(per):
+        vol = '%s %s' % key
+        runs, cur = [], None          # cur: [start_ns, end_ns, first_seq, last_seq, closed]
+        for i, c in per[key]:
+            code = code_of(c) if c is not None else None
+            if c is not None and code in BUSY_CODES:
+                if cur is None:
+                    cur = [i['mono_ns'], c['mono_ns'], i['seq'], c['seq'], False]
+                else:
+                    cur[1], cur[3] = max(cur[1], c['mono_ns']), c['seq']
+            elif c is not None and cur is not None:
+                cur[1], cur[3], cur[4] = c['mono_ns'], c['seq'], True
+                runs.append(cur)
+                cur = None
+        if cur is not None:
+            runs.append(cur)
+        runs = [r for r in runs if lo <= r[0] <= hi]
+        if not runs:
+            continue
+        for start, last, a, b, closed in runs:
+            span = (last - start) / 1e9
+            if not closed:
+                open_s = (end - start) / 1e9
+                if open_s > budget:
+                    fails.append('busy %s: a run from seq %d not ended by the history\'s end, %.1f s, beyond busy_clear_s_max %g s'
+                                 % (vol, a, open_s, budget))
+                else:
+                    unknowns.append('busy %s: a run from seq %d (last busy seq %d, %.1f s) not shown to clear: no later answered '
+                                    'operation of that volume and verb with another outcome' % (vol, a, b, span))
+            elif span > budget:
+                fails.append('busy %s: a run of %.1f s (seqs %d..%d), beyond busy_clear_s_max %g s' % (vol, span, a, b, budget))
+        longest = max(runs, key=lambda r: r[1] - r[0])
+        notes.append('busy %s: longest run %.1f s (seqs %d..%d), %d runs' % (vol, (longest[1] - longest[0]) / 1e9, longest[2], longest[3], len(runs)))
+    if not notes:
+        notes.append('no busy answer of a snapshot operation in the step')
+    return combine(fails, unknowns, notes)
+
+
 # --- the judge ---------------------------------------------------------------
 
 def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety):
@@ -674,6 +736,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         out['lines']['L2'] = l2(recs, lo, hi, budgets, interval)
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'])
         out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series)
+        out['lines']['BUSY'] = busy(recs, lo, hi, budgets)
         out['lines']['COVERAGE'] = coverage(recs, lo, w if w is not None else hi, series, interval)
     except (Unjudged, hc.Malformed) as e:
         for name in LINES[1:]:

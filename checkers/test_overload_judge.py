@@ -26,7 +26,8 @@ BASE = (10 * S, 310 * S)      # the baseline step
 STEP2X = (400 * S, 700 * S)   # the 2x step
 END = 800 * S                 # the history's end record
 
-BUDGETS = {'min_samples': 10, 'rss_mib_max': 256, 'rss_slope_mib_h_max': 10000, 'host_mem_pct_max': 80, 'fds_max': 1000}
+BUDGETS = {'min_samples': 10, 'rss_mib_max': 256, 'rss_slope_mib_h_max': 10000, 'host_mem_pct_max': 80, 'fds_max': 1000,
+           'busy_clear_s_max': 600}
 
 
 def safety_pass(lines):
@@ -130,8 +131,8 @@ def lines_of(recs):
     return [json.dumps(r) for r in recs]
 
 
-def judge(recs, step='2x', safety=safety_pass, **kw):
-    return oj.judge(lines_of(recs), step, dict(BUDGETS), safety=safety, **kw)
+def judge(recs, step='2x', safety=safety_pass, budgets=None, **kw):
+    return oj.judge(lines_of(recs), step, dict(BUDGETS, **(budgets or {})), safety=safety, **kw)
 
 
 def verdicts(out):
@@ -141,7 +142,7 @@ def verdicts(out):
 class Green(unittest.TestCase):
     def test_typed_refusals_only_passes_every_line(self):
         out = judge(run_seed())
-        self.assertEqual(verdicts(out), {'L1': 'PASS', 'L2': 'PASS', 'L3': 'PASS', 'L4': 'PASS', 'COVERAGE': 'PASS'}, out)
+        self.assertEqual(verdicts(out), {'L1': 'PASS', 'L2': 'PASS', 'L3': 'PASS', 'L4': 'PASS', 'BUSY': 'PASS', 'COVERAGE': 'PASS'}, out)
         self.assertEqual(out['verdict'], 'PASS')
 
     def test_the_baseline_step_passes_without_a_latency_bound(self):
@@ -348,7 +349,72 @@ class Red(unittest.TestCase):
     def test_no_snapshot_delete_after_the_stop_is_unknown(self):
         def edit(s):
             s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[0] >= STEP2X[1])]
-        self.assertOnly(judge(run_seed(edit=edit)), 'L4', 'UNKNOWN')
+        out = judge(run_seed(edit=edit))
+        # v002's last snapshot answer is busy: L4 and BUSY are both unshown
+        self.assertEqual(verdicts(out), {'L1': 'PASS', 'L2': 'PASS', 'L3': 'PASS', 'L4': 'UNKNOWN', 'BUSY': 'UNKNOWN', 'COVERAGE': 'PASS'}, out)
+
+    # BUSY: the longest busy run of a volume's snapshot operations
+    def test_busy_runs_that_clear_inside_the_budget_pass_with_the_longest_noted(self):
+        # v002's ten busy deletes from 408 s, cleared by the ok delete after
+        # the stop (invoked 705 s, answered 705.1 s): one run of 297.1 s,
+        # measured to the answer that ends it, under 600 s
+        out = judge(run_seed())
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'PASS', out['lines']['BUSY'])
+        self.assertTrue(any('v002' in f and '297.1 s' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+
+    def test_red_a_busy_run_longer_than_the_budget_fails(self):
+        out = judge(run_seed(), budgets={'busy_clear_s_max': 100})
+        self.assertOnly(out, 'BUSY', 'FAIL')
+        self.assertTrue(any('v002' in f and '297.1 s' in f and '100' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+
+    def test_red_an_ok_create_does_not_end_a_busy_delete_run(self):
+        # The pending slot refuses deletes; nothing shows it refuses
+        # creates. v001's delete busy every 10 s from 410 s to 650 s, then
+        # ok at 660 s; a create answering ok every 30 s in between. Keyed by
+        # (volume, verb): one run of 250.1 s, over a 200 s budget.
+        def edit(s):
+            for k in range(25):
+                s.op(STEP2X[0] + (10 + 10 * k) * S, 'snapshot_delete', 'v001', 100 * MS, outcome='unknown', result={'code': 'layout_busy'},
+                     args={'name': 'stuck'}, op='SnapshotRemoval.DeleteSnap')
+            s.op(STEP2X[0] + 260 * S, 'snapshot_delete', 'v001', 100 * MS, args={'name': 'stuck'}, op='SnapshotRemoval.DeleteSnap')
+            for k in range(8):
+                s.op(STEP2X[0] + (15 + 30 * k) * S, 'snapshot', 'v001', 100 * MS, args={'name': 'c%d' % k}, op='SnapshotCreation.Create')
+        out = judge(run_seed(edit=edit), budgets={'busy_clear_s_max': 200})
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'FAIL', out['lines']['BUSY'])
+        self.assertTrue(any('v001 snapshot_delete' in f and '250.1 s' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+
+    def test_red_a_busy_run_still_open_past_the_budget_fails(self):
+        # v002 busy from 408 s and never answered otherwise; the history
+        # ends at 800 s: 392 s, over a 300 s budget
+        def edit(s):
+            s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[2].get('volume') == 'v002' and e[0] >= STEP2X[1])]
+        out = judge(run_seed(edit=edit), budgets={'busy_clear_s_max': 300})
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'FAIL', out['lines']['BUSY'])
+
+    def test_a_busy_run_still_open_inside_the_budget_is_unknown(self):
+        def edit(s):
+            s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[2].get('volume') == 'v002' and e[0] >= STEP2X[1])]
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'UNKNOWN', out['lines']['BUSY'])
+        self.assertTrue(any('not shown to clear' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+
+    def test_an_answer_never_completed_does_not_clear_a_busy_run(self):
+        # the delete after the stop never answers: v002's run stays open
+        def edit(s):
+            s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[2].get('volume') == 'v002' and e[0] >= STEP2X[1])]
+            s.op(STEP2X[1] + 5 * S, 'snapshot_delete', 'v002', None, args={'name': 'after'}, op='SnapshotRemoval.DeleteSnap')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'UNKNOWN', out['lines']['BUSY'])
+
+    def test_a_step_with_no_busy_answer_passes(self):
+        out = judge(run_seed(), step='baseline')
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'PASS', out['lines']['BUSY'])
+        self.assertTrue(any('no busy answer' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+
+    def test_a_budget_without_busy_clear_is_a_bad_invocation(self):
+        b = {k: v for k, v in BUDGETS.items() if k != 'busy_clear_s_max'}
+        with self.assertRaises(ValueError):
+            oj.judge(lines_of(run_seed()), '2x', b, safety=safety_pass)
 
     def test_a_step_without_its_records_is_unknown(self):
         recs = [r for r in run_seed() if not (r.get('verb') == 'load_step' and r['result']['step'] == '2x' and r['result']['edge'] == 'stop')]
