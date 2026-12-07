@@ -110,6 +110,12 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).
 		"v3_op_fault_apply_net": driven("v3_op_fault_apply_net"), "v3_op_fault_restore_net": driven("v3_op_fault_restore_net"),
+		// Chaos cells X2 and X8 (actions.json): the CLI snapshot delete with its own request id, incarnation
+		// and filer front, its guard line a typed field; the filer fault proxy's start, arms, disarm and record.
+		"v3_op_snapshot_delete_cli": driven("v3_op_snapshot_delete_cli"),
+		"v3_op_filer_proxy_start":   driven("v3_op_filer_proxy_start"), "v3_op_filer_proxy_arm_hold": driven("v3_op_filer_proxy_arm_hold"),
+		"v3_op_filer_proxy_arm_strip": driven("v3_op_filer_proxy_arm_strip"), "v3_op_filer_proxy_disarm": driven("v3_op_filer_proxy_disarm"),
+		"v3_op_filer_proxy_record": driven("v3_op_filer_proxy_record"),
 	} {
 		r.RegisterFunc(name, tr.TierBlock, f)
 	}

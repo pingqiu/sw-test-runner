@@ -1363,6 +1363,166 @@
       "note": "the holder's chunk store usage, observed from the holder alone: one GET /status/chunk?volume=V at its status address, chunk {answered, http_status, code, metadata_guard, metadata_guard_present, body, error, owner_pid, owner_start, owner_look}; answered only for a 200 whose body is a JSON object (the holder answers 200 only for the volume it serves), body that object (snapshots, dependents, own_chunks, foreign_chunks, metadata_guard); metadata_guard the field as sent (filer_chunk_condition: the startup probe saw the filer enforce the chunk condition; page_reread_only: enforcement was not established) and metadata_guard_present whether it was sent: the holder omits it when its catalog ran no probe, recorded as present false and metadata_guard null, never the empty string, so a judge reads absent as UNKNOWN and apart from an unreadable answer; any other answer (no answer, a 404 for another volume or a holder without the route, a 409 not_chunk_volume, a body that is not a JSON object) is answered false, body null, present false, http_status and the error body's code as they came, error naming why; owner_pid and owner_start the process on the status port, the same before and after the request (owner_look named), else null. No master call, no CLI, no log read"
     },
     {
+      "action": "v3_op_snapshot_delete_cli", "verb": "snapshot_delete", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "name", "vars": true, "required": true},
+        {"name": "request_id", "required": true, "pattern": "^[A-Za-z0-9._-]{1,64}$"},
+        {"name": "gen", "pattern": "^([1-9][0-9]{0,18})?$"},
+        {"name": "chunk_filer", "required": true, "pattern": "^[A-Za-z0-9.-]+:[0-9]{1,5}$"}
+      ],
+      "record": {
+        "volume": "{{volume.name}}",
+        "args": {"name": "{{name}}", "request_id": "{{request_id}}", "gen": "{{gen}}", "chunk_filer": "{{chunk_filer}}", "via": "{{variant}}"}
+      },
+      "variants": [
+        {
+          "name": "cli",
+          "command": [
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]},
+            "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot-delete", "--volume", "{{volume.name}}", "--name", "{{name}}",
+            "--request-id", "{{request_id}}",
+            {"when": {"field": "gen", "not_equals": ""}, "words": ["--gen", "{{gen}}"]},
+            "--master", "{{config.master}}", "--chunk-filer", "{{chunk_filer}}", "--chunk-path", "{{config.chunk_path}}"
+          ],
+          "runner_deadline_seconds": 60,
+          "cite": "cmd/sw-block/chunk.go:87-88 (dispatch); cmd/sw-block/chunk_b.go:263 (--timeout 30s), :269-271 (--name; --request-id, the operation id reused on retry; --gen, only this incarnation of the name, refused if the name holds another), :132-135 (--chunk-filer, --chunk-path, --timeout, --master); core/frontend/chunkstore/startup_head_probe.go:156 (the catalog's startup probe prints the line chunkstore: metadata change guard: G on stderr, G the catalog's MetadataGuard), core/frontend/chunkstore/catalog_b.go:61-66 (G is filer_chunk_condition or page_reread_only)",
+          "decode": {"kind": "error_body", "path": "ops chunk snapshot-delete", "stderr_marks": {"metadata_guards": "metadata change guard: "}}
+        }
+      ],
+      "note": "the operator's CLI snapshot delete as a chaos cell runs it: always the CLI (the holder alive or not), with the step's request id (a repeat passes the same one) and, when given, the incarnation (--gen, the name's publishing generation), on the filer front the step names (chunk_filer: a filer fault proxy's own front for this caller). The same operation as the other snapshot deletes (SnapshotRemoval.DeleteSnap, verb snapshot_delete), its outcome from the error body by the outcome table. metadata_guards is the word after each 'metadata change guard: ' line the CLI printed on stderr, in order (an empty list: the command ran and printed none), decoded with the answer (declared Decode.StderrMarks), so a judge reads a typed field and never a log. Line numbers of the cite are the product's main after the pin: the --gen flag and the guard line are newer than read_at"
+    },
+    {
+      "action": "v3_op_filer_proxy_start", "verb": "filer_proxy_start", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "listen", "required": true, "pattern": "^127\\.0\\.0\\.1:[0-9]{1,5}$"},
+        {"name": "cli_listen", "required": true, "pattern": "^127\\.0\\.0\\.1:[0-9]{1,5}$"},
+        {"name": "control", "required": true, "pattern": "^127\\.0\\.0\\.1:[0-9]{1,5}$"},
+        {"name": "upstream", "required": true, "pattern": "^[A-Za-z0-9.-]+:[0-9]{1,5}$"}
+      ],
+      "record": {"volume": ""},
+      "steps": [
+        {
+          "name": "start",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_proxy.py"}, "start", "{{config.own_script}}", "{{config.work}}", "{{config.owner}}",
+            "{{config.bin_dir}}/filerproxy", "{{config.work}}/log/filerproxy.log", "{{config.work}}/log/filerproxy.jsonl", "{{upstream}}", "{{listen}}", "{{control}}", "cli={{cli_listen}}"],
+          "runner_deadline_seconds": 120,
+          "cite": "packs/v3block/filerproxy/main.go:13-21 (serve --listen, --caller LABEL=ADDR, --upstream, --control, --record; a front per caller label), :400-466 (serve: the record file, the fronts, the first line naming them), :384-396 (GET /state); scenarios/v3block/m0-own.sh:64-72, :635-760 (spawn: a port that already listens refused, the child recorded in the run's ledger by pid and start time before it answers, ready when every port listens and is held by it); scenarios/v3block/build-filerproxy.sh:1-11 (the binary, built in the product checkout and selftested)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proxy": "object"},
+            "require": "proxy",
+            "fields": {"proxy": {"value": "proxy"}},
+            "on_unreadable": {"proxy_error": "filer proxy start: unreadable answer"},
+            "on_failure": {"proxy_error": "filer proxy start: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"proxy_error": "filer proxy start not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "the filer fault proxy of a chaos cell (X2, X8) started as a process of the run, before the master and the holder that point --chunk-filer at it: proxy {outcome, pid, pid_start, listen, callers, control, upstream, record, spawn_exit, error}; outcome ok only when the ownership script's spawn answered with a pid, the ledger names it with its start time (the teardown stops it by that identity), the proxy's first line names the fronts asked for (the shared front listen, label empty, and cli_listen, label cli) and its GET /state answers with no arm; unknown otherwise. The proxy is not the product: no product call, no op; its record is in {{config.work}}/log/filerproxy.jsonl"
+    },
+    {
+      "action": "v3_op_filer_proxy_arm_hold", "verb": "filer_proxy_arm", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "peer", "required": true, "pattern": "^[a-z][a-z0-9-]{0,15}$"},
+        {"name": "control", "required": true, "pattern": "^127\\.0\\.0\\.1:[0-9]{1,5}$"}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {
+          "name": "arm",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_proxy.py"}, "arm", "{{control}}", "hold", "1", "UpdateEntry",
+            "{{config.chunk_path}}/{{volume.name}}-{{volume.layout8}}", "HEAD", "{{peer}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "packs/v3block/filerproxy/main.go:25-30, :36-38 (POST /arm mode hold: the next n matching mutations applied under the proxy's own context, their reply held until the caller's context ends; a call with no deadline forwarded unheld, not consuming the arm; dir, name and peer matched exactly), :333-377 (the arm's answer echoes mode, n, dir, name, peer); the volume's directory under the chunk path is its name and the first 8 characters of its layout id, HEAD its entry (core/frontend/chunkstore/catalog_b.go:23, as v3_op_observe's listing reads it)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proxy": "object"},
+            "require": "proxy",
+            "fields": {"proxy": {"value": "proxy"}},
+            "on_unreadable": {"proxy_error": "filer proxy arm: unreadable answer"},
+            "on_failure": {"proxy_error": "filer proxy arm: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"proxy_error": "filer proxy arm not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "X2's injection: the proxy armed to hold ONE UpdateEntry of the volume's HEAD entry from the caller labeled peer: proxy {outcome, http_status, mode, n, methods, dir, name, peer, answer, error, wall_ns}; outcome ok only when the proxy answered 200 and echoed the arm as asked, refused when it refused it (a 4xx: nothing armed), unknown otherwise. Whether the hold landed is the record's (v3_op_filer_proxy_record), never this answer's"
+    },
+    {
+      "action": "v3_op_filer_proxy_arm_strip", "verb": "filer_proxy_arm", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "control", "required": true, "pattern": "^127\\.0\\.0\\.1:[0-9]{1,5}$"}
+      ],
+      "record": {"volume": ""},
+      "steps": [
+        {
+          "name": "arm",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_proxy.py"}, "arm", "{{control}}", "strip_condition", "0", "", "", "", ""],
+          "runner_deadline_seconds": 30,
+          "cite": "packs/v3block/filerproxy/main.go:31-35 (POST /arm mode strip_condition: matching UpdateEntry calls that carry field 6, the IF_CHUNKS_EQUAL write condition, forwarded with it cleared; n=0 every one until disarmed; no dir, name or peer: every call matches), :260-275 (UpdateEntry: the condition cleared under the order lock), :333-377 (the arm's answer)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proxy": "object"},
+            "require": "proxy",
+            "fields": {"proxy": {"value": "proxy"}},
+            "on_unreadable": {"proxy_error": "filer proxy arm: unreadable answer"},
+            "on_failure": {"proxy_error": "filer proxy arm: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"proxy_error": "filer proxy arm not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "X8's injection: every write condition stripped until disarmed, for every caller, as a filer without the feature ignores it: proxy as the hold's (mode strip_condition, n 0, no filter). Armed before the master and the holder start, so every startup probe meets it"
+    },
+    {
+      "action": "v3_op_filer_proxy_disarm", "verb": "filer_proxy_disarm", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "control", "required": true, "pattern": "^127\\.0\\.0\\.1:[0-9]{1,5}$"}
+      ],
+      "record": {"volume": ""},
+      "steps": [
+        {
+          "name": "disarm",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_proxy.py"}, "disarm", "{{control}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "packs/v3block/filerproxy/main.go:39 (POST /disarm clears every arm), :378-383",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proxy": "object"},
+            "require": "proxy",
+            "fields": {"proxy": {"value": "proxy"}},
+            "on_unreadable": {"proxy_error": "filer proxy disarm: unreadable answer"},
+            "on_failure": {"proxy_error": "filer proxy disarm: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"proxy_error": "filer proxy disarm not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "every arm of the proxy cleared: proxy {outcome, http_status, error, wall_ns}, outcome ok only on the proxy's 200 with outcome ok, unknown otherwise"
+    },
+    {
+      "action": "v3_op_filer_proxy_record", "verb": "filer_proxy_record", "kind": "observe", "runs_on": "step_node",
+      "params": [],
+      "record": {"volume": ""},
+      "steps": [
+        {
+          "name": "record",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_proxy.py"}, "record", "{{config.work}}/log/filerproxy.jsonl"],
+          "runner_deadline_seconds": 60,
+          "cite": "packs/v3block/filerproxy/main.go:42-63 (the record: one JSON line per call a mode touched, written once its outcome is known: mode, method, directory, name, peer, held, applied_grpc_error, applied_reply_error, landed, caller_deadline_ns, replied_ns), :196-236 (mutate writes them)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proxy": "object"},
+            "require": "proxy",
+            "fields": {"proxy": {"value": "proxy"}},
+            "on_unreadable": {"proxy_error": "filer proxy record: unreadable answer"},
+            "on_failure": {"proxy_error": "filer proxy record: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"proxy_error": "filer proxy record not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "the proxy's record read whole into the history (proxy {read, lines, count, truncated, bad_lines, file, error}): the lines as the proxy wrote them, so a judge reads the hold and strip lines from the history alone; a record that cannot be read is read false, never an empty record"
+    },
+    {
       "action": "v3_op_retain", "verb": "retain", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",
       "params": [
         {"name": "volume", "kind": "subject", "vars": true},

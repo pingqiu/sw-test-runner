@@ -12,6 +12,37 @@ import (
 	"github.com/pingqiu/sw-test-runner/declared"
 )
 
+// rawCommand is the declared command of an action's first step or variant
+// as product/actions.json writes it (JSON).
+func rawCommand(t *testing.T, name, place string) []byte {
+	t.Helper()
+	var d struct {
+		Actions []map[string]json.RawMessage `json:"actions"`
+	}
+	if err := json.Unmarshal(actionsJSON, &d); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range d.Actions {
+		var n string
+		_ = json.Unmarshal(a["action"], &n)
+		if n != name {
+			continue
+		}
+		var first []struct {
+			Command json.RawMessage `json:"command"`
+		}
+		if err := json.Unmarshal(a[place], &first); err != nil || len(first) == 0 {
+			t.Fatalf("%s: no %s: %v", name, place, err)
+		}
+		var c any
+		_ = json.Unmarshal(first[0].Command, &c)
+		b, _ := json.Marshal(c)
+		return b
+	}
+	t.Fatalf("%s is not declared", name)
+	return nil
+}
+
 func blockAction(t *testing.T, name string) declared.Action {
 	t.Helper()
 	for _, a := range blockActions.File.Actions {
@@ -38,11 +69,11 @@ func TestFilerProxyActionsAreDeclaredProxyObservations(t *testing.T) {
 		words  []string
 		volume string
 	}{
-		"v3_op_filer_proxy_start":  {"filer_proxy_start", []string{`"start"`, "{{config.own_script}}", "{{config.work}}", "{{config.owner}}", "{{config.bin_dir}}/filerproxy", "{{listen}}", "cli={{cli_listen}}", "{{control}}", "{{upstream}}", "{{record}}"}, ""},
-		"v3_op_filer_proxy_hold":   {"filer_proxy_arm", []string{`"arm"`, "{{control}}", `"hold"`, `"UpdateEntry"`, "{{config.chunk_path}}/{{volume.name}}-{{volume.layout8}}", `"HEAD"`, "{{peer}}"}, "{{volume.name}}"},
-		"v3_op_filer_proxy_strip":  {"filer_proxy_arm", []string{`"arm"`, "{{control}}", `"strip_condition"`, `"0"`}, ""},
-		"v3_op_filer_proxy_disarm": {"filer_proxy_disarm", []string{`"disarm"`, "{{control}}"}, ""},
-		"v3_op_filer_proxy_record": {"filer_proxy_record", []string{`"record"`, "{{record}}"}, ""},
+		"v3_op_filer_proxy_start":     {"filer_proxy_start", []string{`"start"`, "{{config.own_script}}", "{{config.work}}", "{{config.owner}}", "{{config.bin_dir}}/filerproxy", "{{listen}}", "cli={{cli_listen}}", "{{control}}", "{{upstream}}", "{{config.work}}/log/filerproxy.jsonl"}, ""},
+		"v3_op_filer_proxy_arm_hold":  {"filer_proxy_arm", []string{`"arm"`, "{{control}}", `"hold"`, `"UpdateEntry"`, "{{config.chunk_path}}/{{volume.name}}-{{volume.layout8}}", `"HEAD"`, "{{peer}}"}, "{{volume.name}}"},
+		"v3_op_filer_proxy_arm_strip": {"filer_proxy_arm", []string{`"arm"`, "{{control}}", `"strip_condition"`, `"0"`}, ""},
+		"v3_op_filer_proxy_disarm":    {"filer_proxy_disarm", []string{`"disarm"`, "{{control}}"}, ""},
+		"v3_op_filer_proxy_record":    {"filer_proxy_record", []string{`"record"`, "{{config.work}}/log/filerproxy.jsonl"}, ""},
 	} {
 		if !r.Has(name) {
 			t.Errorf("%s is not registered", name)
@@ -54,7 +85,7 @@ func TestFilerProxyActionsAreDeclaredProxyObservations(t *testing.T) {
 			continue
 		}
 		st := a.Steps[0]
-		b, _ := json.Marshal(st.Command)
+		b := rawCommand(t, name, "steps")
 		for _, want := range append([]string{`"python3"`, `"-I"`, "packs/v3block/scripts/filer_proxy.py"}, c.words...) {
 			if !strings.Contains(string(b), want) {
 				t.Errorf("%s runs %s, without %s", name, b, want)
@@ -96,7 +127,7 @@ func TestCLISnapshotDeleteRecordsItsGuard(t *testing.T) {
 		t.Fatalf("verb %q op %q, %d variants", a.Verb, a.Op, len(a.Variants))
 	}
 	v := a.Variants[0]
-	b, _ := json.Marshal(v.Command)
+	b := rawCommand(t, "v3_op_snapshot_delete_cli", "variants")
 	for _, want := range []string{"{{config.bin_dir}}/sw-block", `"ops","chunk","snapshot-delete"`, `"--request-id","{{request_id}}"`, `"--gen","{{gen}}"`, `"--chunk-filer","{{chunk_filer}}"`, `"--name","{{name}}"`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("runs %s, without %s", b, want)
@@ -161,7 +192,7 @@ func cellSteps(t *testing.T, path string, env map[string]string) ([]tr.Action, [
 	r := tr.NewRegistry()
 	for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 		"v3_op_snapshot", "v3_op_snapshot_delete", "v3_op_snapshot_delete_cli", "v3_op_observe", "v3_op_format_level", "v3_op_verify", "v3_op_chunk_usage",
-		"v3_op_filer_proxy_start", "v3_op_filer_proxy_hold", "v3_op_filer_proxy_strip", "v3_op_filer_proxy_disarm", "v3_op_filer_proxy_record"} {
+		"v3_op_filer_proxy_start", "v3_op_filer_proxy_arm_hold", "v3_op_filer_proxy_arm_strip", "v3_op_filer_proxy_disarm", "v3_op_filer_proxy_record"} {
 		r.RegisterFunc(name, tr.TierCore, handler)
 	}
 	actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
@@ -227,7 +258,7 @@ func TestX2ScenarioWiring(t *testing.T) {
 			if p2["request_id"] != p1["request_id"] || p2["gen"] != p1["gen"] || p2["name"] != p1["name"] {
 				t.Errorf("the repeat %v is not the first delete %v", p2, p1)
 			}
-			hold := indexOf(names, "v3_op_filer_proxy_hold", 0)
+			hold := indexOf(names, "v3_op_filer_proxy_arm_hold", 0)
 			if fault == "hold" {
 				snap2 := -1
 				for i, a := range steps {
@@ -253,7 +284,7 @@ func TestX2ScenarioWiring(t *testing.T) {
 				t.Errorf("after the repeat: %q", names[d2:])
 			}
 			last := steps[len(steps)-1].Params["cmd"]
-			if !strings.Contains(last, "x2_judge.py") || !strings.Contains(last, "--mode") {
+			if !strings.Contains(steps[len(steps)-1].Params["env.JUDGE"], "checkers/x2_judge.py") || !strings.Contains(last, "--mode") {
 				t.Errorf("the run does not end with the X2 judge: %q", last)
 			}
 			if steps[len(steps)-1].Params["cmd"] == "" || !strings.Contains(strings.Join(names, " "), "v3_history_end collect_path") {
@@ -274,7 +305,7 @@ func TestX8ScenarioWiring(t *testing.T) {
 			steps, names := cellSteps(t, "../../scenarios/v3block/x8-feature-skew.yaml", map[string]string{"fault": fault})
 			start, ms := indexOf(names, "v3_op_filer_proxy_start", 0), masterSpawn(steps)
 			attach := indexOf(names, "v3_op_attach", 0)
-			strip := indexOf(names, "v3_op_filer_proxy_strip", 0)
+			strip := indexOf(names, "v3_op_filer_proxy_arm_strip", 0)
 			if start < 0 || ms < 0 || attach < 0 || start > ms {
 				t.Fatalf("proxy %d, master %d, attach %d: %q", start, ms, attach, names)
 			}
@@ -284,7 +315,7 @@ func TestX8ScenarioWiring(t *testing.T) {
 			if fault == "none" && strip >= 0 {
 				t.Errorf("the twin armed the proxy: %q", names)
 			}
-			if indexOf(names, "v3_op_filer_proxy_hold", 0) >= 0 {
+			if indexOf(names, "v3_op_filer_proxy_arm_hold", 0) >= 0 {
 				t.Errorf("X8 holds a write: %q", names)
 			}
 			c1 := indexOf(names, "v3_op_chunk_usage", attach)
@@ -300,7 +331,7 @@ func TestX8ScenarioWiring(t *testing.T) {
 			if rec < 0 || indexOf(names, "v3_history_end", rec) < 0 {
 				t.Errorf("record %d: %q", rec, names)
 			}
-			if last := steps[len(steps)-1].Params["cmd"]; !strings.Contains(last, "x8_judge.py") {
+			if last := steps[len(steps)-1].Params["env.JUDGE"]; !strings.Contains(last, "checkers/x8_judge.py") {
 				t.Errorf("the run does not end with the X8 judge: %q", last)
 			}
 		})
