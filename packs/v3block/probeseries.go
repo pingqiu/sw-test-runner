@@ -69,7 +69,11 @@ package v3block
 // gap: the bound is not loosened). The pre-band round is scheduled when a
 // round ends and the cut is already invoked, so it needs a round to end
 // between the invocation and the band (every_seconds below 11.3 s; the
-// spec's 10 s). The end record counts each volume's band waits, pre-band
+// spec's 10 s). A wait for a cut (inside its band, or for a proof not yet
+// seen) ends at the series' stop with no probe: the volume's last probe,
+// its final read included, is settled unissued and the end record says why
+// (settled_unprobed), so a cut that never completes cannot hold the series
+// past its stop. The end record counts each volume's band waits, pre-band
 // rounds and declared probes.
 
 import (
@@ -281,15 +285,16 @@ func (k *probeCut) bandStart(t probeTimes) int64 { return k.inv + int64(t.bound-
 // probeTimes are the series' times around a cut, on the history's clock.
 type probeTimes struct{ bound, band, recover, lead time.Duration }
 
-// plan is what to do with a probe of vol at now (the history's clock):
-// the latest cut of vol decides; for probeWait, how long to wait before
-// looking again.
-func (c *cutView) plan(vol string, now int64, t probeTimes) (probePlan, time.Duration, error) {
+// plan is what to do with a probe of vol now (clock: the history's,
+// read after the history is: the file read takes time): the latest cut of
+// vol decides; for probeWait, how long to wait before looking again.
+func (c *cutView) plan(vol string, clock func() int64, t probeTimes) (probePlan, time.Duration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.read(); err != nil {
 		return probeAsUsual, 0, err
 	}
+	now := clock()
 	for i := len(c.cuts) - 1; i >= 0; i-- {
 		k := c.cuts[i]
 		if !k.vols[vol] {
@@ -336,6 +341,22 @@ func (c *cutView) preBand(vol string, now int64, t probeTimes) (time.Duration, b
 		return max(0, time.Duration(start-int64(t.lead)-now)), true
 	}
 	return 0, false
+}
+
+// waitingFor says what a probe of vol waits for: the latest cut of vol's
+// proof (pending) or the band's end.
+func (c *cutView) waitingFor(vol string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.cuts) - 1; i >= 0; i-- {
+		if k := c.cuts[i]; k.vols[vol] {
+			if k.at < 0 {
+				return fmt.Sprintf("the fault_apply seq %d not completed: its proof pending", k.invSeq)
+			}
+			return fmt.Sprintf("the band of the fault_apply seq %d", k.invSeq)
+		}
+	}
+	return "no cut"
 }
 
 // ranPreBand marks vol's pre-band round of its latest cut as run.
@@ -459,7 +480,7 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	stop := make(chan struct{})
 	p := &prober{actx: actx, node: act.Node, client: client, lbas: lbaList, every: time.Duration(every) * probeSecond, stop: stop,
 		rounds: map[string]int{}, skipped: map[string]int{}, fail: make(chan struct{}),
-		cuts: cuts, declaredSeconds: declaredIOSeconds(every, len(lbas), probeIOCap), waits: map[string]int{}, notOK: map[string]int{}, recovering: map[string]int{}, preRounds: map[string]int{},
+		cuts: cuts, declaredSeconds: declaredIOSeconds(every, len(lbas), probeIOCap), waits: map[string]int{}, notOK: map[string]int{}, recovering: map[string]int{}, preRounds: map[string]int{}, settled: map[string]string{},
 		times: probeTimes{bound: time.Duration(probeFence.boundSeconds * float64(probeSecond)), band: time.Duration(probeFence.bandSeconds * float64(probeSecond)),
 			recover: time.Duration(probeFence.recoverSeconds * float64(probeSecond)), lead: probeSecond}}
 	var wg sync.WaitGroup
@@ -508,6 +529,9 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	if len(p.preRounds) > 0 {
 		res["pre_band_rounds"] = p.preRounds
 	}
+	if len(p.settled) > 0 {
+		res["settled_unprobed"] = p.settled
+	}
 	if len(p.errs) > 0 {
 		sort.Strings(p.errs)
 		res["errors"] = p.errs
@@ -544,9 +568,18 @@ type prober struct {
 	notOK           map[string]int
 	recovering      map[string]int
 	preRounds       map[string]int
+	settled         map[string]string // volumes whose last probe the stop settled unissued, and why
 }
 
 func (p *prober) failed() <-chan struct{} { return p.fail }
+
+// fail2 answers a volume's probe error: a runner error ends the series;
+// a probe settled at the stop (errProbeSettled) only ends this volume.
+func (p *prober) fail2(err error) {
+	if !errors.Is(err, errProbeSettled) {
+		p.failWith(err)
+	}
+}
 
 func (p *prober) failWith(err error) {
 	p.mu.Lock()
@@ -593,7 +626,7 @@ func (p *prober) probe(ctx context.Context, actx *tr.ActionContext, action, vol 
 // recovering.
 func (p *prober) probeLBA(ctx context.Context, actx *tr.ActionContext, action, vol, lba string, extra map[string]string) error {
 	for {
-		plan, wait, err := p.cuts.plan(vol, p.actx.History.Now(), p.times)
+		plan, wait, err := p.cuts.plan(vol, p.actx.History.Now, p.times)
 		if err != nil {
 			return fmt.Errorf("%s %s: the cut's records: %w", action, vol, err)
 		}
@@ -603,8 +636,21 @@ func (p *prober) probeLBA(ctx context.Context, actx *tr.ActionContext, action, v
 			p.mu.Lock()
 			p.waits[vol]++
 			p.mu.Unlock()
-			time.Sleep(wait)
-			continue
+			// Stop-aware: the series' stop (its context, its duration, an
+			// until, a runner error) ends the wait with no probe: a probe
+			// issued now would be inside the band (or before an unseen
+			// proof), where no declaration is safe.
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+				continue
+			case <-p.stop:
+				t.Stop()
+				p.mu.Lock()
+				p.settled[vol] = fmt.Sprintf("stopped while %s waited for host 0's cut (%s): not issued", action, p.cuts.waitingFor(vol))
+				p.mu.Unlock()
+				return errProbeSettled
+			}
 		case probeNotOK:
 			expect, count = declared.ExpectNotOK, p.notOK
 		case probeRecovering:
@@ -624,6 +670,11 @@ func (p *prober) probeLBA(ctx context.Context, actx *tr.ActionContext, action, v
 	}
 }
 
+// errProbeSettled ends a volume's rounds at the series' stop while a probe
+// waited for a cut: no probe was issued, and the end record says why
+// (settled_unprobed); not a runner error.
+var errProbeSettled = errors.New("settled at the stop: no probe issued")
+
 // run is one volume's rounds: read, then write, every every; at the stop,
 // the round in flight ends and the probe lbas are read once more. Its
 // operations run to their own runner deadlines, whatever the series'
@@ -639,11 +690,11 @@ func (p *prober) run(ctx context.Context, vol string) {
 	defer ticks.Stop()
 	for n := 1; ; n++ {
 		if err := p.probe(octx, &local, "v3_op_read", vol, nil); err != nil {
-			p.failWith(err)
+			p.fail2(err)
 			return
 		}
 		if err := p.probe(octx, &local, "v3_op_write", vol, map[string]string{"round": "p" + strconv.Itoa(n)}); err != nil {
-			p.failWith(err)
+			p.fail2(err)
 			return
 		}
 		p.mu.Lock()
@@ -685,7 +736,7 @@ func (p *prober) run(ctx context.Context, vol string) {
 			}
 		}
 		if err := p.probe(octx, &local, "v3_op_read", vol, nil); err != nil {
-			p.failWith(err)
+			p.fail2(err)
 		}
 		return
 	}

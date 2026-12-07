@@ -393,7 +393,7 @@ func TestCutViewPlansFromTheHistory(t *testing.T) {
 	check := func(c *cutView, what string, rows []row) {
 		t.Helper()
 		for _, k := range rows {
-			if p, _, err := c.plan(k.vol, k.at, tm); err != nil || p != k.want {
+			if p, _, err := c.plan(k.vol, func() int64 { return k.at }, tm); err != nil || p != k.want {
 				t.Errorf("%s: %s at %v: plan %v (%v), want %v", what, k.vol, time.Duration(k.at), p, err, k.want)
 			}
 		}
@@ -415,7 +415,7 @@ func TestCutViewPlansFromTheHistory(t *testing.T) {
 		{"v3", proof + int64(25*s), probeAsUsual},
 	}
 	check(c, "proven", rows)
-	if _, w, _ := c.plan("v2", proof+int64(19*s), tm); w != s {
+	if _, w, _ := c.plan("v2", func() int64 { return proof + int64(19*s) }, tm); w != s {
 		t.Errorf("the band's wait: %v, want 1s", w)
 	}
 	restore := cutInvoke(t, h, "fault_restore", map[string]any{"fault_key": "net_cut:host0"})
@@ -480,5 +480,75 @@ func TestDeclaredIOSecondsStaysWithinTheActionsLimit(t *testing.T) {
 	}
 	if readProbeIOCap([]byte(`{"actions": [{"action": "v3_op_read", "io": {"runner_deadline_seconds": 120, "within_param": "io_seconds"}}]}`)) != 0 {
 		t.Error("a limit read from the read alone was accepted")
+	}
+}
+
+// Review (round 3): a cut whose fault_apply never completes leaves v1's
+// probes waiting (the band from its invocation, its proof never seen). The
+// series' stop still ends it, by cancellation and by its duration, within
+// a bound: the waiting probe is settled unissued, the end record names why,
+// and no probe of v1 is invoked at or after the band's start.
+func TestProbeSeriesStopsWithACutThatNeverCompletes(t *testing.T) {
+	for _, how := range []string{"cancel", "duration"} {
+		t.Run(how, func(t *testing.T) {
+			f := &probeFake{hosts: map[string]string{"v1": "host0", "tgt": "host1"}}
+			actx, path := probeCtx(t, f)
+			h := actx.History
+			bandFrom := int64((probeFence.boundSeconds - probeFence.bandSeconds) * float64(probeSecond))
+			params := map[string]string{"every_seconds": "1"}
+			if how == "duration" {
+				params["duration_seconds"] = "40" // 0.8 s on the test's second: past the band's start
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := v3ProbeSeries(ctx, actx, tr.Action{Params: probeParams(params)})
+				done <- err
+			}()
+			waitFor(t, "probes before the cut", func() bool { return f.minWrites("v1", "tgt") >= 2 })
+			inv := cutInvoke(t, h, "fault_apply", map[string]any{"fault_key": "net_cut:host0", "cut_set": "v1"})
+			var cutAt int64
+			for _, r := range historyRecords(t, path) {
+				if r.Seq == inv {
+					cutAt = r.MonoNs
+				}
+			}
+			waitFor(t, "the band", func() bool { return h.Now() > cutAt+bandFrom+int64(5*probeSecond) })
+			if how == "cancel" {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the series did not end at its stop: a wait for the cut ignores it")
+			}
+			_ = h.Close()
+			recs := historyRecords(t, path)
+			// A probe planned just before the band's start may be invoked a
+			// moment after it (the plan/invoke race, a stated limitation: here
+			// the history's synced appends of the other volume's records):
+			// slack of a quarter of the test's second.
+			for _, r := range probeInvokes(recs, "v1") {
+				if r.MonoNs >= cutAt+bandFrom+int64(probeSecond/4) {
+					t.Errorf("%s v1 seq %d issued %v after the cut's invocation, inside its band", r.Verb, r.Seq, time.Duration(r.MonoNs-cutAt))
+				}
+			}
+			for _, r := range recs {
+				if r.Verb == "probe_series_end" {
+					set, _ := r.Result["settled_unprobed"].(map[string]any)
+					why, _ := set["v1"].(string)
+					if !strings.Contains(why, "proof pending") || set["tgt"] != nil || r.Result["errors"] != nil {
+						t.Errorf("end record: settled %v errors %v", set, r.Result["errors"])
+					}
+					if want := map[string]string{"cancel": "context", "duration": "duration"}[how]; r.Result["stopped_by"] != want {
+						t.Errorf("stopped by %v, want %s", r.Result["stopped_by"], want)
+					}
+				}
+			}
+		})
 	}
 }
