@@ -1847,14 +1847,38 @@ func TestGeneratedPlansNeverDeclareNotOK(t *testing.T) {
 	g.Next()
 }
 
+// expect recovering is the probe series' only: a model that proposes it is
+// refused at the proposal like expect not_ok (red control).
+func TestGeneratedPlansNeverDeclareRecovering(t *testing.T) {
+	m := &notOKModel{blockModel: &blockModel{blocks: 8}, expect: randomrun.ProbeSeriesOnlyExpect}
+	g, err := randomrun.New(randomrun.Config{Seed: 1, Ops: 10, Pool: pool(2)}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), `expect "recovering"`) || !strings.Contains(fmt.Sprint(r), "never a generated plan's") {
+			t.Fatalf("a model proposing expect recovering was not refused: %v", r)
+		}
+	}()
+	g.Next()
+}
+
 // notOKModel is the block model with expect not_ok added to every
 // ordinary operation it proposes (a broken model, for the red control).
-type notOKModel struct{ *blockModel }
+// (expect: another refused value, for the recovering control).
+type notOKModel struct {
+	*blockModel
+	expect string
+}
 
 func (m *notOKModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	ops := m.blockModel.Ordinary(r, next)
+	e := m.expect
+	if e == "" {
+		e = randomrun.ScenarioOnlyExpect
+	}
 	for i := range ops {
-		ops[i].Params["expect"] = randomrun.ScenarioOnlyExpect
+		ops[i].Params["expect"] = e
 	}
 	return ops
 }

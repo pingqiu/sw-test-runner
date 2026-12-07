@@ -415,28 +415,54 @@
       "params": [
         {"name": "failsafe_seconds", "kind": "int", "required": true},
         {"name": "max_cut_seconds", "kind": "int", "required": true},
-        {"name": "barrier_seconds", "kind": "int", "required": true}
+        {"name": "barrier_seconds", "kind": "int", "required": true},
+        {"name": "grouped", "kind": "bool", "default": "false"},
+        {"name": "group_volumes", "pattern": "^([a-z][a-z0-9-]{0,30}( [a-z][a-z0-9-]{0,30})*)?$"},
+        {"name": "group_server_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"},
+        {"name": "group_host_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"},
+        {"name": "group_probe_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"}
       ],
-      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}", "volumes": "{{config.cut_volumes}}", "servers": "{{config.cut_servers}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"}}},
+      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}", "volumes": "{{config.cut_volumes}}", "servers": "{{config.cut_servers}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"},
+        "cut_set": {"template": "{{group_volumes}}", "optional": true}, "probe_ports": {"template": "{{group_probe_ports}}", "optional": true}}},
       "variants": [{
+        "when": {"field": "grouped", "equals": "true"},
+        "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
+          "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{group_probe_ports}}", "{{group_server_ports}}", "{{group_host_ports}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:37-59 (cut, as the variant below, given one or two groups' ports: each group's relay port as its only server port, its holders' data and ctrl as the host ports, and the relay ports its probes prove, comma separated, each answering timeout, the probe field PORT:answer for each when more than one); the groups: packs/v3block/runplan.go:314-377 groupPlan (cut_group_a/_b, cut_server_ports_a/_b, cut_host_ports_a/_b, cut_probe_port_a/_b); what it cuts: the group's holders' link to blockmaster, cmd/blockvolume/main.go:198-210 (--master)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
+      }, {
         "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
           "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{config.cut_probe_port}}", "{{config.cut_server_ports}}", "{{config.cut_host_ports}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:33-52 (cut: the fail-safe first, recorded in the ledger, its bound above the longest cut plus the barrier; then nft table inet TABLE inside host 0's namespace dropping TCP by port (any address) on the servers' ports (the relay to blockmaster, weed) and host 0's data and ctrl, never its NVMe or status port; ok only when the table is listed AND a probe from the namespace to the relay answers timeout; refused when nothing was added; unknown otherwise); what it cuts: the holder's links to blockmaster and the filer, cmd/blockvolume/main.go:198-210 (--master, --chunk-filer as the holder's command line uses them)",
+        "cite": "scenarios/v3block/m0-own.sh:37-59 (cut: the fail-safe first, recorded in the ledger, its bound above the longest cut plus the barrier; then nft table inet TABLE inside host 0's namespace dropping TCP by port (any address) on the servers' ports (the relay to blockmaster, weed) and host 0's data and ctrl, never its NVMe or status port; ok only when the table is listed AND a probe from the namespace to the relay answers timeout; refused when nothing was added; unknown otherwise); what it cuts: the holder's links to blockmaster and the filer, cmd/blockvolume/main.go:198-210 (--master, --chunk-filer as the holder's command line uses them)",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
           "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
       }],
-      "note": "T8's network cut of host 0 (DAG F4, plan r1): a fault (fault_apply) of the namespace's link to the root's servers, restored by v3_op_fault_restore_net (fault_restore, the same fault_key); its proof (the table listed, the probe's timeout) and the time it was proven are in the record; a fault touches every volume: the record's volume is empty"
+      "note": "T8's network cut of host 0 (DAG F4, plan r1): a fault (fault_apply) of the namespace's link to the root's servers, restored by v3_op_fault_restore_net (fault_restore, the same fault_key); its proof (the table listed, the probe's timeout) and the time it was proven are in the record; a fault touches every volume: the record's volume is empty. grouped true (the failover cell, L-6): the cut of one or two groups of host 0's holders given their ports (group_*), the record naming the cut set (cut_set) and the relay ports proven (probe_ports); grouped false: the whole host, as before, the record unchanged"
     },
     {
       "action": "v3_op_fault_restore_net", "verb": "fault_restore", "op": "Env.NetUncut", "runs_on": "step_node",
-      "params": [],
-      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}"}},
+      "params": [
+        {"name": "grouped", "kind": "bool", "default": "false"},
+        {"name": "group_probe_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"}
+      ],
+      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}", "probe_ports": {"template": "{{group_probe_ports}}", "optional": true}}},
       "variants": [{
+        "when": {"field": "grouped", "equals": "true"},
+        "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{group_probe_ports}}"],
+        "runner_deadline_seconds": 10,
+        "cite": "scenarios/v3block/m0-own.sh:60-68 (uncut, as the variant below, its proof each of the groups' relay ports, comma separated, answering open or refused); the groups: packs/v3block/runplan.go:314-377 groupPlan",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
+      }, {
         "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{config.cut_probe_port}}"],
         "runner_deadline_seconds": 10,
-        "cite": "scenarios/v3block/m0-own.sh:53-58 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:198-210",
+        "cite": "scenarios/v3block/m0-own.sh:60-68 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:198-210",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
           "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
