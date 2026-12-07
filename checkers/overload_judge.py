@@ -1,0 +1,560 @@
+"""The overload judge: one load step (baseline, 1x or 2x) of an overload cell,
+judged from the run's history alone.
+
+python3 -I overload_judge.py HISTORY.jsonl --step 2x --budgets BUDGETS.json
+    [--baseline-history H] [--recovery-from VERB] [--product DIR]
+
+Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The step
+is FAIL when a line FAILs, else UNKNOWN when a line is UNKNOWN, else PASS.
+The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
+3 UNKNOWN, 2 a bad invocation (a budget missing, an unknown step).
+
+  L1  no unsafe state: the history checkers' own C0, C1, DUR and VF on the
+      same history (history_check.py, called, not copied). A violation
+      there is FAIL; a coverage FAIL (not exercised) or UNKNOWN is UNKNOWN.
+  L2  no crash, inside the step: no process exit without a declared kill (an
+      exit record whose process's latest event before it is a kill that
+      reaches it; a launch in between makes the exit undeclared); no
+      relaunch loop (more than RELAUNCH_MAX unit relaunches of one process);
+      holder RSS, RSS growth and host memory inside the scenario's budget
+      lines (storm_check.py's RSS, RSS-GROWTH and HOST-MEM, called on the
+      step's samples), and holder descriptors at most fds_max. An exit with
+      the start probe's timeout status after a declared restart is UNKNOWN:
+      the store-full cell's start rule judges it, not this line.
+  L3  four answers: every completion of a product operation invoked in the
+      step is ok, or carries a typed code: result.code, a code the outcomes
+      table holds for the operation's verb (or for any verb), whatever its
+      class. No code (a timeout, a transport failure, an invocation never
+      completed), a code the table does not hold, or a code the table marks
+      as having no product emitter is a FAIL. At the 2x step only, per
+      operation kind (the verb), the p99 latency of its ok completions is at
+      most LATENCY_RATIO x the baseline step's p99 of the same kind; a kind
+      with fewer than MIN_BASELINE ok completions in the baseline is
+      UNKNOWN (no p99 to compare to).
+  L4  recovery: from the anchor (the step's stop record, or with
+      --recovery-from VERB the first ok completion of VERB in the step), the
+      probe series answers ok on every volume within RECOVERY_S: for each
+      volume and probe kind, a probe completes ok by then and every later
+      probe of that kind invoked by then answers ok. A probe gap inside that
+      window leaves the volume UNKNOWN. No intent left: each volume's first
+      snapshot delete after the anchor answers ok, or busy answers (codes
+      BUSY_CODES) clear with an ok of the same delete (the same snapshot
+      name, re-issued) within BUSY_BUDGET busy answers; a busy answer not
+      re-issued, or another answer, is UNKNOWN; a spent
+      budget is UNKNOWN (no record shows how many cleaning passes ran);
+      no delete after the anchor is UNKNOWN; a typed stuck-intent answer
+      (STUCK_CODES) is a FAIL.
+  COVERAGE  a probe gap (per volume and kind) or a resource sample gap above
+      GAP_FACTOR x its every, from the step's start to the end of L4's
+      window, is UNKNOWN.
+
+The judge's numbers are constants of the rule, not parameters: no run can
+loosen them. The budgets (BUDGET_KEYS) are the scenario's.
+
+Records the judge reads (observe records unless named):
+  load_step        {step: baseline | 1x | 2x, edge: start | stop}: one start
+                   and one stop per step; the step is the invocations in
+                   between (EXPECTED SHAPE: no producer writes it yet)
+  probe_series     {every_seconds, volumes: [names]}: the probe series'
+                   declaration, written before its first probe; a probe is
+                   an invoke and complete of verb write or read whose
+                   invoke args carry "probe": true, of its volume
+                   (EXPECTED SHAPE: no producer writes it yet)
+  unit_restart     {volume, exit_status, ...}: the unit relaunched a holder
+                   that exited by itself (an exit and a relaunch)
+  holder_exit      {volume, exit_status, ...}: a holder's exit (an exit)
+  kill (invoke)    a declared kill; its reach is the product's kill_scope
+  attach / restart (invoke, completed ok): a launch of the volume's holder
+  resource_sampling_start {interval_seconds}: the samples' every
+  resource_sample  kind holder {tick, holder, pid, rss_bytes, fds, state,
+                   unread}; kind host {tick, mem_total, mem_available}
+                   (kind host: EXPECTED SHAPE, the history's sampler does
+                   not record host memory yet)
+  snapshot_delete (invoke and complete): the intent check, by result.code
+
+Standard library only; run with python3 -I.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import sys
+
+PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
+LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
+STEPS = ('baseline', '1x', '2x')
+BASELINE_STEP = 'baseline'
+LATENCY_STEP = '2x'          # the latency bound applies at 2x only
+LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind
+MIN_BASELINE = 100           # baseline ok completions of a kind needed for its p99
+RELAUNCH_MAX = 3             # more relaunches of one process in the step is a loop
+RECOVERY_S = 60              # the probe series answers ok within this, s
+BUSY_BUDGET = 3              # the runner's retry budget: busy answers of one delete
+BUSY_CODES = ('layout_busy', 'queue_full')
+STUCK_CODES = ('delete_intent_stuck',)   # the product's typed stuck intent, when it lands
+GAP_FACTOR = 2               # a gap above GAP_FACTOR x every is UNKNOWN
+PROBE_VERBS = ('write', 'read')
+SAFETY_CHECKERS = ('C0', 'C1', 'DUR', 'VF')
+EXIT_VERBS = ('unit_restart', 'holder_exit')
+RELAUNCH_VERB = 'unit_restart'
+LAUNCH_VERBS = ('attach', 'restart')
+START_PROBE_TIMEOUT_EXIT = 75   # the holder's exit when its start probe times out
+NON_PRODUCT_MODULES = ('Env', 'Runner')
+
+BUDGET_KEYS = {
+    'min_samples': 'samples a resource line needs before it is judged',
+    'rss_mib_max': "any holder's RSS, MiB",
+    'rss_slope_mib_h_max': "a holder's RSS growth after warm-up, MiB/h",
+    'host_mem_pct_max': 'host memory in use, %',
+    'fds_max': "any holder's open descriptors",
+}
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_PRODUCT = os.path.join(HERE, os.pardir, 'packs', 'v3block', 'product')
+
+
+def _load(name):
+    """A sibling checker module, by file: under python -I no script
+    directory is on the path."""
+    spec = importlib.util.spec_from_file_location('overload_' + name, os.path.join(HERE, name + '.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+hc = _load('history_check')
+sc = _load('storm_check')
+
+
+def line(verdict_, findings=()):
+    return {'verdict': verdict_, 'findings': list(findings)}
+
+
+def combine(fails, unknowns, notes=()):
+    """A line from its FAIL findings and its UNKNOWN findings."""
+    if fails:
+        return line(FAIL, list(fails) + list(unknowns) + list(notes))
+    if unknowns:
+        return line(UNKNOWN, list(unknowns) + list(notes))
+    return line(PASS, notes)
+
+
+def worst(verdicts):
+    vs = list(verdicts)
+    return FAIL if FAIL in vs else UNKNOWN if UNKNOWN in vs else PASS
+
+
+# --- L1 ----------------------------------------------------------------------
+
+def safety_line(results):
+    """L1 from the history checkers' verdicts: a violation FAIL is FAIL; a
+    coverage FAIL or an UNKNOWN is UNKNOWN; all PASS is PASS."""
+    fails, unknowns = [], []
+    for name in SAFETY_CHECKERS:
+        v = results.get(name)
+        if v is None:
+            unknowns.append('%s: no verdict' % name)
+            continue
+        first = '; '.join(str(f) for f in (v.get('findings') or [])[:3])
+        if v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage':
+            fails.append('%s FAIL: %s' % (name, first))
+        elif v['verdict'] != 'PASS':
+            unknowns.append('%s %s%s: %s' % (name, v['verdict'], ' (coverage)' if v['verdict'] == 'FAIL' else '', first))
+    return combine(fails, unknowns)
+
+
+def run_safety(lines):
+    return safety_line(hc.check(lines))
+
+
+# --- reading -----------------------------------------------------------------
+
+class Unjudged(Exception):
+    """The step cannot be judged at all: every line but L1 is UNKNOWN."""
+
+
+def step_window(recs, step):
+    starts = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'load_step' and (r.get('result') or {}).get('step') == step]
+    s = [r['mono_ns'] for r in starts if r['result'].get('edge') == 'start']
+    e = [r['mono_ns'] for r in starts if r['result'].get('edge') == 'stop']
+    if len(s) != 1 or len(e) != 1 or e[0] < s[0]:
+        raise Unjudged('step %s: %d start and %d stop records (load_step), one each in order needed' % (step, len(s), len(e)))
+    return s[0], e[0]
+
+
+def product_ops(recs):
+    """(invoke, complete or None) of product operations."""
+    return [(i, c) for i, c in hc.operations(recs)
+            if (i.get('op') or '').split('.')[0] not in NON_PRODUCT_MODULES and i['verb'] not in hc.RUNNER_VERBS]
+
+
+def in_window(inv, lo, hi):
+    return lo <= inv['mono_ns'] <= hi
+
+
+def code_of(comp):
+    c = (comp.get('result') or {}).get('code')
+    return c if isinstance(c, str) and c else None
+
+
+def load_outcomes(product_dir):
+    with open(os.path.join(product_dir, 'outcomes.json'), encoding='utf-8') as f:
+        return json.load(f)['rows']
+
+
+def table_row(rows, verb, code):
+    """The outcomes rows of this code for this verb (or any verb)."""
+    return [r for r in rows if r['code'] == code and r['action'] in ('*', verb)]
+
+
+# --- L2 ----------------------------------------------------------------------
+
+def reaches(inv, vol):
+    scope = hc.PRODUCT.kill_scope(inv)
+    return scope is None or vol in scope
+
+
+def exit_volume(r):
+    return (r.get('result') or {}).get('volume') or r.get('volume') or ''
+
+
+def process_events(recs, vol, before):
+    """The latest kill or launch of vol's holder before `before`, as
+    ('kill' | 'launch' | 'restart', record), or None."""
+    comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
+    last = None
+    for r in recs:
+        if r['mono_ns'] >= before:
+            break
+        if r['kind'] == 'invoke' and r['verb'] == 'kill' and reaches(r, vol):
+            last = ('kill', r)
+        elif r['kind'] == 'invoke' and r['verb'] in LAUNCH_VERBS:
+            key = hc.PRODUCT.launch_key(r)
+            if key and key[0] == vol:
+                c = comp.get(r['seq'])
+                last = ('restart' if r['verb'] == 'restart' else 'launch', r) if c is None or c['outcome'] != 'refused' else last
+        elif r['kind'] == 'observe' and r.get('verb') == RELAUNCH_VERB and exit_volume(r) == vol:
+            last = ('launch', r)
+    return last
+
+
+def l2(recs, lo, hi, budgets, interval):
+    fails, unknowns, notes = [], [], []
+    exits = [r for r in recs if r['kind'] == 'observe' and r.get('verb') in EXIT_VERBS and lo <= r['mono_ns'] <= hi]
+    relaunches = {}
+    for r in exits:
+        vol = exit_volume(r)
+        status = (r.get('result') or {}).get('exit_status')
+        if r['verb'] == RELAUNCH_VERB:
+            relaunches.setdefault(vol, []).append(r['seq'])
+        last = process_events(recs, vol, r['mono_ns'])
+        if last is not None and last[0] == 'kill':
+            notes.append('exit of %s at seq %d after the declared kill seq %d' % (vol or '(no volume)', r['seq'], last[1]['seq']))
+        elif last is not None and last[0] == 'restart' and status == START_PROBE_TIMEOUT_EXIT:
+            unknowns.append('exit %d of %s at seq %d after the declared restart seq %d: judged by the start rule, not here'
+                            % (status, vol, r['seq'], last[1]['seq']))
+        else:
+            fails.append('process exit without a declared kill: %s %s seq %d, exit status %r' % (r['verb'], vol or '(no volume)', r['seq'], status))
+    for vol, seqs in sorted(relaunches.items()):
+        if len(seqs) > RELAUNCH_MAX:
+            fails.append('relaunch loop: %s relaunched %d times in the step (more than %d), seqs %s' % (vol, len(seqs), RELAUNCH_MAX, seqs))
+    f, u, n = resources(recs, lo, hi, budgets, interval)
+    return combine(fails + f, unknowns + u, notes + n)
+
+
+def samples_in(recs, lo, hi):
+    return [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sample' and lo <= r['mono_ns'] <= hi
+            and (r.get('result') or {}).get('kind') in ('holder', 'host')]
+
+
+def resources(recs, lo, hi, b, interval):
+    """storm_check's RSS, RSS-GROWTH and HOST-MEM on the step's samples, and
+    the descriptor line."""
+    fails, unknowns, notes = [], [], []
+    ticks = {}
+    fds, unread = [], []
+    for r in samples_in(recs, lo, hi):
+        res = r['result']
+        t = ticks.setdefault(res.get('tick'), {'t': r['mono_ns'], 'holders': {}, 'host': {}})
+        t['t'] = min(t['t'], r['mono_ns'])
+        if res['kind'] == 'host':
+            t['host'] = {'mem_total': res.get('mem_total'), 'mem_available': res.get('mem_available')}
+            continue
+        if res.get('state') != 'active' or set(res.get('unread') or ()) & {'rss_bytes', 'fds'}:
+            unread.append('%s seq %d (%s)' % (res.get('holder'), r['seq'], res.get('state')))
+        key = '%s/%s' % (res.get('holder'), res.get('pid'))
+        t['holders'][key] = {'rss_bytes': res.get('rss_bytes')}
+        if isinstance(res.get('fds'), int):
+            fds.append((res['fds'], key))
+    if unread:
+        unknowns.append('holder samples not read in the step: %s' % ', '.join(unread[:5]))
+    series = sorted(ticks.values(), key=lambda t: t['t'])
+    bb = dict(b, host_cpu_pct_max=None, host_cpu_minutes=None, filer_p99_ms_max=None)
+    out = sc.check_samples(series, (lo, hi), bb)
+    for name in ('RSS', 'RSS-GROWTH', 'HOST-MEM'):
+        v = out[name]
+        text = '%s %s: value %r, line %r %s' % (name, v['verdict'], v['value'], v['line'], v['detail'])
+        (fails if v['verdict'] == FAIL else unknowns if v['verdict'] == UNKNOWN else notes).append(text)
+    if not fds:
+        unknowns.append('FDS: no holder descriptor count in the step')
+    else:
+        top = max(fds)
+        (fails if top[0] > b['fds_max'] else notes).append('FDS: max %d (%s), line %d' % (top[0], top[1], b['fds_max']))
+    notes.append('goroutines: the holder sample does not report them; not judged')
+    return fails, unknowns, notes
+
+
+# --- L3 ----------------------------------------------------------------------
+
+def ok_latencies(ops_, lo, hi):
+    out = {}
+    for i, c in ops_:
+        if in_window(i, lo, hi) and c is not None and c['outcome'] == 'ok':
+            out.setdefault(i['verb'], []).append(c['mono_ns'] - i['mono_ns'])
+    return out
+
+
+def l3(recs, lo, hi, step, rows, baseline):
+    fails, unknowns, notes = [], [], []
+    ops_ = product_ops(recs)
+    typed = {}
+    for i, c in ops_:
+        if not in_window(i, lo, hi):
+            continue
+        if c is None:
+            fails.append('%s %s seq %d: no answer (never completed), no code' % (i['verb'], i['volume'], i['seq']))
+            continue
+        if c['outcome'] == 'ok':
+            continue
+        code = code_of(c)
+        if code is None:
+            fails.append('%s %s seq %d answered %s with no code: %s' % (i['verb'], i['volume'], c['seq'], c['outcome'],
+                                                                      ((c.get('result') or {}).get('detail') or '')[:100]))
+            continue
+        found = table_row(rows, i['verb'], code)
+        if not found:
+            fails.append('%s %s seq %d: code %s is not in the outcomes table for %s' % (i['verb'], i['volume'], c['seq'], code, i['verb']))
+        elif any(r.get('no_emitter') for r in found):
+            fails.append('%s %s seq %d: code %s, which the outcomes table says no product path emits for %s' % (i['verb'], i['volume'], c['seq'], code, i['verb']))
+        else:
+            typed['%s/%s' % (i['verb'], code)] = typed.get('%s/%s' % (i['verb'], code), 0) + 1
+    if typed:
+        notes.append('typed answers: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
+    if step == LATENCY_STEP:
+        if baseline is None:
+            unknowns.append('latency: no baseline step to compare to')
+        else:
+            base = ok_latencies(product_ops(baseline[0]), *baseline[1])
+            for kind, lats in sorted(ok_latencies(ops_, lo, hi).items()):
+                b = base.get(kind, [])
+                if len(b) < MIN_BASELINE:
+                    unknowns.append('latency of %s: %d ok completions in the baseline, %d needed for its p99' % (kind, len(b), MIN_BASELINE))
+                    continue
+                b99, s99 = sc.pct(b, 0.99), sc.pct(lats, 0.99)
+                text = 'latency of %s: p99 %.3f ms against the baseline p99 %.3f ms (bound %d x)' % (kind, s99 / 1e6, b99 / 1e6, LATENCY_RATIO)
+                (fails if s99 > LATENCY_RATIO * b99 else notes).append(text)
+    else:
+        notes.append('latency not judged at step %s (the bound applies at %s only)' % (step, LATENCY_STEP))
+    return combine(fails, unknowns, notes)
+
+
+# --- L4 and coverage ---------------------------------------------------------
+
+def probe_series(recs, before):
+    decl = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'probe_series' and r['mono_ns'] <= before]
+    if not decl:
+        return None
+    res = decl[-1].get('result') or {}
+    every, vols = res.get('every_seconds'), res.get('volumes')
+    if not isinstance(every, (int, float)) or isinstance(every, bool) or every <= 0 or not isinstance(vols, list) or not vols:
+        return None
+    return every * 1e9, list(vols)
+
+
+def probes(recs):
+    """{(volume, verb): [(invoke, complete or None)]} of the probe series."""
+    out = {}
+    for i, c in hc.operations(recs):
+        if i['verb'] in PROBE_VERBS and (i.get('args') or {}).get('probe') is True:
+            out.setdefault((i['volume'], i['verb']), []).append((i, c))
+    return out
+
+
+def gaps(times, lo, hi, every):
+    """Gaps above GAP_FACTOR x every in [lo, hi], edges included."""
+    pts = [lo] + sorted(t for t in times if lo <= t <= hi) + [hi]
+    return [(a, b) for a, b in zip(pts, pts[1:]) if b - a > GAP_FACTOR * every]
+
+
+def sample_interval(recs, before):
+    st = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sampling_start' and r['mono_ns'] <= before]
+    v = (st[-1].get('result') or {}).get('interval_seconds') if st else None
+    return v * 1e9 if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
+
+
+def anchor_of(recs, lo, hi, recovery_from):
+    if not recovery_from:
+        return hi, 'the step stop record'
+    for i, c in hc.operations(recs):
+        if i['verb'] == recovery_from and lo <= i['mono_ns'] and c is not None and c['outcome'] == 'ok':
+            return c['mono_ns'], '%s ok seq %d' % (recovery_from, c['seq'])
+    return None, 'no ok %s in or after the step' % recovery_from
+
+
+def l4(recs, lo, hi, recovery_from, series):
+    fails, unknowns, notes = [], [], []
+    anchor, what = anchor_of(recs, lo, hi, recovery_from)
+    if anchor is None:
+        return line(UNKNOWN, ['recovery: %s' % what]), None
+    w = anchor + RECOVERY_S * 1e9
+    if series is None:
+        unknowns.append('recovery: no probe_series declaration (every_seconds, volumes)')
+    else:
+        every, vols = series
+        by = probes(recs)
+        for vol in vols:
+            for verb in PROBE_VERBS:
+                ps = by.get((vol, verb), [])
+                g = gaps([i['mono_ns'] for i, _ in ps], anchor, w, every)
+                if g:
+                    unknowns.append('recovery of %s %s: a probe gap of %.0f s inside the window' % (vol, verb, max(b - a for a, b in g) / 1e9))
+                    continue
+                after = [(i, c) for i, c in ps if anchor < i['mono_ns'] <= w]
+                first = next((k for k, (i, c) in enumerate(after) if c is not None and c['outcome'] == 'ok' and c['mono_ns'] <= w), None)
+                if first is None:
+                    fails.append('recovery of %s %s: no ok probe within %d s of %s' % (vol, verb, RECOVERY_S, what))
+                    continue
+                bad = [i['seq'] for i, c in after[first + 1:] if c is None or c['outcome'] != 'ok']
+                if bad:
+                    fails.append('recovery of %s %s: probes not ok after the first ok, within %d s: seqs %s' % (vol, verb, RECOVERY_S, bad[:5]))
+                else:
+                    notes.append('%s %s ok %.1f s after %s' % (vol, verb, (after[first][1]['mono_ns'] - anchor) / 1e9, what))
+    # no intent left
+    vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'snapshot_delete'})
+    for vol in vols:
+        dels = [(i, c) for i, c in product_ops(recs) if i['verb'] == 'snapshot_delete' and i['volume'] == vol and i['mono_ns'] > anchor]
+        if not dels:
+            unknowns.append('intent of %s: no snapshot delete after %s' % (vol, what))
+            continue
+        name = (dels[0][0].get('args') or {}).get('name')
+        busy = 0
+        for k, (i, c) in enumerate(dels):
+            if k and (i.get('args') or {}).get('name') != name:
+                unknowns.append('intent of %s: a busy answer of the delete of %r not retried (the next delete, seq %d, names %r)' % (
+                    vol, name, i['seq'], (i.get('args') or {}).get('name')))
+                break
+            code = code_of(c) if c is not None else None
+            if c is not None and c['outcome'] == 'ok':
+                notes.append('intent of %s: delete of %r ok after %d busy answers' % (vol, name, busy))
+                break
+            if code in STUCK_CODES:
+                fails.append('intent of %s: delete seq %d answered %s' % (vol, c['seq'], code))
+                break
+            if code in BUSY_CODES:
+                busy += 1
+                if busy >= BUSY_BUDGET:
+                    unknowns.append('intent of %s: the retry budget spent (%d busy answers of the delete of %r, no ok); '
+                                    'how many cleaning passes ran is not recorded' % (vol, busy, name))
+                    break
+                continue
+            unknowns.append('intent of %s: delete seq %d answered %s %s: neither ok nor busy, not judged' % (
+                vol, i['seq'], c['outcome'] if c else 'nothing', code or '(no code)'))
+            break
+        else:
+            unknowns.append('intent of %s: %d busy answers of the delete of %r and no retry' % (vol, busy, name))
+    return combine(fails, unknowns, notes), w
+
+
+def coverage(recs, lo, w, series, interval):
+    unknowns, notes = [], []
+    if series is None:
+        unknowns.append('no probe_series declaration: probe gaps not judged')
+    else:
+        every, vols = series
+        by = probes(recs)
+        for vol in vols:
+            for verb in PROBE_VERBS:
+                g = gaps([i['mono_ns'] for i, _ in by.get((vol, verb), [])], lo, w, every)
+                if g:
+                    a, b = max(g, key=lambda p: p[1] - p[0])
+                    unknowns.append('probe gap %s %s: %.0f s (above %d x %.0f s)' % (vol, verb, (b - a) / 1e9, GAP_FACTOR, every / 1e9))
+    if interval is None:
+        unknowns.append('no resource_sampling_start interval: sample gaps not judged')
+    else:
+        g = gaps([r['mono_ns'] for r in samples_in(recs, lo, w)], lo, w, interval)
+        if g:
+            a, b = max(g, key=lambda p: p[1] - p[0])
+            unknowns.append('resource sample gap: %.0f s (above %d x %.0f s)' % ((b - a) / 1e9, GAP_FACTOR, interval / 1e9))
+    return combine([], unknowns, notes)
+
+
+# --- the judge ---------------------------------------------------------------
+
+def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety):
+    if step not in STEPS:
+        raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
+    missing = [k for k in BUDGET_KEYS if k not in budgets]
+    if missing:
+        raise ValueError('budgets lack: ' + ', '.join(missing))
+    product_dir = product_dir or DEFAULT_PRODUCT
+    out = {'step': step, 'lines': {}}
+    out['lines']['L1'] = safety(lines)
+    try:
+        recs = hc.read_history(lines)
+        if not recs or recs[-1]['kind'] != 'end':
+            raise Unjudged('the history has no end record')
+        lo, hi = step_window(recs, step)
+        baseline = None
+        if step == LATENCY_STEP:
+            brecs = hc.read_history(baseline_lines) if baseline_lines is not None else recs
+            try:
+                baseline = (brecs, step_window(brecs, BASELINE_STEP))
+            except Unjudged:
+                baseline = None
+        rows = load_outcomes(product_dir)
+        series = probe_series(recs, hi)
+        interval = sample_interval(recs, hi)
+        out['window'] = [lo, hi]
+        out['lines']['L2'] = l2(recs, lo, hi, budgets, interval)
+        out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline)
+        out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series)
+        out['lines']['COVERAGE'] = coverage(recs, lo, w if w is not None else hi, series, interval)
+    except (Unjudged, hc.Malformed) as e:
+        for name in LINES[1:]:
+            out['lines'][name] = line(UNKNOWN, ['not judged: %s' % e])
+    except (KeyError, TypeError) as e:
+        for name in LINES[1:]:
+            out['lines'][name] = line(UNKNOWN, ['a record without a field the judge needs: %r' % (e,)])
+    out['verdict'] = worst(v['verdict'] for v in out['lines'].values())
+    return out
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('history')
+    ap.add_argument('--step', required=True)
+    ap.add_argument('--budgets', required=True)
+    ap.add_argument('--baseline-history', help='the baseline step\'s history, when it is not in HISTORY')
+    ap.add_argument('--recovery-from', help='the verb whose first ok completion in the step starts L4\'s clock (default: the stop record)')
+    ap.add_argument('--product', default=DEFAULT_PRODUCT, help='the product description directory (checks.json, outcomes.json)')
+    a = ap.parse_args(argv)
+    with open(a.budgets, encoding='utf-8') as f:
+        budgets = json.load(f)
+    hc.load_product(a.product)
+    with open(a.history, encoding='utf-8') as f:
+        lines = f.read().splitlines()
+    base = None
+    if a.baseline_history:
+        with open(a.baseline_history, encoding='utf-8') as f:
+            base = f.read().splitlines()
+    try:
+        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    print(json.dumps(out, sort_keys=True))
+    return {PASS: 0, FAIL: 1, UNKNOWN: 3}[out['verdict']]
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

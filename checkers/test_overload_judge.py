@@ -67,13 +67,14 @@ class Seed:
         return out
 
 
-def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok'):
+def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok', fail_from=STEP2X[1]):
     """The green run: a baseline step (load at 2 ms) and a 2x step (load at
     lat2x), each 300 s, on two volumes. A probe series (one read, one write
     per volume every 10 s) runs from 5 s to 795 s and answers ok; resource
     samples every 10 s; in the 2x step the cuts answer remote_full and the
-    snapshot deletes layout_busy (typed, from the outcomes table); after the
-    2x step's stop each volume's next snapshot delete answers ok.
+    snapshot deletes layout_busy (typed, from the outcomes table); after
+    each step's stop each volume's next snapshot delete answers ok.
+    after_stop(volume, t) answers the probes invoked after fail_from;
     probe_skip(volume, t) drops a probe; edit(seed) adds records."""
     s = Seed()
     s.observe(0, 'probe_series', {'every_seconds': 10, 'volumes': list(VOLS)})
@@ -91,7 +92,7 @@ def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok'):
             if probe_skip and probe_skip(v, t):
                 continue
             outcome, res = 'ok', {}
-            if after_stop != 'ok' and t > STEP2X[1]:
+            if after_stop != 'ok' and t > fail_from:
                 outcome, res = after_stop(v, t)
             s.op(t + i * MS, 'write', v, lat(t), outcome=outcome, result=res, args={'probe': True, 'lba': 7, 'sha256': 'p%d' % k})
             s.op(t + 3 * S + i * MS, 'read', v, lat(t), outcome=outcome, result=dict(res) if outcome != 'ok' else {'sha256': 'p%d' % k},
@@ -110,8 +111,9 @@ def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok'):
         s.op(t + S, 'snapshot_delete', 'v002', 200 * MS, outcome='unknown', result={'code': 'layout_busy', 'detail': 'busy'},
              args={'name': 's%d' % j}, op='SnapshotRemoval.DeleteSnap')
     # no intent left: each volume's next snapshot delete after the stop
-    for i, v in enumerate(VOLS):
-        s.op(STEP2X[1] + 4 * S + i * S, 'snapshot_delete', v, 100 * MS, args={'name': 'after'}, op='SnapshotRemoval.DeleteSnap')
+    for stop in (BASE[1], STEP2X[1]):
+        for i, v in enumerate(VOLS):
+            s.op(stop + 4 * S + i * S, 'snapshot_delete', v, 100 * MS, args={'name': 'after%d' % (stop // S)}, op='SnapshotRemoval.DeleteSnap')
     # resource samples: one holder per volume and the host, every 10 s
     for k in range(80):
         t = k * 10 * S + 2 * S
@@ -259,14 +261,15 @@ class Red(unittest.TestCase):
         self.assertEqual(judge(run_seed(after_stop=after))['verdict'], 'PASS')
 
     def test_recovery_is_measured_from_the_named_ok_record(self):
-        # L-7: from the volume add's ok record; recovered 45 s after the stop
-        # but 55 s after an add at stop - 10 s: passes; an add 20 s before: fails
+        # a capacity storm: from the volume add's ok record. The probes answer remote_full
+        # from 30 s before the stop until 45 s after it: 55 s after an add at
+        # stop - 10 s passes; 65 s after an add at stop - 20 s fails
         def after(v, t):
             return ('unknown', {'code': 'remote_full'}) if t < STEP2X[1] + 45 * S else ('ok', {})
         for before, want in ((10, 'PASS'), (20, 'FAIL')):
             def edit(s, before=before):
                 s.op(STEP2X[1] - before * S, 'weed_volume_add', '', S // 2, op='Env.WeedVolumeAdd')
-            out = judge(run_seed(after_stop=after, edit=edit), recovery_from='weed_volume_add')
+            out = judge(run_seed(after_stop=after, edit=edit, fail_from=STEP2X[1] - 30 * S), recovery_from='weed_volume_add')
             self.assertEqual(out['lines']['L4']['verdict'], want, (before, out['lines']['L4']))
 
     def test_no_named_ok_record_is_unknown(self):
@@ -385,11 +388,15 @@ class CLI(unittest.TestCase):
             p = subprocess.run([sys.executable, '-I', str(TOOL), h, '--step', step, '--budgets', b] + list(extra), capture_output=True, text=True)
             return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None), p.stderr
 
-    def test_the_green_seed_is_unknown_by_its_safety_line_alone(self):
-        # the seed exercises neither DUR nor VF: the real L1 says so
+    def test_the_green_seed_is_not_passed_by_the_real_safety_line(self):
+        # The real L1 on the seed: its typed unknown answers are not placed
+        # by any observation (C0), its operations overlap (C1 and DUR judge
+        # one-at-a-time histories only) and it holds no store verify (VF).
+        # Every other line passes.
         code, out, err = self.run_tool(run_seed())
-        self.assertEqual(code, 3, err)
-        self.assertEqual({k: v for k, v in verdicts(out).items() if v != 'PASS'}, {'L1': 'UNKNOWN'}, out)
+        self.assertNotEqual(code, 0, err)
+        self.assertNotEqual(out['lines']['L1']['verdict'], 'PASS', out)
+        self.assertEqual({k: v for k, v in verdicts(out).items() if v != 'PASS' and k != 'L1'}, {}, out)
 
     def test_a_red_seed_exits_1(self):
         code, out, err = self.run_tool(run_seed(lat2x=22 * MS))
