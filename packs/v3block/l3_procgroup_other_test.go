@@ -9,3 +9,4 @@ func ownGroup(*exec.Cmd)        {}
 func killGroup(*exec.Cmd) error { return nil }
 func processAlive(int) bool     { return false }
 func procAvailable() bool       { return false }
+func killPgid(int)              {}

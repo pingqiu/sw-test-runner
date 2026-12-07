@@ -3,6 +3,7 @@ package declared
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -236,16 +237,108 @@ func TestDeviceOfTraceTellsASlowScanFromAnAbsentDevice(t *testing.T) {
 // scan (through the node's context), the lookup returns at it, not at the
 // stall, and its trace names the unreadable scan.
 func TestDeviceOfTraceReturnsAtTheCallersDeadlineOnAStalledScan(t *testing.T) {
-	x := loopExecutor(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	n := (&ruleNode{}).on("looptab", answer{out: "dev loop9\ndone\n", delay: time.Hour})
-	start := time.Now()
-	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", 30*time.Second)
-	if took := time.Since(start); took > 5*time.Second {
+	n := newStallNode(t, false)
+	dev, why, scans, took := stalledLookup(t, n)
+	if took > 5*time.Second {
 		t.Fatalf("the lookup held %s past a 200 ms deadline", took)
 	}
 	if dev != "" || why == "" || ScanSummary(scans) != DeviceUnreadable {
 		t.Fatalf("a stalled scan: %q %q %q", dev, why, ScanSummary(scans))
 	}
+	n.mustHaveEntered(t)
+	if !n.joined(2 * time.Second) {
+		t.Fatal("the stalled scan's worker did not end at the caller's deadline")
+	}
+}
+
+// The negative control: a fake that ignores cancellation still lets the
+// caller return (Call races its context), but its worker is not joined, and
+// the control above would see that. Its Cleanup releases and joins it, so
+// it leaves no worker behind.
+func TestDeviceOfTraceStallControlSeesAWorkerThatIgnoresCancellation(t *testing.T) {
+	n := newStallNode(t, true)
+	if _, why, _, _ := stalledLookup(t, n); why == "" {
+		t.Fatal("a lookup over a stalled scan named no reason")
+	}
+	n.mustHaveEntered(t)
+	if n.joined(500 * time.Millisecond) {
+		t.Fatal("a worker that ignores cancellation reads as joined: the control cannot see a leaked worker")
+	}
+}
+
+// stallNode is a Runner whose scan stalls: it witnesses its worker entering
+// and ending. Honoring cancellation, the worker ends at the caller's
+// context; ignoring it, only at release. Its release and bounded join are
+// registered at construction, before any launch, so the worker settles
+// before the test's teardown on every path.
+type stallNode struct {
+	ignoreCancel            bool
+	entered, done, released chan struct{}
+	once                    sync.Once
+}
+
+func newStallNode(t *testing.T, ignoreCancel bool) *stallNode {
+	n := &stallNode{ignoreCancel: ignoreCancel, entered: make(chan struct{}), done: make(chan struct{}), released: make(chan struct{})}
+	t.Cleanup(func() {
+		n.once.Do(func() { close(n.released) })
+		select {
+		case <-n.entered:
+		default:
+			return // never launched
+		}
+		if !n.joined(5 * time.Second) {
+			t.Errorf("the stall fake's worker outlived its release")
+		}
+	})
+	return n
+}
+
+func (n *stallNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	close(n.entered)
+	defer close(n.done)
+	cancelled := ctx.Done()
+	if n.ignoreCancel {
+		cancelled = nil
+	}
+	select {
+	case <-cancelled:
+		return "", "", -1, ctx.Err()
+	case <-n.released:
+		return "", "released", -1, nil
+	case <-time.After(time.Hour):
+		return "dev loop9\ndone\n", "", 0, nil
+	}
+}
+
+func (n *stallNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return n.Run(ctx, cmd)
+}
+
+func (n *stallNode) mustHaveEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-n.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stall fake's scan never started")
+	}
+}
+
+func (n *stallNode) joined(within time.Duration) bool {
+	select {
+	case <-n.done:
+		return true
+	case <-time.After(within):
+		return false
+	}
+}
+
+// stalledLookup runs one lookup over n under a 200 ms caller deadline.
+func stalledLookup(t *testing.T, n *stallNode) (string, string, []ScanStep, time.Duration) {
+	t.Helper()
+	x := loopExecutor(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", 30*time.Second)
+	return dev, why, scans, time.Since(start)
 }

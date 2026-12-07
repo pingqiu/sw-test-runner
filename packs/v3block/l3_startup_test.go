@@ -391,16 +391,76 @@ func gatherCmd(t *testing.T) string {
 	return ""
 }
 
+// fakeRecord is the first line of every fake: its pid and process group,
+// appended to WORK/fake.procs (field 5 of /proc/PID/stat is the group; the
+// comm field of a fake has no spaces). GNU timeout starts each part in a
+// group of its own, which a kill of the bash group does not reach: the
+// recorded groups are what the test settles.
+const fakeRecord = `echo "$$ $(cut -d' ' -f5 /proc/$$/stat)" >> "$WORK/fake.procs"`
+
+type gatherProc struct{ pid, pgid int }
+
+func fakeProcs(t *testing.T, work string) []gatherProc {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(work, "fake.procs"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Errorf("fake.procs: %v", err)
+	}
+	var ps []gatherProc
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var p gatherProc
+		if _, e := fmt.Sscanf(line, "%d %d", &p.pid, &p.pgid); e == nil && p.pid > 0 && p.pgid > 0 {
+			ps = append(ps, p)
+		}
+	}
+	return ps
+}
+
+// settleFakes kills every group a fake recorded and waits, bounded, until
+// every recorded fake is dead; it names the survivors.
+func settleFakes(t *testing.T, work string) []gatherProc {
+	t.Helper()
+	ps := fakeProcs(t, work)
+	for _, p := range ps {
+		killPgid(p.pgid)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var alive []gatherProc
+		for _, p := range ps {
+			if processAlive(p.pid) {
+				alive = append(alive, p)
+			}
+		}
+		if len(alive) == 0 || time.Now().After(deadline) {
+			return alive
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // runGather runs the gathering as written under bash, in its own process
-// group, with fake journalctl, dmesg and sudo first on PATH, a per-part
-// budget of stepS seconds, and a watchdog that kills the group (and Cleanup
-// again, before the work directory is removed).
-func runGather(t *testing.T, bash, journalctl string, stepS int, watchdog time.Duration) (work string, out []byte, err error, took time.Duration) {
+// group, with fake journalctl, dmesg and sudo first on PATH (each records
+// its pid and group), a per-part budget of stepS seconds, and a watchdog
+// that kills the bash group. Before anything is launched, a Cleanup is
+// registered (after TempDir's, so it runs before the removal) that kills the
+// bash group and settles every recorded fake group, on every path: a
+// watchdog expiry or a failed assertion included.
+func runGather(t *testing.T, bash, journalctl string, stepS int, watchdog time.Duration) (work string, out []byte, err error, took time.Duration, killed bool) {
 	t.Helper()
 	if _, e := exec.LookPath("timeout"); e != nil {
 		t.Skip("needs coreutils timeout")
 	}
 	work = t.TempDir()
+	var run *exec.Cmd
+	t.Cleanup(func() {
+		if run != nil {
+			killGroup(run)
+		}
+		if alive := settleFakes(t, work); len(alive) > 0 {
+			t.Errorf("fake processes outlived the settlement before teardown: %v", alive)
+		}
+	})
 	for _, d := range []string{"fake", "vol", "log"} {
 		if e := os.MkdirAll(filepath.Join(work, d), 0o755); e != nil {
 			t.Fatal(e)
@@ -412,7 +472,7 @@ func runGather(t *testing.T, bash, journalctl string, stepS int, watchdog time.D
 		"sudo":       `exit 1`, // no passwordless sudo: the gathering runs as the user
 	}
 	for name, body := range fakes {
-		if e := os.WriteFile(filepath.Join(work, "fake", name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); e != nil {
+		if e := os.WriteFile(filepath.Join(work, "fake", name), []byte("#!/bin/sh\n"+fakeRecord+"\n"+body+"\n"), 0o755); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -423,16 +483,15 @@ func runGather(t *testing.T, bash, journalctl string, stepS int, watchdog time.D
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), watchdog)
 	defer cancel()
-	run := exec.CommandContext(ctx, bash, "-c", gatherCmd(t))
+	run = exec.CommandContext(ctx, bash, "-c", gatherCmd(t))
 	ownGroup(run)
 	run.Cancel = func() error { return killGroup(run) }
 	run.WaitDelay = 2 * time.Second
 	run.Env = append(os.Environ(), "PATH="+filepath.Join(work, "fake")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"WORK="+work, "SINCE=1", fmt.Sprintf("STEP_S=%d", stepS))
-	t.Cleanup(func() { killGroup(run) })
 	start := time.Now()
 	out, err = run.CombinedOutput()
-	return work, out, err, time.Since(start)
+	return work, out, err, time.Since(start), ctx.Err() != nil
 }
 
 func readEvidence(t *testing.T, work string) string {
@@ -444,6 +503,22 @@ func readEvidence(t *testing.T, work string) string {
 	return string(b)
 }
 
+// journalctlPid is the recorded pid of the fake journalctl.
+func journalctlPid(t *testing.T, work string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(work, "journalctl.pid"))
+	var pid int
+	if err != nil {
+		t.Fatalf("the fake journalctl never ran: %v", err)
+	}
+	if _, e := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); e != nil || pid <= 0 {
+		t.Fatalf("journalctl pid %q", raw)
+	}
+	return pid
+}
+
+const blockingJournalctl = `echo $$ > "$WORK/journalctl.pid"; exec sleep 1000`
+
 // The gathering is best effort under its own budget: a journalctl that never
 // returns is ended at the per-part budget (with the process it started), the
 // dmesg fallback and the holder copies still run, log/evidence.txt says the
@@ -454,7 +529,7 @@ func TestL3GatheringIsBestEffortUnderItsOwnBudget(t *testing.T) {
 	if !procAvailable() {
 		t.Skip("needs /proc process states")
 	}
-	work, out, err, took := runGather(t, bash, `echo $$ > "$WORK/journalctl.pid"; exec sleep 1000`, 1, 60*time.Second)
+	work, out, err, took, _ := runGather(t, bash, blockingJournalctl, 1, 60*time.Second)
 	if err != nil || took > 20*time.Second {
 		t.Fatalf("a stalled journalctl: exit %v after %s (want 0 within the budget): %s", err, took, out)
 	}
@@ -467,11 +542,7 @@ func TestL3GatheringIsBestEffortUnderItsOwnBudget(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(work, "log", "kernel.log")); !strings.Contains(string(b), "[dmesg] nvme nvme3: fake line") {
 		t.Fatalf("the dmesg fallback is not in the kernel log: %q", b)
 	}
-	raw, rerr := os.ReadFile(filepath.Join(work, "journalctl.pid"))
-	var pid int
-	if rerr != nil || func() bool { _, e := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); return e != nil }() {
-		t.Fatalf("the fake journalctl never ran: %v %q", rerr, raw)
-	}
+	pid := journalctlPid(t, work)
 	deadline := time.Now().Add(5 * time.Second)
 	for processAlive(pid) {
 		if time.Now().After(deadline) {
@@ -480,9 +551,36 @@ func TestL3GatheringIsBestEffortUnderItsOwnBudget(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	work, out, err, _ = runGather(t, bash, `echo "kernel: fake line"`, 1, 60*time.Second)
+	work, out, err, _, _ = runGather(t, bash, `echo "kernel: fake line"`, 1, 60*time.Second)
 	ev = readEvidence(t, work)
 	if err != nil || !strings.Contains(ev, "kernel: ok") || strings.Contains(ev, "kernel_dmesg") || !strings.Contains(ev, "holders: 2 of 2 copied") {
 		t.Fatalf("a prompt journalctl: exit %v, evidence %q (%s)", err, ev, out)
+	}
+}
+
+// The watchdog path: with a part budget far past the watchdog, the watchdog
+// fires while journalctl blocks inside its timeout group. Killing the bash
+// group does not reach that group (the witness: journalctl still alive
+// after bash is gone); the test's settlement kills the recorded group and
+// sees every fake dead, as the Cleanup does before the work directory is
+// removed.
+func TestL3GatheringWatchdogPathSettlesTheInnerGroups(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	work, out, _, took, killed := runGather(t, bash, blockingJournalctl, 1000, 2*time.Second)
+	if !killed {
+		t.Fatalf("a 1000 s part under a 2 s watchdog: the watchdog did not fire (took %s): %s", took, out)
+	}
+	pid := journalctlPid(t, work)
+	if !processAlive(pid) {
+		t.Fatalf("after the bash-group kill the inner journalctl (pid %d) reads as dead: no escaped group to settle, or a blind witness", pid)
+	}
+	if alive := settleFakes(t, work); len(alive) > 0 {
+		t.Fatalf("the settlement left fakes alive: %v", alive)
+	}
+	if processAlive(pid) {
+		t.Fatalf("the inner journalctl (pid %d) survived the settlement", pid)
 	}
 }
