@@ -956,7 +956,10 @@ def c0(recs):
             if comp is None:
                 f.append('no completion: ' + name)
             continue
-        if (inv.get('args') or {}).get('probe') is True and (inv.get('args') or {}).get('expect') in (None, '')                 and (comp is None or comp['outcome'] == 'unknown' or comp['outcome'] in REFUSALS)                 and probe_in_band(inv, comp, cuts, run_end):
+        args_ = inv.get('args') or {}
+        if (args_.get('probe') is True and args_.get('expect') in (None, '')
+                and (comp is None or comp['outcome'] == 'unknown' or comp['outcome'] in REFUSALS)
+                and probe_in_band(inv, comp, cuts, run_end)):
             in_band.append(inv['seq'])
             continue
         if comp is not None and comp['outcome'] != 'unknown':
