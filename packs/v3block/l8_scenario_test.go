@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -89,16 +90,34 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 			last.Action != "v3_load_step" || last.Params["step"] != step || last.Params["edge"] != "stop" {
 			t.Fatalf("step %s: first %+v last %+v", step, first, last)
 		}
-		loads := 0
+		var loads []tr.Action
 		var mid []string
 		for _, a := range acts[1 : len(acts)-1] {
-			if a.Action == "v3_loop_run" {
-				loads++
+			if a.Action == "v3_snapshot_churn" {
+				loads = append(loads, a)
 			}
 			mid = append(mid, a.Action)
 		}
-		if loads != 1 {
-			t.Fatalf("step %s: %d loads", step, loads)
+		if len(loads) != 1 {
+			t.Fatalf("step %s: %d loads", step, len(loads))
+		}
+		// The load: the stepped-rate snapshot churn on the same N volumes at
+		// every step for step_duration; baseline closed loop at inflight 1,
+		// its achieved rate saved; 1x and 2x open loop at that rate times 1
+		// and 2 (the action multiplies), under the in-flight cap.
+		lp := loads[0].Params
+		if lp["step"] != step || lp["volumes"] != "{{ pool }}" || lp["duration"] != "{{ step_duration }}" {
+			t.Errorf("step %s load: %v", step, lp)
+		}
+		if step == "baseline" {
+			if lp["inflight"] != "1" || lp["rate"] != "" || loads[0].SaveAs != "baseline_rate" {
+				t.Errorf("baseline load: %v save_as %q", lp, loads[0].SaveAs)
+			}
+		} else {
+			factor := map[string]string{"1x": "1", "2x": "2"}[step]
+			if lp["inflight"] != "" || lp["rate"] != "{{ baseline_rate }}" || lp["rate_factor"] != factor || lp["max_inflight"] != "{{ churn_max_inflight }}" {
+				t.Errorf("step %s load: %v", step, lp)
+			}
 		}
 		// The crash declaration: none at baseline and 1x (nothing but the
 		// load inside the window); at 2x the declared kill of the scenario's
@@ -112,7 +131,7 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 			if first.Params["crash"] != "kill {{ crash_process }}" || s.Env["crash_process"] != "blockvolume:0" {
 				t.Errorf("step 2x: crash %q, crash_process %q", first.Params["crash"], s.Env["crash_process"])
 			}
-			if strings.Join(mid, " ") != "v3_loop_run v3_op_kill v3_op_restart v3_op_healthy" {
+			if strings.Join(mid, " ") != "v3_snapshot_churn v3_op_kill v3_op_restart v3_op_healthy" {
 				t.Fatalf("step 2x window: %v", mid)
 			}
 			k, r := acts[2], acts[3]
@@ -139,6 +158,18 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 				t.Errorf("step %s end, settle read %s: %v", step, v, rd.Params)
 			}
 		}
+	}
+	// The load exists now: nothing refuses to start for want of it, and no
+	// declared loop stands in for it.
+	raw, err := os.ReadFile(l8Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "NOT BUILT YET") || strings.Contains(string(raw), "load_loop_") || strings.Contains(string(raw), "v3_loop_run") {
+		t.Error("the scenario still names the load it lacked (NOT BUILT YET, load_loop_*, v3_loop_run)")
+	}
+	if !strings.Contains(string(raw), "lab only") {
+		t.Error("the scenario no longer says it is lab only")
 	}
 	jacts := s.Phases[idx["judge"]].Actions
 	if jacts[0].Action != "v3_history_end" {
