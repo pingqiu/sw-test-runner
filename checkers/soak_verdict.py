@@ -46,7 +46,17 @@ Validity conditions (the soak model's text, then how it is read here):
       generator's "store capacity", "pool exhausted" (the names) and "ops"
       (gen_ops, the basis of the store and names budgets), in gen_stop or
       gen_coverage.ended; the session's hard bound; the sampler's
-      duration): not met.
+      duration): not met. And the store full no longer than the filer
+      tolerates (measured on the product: some 16 minutes after the store
+      fills, the filer's metadata path stalls and every mutation times out,
+      so answers after that are the environment's, not the product's): the
+      first product answer remote_full in the history (FULL_CODE: a
+      completion whose result.code is remote_full) starts FULL_TOLERANCE_S
+      (600 s); the generator's store-capacity stop (STORE_STOP: gen_stop.why
+      or gen_coverage.ended "store capacity", the earlier) must come by its
+      end. A product operation invoked after it with no stop by then is not
+      met, "store full longer than the filer can tolerate" (full_tolerance:
+      met / not met / not exercised, with its seconds).
   V4  Owned teardown. The run clears what it owns; a teardown that fails
       leaves the next run INVALID until it is cleaned. Read here: the exit
       status each owned step wrote to its file (--teardown-rc: the busy
@@ -62,12 +72,19 @@ Validity conditions (the soak model's text, then how it is read here):
       last-exit record), and every product operation completed not ok
       (refused, refused_effect, unknown), typed when its result carries a
       code. An ok completion is typed by its outcome and is not counted.
+      A completion not ok later than the first remote_full + FULL_TOLERANCE_S
+      is the environment's (V3) and is not counted (excluded_after_full).
       The share is untyped / counted (0 when none). Until the last-exit
       records exist, lease-fence attribution is UNKNOWN by rule: reported
       (lease_fence_attribution) whenever a unit_restart carries no reason;
       it decides nothing by itself, the share does.
 
-The checkers (--checkers, the scenario's deciding set, judged from --checks):
+The checkers (--checkers, the scenario's deciding set, judged from --checks)
+are of two classes. The safety set (SAFETY_CHECKERS: DUR, VF, C1) judges
+what the product must never do whatever the run's resources: an
+acknowledged write lost, a read that does not verify, a write not
+linearizable. The others are answer-class (C0-style: an answer outside its
+class), which a full store or a leftover holder can cause. Each checker:
 a named checker missing from the file, blocked, or UNKNOWN is UNKNOWN; a
 FAIL whose findings are coverage only (fail_kind "coverage": the history
 lacks what is needed to judge) shows no rule violated, so it is UNKNOWN,
@@ -81,9 +98,13 @@ every CAP trend is inside its budget (RG judges the trends: a checker);
 FAIL when a rule row is violated, shown by a typed record; UNKNOWN when V1
 or V5 is not met; INVALID when V2, V3 or V4 is not met). The spec gives
 each class its own trigger, so more than one can hold; the precedence is
-INVALID > FAIL > UNKNOWN > PASS, for these reasons:
+safety FAIL > INVALID > FAIL > UNKNOWN > PASS, for these reasons:
 
-  - INVALID before FAIL. INVALID says the run is not a valid experiment
+  - A safety FAIL before INVALID. A lost acknowledged write is not excused
+    by a store-full stop or a leftover holder: whatever V1-V5 say, a
+    violation of a SAFETY_CHECKERS checker is FAIL, and its reasons name
+    the invalid conditions (the run is still to be rerun clean).
+  - INVALID before an answer-class FAIL. INVALID says the run is not a valid experiment
     (its resources ran out, or what it owns was not cleared, before or
     after it): the model's own text puts a budget stop "never as a product
     FAIL", and V2 turns an outside-class answer whose expectation is not a
@@ -142,6 +163,17 @@ EXPECT_ROW_FIELD = 'expect_row'
 RUNNER_MODULES = ('Env', 'Runner')
 CLASS_OF = {'V1': 'UNKNOWN', 'V2': 'INVALID', 'V3': 'INVALID', 'V4': 'INVALID', 'V5': 'UNKNOWN'}
 MAX_LISTED = 20
+# The checkers whose violation is FAIL whatever V1-V5 say: a budget stop or
+# a leftover never excuses a lost acknowledged write, a read that does not
+# verify or a non-linearizable write. Every other checker is answer-class
+# and yields to INVALID.
+SAFETY_CHECKERS = ('DUR', 'VF', 'C1')
+# The product's answer that the chunk store has no space (result.code), and
+# how long after the first one the run may go on: the filer's metadata path
+# stalls some 16 minutes after the store fills.
+FULL_CODE = 'remote_full'
+FULL_TOLERANCE_S = 600
+STORE_STOP = 'store capacity'
 
 
 def hours(sec):
@@ -172,8 +204,27 @@ class Reading:
         self.without_row_example = None
         self.restarts = 0
         self.restarts_untyped = 0
-        self.completions_not_ok = 0
-        self.completions_untyped = []  # (seq, verb, outcome)
+        self.not_ok = []              # (mono_ns, typed, seq, verb, outcome) of product completions not ok
+        self.first_full = None        # (mono_ns, seq) of the first remote_full answer
+        self.store_stop = None        # (mono_ns, seq, verb) of the earliest store-capacity stop
+        self.invoke_ns = []           # mono_ns of every product invoke
+        self.exclude_after = None     # mono_ns past which a completion not ok is not counted (V5)
+
+    def _stop(self, t, r):
+        if isinstance(t, int) and (self.store_stop is None or t < self.store_stop[0]):
+            self.store_stop = (t, r.get('seq'), r.get('verb'))
+
+    @property
+    def counted(self):
+        return [x for x in self.not_ok if self.exclude_after is None or x[0] is None or x[0] <= self.exclude_after]
+
+    @property
+    def completions_not_ok(self):
+        return len(self.counted)
+
+    @property
+    def completions_untyped(self):
+        return [(s, v, o) for _, typed, s, v, o in self.counted if not typed]
 
     def feed(self, r):
         t = r.get('mono_ns')
@@ -199,6 +250,10 @@ class Reading:
                     self.ends[end_verb] = (sec, r)
             if verb == GEN_STOP_VERB:
                 self.gen_stops.append(r)
+                if res.get(GEN_STOP_FIELD) == STORE_STOP:
+                    self._stop(t, r)
+            if verb == 'gen_coverage' and res.get('ended') == STORE_STOP:
+                self._stop(t, r)
             if verb == PREFLIGHT_VERB:
                 self.preflight = r
             if verb == UNIT_RESTART_VERB:
@@ -209,17 +264,21 @@ class Reading:
         module = str(r.get('op') or '').split('.')[0]
         if kind == 'invoke' and r.get('op') and module not in RUNNER_MODULES:
             self.invokes += 1
+            if isinstance(t, int):
+                self.invoke_ns.append(t)
             args = r.get('args') if isinstance(r.get('args'), dict) else {}
             row = args.get(EXPECT_ROW_FIELD)
             if not (isinstance(row, str) and row):
                 self.invokes_without_row += 1
                 if self.without_row_example is None:
                     self.without_row_example = '%s %s seq %s' % (verb, r.get('volume', ''), r.get('seq'))
-        if kind == 'complete' and r.get('op') and module not in RUNNER_MODULES and r.get('outcome') != 'ok':
-            self.completions_not_ok += 1
+        if kind == 'complete' and r.get('op') and module not in RUNNER_MODULES:
             code = res.get('code')
-            if not (isinstance(code, str) and code):
-                self.completions_untyped.append((r.get('seq'), verb, r.get('outcome')))
+            if code == FULL_CODE and isinstance(t, int) and (self.first_full is None or t < self.first_full[0]):
+                self.first_full = (t, r.get('seq'))
+            if r.get('outcome') != 'ok':
+                self.not_ok.append((t if isinstance(t, int) else None, isinstance(code, str) and bool(code),
+                                    r.get('seq'), verb, r.get('outcome')))
 
 
 def read(path):
@@ -356,9 +415,41 @@ def judge_v3(rd, reasons):
             stops.append('typed stop: the %s ended with %s "%s" (%s seq %s): the run reached its budget of %s'
                          % (name, field, why, verb, got[1].get('seq'), b[why]))
     f += stops
-    out = cond('met' if not f else ('not met' if (stops or p is not None) else 'not shown'), findings=f)
+    ft = judge_full(rd)
+    late = ft['status'] == 'not met'
+    if late:
+        f.append(ft.pop('finding'))
+    out = cond('met' if not f else ('not met' if (stops or late or p is not None) else 'not shown'), findings=f,
+               full_tolerance=ft)
     for x in f:
         reasons.append('V3: ' + x)
+    return out
+
+
+def judge_full(rd):
+    """The store full no longer than the filer tolerates: the first
+    remote_full answer, then the store-capacity stop within
+    FULL_TOLERANCE_S. Sets rd.exclude_after (V5) from the first one."""
+    if rd.first_full is None:
+        return {'status': 'not exercised', 'code': FULL_CODE, 'tolerance_seconds': FULL_TOLERANCE_S}
+    t0, seq0 = rd.first_full
+    deadline = t0 + FULL_TOLERANCE_S * S
+    rd.exclude_after = deadline
+    out = {'status': 'met', 'code': FULL_CODE, 'tolerance_seconds': FULL_TOLERANCE_S, 'first_full_seq': seq0}
+    stop = rd.store_stop
+    if stop is not None:
+        out.update(stop_seq=stop[1], stop_verb=stop[2], stop_after_full_seconds=round((stop[0] - t0) / S, 3))
+    after = [x for x in rd.invoke_ns if x > deadline]
+    if (stop is None or stop[0] > deadline) and after:
+        out['status'] = 'not met'
+        out['invokes_after_tolerance'] = len(after)
+        out['finding'] = ('store full longer than the filer can tolerate: the first %s answer (seq %s), then %s; %d product '
+                          'operations invoked more than %d s after it (the filer\'s metadata path stalls once the store is '
+                          'full: what it answers then is the environment, not the product)'
+                          % (FULL_CODE, seq0,
+                             'no store-capacity stop' if stop is None else 'the store-capacity stop %d s later (%s seq %s)'
+                             % ((stop[0] - t0) // S, stop[2], stop[1]),
+                             len(after), FULL_TOLERANCE_S))
     return out
 
 
@@ -412,6 +503,7 @@ def judge_v5(rd, share, reasons):
     out = cond('met', terminal=terminal, untyped=untyped, share=round(got, 6), declared_share=share,
                unit_restarts=rd.restarts, unit_restarts_untyped=rd.restarts_untyped,
                completions_not_ok=rd.completions_not_ok, completions_untyped=len(rd.completions_untyped),
+               excluded_after_full=len(rd.not_ok) - len(rd.counted),
                lease_fence_attribution=lfa)
     f = []
     if got > share:
@@ -494,7 +586,19 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
     table, fails, unknowns, findings = judge_checkers(checks, [c for c in checkers if c], reasons)
     bad = lambda c: conds[c]['status'] in ('not met', 'not shown')  # noqa: E731
     v2_unverified = conds['V2']['status'] == 'unverified'
-    if bad('V3') or bad('V4'):
+    safety = [c for c in fails if c in SAFETY_CHECKERS]
+    invalid = ['%s %s' % (c, conds[c]['status']) for c in ('V3', 'V4') if bad(c)]
+    if safety:
+        verdict = 'FAIL'
+        if invalid:
+            reasons.insert(0, 'FAIL: safety checker %s violated, not excused by the run\'s invalid conditions (%s; their reasons '
+                              'below): rerun clean, and triage the violation as a product result'
+                              % (', '.join(safety), ', '.join(invalid)))
+        if v2_unverified:
+            reasons.insert(0, 'FAIL (expectation source unverified): %s violated, and V2 is unverified: no expectation row is '
+                              'recorded, so a violation that rests on a generated expectation cannot be told a product FAIL from '
+                              'an INVALID generator' % ', '.join(fails))
+    elif invalid:
         verdict = 'INVALID'
     elif fails:
         verdict = 'FAIL'
