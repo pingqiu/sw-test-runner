@@ -1445,6 +1445,11 @@
     "basis": "param: judge_timeout"
   },
   {
+    "id": "l7-capacity-storm.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
     "id": "l7-capacity-storm.yaml: master[1] exec timeout",
     "value": "3m",
     "basis": "unmeasured"

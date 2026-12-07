@@ -14,8 +14,9 @@
 #   - baseline: closed loop at inflight 1 until each verb (write, cut) has
 #     baseline_min_ok ok completions (the judge's 2x latency bound needs
 #     MIN_BASELINE of each), baseline_duration its cap; its achieved rate
-#     saved as measured_rate. It measures; it has no fill, so the capacity
-#     judge is not run on it (its L4 and U5 could only answer UNKNOWN).
+#     saved as measured_rate. It measures; it has no fill and no add, so
+#     the judge gives it L1-L3 (and START, VERSION, COVERAGE) and prints
+#     L4 and U5 not applicable.
 #   - 1x, 2x: the open loop at the base rate x 1 and x 2 under the in-flight
 #     cap load_max_inflight (a slot the cap blocks is shed and counted).
 #     The base rate is recorded_rate when set: the baseline measured in the
@@ -42,11 +43,14 @@
 # Beside all the steps (v3_background): the resource sampler (holders, the
 # host's memory, and the store sample: the weed master's writable volumes)
 # and the probe series. After the teardown the history is closed and
-# judged: the history checkers, and the overload judge on 1x and 2x
+# judged: the history checkers, and the overload judge on baseline, 1x and 2x
 # (--cell capacity --recovery-from store_add: L4 from the add's ok record,
 # each volume's next load cut answering ok within 60 s; U5 the window
 # after the first full answer) against budgets.json (written below from
 # the env, exactly the judge's BUDGET_KEYS).
+# The store's version is read, not only stated: v3_weed_version records
+# what the run's weed binary reports beside weed_version (the judge's
+# VERSION line: another version is UNKNOWN, environment: version).
 #
 # Sizing (unmeasured until the smoke): the baseline's slowest operation is
 # taken as baseline_op_seconds, so baseline_duration gives at least
@@ -66,6 +70,9 @@ env:
   product_src: ""
   runner_src: ""
   weed: ""
+  # The store's declared version: U5 and the put refused just after the
+  # add were measured on 4.52 and 4.56; this cell runs 4.56.
+  weed_version: "4.56"
   port_base: "24000"
   run_tag: ""
   # The overload judge times recovery and latency: the host alone.
@@ -256,6 +263,7 @@ phases:
           bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
           for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/l7-probe/" >/dev/null && exit 0; sleep 0.5; done
           echo "filer never accepted a write" >&2; exit 1
+      - {action: v3_weed_version, node: host, weed: "{{ weed }}", declared: "{{ weed_version }}"}
 
   - name: master
   - name: master
@@ -444,6 +452,15 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell capacity --recovery-from store_add --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
