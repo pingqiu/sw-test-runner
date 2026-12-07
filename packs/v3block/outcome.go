@@ -337,6 +337,12 @@ func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect
 	return "unknown", nil
 }
 
+// decideExit decides a failed answer of a call that ended with exit
+// (stub: the exit is not read yet).
+func (t outcomeTable) decideExit(p opPath, code, message string, exit int) (string, *rowEffect) {
+	return t.decide(p, code, message)
+}
+
 // decides is the outcome the row decides with: its outcome, or unknown
 // while it is pending a product pin (set at load; a table built in code
 // without loading decides with its outcomes).
