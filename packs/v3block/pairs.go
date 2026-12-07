@@ -192,9 +192,7 @@ func (m *blockModel) probeLeaseLook() (GenOp, bool) {
 			return GenOp{}, false
 		}
 		w.looks++
-		o := m.Observe(v.name)
-		o.Forced = "lease"
-		return o, true
+		return forced(m.Observe(v.name), "lease"), true
 	}
 	return GenOp{}, false
 }
@@ -466,16 +464,14 @@ func (m *blockModel) setAside(c *c3Pair, src, tgt *genVol) bool {
 		return true
 	}
 	ops := m.readsOf(src, sortedLBAs(src.dirty), "probe")
-	stop := op("v3_op_stop", src.name)
-	stop.Forced = "probe"
-	ops = append(ops, stop)
+	ops = append(ops, forced(op("v3_op_stop", src.name), "probe"))
 	if c.probe == 2 {
-		del := op("v3_op_delete", src.name, "retry_horizon", "true", "expect", "refused")
-		del.Negative, del.Forced = limDeleteSource, "probe"
+		del := forced(op("v3_op_delete", src.name, "retry_horizon", "true"), "probe")
+		del.Negative = limDeleteSource
 		ops = append(ops, del)
 	}
-	rel := op("v3_op_release", src.name, "target_volume", tgt.name, "expect", "refused")
-	rel.Negative, rel.Forced = limReleaseLive, "probe"
+	rel := forced(op("v3_op_release", src.name, "target_volume", tgt.name), "probe")
+	rel.Negative = limReleaseLive
 	ops = append(ops, rel)
 	m.wins = append(m.wins, &pairWin{key: pairKey(src, tgt), dir: 1, ops: ops, probe: true})
 	c.tries[1]++

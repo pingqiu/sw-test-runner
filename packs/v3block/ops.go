@@ -66,6 +66,9 @@ type opEnv struct {
 	// Per step, never per verb: any other refusal still fails the run.
 	expect   string
 	lockDirs bool
+	// expectRow is the generated operation's rule row (expect_row),
+	// recorded in its invocation as it is.
+	expectRow string
 	// The action's runner deadline (actions.json) and the guest's NVMe
 	// connect options.
 	deadline time.Duration
@@ -287,6 +290,7 @@ func opConfig(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv
 	e := opEnv{bin: opParam(act, actx, "bin_dir"), master: opParam(act, actx, "master"), filer: opParam(act, actx, "filer"),
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
+		expectRow: optionalParam(act, declared.ExpectRowParam),
 		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner"),
 		tlsDir: opParam(act, actx, "tls_dir")}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
@@ -320,6 +324,12 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 			args = map[string]any{}
 		}
 		args["expect"] = e.expect
+	}
+	if e.expectRow != "" {
+		if args == nil {
+			args = map[string]any{}
+		}
+		args[declared.ExpectRowParam] = e.expectRow
 	}
 	if err := declared.Check(ctx, e.node, actx.History, false); err != nil {
 		return nil, err
