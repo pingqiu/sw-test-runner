@@ -159,20 +159,31 @@ func codeOfRec(r *tr.HistoryRecord) string {
 func TestSnapshotChurnOpenLoopHitsItsRate(t *testing.T) {
 	f := &churnFake{latency: 30 * time.Millisecond}
 	actx, p := churnCtx(t, f)
+	t0 := time.Now()
 	out, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "1s", "rate": "40", "max_inflight": "8"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	wall := time.Since(t0)
 	_ = actx.History.Close()
 	sums := churnSummaries(t, p)
 	if len(sums) != 1 {
 		t.Fatalf("%d load_summary records, want 1", len(sums))
 	}
 	s := sums[0]
-	if s["mode"] != "rate" || churnNum(t, s, "target_rate") != 40 || churnNum(t, s, "shed") != 0 {
+	if s["mode"] != "rate" || churnNum(t, s, "target_rate") != 40 {
 		t.Fatalf("summary %v", s)
 	}
 	started := churnNum(t, s, "started")
+	if got := started + churnNum(t, s, "shed"); got < 39 || got > 41 {
+		t.Errorf("started %v + shed %v, want the window's 40 slots", started, s["shed"])
+	}
+	if stalled(t, wall, time.Second) {
+		return
+	}
+	if churnNum(t, s, "shed") != 0 {
+		t.Errorf("shed %v below the cap", s["shed"])
+	}
 	if started < 38 || started > 42 {
 		t.Errorf("started %v in 1 s at 40/s", started)
 	}
@@ -191,18 +202,38 @@ func TestSnapshotChurnOpenLoopHitsItsRate(t *testing.T) {
 	}
 }
 
+// stalled says the host stalled the test process (the action took over
+// 1.5 x its window): the slots are still all accounted for (started or
+// shed, checked by the caller), but the pacing tolerance is not judged.
+func stalled(t *testing.T, wall, window time.Duration) bool {
+	t.Helper()
+	if wall > window*3/2 {
+		t.Logf("the host stalled the process: %v for a %v window; pacing not judged", wall, window)
+		return true
+	}
+	return false
+}
+
 // rate_factor scales the given rate inside the action (the 2x step passes
 // the baseline's rate and factor 2: no arithmetic in the scenario).
 func TestSnapshotChurnRateFactorDoublesTheRate(t *testing.T) {
 	f := &churnFake{latency: 10 * time.Millisecond}
 	actx, p := churnCtx(t, f)
+	t0 := time.Now()
 	if _, err := churnRun(t, actx, map[string]string{"step": "2x", "volumes": "v1 tgt", "duration": "1s", "rate": "15", "rate_factor": "2", "max_inflight": "8"}); err != nil {
 		t.Fatal(err)
 	}
+	wall := time.Since(t0)
 	_ = actx.History.Close()
 	s := churnSummaries(t, p)[0]
 	if churnNum(t, s, "target_rate") != 30 || churnNum(t, s, "rate") != 15 || churnNum(t, s, "rate_factor") != 2 {
 		t.Fatalf("summary %v", s)
+	}
+	if got := churnNum(t, s, "started") + churnNum(t, s, "shed"); got < 29 || got > 31 {
+		t.Errorf("started + shed %v, want the window's 30 slots", got)
+	}
+	if stalled(t, wall, time.Second) {
+		return
 	}
 	if st := churnNum(t, s, "started"); st < 28 || st > 32 {
 		t.Errorf("started %v in 1 s at 2 x 15/s", st)

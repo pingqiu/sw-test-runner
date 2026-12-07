@@ -84,12 +84,23 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 		}
 	}
 	for _, step := range []string{"baseline", "1x", "2x"} {
+		// The step's phase: its start record, its window, its stop record,
+		// then the drain (every volume's snapshot delete after the anchor,
+		// L4's "no intent left") as the phase's last action, before the
+		// step's end reads and hold.
 		acts := s.Phases[idx["step-"+step]].Actions
-		first, last := acts[0], acts[len(acts)-1]
+		if len(acts) < 4 {
+			t.Fatalf("step %s: %d actions", step, len(acts))
+		}
+		first, last, drain := acts[0], acts[len(acts)-2], acts[len(acts)-1]
 		if first.Action != "v3_load_step" || first.Params["step"] != step || first.Params["edge"] != "start" ||
 			last.Action != "v3_load_step" || last.Params["step"] != step || last.Params["edge"] != "stop" {
-			t.Fatalf("step %s: first %+v last %+v", step, first, last)
+			t.Fatalf("step %s: first %+v stop %+v", step, first, last)
 		}
+		if drain.Action != "v3_snapshot_churn" || drain.Params["mode"] != "drain" || drain.Params["step"] != step || drain.Params["volumes"] != "{{ pool }}" {
+			t.Fatalf("step %s: after the stop record %+v, want the drain of the step on the pool", step, drain)
+		}
+		acts = acts[:len(acts)-1]
 		var loads []tr.Action
 		var mid []string
 		for _, a := range acts[1 : len(acts)-1] {
@@ -110,12 +121,15 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 			t.Errorf("step %s load: %v", step, lp)
 		}
 		if step == "baseline" {
-			if lp["inflight"] != "1" || lp["rate"] != "" || loads[0].SaveAs != "baseline_rate" {
+			if lp["inflight"] != "1" || lp["rate"] != "" || loads[0].SaveAs != "measured_rate" {
 				t.Errorf("baseline load: %v save_as %q", lp, loads[0].SaveAs)
 			}
 		} else {
+			// The base rate: the recorded baseline (Q3) when set, else this
+			// run's measured one (the action says which in rate_source).
 			factor := map[string]string{"1x": "1", "2x": "2"}[step]
-			if lp["inflight"] != "" || lp["rate"] != "{{ baseline_rate }}" || lp["rate_factor"] != factor || lp["max_inflight"] != "{{ churn_max_inflight }}" {
+			if lp["inflight"] != "" || lp["rate"] != "{{ recorded_rate }}" || lp["measured_rate"] != "{{ measured_rate }}" ||
+				lp["rate_factor"] != factor || lp["max_inflight"] != "{{ churn_max_inflight }}" {
 				t.Errorf("step %s load: %v", step, lp)
 			}
 		}
@@ -167,6 +181,9 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "NOT BUILT YET") || strings.Contains(string(raw), "load_loop_") || strings.Contains(string(raw), "v3_loop_run") {
 		t.Error("the scenario still names the load it lacked (NOT BUILT YET, load_loop_*, v3_loop_run)")
+	}
+	if v, ok := s.Env["recorded_rate"]; !ok || v != "" {
+		t.Errorf("env recorded_rate %q (set %v), want declared and empty by default", v, ok)
 	}
 	if !strings.Contains(string(raw), "lab only") {
 		t.Error("the scenario no longer says it is lab only")

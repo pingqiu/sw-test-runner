@@ -1,0 +1,324 @@
+package v3block
+
+import (
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// The open loop's base rate: rate (the recorded baseline) when it is
+// given, rate_source "recorded"; else measured_rate (this run's baseline),
+// rate_source "this_run". load_summary carries the source and the base
+// rate used; rate_factor multiplies either.
+func TestSnapshotChurnRateSource(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		rate, measured string
+		factor         string
+		source         string
+		base, target   float64
+	}{
+		{"recorded wins over measured", "20", "5", "1", "recorded", 20, 20},
+		{"recorded alone", "20", "", "2", "recorded", 20, 40},
+		{"measured when nothing recorded", "", "20", "2", "this_run", 20, 40},
+	} {
+		f := &churnFake{latency: 2 * time.Millisecond}
+		actx, p := churnCtx(t, f)
+		params := map[string]string{"step": "1x", "volumes": "v1", "duration": "200ms", "rate": c.rate, "measured_rate": c.measured, "rate_factor": c.factor, "max_inflight": "4"}
+		if _, err := churnRun(t, actx, params); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		_ = actx.History.Close()
+		s := churnSummaries(t, p)[0]
+		if s["rate_source"] != c.source || churnNum(t, s, "base_rate") != c.base || churnNum(t, s, "target_rate") != c.target {
+			t.Errorf("%s: summary rate_source %v base_rate %v target_rate %v, want %s %v %v", c.name, s["rate_source"], s["base_rate"], s["target_rate"], c.source, c.base, c.target)
+		}
+	}
+}
+
+// Red controls of the base rate: both empty, an unparsable recorded rate
+// (never a silent fall back to the measured one), an unparsable measured
+// rate, and a measured rate in the closed loop are refused.
+func TestSnapshotChurnRateSourceRefusals(t *testing.T) {
+	f := &churnFake{}
+	actx, p := churnCtx(t, f)
+	for name, params := range map[string]map[string]string{
+		"both empty":              {"rate": "", "measured_rate": "", "max_inflight": "4"},
+		"recorded unparsable":     {"rate": "fast", "measured_rate": "5", "max_inflight": "4"},
+		"measured unparsable":     {"rate": "", "measured_rate": "abc", "max_inflight": "4"},
+		"measured zero":           {"rate": "", "measured_rate": "0", "max_inflight": "4"},
+		"measured in closed loop": {"inflight": "1", "measured_rate": "5"},
+	} {
+		params["step"], params["volumes"], params["duration"] = "1x", "v1", "1s"
+		if _, err := churnRun(t, actx, params); err == nil {
+			t.Errorf("%s: accepted %v", name, params)
+		}
+	}
+	_ = actx.History.Close()
+	for _, r := range historyRecords(t, p) {
+		if r.Kind != tr.HistoryEnd {
+			t.Fatalf("a refused churn recorded %+v", r)
+		}
+	}
+}
+
+func drainSummaries(t *testing.T, p string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, r := range historyRecords(t, p) {
+		if r.Kind == tr.HistoryObserve && r.Verb == "drain_summary" {
+			out = append(out, r.Result)
+		}
+	}
+	return out
+}
+
+// intentLikeTheJudge walks a volume's snapshot deletes invoked after seq
+// from as the overload judge's L4 "no intent left" does: the first delete,
+// re-issued under the same name while it answers busy; "ok", "spent"
+// (BUSY_BUDGET busy answers) or "unknown: <why>".
+func intentLikeTheJudge(ops []churnRec, vol string, from uint64) string {
+	var dels []churnRec
+	for _, o := range ops {
+		if o.inv.Verb == "snapshot_delete" && o.inv.Volume == vol && o.inv.Seq > from {
+			dels = append(dels, o)
+		}
+	}
+	if len(dels) == 0 {
+		return "unknown: no delete"
+	}
+	name, busy := nameOf(dels[0].inv), 0
+	for k, d := range dels {
+		if k > 0 && nameOf(d.inv) != name {
+			return "unknown: a busy delete not re-issued"
+		}
+		if d.comp != nil && d.comp.Outcome == tr.OutcomeOK {
+			return "ok"
+		}
+		if c := codeOfRec(d.comp); c == "layout_busy" || c == "queue_full" {
+			busy++
+			if busy >= churnBusyBudget {
+				return "spent"
+			}
+			continue
+		}
+		return "unknown: neither ok nor busy"
+	}
+	return "unknown: busy and no retry"
+}
+
+// mode drain, after a step's stop record: per volume, every snapshot that
+// step's churn created ok and did not delete ok is deleted, one delete in
+// flight per volume, a busy delete re-issued under the same name within
+// BUSY_BUDGET (then counted and the next one taken). One drain_summary.
+// Each volume's first delete after the anchor resolves as the judge's L4
+// reads it.
+func TestSnapshotChurnDrainDeletesTheLeftovers(t *testing.T) {
+	var draining atomic.Bool
+	var firstV1, firstTgt atomic.Value
+	firstV1.Store("")
+	firstTgt.Store("")
+	f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+		if verb != "snapshot_delete" {
+			return tr.OutcomeOK, ""
+		}
+		if !draining.Load() {
+			return tr.OutcomeUnknown, "" // the load leaves every snapshot behind
+		}
+		switch name {
+		case firstV1.Load().(string): // the load's call was n 1: busy twice in the drain, then ok
+			if n <= 3 {
+				return tr.OutcomeUnknown, "layout_busy"
+			}
+		case firstTgt.Load().(string): // busy forever: the budget spends
+			return tr.OutcomeUnknown, "queue_full"
+		}
+		return tr.OutcomeOK, ""
+	}}
+	actx, p := churnCtx(t, f)
+	if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "150ms", "inflight": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	// The load's leftovers per volume, in creation order.
+	left := map[string][]string{}
+	for _, o := range churnOpsLive(t, actx, p) {
+		if o.inv.Verb == "snapshot" && o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
+			left[o.inv.Volume] = append(left[o.inv.Volume], nameOf(o.inv))
+		}
+	}
+	if len(left["v1"]) < 2 || len(left["tgt"]) < 2 {
+		t.Fatalf("leftovers %v: the load made too few", left)
+	}
+	firstV1.Store(left["v1"][0])
+	firstTgt.Store(left["tgt"][0])
+	draining.Store(true)
+	anchor := actx.History.NextSeq()
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_step", Result: map[string]any{"step": "1x", "edge": "stop"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "1x", "volumes": "v1 tgt"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	ops := churnOps(t, p)
+	okDeleted := map[string][]string{}
+	var tgtFirst []string
+	for _, o := range ops {
+		if o.inv.Seq <= anchor {
+			continue
+		}
+		if o.inv.Verb == "snapshot" {
+			t.Fatalf("a create in the drain of volumes with leftovers: %+v", o.inv)
+		}
+		if o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
+			okDeleted[o.inv.Volume] = append(okDeleted[o.inv.Volume], nameOf(o.inv))
+		}
+		if nameOf(o.inv) == left["tgt"][0] {
+			tgtFirst = append(tgtFirst, codeOfRec(o.comp))
+		}
+	}
+	if strings.Join(okDeleted["v1"], " ") != strings.Join(left["v1"], " ") {
+		t.Errorf("v1: deleted ok %v, leftovers %v", okDeleted["v1"], left["v1"])
+	}
+	if strings.Join(okDeleted["tgt"], " ") != strings.Join(left["tgt"][1:], " ") {
+		t.Errorf("tgt: deleted ok %v, leftovers but the spent one %v", okDeleted["tgt"], left["tgt"][1:])
+	}
+	if len(tgtFirst) != churnBusyBudget {
+		t.Errorf("tgt's always-busy leftover: %d deletes, want the budget %d", len(tgtFirst), churnBusyBudget)
+	}
+	if got := intentLikeTheJudge(ops, "v1", anchor); got != "ok" {
+		t.Errorf("v1 as the judge reads it: %s", got)
+	}
+	if got := intentLikeTheJudge(ops, "tgt", anchor); got != "spent" {
+		t.Errorf("tgt as the judge reads it: %s", got)
+	}
+	ds := drainSummaries(t, p)
+	if len(ds) != 1 {
+		t.Fatalf("%d drain_summary records, want 1", len(ds))
+	}
+	s := ds[0]
+	if s["step"] != "1x" || churnNum(t, s, "budget_spent") != 1 {
+		t.Errorf("drain_summary %v", s)
+	}
+	if cf, _ := s["created_for_check"].([]any); len(cf) != 0 {
+		t.Errorf("created_for_check %v, want none", s["created_for_check"])
+	}
+	pv, _ := s["per_volume"].(map[string]any)
+	v1, _ := pv["v1"].(map[string]any)
+	dv1, _ := v1["deletes"].(map[string]any)
+	if dv1["ok"] != float64(len(left["v1"])) || dv1["unknown/layout_busy"] != 2.0 || churnNum(t, v1, "leftovers") != float64(len(left["v1"])) {
+		t.Errorf("per_volume v1 %v", v1)
+	}
+	tg, _ := pv["tgt"].(map[string]any)
+	if dt, _ := tg["deletes"].(map[string]any); dt["unknown/queue_full"] != float64(churnBusyBudget) || churnNum(t, tg, "budget_spent") != 1 {
+		t.Errorf("per_volume tgt %v", tg)
+	}
+}
+
+// churnOpsLive reads the history while it is still open.
+func churnOpsLive(t *testing.T, actx *tr.ActionContext, p string) []churnRec {
+	t.Helper()
+	return churnOps(t, p)
+}
+
+// A volume with nothing left gets one create and then that snapshot's
+// delete, so every volume has a delete after the anchor: here tgt (no
+// churn ran on it) in the first drain, and both volumes in a second drain
+// of the same step (the first cleared v1).
+func TestSnapshotChurnDrainCreatesThenDeletesWhenNothingIsLeft(t *testing.T) {
+	var draining atomic.Bool
+	f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+		if verb == "snapshot_delete" && !draining.Load() {
+			return tr.OutcomeUnknown, "" // the load leaves v1 a leftover for sure
+		}
+		return tr.OutcomeOK, ""
+	}}
+	actx, p := churnCtx(t, f)
+	if _, err := churnRun(t, actx, map[string]string{"step": "2x", "volumes": "v1", "duration": "100ms", "inflight": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	draining.Store(true)
+	var anchors []uint64
+	for i := 0; i < 2; i++ {
+		anchors = append(anchors, actx.History.NextSeq())
+		if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "2x", "volumes": "v1 tgt"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := actx.History.NextSeq()
+	_ = actx.History.Close()
+	ops := churnOps(t, p)
+	ds := drainSummaries(t, p)
+	if len(ds) != 2 {
+		t.Fatalf("%d drain_summary records", len(ds))
+	}
+	for i, want := range [][]string{{"tgt"}, {"v1", "tgt"}} {
+		cf, _ := ds[i]["created_for_check"].([]any)
+		var got []string
+		for _, v := range cf {
+			got = append(got, v.(string))
+		}
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("drain %d: created_for_check %v, want %v", i+1, got, want)
+		}
+		hi := end
+		if i == 0 {
+			hi = anchors[1]
+		}
+		for _, vol := range want {
+			var seq []string
+			for _, o := range ops {
+				if o.inv.Volume == vol && o.inv.Seq >= anchors[i] && o.inv.Seq < hi {
+					seq = append(seq, o.inv.Verb+" "+nameOf(o.inv)+" "+o.comp.Outcome)
+				}
+			}
+			if i == 0 && vol == "v1" {
+				continue // v1 had leftovers in the first drain
+			}
+			if len(seq) != 2 || !strings.HasPrefix(seq[0], "snapshot ") || !strings.HasPrefix(seq[1], "snapshot_delete ") ||
+				strings.Fields(seq[0])[1] != strings.Fields(seq[1])[1] {
+				t.Errorf("drain %d, %s: %v, want one create then its delete", i+1, vol, seq)
+			}
+			if got := intentLikeTheJudge(ops, vol, anchors[i]); got != "ok" {
+				t.Errorf("drain %d, %s as the judge reads it: %s", i+1, vol, got)
+			}
+		}
+	}
+	// Names stay unique across the load and both drains.
+	seen := map[string]bool{}
+	for _, o := range ops {
+		if o.inv.Verb == "snapshot" {
+			if seen[nameOf(o.inv)] {
+				t.Fatalf("name %q created twice", nameOf(o.inv))
+			}
+			seen[nameOf(o.inv)] = true
+		}
+	}
+}
+
+// Red controls of the drain: no churn of that step in the history, a load
+// parameter on a drain, no volumes, an unknown mode.
+func TestSnapshotChurnDrainRefusals(t *testing.T) {
+	f := &churnFake{}
+	actx, p := churnCtx(t, f)
+	for name, params := range map[string]map[string]string{
+		"no churn of the step": {"mode": "drain", "step": "baseline", "volumes": "v1"},
+		"a load param":         {"mode": "drain", "step": "baseline", "volumes": "v1", "inflight": "1"},
+		"a duration":           {"mode": "drain", "step": "baseline", "volumes": "v1", "duration": "1s"},
+		"no volumes":           {"mode": "drain", "step": "baseline", "volumes": ""},
+		"unknown mode":         {"mode": "flush", "step": "baseline", "volumes": "v1", "duration": "1s", "inflight": "1"},
+	} {
+		if _, err := churnRun(t, actx, params); err == nil {
+			t.Errorf("%s: accepted %v", name, params)
+		}
+	}
+	_ = actx.History.Close()
+	for _, r := range historyRecords(t, p) {
+		if r.Kind != tr.HistoryEnd {
+			t.Fatalf("a refused drain recorded %+v", r)
+		}
+	}
+}
