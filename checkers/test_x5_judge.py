@@ -414,7 +414,7 @@ class Red(unittest.TestCase):
         dev = [n for n in out['notes'] if 'emulation deviation' in n]
         self.assertEqual(len(dev), 1, out['notes'])
         self.assertIn('2 relaunches', dev[0])
-        self.assertIn('+258.0 s', dev[0])    # the tenth start: 170 + 25 * 8 - 1 - 130 (the kill)
+        self.assertIn('+239.0 s', dev[0])    # the tenth start: 170 + 25 * 8 - 1 - 130 (the kill)
 
     def test_red_the_limit_reached_only_with_late_launches_is_a_runner_defect(self):
         # nine relaunches, the fifth launched 5 s past its due time (the

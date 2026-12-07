@@ -60,10 +60,12 @@ holder start; no restart loop.
            relaunch record's launch timing read by
            history_check.unit_timing). Relaunches after the start that
            reached the limit are the runner's unit emulation past the
-           unit's limit: not judged. The watch covers the unit's interval:
-           after a start that exited 75 and no limit reached, the last
-           healthy look after the kill is at least StartLimitIntervalSec
-           after that start, unless a healthy look after the last start
+           unit's limit: not judged, and named in the notes as an
+           emulation deviation with the time the limit was reached. The
+           watch covers the unit's interval: after a start that exited 75
+           and no limit reached, the last healthy look after the kill is at
+           least StartLimitIntervalSec after the last start (the limit
+           counts any window), unless a healthy look after the last start
            shows the holder served. Each start's and exit's time (seconds
            after the kill) is in the output (cycles), so the verdict shows
            the cadence. The holder's /status capacity field is an
@@ -97,7 +99,8 @@ holder start; no restart loop.
            not recorded); a judged relaunch record with no or an
            inconsistent launch timing, or a RestartSec other than the
            shipped unit's; the start limit reached only when the runner's
-           late launches are counted; a start that exited 75 with the watch
+           late launches are counted (a runner defect, never the
+           product's FAIL); a start that exited 75 with the watch
            short of the unit's interval (above). Mode none: a cut
            answering remote_full or a sample with no writable volume (the
            twin filled the store), a typed cut that is not ok, or a start
@@ -484,6 +487,10 @@ def _record4(out, recs, volume, kinv, first):
         if p['bad']:
             U('the relaunch at seq %d: %s' % (p['r']['seq'], p['bad']))
     out['cycles'] = cycles
+    past = sum(1 for c in cycles if not c['judged'])
+    if past:
+        out['notes'].append('emulation deviation: the emulated unit made %d relaunches of %s past the start limit reached at +%.1f s after the '
+                            'kill, where systemd would have stopped the unit; not judged' % (past, volume, (cutoff - k_ns) / S))
 
     if reached is not None:
         _fail(out, 'restart_loop', 'the start limit of %s reached: %d starts inside %d s at the RestartSec cadence, the %dth at +%.1f s after the kill '
@@ -491,7 +498,8 @@ def _record4(out, recs, volume, kinv, first):
                                                                              (reached - k_ns) / S, START_LIMIT_BURST, START_LIMIT_INTERVAL))
         return
     if cutoff is not None:
-        U('the start limit of %s reached only with the runner\'s late launches counted (at +%.1f s after the kill)' % (volume, (cutoff - k_ns) / S))
+        U('the start limit of %s reached only with the runner\'s late launches counted (at +%.1f s after the kill): a runner defect '
+          '(the late launch is the finding to fix), not the product\'s' % (volume, (cutoff - k_ns) / S))
         return
     # The watch covers the unit's interval after a start that exited 75.
     if first and first['exited_retry']:
@@ -500,9 +508,11 @@ def _record4(out, recs, volume, kinv, first):
         if any(_res(h).get('healthy') is True and h['mono_ns'] >= last for h in looks):
             return
         end = max((h['mono_ns'] for h in looks), default=None)
-        if end is None or end - first['start_ns'] < START_LIMIT_INTERVAL * S:
-            U('the watch of %s ended %s after the start, short of the unit\'s StartLimitIntervalSec %d s, no holder serving: '
-              'a start limit is not ruled out' % (volume, 'with no healthy look' if end is None else '%.0f s' % ((end - first['start_ns']) / S),
+        # The limit counts any window of StartLimitIntervalSec: a burst
+        # under way at the last start is ruled out only a whole interval on.
+        if end is None or end - last < START_LIMIT_INTERVAL * S:
+            U('the watch of %s ended %s after the last start, short of the unit\'s StartLimitIntervalSec %d s, no holder serving: '
+              'a start limit is not ruled out' % (volume, 'with no healthy look' if end is None else '%.0f s' % ((end - last) / S),
                                                   START_LIMIT_INTERVAL))
 
 
