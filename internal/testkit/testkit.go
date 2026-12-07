@@ -94,6 +94,21 @@ func (f *Fixture) Stuck() bool { return f.stuck.Load() }
 // Cleanup registers teardown on the test goroutine. It only runs if every join succeeded.
 func (f *Fixture) Cleanup(fn func()) { f.cleanup = append(f.cleanup, fn) }
 
+// OwnWorker registers settlement before the worker starts. The cancel function
+// must return promptly, and the worker must close done when it stops using the
+// fixture. Settlement runs even if the test exits before it calls Join.
+func (f *Fixture) OwnWorker(cancel context.CancelFunc, done <-chan struct{}, grace time.Duration) {
+	f.t.Helper()
+	f.t.Cleanup(func() {
+		cancel()
+		ctx, stop := Deadline(f.t, context.Background(), grace)
+		defer stop()
+		if err := f.Join(ctx, done); err != nil {
+			f.t.Errorf("settle fixture worker: %v", err)
+		}
+	})
+}
+
 // Join waits for a completion channel. Once a join fails, teardown stays disabled.
 func (f *Fixture) Join(ctx context.Context, done <-chan struct{}) error {
 	select {

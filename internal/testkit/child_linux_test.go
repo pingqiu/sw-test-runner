@@ -68,3 +68,33 @@ func TestChildCompletionReportsExit(t *testing.T) {
 		t.Fatalf("expected exit 7, got %v", err)
 	}
 }
+
+// The watchdog cannot rely on the timer goroutine having delivered Done
+// when the zero-exit leader is observed after the deadline.
+type undeliveredDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (c undeliveredDeadline) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestLateZeroExitReportsWatchdogDeadline(t *testing.T) {
+	f := NewFixture(t)
+	release := filepath.Join(f.Dir(), "release")
+	watchdog := undeliveredDeadline{Context: context.Background(), at: time.Now().Add(100 * time.Millisecond)}
+	child, err := StartChild(f, watchdog, time.Second, Command{Name: "sh", Args: []string{"-c", "while [ ! -e \"$1\" ]; do sleep .01; done; exit 0", "sh", release}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	join, stop := Deadline(t, context.Background(), 2*time.Second)
+	defer stop()
+	if err := Poll(join, time.Millisecond, func(context.Context) (bool, error) { return time.Now().After(watchdog.at), nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Join(join); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late exit 0 returned %v", err)
+	}
+}

@@ -183,17 +183,35 @@ func check(base, head string) error {
 	if len(bases) != 1 {
 		return fmt.Errorf("expected one merge base, found %d", len(bases))
 	}
-	diffArgs := []string{"diff", "--no-renames", "--no-ext-diff", "--no-textconv"}
-	names, err := git(append(diffArgs, "--name-only", "--diff-filter=AMT", "-z", bases[0], head, "--", "*.go")...)
+	diffArgs := []string{"diff", "--no-ext-diff", "--no-textconv"}
+	// Discover renames over the entire tree before filtering destination paths.
+	names, err := git(append(diffArgs, "--find-renames", "--name-status", "--diff-filter=AMRT", "-z", bases[0], head)...)
 	if err != nil {
 		return err
 	}
 	failed := false
-	for _, path := range strings.Split(string(names), "\x00") {
+	paths := strings.Split(strings.TrimSuffix(string(names), "\x00"), "\x00")
+	for len(paths) > 1 {
+		status, path := paths[0], paths[1]
+		paths = paths[2:]
+		oldPath := ""
+		if strings.HasPrefix(status, "R") {
+			if len(paths) == 0 {
+				return fmt.Errorf("missing destination for renamed file %q", path)
+			}
+			oldPath, path = path, paths[0]
+			paths = paths[1:]
+		}
 		if !isTestCode(path) {
 			continue
 		}
-		diff, err := git(append(diffArgs, "--text", "--unified=0", bases[0], head, "--", ":(literal)"+path)...)
+		args := append(diffArgs, "--text", "--unified=0")
+		var diff []byte
+		if oldPath != "" {
+			diff, err = git(append(args, bases[0]+":"+oldPath, head+":"+path)...)
+		} else {
+			diff, err = git(append(args, "--no-renames", bases[0], head, "--", ":(literal)"+path)...)
+		}
 		if err != nil {
 			return err
 		}

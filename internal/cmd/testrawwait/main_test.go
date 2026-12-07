@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"reflect"
 	"testing"
 )
@@ -105,5 +106,44 @@ func f(t *testing.T, done chan struct{}) error {
 	got, err := violations("fixtures/wait.go", src, map[int]bool{3: true, 5: true, 6: true, 8: true})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("valid bounded select: %v %v", got, err)
+	}
+}
+
+func TestRenamePreservesOldWaitButRejectsAddedWait(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, key := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		t.Setenv(key, "Test")
+	}
+	for _, key := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(key, "test@example.com")
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if _, err := git(args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path, src string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("init", "-q")
+	src := "package demo\nimport \"time\"\n// This wait predates the added-lines policy and is tracked for migration.\nfunc legacy() { time.NewTicker(0) }\n"
+	write("old_test.go", src)
+	run("add", ".")
+	run("commit", "-qm", "base")
+	run("branch", "baseline")
+	run("mv", "old_test.go", "renamed_test.go")
+	run("commit", "-qm", "rename")
+	if err := check("baseline", "HEAD"); err != nil {
+		t.Errorf("pure rename: %v", err)
+	}
+	write("renamed_test.go", src+"func introduced() { time.After(0) }\n")
+	run("add", ".")
+	run("commit", "-qm", "add wait")
+	if err := check("baseline", "HEAD"); err == nil {
+		t.Fatal("renamed file hid its added wait")
 	}
 }

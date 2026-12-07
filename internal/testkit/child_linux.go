@@ -47,11 +47,15 @@ type Command struct {
 // StartChild launches a process group with a deadline-backed watchdog.
 // Call Join for the leader's status and Stop to kill and join the group early.
 func StartChild(f *Fixture, ctx context.Context, grace time.Duration, command Command) (*Child, error) {
-	if _, ok := ctx.Deadline(); !ok {
+	deadline, ok := ctx.Deadline()
+	if !ok {
 		return nil, errUnbounded
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
 	}
 	if grace <= 0 {
 		return nil, errors.New("testkit: child cleanup grace must be positive")
@@ -92,6 +96,15 @@ func StartChild(f *Fixture, ctx context.Context, grace time.Duration, command Co
 		case <-ctx.Done():
 		case <-c.stop:
 		}
+		// A ready leader and an expired deadline can race in the select.
+		// The clock also covers a deadline whose context timer has not run.
+		watchdogErr := ctx.Err()
+		if !time.Now().Before(deadline) {
+			watchdogErr = context.DeadlineExceeded
+		}
+		if watchdogErr != nil {
+			watchdogErr = fmt.Errorf("child watchdog: %w", watchdogErr)
+		}
 		if observation == nil {
 			if err := syscall.Kill(-c.pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 				c.killErr = err
@@ -114,7 +127,7 @@ func StartChild(f *Fixture, ctx context.Context, grace time.Duration, command Co
 		if !observed {
 			observation = <-leader
 		}
-		c.waitErr = errors.Join(observation, c.killErr, cmd.Wait())
+		c.waitErr = errors.Join(watchdogErr, observation, c.killErr, cmd.Wait())
 	}()
 
 	f.t.Cleanup(func() {
@@ -125,7 +138,8 @@ func StartChild(f *Fixture, ctx context.Context, grace time.Duration, command Co
 	return c, nil
 }
 
-// Join returns the leader's exit status. Stop still owns any descendants.
+// Join reports watchdog expiry even if the leader exited successfully.
+// Otherwise it returns the leader exit and group cleanup results.
 func (c *Child) Join(ctx context.Context) error {
 	if err := c.fixture.Join(ctx, c.done); err != nil {
 		return err
