@@ -106,7 +106,8 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       product's layout) and free 0 is "step started on a full store" (an
       earlier step's load refilled it, or a room add failed); no store
       sample before the step's first full answer (a cut answering
-      remote_full) is "room at start not proven". Either makes the
+      remote_full) and its first store_add invoke is "room at start not
+      proven". Either makes the
       fill-dependent lines UNKNOWN: U5, and L4's cut recovery (its probe
       half is still judged). Each rated step prints its room at start
       (writable, free, max) in U5 and in the verdict's room_at_start, so
@@ -797,17 +798,21 @@ def cut_recovery(recs, anchor, w, what, vols):
 
 def room_at_start(recs, lo):
     """A rated capacity step's room at its start: its first store sample at
-    or after the start record (lo), before the step's first full answer.
+    or after the start record (lo), before the step's first full answer
+    and before its first store_add invoke (nothing added room since).
     state room (writable or free above 0), full (both 0), or unproven (no
     such sample); text is the finding or the note that says it."""
     first_full = min((c['mono_ns'] for i, c in product_ops(recs)
                       if i['verb'] == 'cut' and c is not None and code_of(c) == FULL_CODE and c['mono_ns'] >= lo), default=None)
+    # Nothing may add room between the start and the sample: it also comes
+    # before the step's first store_add invoke.
+    first_add = min((i['mono_ns'] for i, _ in hc.operations(recs) if i['verb'] == 'store_add' and i['mono_ns'] >= lo), default=None)
     smp = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sample' and r['mono_ns'] >= lo
                 and (r.get('result') or {}).get('kind') == 'store'
                 and all(isinstance((r.get('result') or {}).get(k), int) for k in ('writable_volumes', 'free_volumes'))), None)
-    if smp is None or (first_full is not None and first_full < smp['mono_ns']):
+    if smp is None or any(t is not None and t < smp['mono_ns'] for t in (first_full, first_add)):
         return {'state': 'unproven', 'text': 'room at start not proven: no store sample at or after the step\'s start before its '
-                                             'first full answer (missing proof is not room)'}
+                                             'first full answer and its first store add (missing proof is not room)'}
     res = smp['result']
     room = {'writable': res['writable_volumes'], 'free': res['free_volumes'], 'max': res.get('max_volumes'), 'seq': smp['seq']}
     what = 'writable %d, free %d, max %s (store sample seq %d, %.1f s after the start)' % (
