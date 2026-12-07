@@ -1775,6 +1775,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "master-restart-scale.yaml: env workspace_max_clock_skew unclassified 20s",
+    "value": "20",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env workspace_ttl unclassified 30s",
+    "value": "30",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "nightly-gotest.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
