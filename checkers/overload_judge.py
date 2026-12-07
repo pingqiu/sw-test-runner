@@ -101,6 +101,16 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       load write or cut (not a probe) completed before it is UNKNOWN: the
       step did not start from a non-full store (an earlier step's load
       refilled it), so it proves nothing about filling.
+  Room at start (capacity cell, rated steps)  the step's first store
+      sample at or after its start record proves its room: writable 0 (the
+      product's layout) and free 0 is "step started on a full store" (an
+      earlier step's load refilled it, or a room add failed); no store
+      sample before the step's first full answer (a cut answering
+      remote_full) is "room at start not proven". Either makes the
+      fill-dependent lines UNKNOWN: U5, and L4's cut recovery (its probe
+      half is still judged). Each rated step prints its room at start
+      (writable, free, max) in U5 and in the verdict's room_at_start, so
+      steps are compared on recorded room, never on assumed room.
   L2 (capacity cell)  a holder exit with the start probe's timeout status
       (exit 75) in the step, not after a declared kill or restart, is split
       by the build and by whether the holder had served since its launch
@@ -785,7 +795,29 @@ def cut_recovery(recs, anchor, w, what, vols):
     return fails, unknowns, notes
 
 
-def u5(recs, lo, w):
+def room_at_start(recs, lo):
+    """A rated capacity step's room at its start: its first store sample at
+    or after the start record (lo), before the step's first full answer.
+    state room (writable or free above 0), full (both 0), or unproven (no
+    such sample); text is the finding or the note that says it."""
+    first_full = min((c['mono_ns'] for i, c in product_ops(recs)
+                      if i['verb'] == 'cut' and c is not None and code_of(c) == FULL_CODE and c['mono_ns'] >= lo), default=None)
+    smp = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sample' and r['mono_ns'] >= lo
+                and (r.get('result') or {}).get('kind') == 'store'
+                and all(isinstance((r.get('result') or {}).get(k), int) for k in ('writable_volumes', 'free_volumes'))), None)
+    if smp is None or (first_full is not None and first_full < smp['mono_ns']):
+        return {'state': 'unproven', 'text': 'room at start not proven: no store sample at or after the step\'s start before its '
+                                             'first full answer (missing proof is not room)'}
+    res = smp['result']
+    room = {'writable': res['writable_volumes'], 'free': res['free_volumes'], 'max': res.get('max_volumes'), 'seq': smp['seq']}
+    what = 'writable %d, free %d, max %s (store sample seq %d, %.1f s after the start)' % (
+        room['writable'], room['free'], room['max'], smp['seq'], (smp['mono_ns'] - lo) / 1e9)
+    if room['writable'] == 0 and room['free'] == 0:
+        return dict(room, state='full', text='step started on a full store: ' + what)
+    return dict(room, state='room', text='room at start: ' + what)
+
+
+def u5(recs, lo, w, room=None):
     """The capacity cell's window after the first full answer."""
     full = [c['mono_ns'] for i, c in product_ops(recs)
             if i['verb'] == 'cut' and c is not None and code_of(c) == FULL_CODE and c['mono_ns'] >= lo]
@@ -795,23 +827,27 @@ def u5(recs, lo, w):
         return line(UNKNOWN, ['the store did not fill in the step (no cut answered %s, no store sample without a writable '
                               'volume): the capacity cell did not run' % FULL_CODE])
     first = min(full)
+    pre = [room['text']] if room is not None and room['state'] != 'room' else []
     interval = sample_interval(recs, first)
     if interval is not None and first - lo <= interval:
         early = [c for i, c in product_ops(recs) if c is not None and c['outcome'] == 'ok' and i['verb'] in ('write', 'cut')
                  and not is_probe(i) and lo <= i['mono_ns'] and c['mono_ns'] < first]
         if not early:
-            return line(UNKNOWN, ['the step did not start from a non-full store: its first full answer %.1f s after the step\'s start '
-                                  '(within one sample interval, %g s) with no ok load write before it' % ((first - lo) / 1e9, interval / 1e9)])
+            pre.append('the step did not start from a non-full store: its first full answer %.1f s after the step\'s start '
+                       '(within one sample interval, %g s) with no ok load write before it' % ((first - lo) / 1e9, interval / 1e9))
+    if pre:
+        return line(UNKNOWN, pre)
+    noted = [room['text']] if room is not None else []
     if w is None:
-        return line(UNKNOWN, ['no recovery window (L4 has no anchor): the U5 window is not judged'])
+        return line(UNKNOWN, ['no recovery window (L4 has no anchor): the U5 window is not judged'] + noted)
     span = (w - first) / 1e9
     if span > U5_WINDOW_S:
         return line(UNKNOWN, ['U5: L4\'s window ends %.0f s after the first full answer, past %d s (environment: U5), not judged'
-                              % (span, U5_WINDOW_S)])
-    return line(PASS, ['L4\'s window ends %.0f s after the first full answer, within %d s' % (span, U5_WINDOW_S)])
+                              % (span, U5_WINDOW_S)] + noted)
+    return line(PASS, noted + ['L4\'s window ends %.0f s after the first full answer, within %d s' % (span, U5_WINDOW_S)])
 
 
-def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
+def l4(recs, lo, hi, recovery_from, series, cell='snapshot', room=None):
     fails, unknowns, notes = [], [], []
     anchor, what = anchor_of(recs, lo, hi, recovery_from)
     if anchor is None:
@@ -844,8 +880,13 @@ def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
         return combine(fails, unknowns, notes), w
     if cell == 'capacity':
         vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'cut'})
-        f, u, n = cut_recovery(recs, anchor, w, what, vols)
-        fails, unknowns, notes = fails + f, unknowns + u, notes + n
+        if room is not None and room['state'] != 'room':
+            # fill-dependent: the cut recovery is not judged on a step that
+            # did not prove room at its start
+            unknowns.append(room['text'] + ': cut recovery not judged')
+        else:
+            f, u, n = cut_recovery(recs, anchor, w, what, vols)
+            fails, unknowns, notes = fails + f, unknowns + u, notes + n
         if not any(i['verb'] == 'snapshot_delete' and in_window(i, lo, hi) for i, _ in product_ops(recs)):
             notes.append('intent not applicable: no delete in the step')
             return combine(fails, unknowns, notes), w
@@ -1138,11 +1179,15 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             out['lines']['R1'] = r1(rs)
             out['observations']['renewal'] = renewal_observation(rs)
         w = hi
+        room = None
+        if applies and cell == 'capacity':
+            room = room_at_start(recs, lo)
+            out['room_at_start'] = {k: room[k] for k in ('state', 'writable', 'free', 'max', 'seq') if k in room}
         if applies:
-            out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
+            out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, room)
         if cell == 'capacity':
             if applies:
-                out['lines']['U5'] = u5(recs, lo, w)
+                out['lines']['U5'] = u5(recs, lo, w, room)
             out['lines']['START'] = start_rule(recs, starts)
             out['lines']['VERSION'] = version_line(recs)
         out['observations']['busy'] = busy(recs, lo, hi)

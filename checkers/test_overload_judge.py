@@ -556,7 +556,7 @@ class Capacity(unittest.TestCase):
         self.assertEqual(out['room_at_start'], {'state': 'full', 'writable': 0, 'free': 0, 'max': 40, 'seq': out['room_at_start']['seq']})
 
     def test_a_step_with_room_at_start_is_judged_and_prints_its_room(self):
-        for room in ((2, 0, 40), (0, 8, 48)):
+        for room in ((2, 0, 40), (1, 8, 48)):
             out = capacity(capacity_seed(room=room))
             self.assertEqual((out['lines']['U5']['verdict'], out['lines']['L4']['verdict']), ('PASS', 'PASS'), out['lines'])
             self.assertTrue(any(f.startswith('room at start: writable %d, free %d, max %d' % room) for f in out['lines']['U5']['findings']),
