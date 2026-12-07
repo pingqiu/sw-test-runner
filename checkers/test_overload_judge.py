@@ -509,6 +509,30 @@ class CrashDeclaration(unittest.TestCase):
         got = judge(self.declared('none'), step='baseline', safety=lambda lines, na=(): oj.safety_line(res, na))['lines']['L1']
         self.assertEqual(got['verdict'], 'UNKNOWN', got)
 
+    # Each red control above fails on its own assertion when the part of the
+    # rule it guards is broken: the judge's predicate (crash_na_rule, given
+    # the step's declaration, None when absent, and whether a kill is in the
+    # window) is replaced by a mutant, and the control must raise an
+    # AssertionError, never pass and never fail by another exception.
+    MUTANTS = {
+        'test_red_a_step_declaring_no_crash_with_a_kill_in_its_window_keeps_dur': lambda crash, killed: crash == 'none',
+        'test_red_a_step_declaring_a_crash_keeps_dur_not_exercised_unknown': lambda crash, killed: crash is not None and not killed,
+        'test_red_no_declaration_is_as_before': lambda crash, killed: (crash or 'none') == 'none' and not killed,
+    }
+
+    def test_each_red_control_fails_on_its_assertion_under_its_mutant(self):
+        green = oj.crash_na_rule
+        try:
+            for name, mutant in self.MUTANTS.items():
+                oj.crash_na_rule = mutant
+                with self.subTest(control=name):
+                    with self.assertRaises(AssertionError):
+                        getattr(self, name)()
+                oj.crash_na_rule = green
+                getattr(self, name)()   # and passes against the green rule
+        finally:
+            oj.crash_na_rule = green
+
     def test_red_a_dur_coverage_answer_that_judged_something_is_not_mapped(self):
         got = self.l1(self.declared('none'), dict(self.NOT_EXERCISED, judged=2))
         self.assertEqual(got['verdict'], 'UNKNOWN', got)
