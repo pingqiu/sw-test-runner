@@ -271,7 +271,6 @@ phases:
       - {action: v3_weed_version, node: host, weed: "{{ weed }}", declared: "{{ weed_version }}"}
 
   - name: master
-  - name: master
     actions:
       - action: v3_op_spec
         node: host
@@ -296,7 +295,8 @@ phases:
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \n            --chunk-collection "$CC" --chunk-replication "$CR"
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            --chunk-collection "$CC" --chunk-replication "$CR"
 
   # Every live volume created and attached (v00k when count >= k).
   - name: volumes
