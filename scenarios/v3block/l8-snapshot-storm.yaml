@@ -49,8 +49,9 @@
 # the env), recovery measured from each step's stop record.
 #
 # busy_clear_s_max is recorded in each step's load_summary (the runner's
-# reading); the overload judge's BUSY line measures it again from the
-# history alone and judges it against the budget busy_clear_s_max (600 s).
+# reading), and the overload judge observes each volume's busy runs from
+# the history alone (observations.busy). No budget judges it: no product
+# rule bounds a busy run (the pending list clears when it drains, CAP C7).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed -env port_base=23000 -env run_tag=l8a -env recorded_rate=<ops/s> \
@@ -99,9 +100,6 @@ env:
   rss_slope_mib_h_max: "2"
   host_mem_pct_max: "80"
   fds_max: "1024"
-  # A volume's longest busy run of snapshot operations (the judge's BUSY
-  # line, the storm's REFUSALS bound).
-  busy_clear_s_max: "600"
   # The 2x step's declared crash: the holder killed after its load
   # (blockvolume:<i>, the holder of the i-th pool name), and the healthy
   # point's wait after its relaunch (as M2's: the lease re-grant, at most
@@ -174,7 +172,7 @@ phases:
         env.SRC: "{{ product_src }}"
         env.WORK: "{{ work }}"
         env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
-        env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}, "busy_clear_s_max": {{ busy_clear_s_max }}}'
+        env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}}'
         cmd: |
           set -eu
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
