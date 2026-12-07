@@ -110,42 +110,166 @@ func spawnLine(cmd string) string {
 	return rest
 }
 
-// The launched argv: each scenario's blockmaster command parses as the
-// product parses it (no stray positional argument that stops flag parsing,
-// no plaintext listener off loopback), and carries the flags the run needs.
+// launchFlags are the flags each scenario's blockmaster must receive: every
+// one of them reaches the product only if flag parsing has not stopped
+// before it.
+func launchFlags(name string) []string {
+	want := []string{"--listen", "--authority-store", "--lifecycle-store", "--cluster-spec", "--expected-slots-per-volume", "--workspace-rpc", "--chunk-filer", "--chunk-path"}
+	switch name {
+	case "l6-failover-storm", "l7-capacity-storm", "l8-snapshot-storm":
+		want = append(want, "--chunk-collection", "--chunk-replication")
+	case "soak-24h":
+		want = append(want, "--workspace-max-clock-skew")
+	}
+	return want
+}
+
+// checkLaunchedArgv judges blockmaster's argv as the product parses it.
+func checkLaunchedArgv(argv []string, want ...string) error {
+	return checkBlockmasterArgv(argv, want...)
+}
+
+// The stray-token negatives: a continuation lost to a literal backslash-n
+// leaves the positional token n in the argv (bash drops the backslash), and
+// Go's flag parsing stops there. Before and after a boolean flag alike.
+var strayArgv = map[string]string{
+	"before a value flag": `"$WORK/bin/blockmaster" --listen 127.0.0.1:$MP --authority-store a --lifecycle-store l --cluster-spec c \n --expected-slots-per-volume 1 --workspace-rpc --chunk-filer f --chunk-path p --chunk-collection "" --chunk-replication 000`,
+	"after the boolean":   `"$WORK/bin/blockmaster" --listen 127.0.0.1:$MP --authority-store a --lifecycle-store l --cluster-spec c --expected-slots-per-volume 1 --workspace-rpc \n --chunk-filer f --chunk-path p --chunk-collection "" --chunk-replication 000`,
+}
+
+// The launched argv, read from the scenario text: each scenario's
+// blockmaster command parses as the product parses it (no stray positional
+// argument that stops flag parsing, no plaintext listener off loopback), and
+// carries the flags the run needs.
 func TestMasterPhasesLaunchBlockmasterAsTheProductAccepts(t *testing.T) {
-	want := []string{"--listen", "--authority-store", "--lifecycle-store", "--cluster-spec", "--workspace-rpc", "--chunk-filer", "--chunk-path"}
 	for _, name := range servingWaitScenarios {
 		s := servingWaitScenario(t, name)
 		ph, i := masterSpawn(t, name, s)
-		if err := checkBlockmasterArgv(blockmasterArgv(spawnLine(ph.Actions[i].Params["cmd"])), want...); err != nil {
+		if err := checkLaunchedArgv(blockmasterArgv(spawnLine(ph.Actions[i].Params["cmd"])), launchFlags(name)...); err != nil {
 			t.Errorf("%s: the blockmaster command: %v", name, err)
 		}
 	}
-	// The check refuses a continuation lost to a literal backslash-n.
-	stray := `"$WORK/bin/blockmaster" --listen 127.0.0.1:$MP --authority-store a --lifecycle-store l --cluster-spec c \n --workspace-rpc --chunk-filer f --chunk-path p`
-	if err := checkBlockmasterArgv(blockmasterArgv(spawnLine(stray)), want...); err == nil || !strings.Contains(err.Error(), "not a flag") {
-		t.Errorf("a literal backslash-n in the command: %v; want refused", err)
+	for what, cmd := range strayArgv {
+		if err := checkLaunchedArgv(blockmasterArgv(spawnLine(cmd)), launchFlags("l8-snapshot-storm")...); err == nil || !strings.Contains(err.Error(), "not a flag") {
+			t.Errorf("a literal backslash-n %s: %v; want refused", what, err)
+		}
 	}
 }
 
-// runServingWait runs servingWaitCmd under bash in a fresh work directory
-// with the fake v3ctl script fake and bound seconds. The child runs in its
-// own process group, owned by a watchdog: past watchdog its context kills
-// the whole group (with wholeGroup false, bash only: the negative control);
-// WaitDelay bounds the wait for the pipes, and a Cleanup registered after
-// the temp dir kills the group again before the dir is removed.
-func runServingWait(t *testing.T, bash, fake string, bound int, watchdog time.Duration, wholeGroup bool) (work string, out []byte, err error, took time.Duration, killed bool) {
+// fakeOwn stands in for m0-own.sh: each spawn of blockmaster records the
+// argv bash built for it (after "--"), NUL-separated; every other call
+// succeeds and does nothing.
+const fakeOwn = `[ "$1" = spawn ] || exit 0
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+case "$1" in */bin/blockmaster) printf '%s\0' "$@" > "$WORK/blockmaster.argv" ;; esac
+exit 0`
+
+// launchedArgv runs a spawn exec's cmd under bash, with its env (template
+// values given a placeholder) and m0-own.sh replaced by fakeOwn, and returns
+// the argv bash built for blockmaster (without the binary). The bash runs in
+// its own process group, killed whole at its watchdog and in its Cleanup.
+func launchedArgv(t *testing.T, bash string, a tr.Action) []string {
 	t.Helper()
-	work = t.TempDir()
+	work := t.TempDir()
+	own := filepath.Join(work, "own.sh")
+	if err := os.WriteFile(own, []byte(fakeOwn+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := exec.CommandContext(ctx, bash, "-c", a.Params["cmd"])
+	ownGroup(run)
+	run.Cancel = func() error { return killGroup(run) }
+	run.WaitDelay = 2 * time.Second
+	env := os.Environ()
+	for k, v := range a.Params {
+		if !strings.HasPrefix(k, "env.") {
+			continue
+		}
+		if strings.Contains(v, "{{") {
+			v = "1"
+		}
+		env = append(env, strings.TrimPrefix(k, "env.")+"="+v)
+	}
+	run.Env = append(env, "WORK="+work, "OWN="+own)
+	t.Cleanup(func() { killGroup(run) })
+	if out, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("the spawn exec under bash: %v: %s", err, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(work, "blockmaster.argv"))
+	if err != nil {
+		t.Fatalf("no blockmaster spawn recorded: %v", err)
+	}
+	argv := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	if len(argv) == 0 || !strings.HasSuffix(argv[0], "/bin/blockmaster") {
+		t.Fatalf("the recorded argv does not start with blockmaster: %q", argv)
+	}
+	return argv[1:]
+}
+
+// The launched argv as bash builds it: each scenario's spawn exec, run with
+// a recording m0-own.sh, hands blockmaster an argv the product parses whole.
+// The negatives run the same way: bash turns a literal backslash-n into the
+// token n, after a value flag or after the boolean --workspace-rpc.
+func TestMasterPhasesLaunchedArgvAsBashBuildsIt(t *testing.T) {
+	bash := serveWaitBash(t)
+	for _, name := range servingWaitScenarios {
+		s := servingWaitScenario(t, name)
+		ph, i := masterSpawn(t, name, s)
+		argv := launchedArgv(t, bash, ph.Actions[i])
+		if err := checkLaunchedArgv(argv, launchFlags(name)...); err != nil {
+			t.Errorf("%s: the launched argv %q: %v", name, argv, err)
+		}
+	}
+	for what, line := range strayArgv {
+		a := tr.Action{Params: map[string]string{"cmd": `bash "$OWN" spawn "$WORK" t blockmaster 1 -- ` + line, "env.MP": "1"}}
+		argv := launchedArgv(t, bash, a)
+		if err := checkLaunchedArgv(argv, launchFlags("l8-snapshot-storm")...); err == nil || !strings.Contains(err.Error(), "not a flag") {
+			t.Errorf("a literal backslash-n %s, launched argv %q: %v; want refused", what, argv, err)
+		}
+	}
+}
+
+// serveFixture owns one run of the wait: its work dir and its process
+// group. The teardown kills the group and removes the dir.
+type serveFixture struct {
+	tb      cleanupTB
+	work    string
+	members func(pgid int) []int // the group's live processes (procfs)
+	settle  time.Duration
+}
+
+func newServeFixture(tb cleanupTB, fake string) *serveFixture {
+	tb.Helper()
+	work, err := os.MkdirTemp("", "serve-wait-")
+	if err != nil {
+		tb.Errorf("%v", err)
+		return nil
+	}
 	for _, d := range []string{"bin", "log"} {
 		if e := os.MkdirAll(filepath.Join(work, d), 0o755); e != nil {
-			t.Fatal(e)
+			tb.Errorf("%v", e)
 		}
 	}
 	if e := os.WriteFile(filepath.Join(work, "bin", "v3ctl"), []byte("#!/bin/sh\n"+fake+"\n"), 0o755); e != nil {
-		t.Fatal(e)
+		tb.Errorf("%v", e)
 	}
+	return &serveFixture{tb: tb, work: work, members: liveGroupMembers, settle: 5 * time.Second}
+}
+
+// teardown ends the run's process group and removes the work dir.
+func (fx *serveFixture) teardown(run *exec.Cmd) {
+	killGroup(run)
+	os.RemoveAll(fx.work)
+}
+
+// run runs servingWaitCmd under bash in the fixture's work dir with bound
+// seconds. The child runs in its own process group, owned by a watchdog:
+// past watchdog its context kills the whole group (with wholeGroup false,
+// bash only: the negative control); WaitDelay bounds the wait for the pipes;
+// the teardown, registered before the start, runs on every exit path.
+func (fx *serveFixture) run(bash string, bound int, watchdog time.Duration, wholeGroup bool) (out []byte, err error, took time.Duration, killed bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), watchdog)
 	defer cancel()
 	run := exec.CommandContext(ctx, bash, "-c", servingWaitCmd)
@@ -155,11 +279,21 @@ func runServingWait(t *testing.T, bash, fake string, bound int, watchdog time.Du
 		run.Cancel = func() error { return run.Process.Kill() }
 	}
 	run.WaitDelay = 2 * time.Second
-	run.Env = append(os.Environ(), "WORK="+work, "MP=1", fmt.Sprintf("BOUND=%d", bound))
-	t.Cleanup(func() { killGroup(run) })
+	run.Env = append(os.Environ(), "WORK="+fx.work, "MP=1", fmt.Sprintf("BOUND=%d", bound))
+	fx.tb.Cleanup(func() { fx.teardown(run) })
 	start := time.Now()
 	out, err = run.CombinedOutput()
-	return work, out, err, time.Since(start), ctx.Err() != nil
+	return out, err, time.Since(start), ctx.Err() != nil
+}
+
+func runServingWait(t *testing.T, bash, fake string, bound int, watchdog time.Duration, wholeGroup bool) (work string, out []byte, err error, took time.Duration, killed bool) {
+	t.Helper()
+	fx := newServeFixture(t, fake)
+	if fx == nil {
+		t.FailNow()
+	}
+	out, err, took, killed = fx.run(bash, bound, watchdog, wholeGroup)
+	return fx.work, out, err, took, killed
 }
 
 // The wait, run as written with a fake v3ctl and a 3 s bound: a prompt
@@ -215,7 +349,8 @@ func TestServingWaitWatchdogKillsAnInFlightCall(t *testing.T) {
 }
 
 // The negative control: a bash-only kill leaves the in-flight call alive and
-// the witness sees it (the Cleanup's group kill then ends it).
+// the witness sees it; the teardown then ends it and proves the group
+// settled before the dir goes.
 func TestServingWaitWitnessSeesASurvivorOfABashOnlyKill(t *testing.T) {
 	bash := serveWaitBash(t)
 	if !procAvailable() {
@@ -228,4 +363,56 @@ func TestServingWaitWitnessSeesASurvivorOfABashOnlyKill(t *testing.T) {
 	if pid := fakePid(t, work); !processAlive(pid) {
 		t.Fatalf("after a bash-only kill the fake v3ctl (pid %d) reads as dead: the witness cannot see a survivor", pid)
 	}
+}
+
+// The teardown's two branches, driven through a recorder. A bash-only kill
+// leaves a live survivor in the group: the teardown kills the group, proves
+// on procfs that it settled, and removes the dir. A group that does not
+// settle within the bound (members reads a survivor that never ends) fails
+// the fixture and leaves the dir in place, logged.
+func TestServingWaitTeardownProvesSettlementBeforeTheDirGoes(t *testing.T) {
+	bash := serveWaitBash(t)
+	if !procAvailable() {
+		t.Skip("needs /proc process states")
+	}
+	t.Run("settles", func(t *testing.T) {
+		r := &recorder{}
+		fx := newServeFixture(r, blockingFake)
+		t.Cleanup(func() { os.RemoveAll(fx.work) })
+		_, _, took, killed := fx.run(bash, 60, 2*time.Second, false)
+		if !killed {
+			t.Fatalf("the 2 s watchdog did not fire (took %s)", took)
+		}
+		pid := fakePid(t, fx.work)
+		if !processAlive(pid) {
+			t.Fatalf("no survivor to settle: the fake v3ctl (pid %d) is already dead", pid)
+		}
+		r.runCleanups()
+		if len(r.errs) != 0 {
+			t.Fatalf("a group that settles failed the fixture: %v", r.errs)
+		}
+		if processAlive(pid) {
+			t.Fatalf("the teardown returned with the survivor (pid %d) alive", pid)
+		}
+		if _, err := os.Stat(fx.work); !os.IsNotExist(err) {
+			t.Fatalf("the work dir %s was not removed after a proven settlement: %v", fx.work, err)
+		}
+	})
+	t.Run("does not settle", func(t *testing.T) {
+		r := &recorder{}
+		fx := newServeFixture(r, "exit 1")
+		t.Cleanup(func() { os.RemoveAll(fx.work) })
+		fx.members = func(int) []int { return []int{1 << 22} }
+		fx.settle = 200 * time.Millisecond
+		if _, err, _, _ := fx.run(bash, 3, 20*time.Second, true); err != nil {
+			t.Fatalf("the wait: %v", err)
+		}
+		r.runCleanups()
+		if len(r.errs) != 1 || !strings.Contains(r.errs[0], "did not settle") {
+			t.Fatalf("an unsettled group: errors %q, want one naming it", r.errs)
+		}
+		if _, err := os.Stat(fx.work); err != nil {
+			t.Fatalf("the work dir of an unsettled group was removed: %v", err)
+		}
+	})
 }
