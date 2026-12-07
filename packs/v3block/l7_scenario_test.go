@@ -135,6 +135,9 @@ func TestL7ScenarioWiresTheCapacityStorm(t *testing.T) {
 	ports := map[string]bool{}
 	for _, step := range []string{"baseline", "1x", "2x"} {
 		acts := s.Phases[idx["step-"+step]].Actions
+		if step == "2x" && len(acts) > 0 && acts[0].Action == "v3_op_weed_volume_add" {
+			acts = acts[1:] // the room add, before the window (TestL7The2xStepStartsWithRoom)
+		}
 		first, last := acts[0], acts[len(acts)-1]
 		if first.Action != "v3_load_step" || first.Params["step"] != step || first.Params["edge"] != "start" || first.Params["crash"] != "none" ||
 			last.Action != "v3_load_step" || last.Params["step"] != step || last.Params["edge"] != "stop" {

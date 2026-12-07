@@ -35,7 +35,10 @@
 #     add_max slots); then the load again for after_duration, each volume's
 #     cut first, so every volume has a cut within L4's 60 s of the add's ok
 #     answer (cut_timeout_seconds below 60). hold + the add + after fit the
-#     judge's 900 s window after the first full answer (U5).
+#     judge's 900 s window after the first full answer (U5). Before the
+#     2x window opens, a room add (weed-volume-room, add_max slots) when 1x
+#     filled the store: the 1x after-load can fill the 1x add's slots, and
+#     2x must start with room to fill.
 # Each step is v3_load_step start (crash none), its window, v3_load_step
 # stop; then the step's end: every live volume's probe lbas read (the typed
 # read that settles an unknown probe write), observed and verified, and a
@@ -211,6 +214,20 @@ phases:
         save_as: add_grpc_port_2x
         env.MP: "{{ weed_master_port }}"
         env.OFF: "7"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_port_room
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "8"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_grpc_port_room
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "9"
         cmd: echo $((MP + OFF))
       - action: exec
         node: host
@@ -413,6 +430,20 @@ phases:
 
   - name: step-2x
     actions:
+      # The room for 2x, before its window opens: the 1x after-load can fill
+      # the 1x add's slots, and a 2x started on a full store measures no
+      # fill. Only when 1x filled the store; outside the 2x window, so no 2x
+      # line reads it and L4's anchor stays the 2x add.
+      - action: v3_op_weed_volume_add
+        node: host
+        name: weed-volume-room
+        weed: "{{ weed }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        port: "{{ add_port_room }}"
+        grpc_port: "{{ add_grpc_port_room }}"
+        dir: "{{ work }}/weed/v-add-room"
+        max: "{{ add_max }}"
+        when: {var: full_1x, equals: full}
       - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none, when: {var: steps, equals: all}}
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", save_as: full_2x, when: {var: steps, equals: all}}
       # The capacity add, how an operator adds capacity: L4's anchor.
