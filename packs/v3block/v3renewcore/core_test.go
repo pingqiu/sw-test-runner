@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,54 +181,134 @@ func TestAFailingSinkFailsTheRun(t *testing.T) {
 	}
 }
 
-// joinControl runs the lifecycle with holders producers held after the
-// cancel and answers whether Run's join began before its records were about
-// to close (both witnessed by Run's own test hooks, no sleep). With the join
-// in place it then releases the producers and checks the records: start,
-// stop, then every producer's fence. Every worker is settled at cleanup.
-func joinControl(t *testing.T, holders int) error {
+// parkedInJoin reports whether Run's goroutine is parked on the channel
+// receive in joinProducers itself: a goroutine in state "chan receive" whose
+// first frame below the runtime's park is joinProducers (so not a receive
+// inside a witness callback it called), itself called from Run. It reads the
+// scheduler's own record (the goroutine dump), not time.
+func parkedInJoin() bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		lines := strings.Split(g, "\n")
+		if len(lines) == 0 || !strings.Contains(lines[0], "[chan receive") {
+			continue
+		}
+		var funcs []string // the function lines, innermost first (each frame: a function line, then its file line)
+		for i := 1; i < len(lines); i += 2 {
+			funcs = append(funcs, strings.TrimSpace(lines[i]))
+		}
+		k := 0
+		for k < len(funcs) && strings.HasPrefix(funcs[k], "runtime.") {
+			k++
+		}
+		if k+1 < len(funcs) && strings.Contains(funcs[k], "v3renewcore.joinProducers(") && strings.Contains(funcs[k+1], "v3renewcore.Run(") {
+			return true
+		}
+	}
+	return false
+}
+
+// errJoinDidNotWait marks a control failure caused by the join returning, or
+// the records closing, while every producer was still held (not by a
+// timeout, which fails the test instead).
+var errJoinDidNotWait = errors.New("the join did not wait for the held producers")
+
+// joinControl runs the lifecycle with `holders` producers held after the
+// cancel, Run's join set to joinFn (the real one, or a mutant), and answers
+// whether the join waited for the producers:
+//   - with every producer held, Run must be observed parked in
+//     joinProducers' receive before joinedWitness or beforeCloseWitness
+//     fires (either firing first: the join did not wait);
+//   - released, the producers end, and joinedWitness must then see every
+//     one of them ended; the records are start, stop, then every fence.
+//
+// The producers are tracked by the fixture's own WaitGroup and joined
+// (bounded) independently of Run's return; Run is joined too. The hooks are
+// restored only once both joins succeeded: a failed join panics without
+// touching them, so nothing races a known-unjoined Run.
+func joinControl(t *testing.T, holders int, joinFn func(<-chan struct{})) error {
 	t.Helper()
 	s := &sink{}
 	r := NewRecorder(s, 64)
 	trigger, release := make(chan struct{}), make(chan struct{})
 	fireTrigger, letGo := onceCloser(trigger), onceCloser(release)
 	held := make(chan struct{}, holders)
-	joining, closing := make(chan struct{}, 1), make(chan struct{}, 1)
-	joinWitness = func() { joining <- struct{}{} }
+	var ended atomic.Int64
+	joined := make(chan int64, 1)
+	closing := make(chan struct{}, 1)
+	join = joinFn
+	joinedWitness = func() { joined <- ended.Load() }
 	beforeCloseWitness = func() { closing <- struct{}{} }
-	t.Cleanup(func() { joinWitness, beforeCloseWitness = nil, nil })
-	done := make(chan struct{})
+	var producers sync.WaitGroup
+	producersDone, runDone := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		fireTrigger()
+		letGo()
+		for _, w := range []struct {
+			what string
+			done <-chan struct{}
+		}{{"the fixture's producers", producersDone}, {"Run", runDone}} {
+			select {
+			case <-w.done:
+			case <-time.After(settleBound):
+				panic(fmt.Sprintf("%s did not settle within %s after the release: stopping, hooks left as set", w.what, settleBound))
+			}
+		}
+		join, joinWitness, joinedWitness, beforeCloseWitness = joinProducers, nil, nil, nil
+	})
 	var result error
-	settle(t, "Run and its producers", func() { fireTrigger(); letGo() }, done)
+	spawned := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(runDone)
 		result = Run(trigger, r, holders, tick, &Setup{}, func(ctx context.Context, wg *sync.WaitGroup) {
 			for i := 0; i < holders; i++ {
 				wg.Add(2) // a holder and its heartbeat
+				producers.Add(2)
 				go func() {
+					defer producers.Done()
 					defer wg.Done()
 					<-ctx.Done()
 					held <- struct{}{} // at the hold, after the cancel
 					<-release
 					r.Put(Record{Op: "fence", Volume: "s000x", Cause: ShutdownCause, Declared: Declared(ShutdownCause)})
+					ended.Add(1)
 				}()
-				go func() { defer wg.Done(); <-ctx.Done() }()
+				go func() { defer producers.Done(); defer wg.Done(); <-ctx.Done() }()
 			}
+			close(spawned)
 		})
 	}()
+	await(t, spawned, settleBound, "the producers' spawn")
+	go func() { producers.Wait(); close(producersDone) }()
 	fireTrigger()
 	for i := 0; i < holders; i++ {
 		await(t, held, settleBound, fmt.Sprintf("producer %d at its hold after the cancel", i+1))
 	}
-	select {
-	case <-joining:
-	case <-closing:
-		return errors.New("Run reached its records' close with every producer still held: no join")
-	case <-time.After(settleBound):
-		t.Fatal("Run reached neither its join nor its close")
+	deadline := time.Now().Add(settleBound)
+	for !parkedInJoin() {
+		select {
+		case n := <-joined:
+			return fmt.Errorf("%w: it returned with %d of %d producers ended, every one still held", errJoinDidNotWait, n, holders)
+		case <-closing:
+			return fmt.Errorf("%w: Run reached its records' close with every producer still held", errJoinDidNotWait)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Run was never observed parked in its join, and neither returned from it nor closed")
+		}
+		runtime.Gosched()
 	}
 	letGo()
-	await(t, done, settleBound, "Run after the release")
+	await(t, runDone, settleBound, "Run after the release")
+	select {
+	case n := <-joined:
+		if n != int64(holders) {
+			return fmt.Errorf("the join returned with %d of %d producers ended", n, holders)
+		}
+	default:
+		return errors.New("the join never returned")
+	}
 	if result != nil {
 		return result
 	}
@@ -246,21 +327,34 @@ func joinControl(t *testing.T, holders int) error {
 	return nil
 }
 
-// The stop record precedes every shutdown fence, and Run's join begins (and
-// holds) before its records close.
+// The stop record precedes every shutdown fence, and Run's join waits for
+// every producer before its records close.
 func TestStopPrecedesShutdownFencesAndEveryProducerIsJoined(t *testing.T) {
-	if err := joinControl(t, 3); err != nil {
+	if err := joinControl(t, 3, joinProducers); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// The control is not vacuous: run with the producer join omitted (a mutant
-// of Run's join), it fails.
-func TestTheJoinControlCatchesAnOmittedJoin(t *testing.T) {
-	join = func(<-chan struct{}) {} // the mutant: no join
-	t.Cleanup(func() { join = joinProducers })
-	if err := joinControl(t, 3); err == nil {
-		t.Fatal("the join control passed with the producer join omitted")
+// The control is not vacuous. A wait-only mutant (the receive deleted, both
+// witnesses kept) and an empty join each fail it.
+func TestTheJoinControlCatchesAJoinThatDoesNotWait(t *testing.T) {
+	mutants := map[string]func(<-chan struct{}){
+		"wait deleted, witnesses kept": func(<-chan struct{}) {
+			if joinWitness != nil {
+				joinWitness()
+			}
+			if joinedWitness != nil {
+				joinedWitness()
+			}
+		},
+		"empty join": func(<-chan struct{}) {},
+	}
+	for name, m := range mutants {
+		t.Run(name, func(t *testing.T) {
+			if err := joinControl(t, 3, m); !errors.Is(err, errJoinDidNotWait) {
+				t.Fatalf("the join control with the %s: %v; want it rejected for returning or closing with the producers held", name, err)
+			}
+		})
 	}
 }
 

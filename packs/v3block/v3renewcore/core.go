@@ -161,8 +161,8 @@ const EndedEarly = "every producer ended before the stop"
 
 // joinProducers is Run's join of every producer: it returns only once all of
 // them ended (all closed). joinWitness, when set (tests only), runs as the
-// join begins; beforeCloseWitness (tests only) runs after the join and
-// before the records close. Both are nil in the renewer. join is a variable
+// join begins, joinedWitness as its wait returns; beforeCloseWitness (tests
+// only) runs after the join and before the records close. Both are nil in the renewer. join is a variable
 // so a test can run the lifecycle with the join omitted (a mutant) and see
 // its control fail.
 func joinProducers(all <-chan struct{}) {
@@ -170,11 +170,14 @@ func joinProducers(all <-chan struct{}) {
 		joinWitness()
 	}
 	<-all
+	if joinedWitness != nil {
+		joinedWitness()
+	}
 }
 
 var (
-	join                            = joinProducers
-	joinWitness, beforeCloseWitness func()
+	join                                           = joinProducers
+	joinWitness, joinedWitness, beforeCloseWitness func()
 )
 
 // Run is the renewer's lifecycle. The start record; the producers, each
