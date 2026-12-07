@@ -106,10 +106,90 @@ def fold_checks(out, checks, gating):
 
 
 def judge(recs, fault, volume='v001', every_s=1.0, checks=None, gating=('C0',)):
-    """Stub (red): answers PASS for every history."""
     ttl_s, skew_s, source = x7.lease_settings(recs)
-    return {'verdict': 'PASS', 'fault': fault, 'h_s': host_validity(ttl_s, skew_s), 'ttl_s': ttl_s, 'skew_s': skew_s,
-            'lease_source': source, 'slack_s': every_s + 1.0, 'fail': [], 'unknown': [], 'volumes': []}
+    h_s = host_validity(ttl_s, skew_s)
+    slack_s = every_s + 1.0
+    out = {'verdict': None, 'fault': fault, 'h_s': h_s, 'ttl_s': ttl_s, 'skew_s': skew_s, 'lease_source': source,
+           'slack_s': slack_s, 'fail': [], 'unknown': [], 'volumes': []}
+    t = mt.table(recs)
+    raws = x7._awaits(recs)
+    rows = list(zip(t['volumes'], raws))
+    if not rows:
+        out['unknown'].append('no live holder await in the history')
+    if fault == 'none':
+        for row, raw in rows:
+            res = raw.get('result') or {}
+            if row['readiness'] == 'lost':
+                out['fail'].append('%s lost readiness with no fault: %s' % (row['volume'], row.get('at_change', mt.NR)))
+            elif row['readiness'] != 'kept':
+                out['unknown'].append('%s: %s' % (row['volume'], row.get('why', mt.NR)))
+    elif fault == 'pause_master':
+        step = pause_step(recs, 'blockmaster')
+        if step is None:
+            out['unknown'].append('no acknowledged pause of the blockmaster in the history')
+        else:
+            t_pause = step[1]['mono_ns']
+            deadline = t_pause + int((h_s + slack_s) * 1e9)
+            out['pause_bound_seconds'] = (step[1].get('result') or {}).get('bound_seconds', mt.NR)
+            for row, raw in rows:
+                res = raw.get('result') or {}
+                ch = res.get('change') or {}
+                first = ch.get('first') or {}
+                if row['readiness'] == 'lost':
+                    if first.get('mono_ns', 0) > deadline:
+                        out['fail'].append('%s read ready until %.3f s after the pause, past H + slack = %.1f s: served past its lease' % (
+                            row['volume'], (first['mono_ns'] - t_pause) / 1e9, h_s + slack_s))
+                    elif row.get('fence', '').startswith('proven'):
+                        out['volumes'].append({'volume': row['volume'], 'judged': 'pass',
+                                               'fenced_s': round((first['mono_ns'] - t_pause) / 1e9, 3)})
+                    else:
+                        out['unknown'].append('%s stopped answering %.3f s after the pause (%s): an exit, untyped until the last-exit record exists' % (
+                            row['volume'], (first.get('mono_ns', t_pause) - t_pause) / 1e9, row.get('at_change', mt.NR)))
+                elif covered(res, t_pause, deadline):
+                    out['fail'].append('%s kept its readiness over a covered window past H + slack = %.1f s after the pause: served past its lease' % (
+                        row['volume'], h_s + slack_s))
+                else:
+                    out['unknown'].append('%s: no change and no covered window to t_pause + H + slack' % row['volume'])
+    elif fault == 'pause_holder':
+        name = 'blockvolume-a-%s' % volume
+        step = pause_step(recs, name)
+        if step is None:
+            out['unknown'].append('no acknowledged pause of %s in the history' % name)
+        else:
+            t_pause = step[1]['mono_ns']
+            before = [r for r in ready_reads(recs, volume) if r['mono_ns'] <= step[0]['mono_ns']]
+            st0 = mt.status_of(before[-1]) if before else {}
+            owner = (st0.get('owner_pid'), st0.get('owner_start'))
+            after = [r for r in ready_reads(recs, volume) if r['mono_ns'] > t_pause]
+            if not owner[0] or not owner[1]:
+                out['unknown'].append('%s: no owner named at the last ready read before the pause' % volume)
+            elif not after:
+                out['unknown'].append('%s: no ready read after the pause' % volume)
+            else:
+                stale = [r for r in after if mt.status_of(r).get('ready') is True
+                         and (mt.status_of(r).get('owner_pid'), mt.status_of(r).get('owner_start')) == owner]
+                if stale:
+                    out['fail'].append('%s read ready %.3f s after the pause from the incarnation that was paused (pid %s): a fenced holder served again' % (
+                        volume, (stale[0]['mono_ns'] - t_pause) / 1e9, owner[0]))
+                else:
+                    new = [r for r in after if mt.status_of(r).get('ready') is True]
+                    out['volumes'].append({'volume': volume, 'judged': 'pass',
+                                           'served_again': ('from a new incarnation %.3f s after the pause' % ((new[0]['mono_ns'] - t_pause) / 1e9))
+                                           if new else 'not within the run'})
+            end = t_pause + int(((step[1].get('result') or {}).get('bound_seconds', 0) + slack_s) * 1e9)
+            for row, raw in rows:
+                if row['volume'] == volume:
+                    continue
+                res = raw.get('result') or {}
+                if row['readiness'] == 'lost':
+                    out['fail'].append('%s lost readiness while another holder was paused: %s' % (row['volume'], row.get('at_change', mt.NR)))
+                elif not covered(res, step[0]['mono_ns'], end):
+                    out['unknown'].append('%s: no covered window over the pause' % row['volume'])
+    else:
+        raise ValueError('fault must be pause_master, pause_holder or none')
+    fold_checks(out, checks, gating)
+    out['verdict'] = 'FAIL' if out['fail'] else 'UNKNOWN' if out['unknown'] else 'PASS'
+    return out
 
 
 def main(argv):
