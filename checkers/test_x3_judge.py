@@ -78,63 +78,164 @@ GREEN_CHECKS = {'C0': {'verdict': 'PASS'}, 'DUR': {'verdict': 'PASS'}}
 
 
 class PauseMaster(unittest.TestCase):
-    def test_green_every_holder_fenced_in_time(self):
+    """The product's fence under a stopped master is the holder's exit 75 at
+    lease expiry; the unit starts it again; it serves again only after the
+    master continues."""
+    VOLS = ['v%03d' % i for i in range(1, 9)]
+
+    def series(self, h, vol, a, b, ready, pid, reason='', answered=True):
+        for k in range(a, b):
+            h.ready(vol, T0 + k * S, ready, reason, pid=pid, start='9' + pid, answered=answered)
+
+    def hist(self, exit_s=16, status=75, skip=(), header=None):
         h = Hist()
+        if header:
+            h.add(kind='observe', verb='run_header', mono_ns=0, result=header)
+        for v in self.VOLS:
+            h.ready(v, T0 - 2 * S, True, pid='100')
         h.pause('blockmaster')
-        for i in range(1, 9):
-            h.lost('v%03d' % i, T0 + (10 + i) * S)
-        j = xj.judge(h.recs, 'pause_master', checks=GREEN_CHECKS, gating=['C0', 'DUR'])
+        for i, v in enumerate(self.VOLS):
+            h.lost(v, T0 + exit_s * S + S // 2, answered=False)
+            self.series(h, v, 0, exit_s, True, '100')
+            if v not in skip:
+                h.unit(v, old_pid='100', new_pid='2%02d' % i, status=status, exit_ts=T0 + exit_s * S + S // 4,
+                       launch_ts=T0 + (exit_s + 5) * S, at=T0 + 200 * S)
+            self.series(h, v, exit_s + 1, exit_s + 5, False, '0', answered=False)
+            self.series(h, v, exit_s + 5, 60, False, '2%02d' % i, 'master_wait')
+            self.series(h, v, 60, 80, True, '2%02d' % i)
+            h.write(v, T0 + S, outcome='unknown', took=120 * S)
+            for k in range(125, 128):
+                h.write(v, T0 + k * S)
+        h.restore('blockmaster', T0 + 61 * S, exited=False, pid=7)
+        return h
+
+    def judged(self, h, **kw):
+        return xj.judge(h.recs, 'pause_master', checks=kw.get('checks', GREEN_CHECKS), gating=['C0', 'DUR'], back_s=kw.get('back_s', 150))
+
+    def test_green_every_holder_exits_75_once_and_serves_after_the_continue(self):
+        j = self.judged(self.hist())
         self.assertEqual(j['verdict'], 'PASS', j)
         self.assertEqual(j['h_s'], 20.0)
+        self.assertEqual(j['observations']['v001']['reads_while_master_stopped'], {'master_wait': 39})
 
-    def test_red_a_holder_serving_past_its_lease_fails(self):
-        h = Hist()
-        h.pause('blockmaster')
-        h.lost('v001', T0 + 15 * S)
-        h.lost('v002', T0 + 25 * S)  # ready until 25 s > H 20 s + slack 2 s
-        j = xj.judge(h.recs, 'pause_master', checks=GREEN_CHECKS)
-        self.assertEqual(j['verdict'], 'FAIL')
-        self.assertIn('v002 read ready until 25.000 s', ' '.join(j['fail']))
+    def test_red_another_exit_status_fails(self):
+        j = self.judged(self.hist(status=1))
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('status 1 after the master pause, not 75', ' '.join(j['fail']))
 
-    def test_red_a_holder_kept_over_a_covered_window_fails(self):
-        h = Hist()
-        h.pause('blockmaster')
-        h.kept('v001')
-        j = xj.judge(h.recs, 'pause_master')
-        self.assertEqual(j['verdict'], 'FAIL')
-        self.assertIn('served past its lease', ' '.join(j['fail']))
+    def test_red_an_exit_past_the_bound_fails(self):
+        j = self.judged(self.hist(exit_s=25))  # H 20 s + slack 2 s
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('exited 25.240 s after the master pause, past H + slack', ' '.join(j['fail']))
 
-    def test_an_exit_is_unknown_until_the_last_exit_record(self):
-        h = Hist()
-        h.pause('blockmaster')
-        h.lost('v001', T0 + 15 * S, answered=False)
-        j = xj.judge(h.recs, 'pause_master')
-        self.assertEqual(j['verdict'], 'UNKNOWN')
-        self.assertIn('an exit, untyped', ' '.join(j['unknown']))
+    def test_red_the_relaunched_holder_ready_before_the_continue_fails(self):
+        h = self.hist()
+        h.ready('v003', T0 + 40 * S + S // 3, True, pid='202', start='9202')
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('v003 read ready 40.333 s after the master pause', ' '.join(j['fail']))
+
+    def test_no_unit_record_is_unknown(self):
+        j = self.judged(self.hist(skip=('v005',)))
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('v005: no unit record of its exit', ' '.join(j['unknown']))
+
+    def test_red_a_second_exit_before_the_continue_fails(self):
+        h = self.hist()
+        h.unit('v002', old_pid='201', new_pid='301', status=75, exit_ts=T0 + 40 * S, launch_ts=T0 + 45 * S, at=T0 + 201 * S)
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('exited again (status 75, seq', ' '.join(j['fail']))
+
+    def test_red_the_unit_stopping_the_relaunched_holder_fails(self):
+        h = self.hist()
+        h.holder_exit('v002', pid='201', status=1)
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('the unit stopped the relaunched holder', ' '.join(j['fail']))
+
+    def test_red_no_relaunch_fails(self):
+        h = self.hist(skip=('v004',))
+        h.holder_exit('v004', pid='100')
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('the unit did not relaunch it', ' '.join(j['fail']))
+
+    def test_red_a_relaunch_by_the_runner_fails(self):
+        h = self.hist()
+        h.add(kind='invoke', verb='restart', volume='v006', args={}, mono_ns=T0 + 30 * S)
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('by the runner', ' '.join(j['fail']))
+
+    def test_an_exit_below_the_floor_is_judged_by_x7s_floor_rule(self):
+        j = self.judged(self.hist(exit_s=5))  # V_min 12 s; no format level shown: not attributed
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('below the validity floor at format level None', ' '.join(j['unknown']))
+
+    def test_an_exit_window_holding_the_deadline_is_unknown(self):
+        h = self.hist(skip=('v007',))
+        h.unit('v007', old_pid='100', new_pid='206', exit_ts=T0 + 22 * S, u=S, launch_ts=T0 + 27 * S, at=T0 + 200 * S)
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('holds H + slack', ' '.join(j['unknown']))
+
+    def test_readiness_not_covered_over_the_pause_is_unknown(self):
+        h = self.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v008' and T0 + 30 * S <= r['mono_ns'] <= T0 + 40 * S)]
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('v008: readiness not covered', ' '.join(j['unknown']))
+
+    def test_red_a_write_failing_past_back_bound_fails(self):
+        h = self.hist()
+        h.write('v001', T0 + 100 * S, outcome='unknown')
+        j = self.judged(h, back_s=30)  # continue 59.99 s + 30 s
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('past back_bound', ' '.join(j['fail']))
+
+    def test_red_a_write_acknowledged_under_an_expired_lease_fails(self):
+        h = self.hist()
+        h.write('v001', T0 + 30 * S)
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('under an expired lease', ' '.join(j['fail']))
+
+    def test_red_not_ready_again_within_back_bound_fails(self):
+        h = self.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v002' and r['mono_ns'] >= T0 + 60 * S)]
+        h.ready('v002', T0 + 100 * S, False, 'master_wait', pid='201')
+        j = self.judged(h, back_s=30)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('v002 not ready again within back_bound', ' '.join(j['fail']))
 
     def test_red_a_gating_checker_fail_fails_the_cell(self):
-        h = Hist()
-        h.pause('blockmaster')
-        h.lost('v001', T0 + 15 * S)
-        j = xj.judge(h.recs, 'pause_master', checks={'C0': {'verdict': 'PASS'}, 'DUR': {'verdict': 'FAIL'}}, gating=['C0', 'DUR'])
+        j = self.judged(self.hist(), checks={'C0': {'verdict': 'PASS'}, 'DUR': {'verdict': 'FAIL'}})
         self.assertEqual(j['verdict'], 'FAIL')
-        j = xj.judge(h.recs, 'pause_master', checks={'C0': {'verdict': 'PASS'}}, gating=['C0', 'DUR'])
+        j = self.judged(self.hist(), checks={'C0': {'verdict': 'PASS'}})
         self.assertEqual(j['verdict'], 'UNKNOWN')
 
     def test_red_a_larger_skew_tightens_the_bound(self):
-        # skew 30 s: H = min(30, 15) = 15 s; a fence at 18 s is past 15 + 2
-        h = Hist()
-        h.add(kind='observe', verb='run_header', mono_ns=0,
-              result={'workspace_ttl_ns': 30 * S, 'workspace_max_clock_skew_ns': 30 * S})
-        h.pause('blockmaster')
-        h.lost('v001', T0 + 18 * S)
-        j = xj.judge(h.recs, 'pause_master')
+        # skew 30 s: H = min(30, 15) = 15 s; an exit at 18 s is past 15 + 2
+        j = self.judged(self.hist(exit_s=18, header={'workspace_ttl_ns': 30 * S, 'workspace_max_clock_skew_ns': 30 * S}))
         self.assertEqual((j['h_s'], j['verdict']), (15.0, 'FAIL'))
 
     def test_no_pause_is_unknown(self):
         h = Hist()
         h.lost('v001', T0 + 15 * S)
         self.assertEqual(xj.judge(h.recs, 'pause_master')['verdict'], 'UNKNOWN')
+
+    def test_no_ok_write_after_the_continue_is_unknown(self):
+        h = self.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'write' and r.get('volume') == 'v005')]
+        j = self.judged(h)
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('v005: no ok write after the continue', ' '.join(j['unknown']))
+
+    def test_no_back_bound_is_unknown(self):
+        j = xj.judge(self.hist().recs, 'pause_master', checks=GREEN_CHECKS, gating=['C0', 'DUR'])
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('no back bound given', ' '.join(j['unknown']))
 
 
 class PauseHolder(unittest.TestCase):
@@ -246,6 +347,15 @@ class PauseHolder(unittest.TestCase):
         j = xj.judge(h.recs, 'pause_holder', checks=GREEN_CHECKS, reattach_s=30)
         self.assertEqual(j['verdict'], 'FAIL', j)
         self.assertIn('under its expired lease', ' '.join(j['fail']))
+
+    def test_a_write_invoked_before_the_stop_completing_late_is_not_an_ack_under_the_expired_lease(self):
+        # Seen on a box: acknowledged before the stop, then the runner's
+        # status read after it (lsn_after) timed out 5 s against the
+        # stopped holder: the operation completes 4.8 s after the pause.
+        h = self.relaunched(self.base())
+        h.write('v001', T0 - S // 5, took=5 * S)
+        j = xj.judge(h.recs, 'pause_holder', checks=GREEN_CHECKS, gating=['C0', 'DUR'], reattach_s=30)
+        self.assertEqual(j['verdict'], 'PASS', j)
 
     def test_the_exit_alone_never_passes(self):
         h = self.relaunched(self.base())
@@ -383,6 +493,15 @@ class Guards(unittest.TestCase):
 
 
 class Twin(unittest.TestCase):
+    def test_red_an_exit_with_no_fault_fails(self):
+        h = Hist()
+        for i in range(1, 9):
+            h.kept('v%03d' % i)
+        h.unit('v004')
+        j = xj.judge(h.recs, 'none', checks=GREEN_CHECKS)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('unit_restart', ' '.join(j['fail']))
+
     def test_green_every_holder_kept(self):
         h = Hist()
         for i in range(1, 9):
