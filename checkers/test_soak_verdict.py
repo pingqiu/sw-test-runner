@@ -643,6 +643,60 @@ class V5MasterWindow(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
 
+    # One window = one ok kill and the ok restart of that kill; no stamp from
+    # a refused or failed invoke. Each case: the blockmaster ops (verb, at,
+    # done_at, outcome), the holder's exit, the verdict, with and without
+    # the probe's records (with: answering for the last ok kill and the
+    # last ok restart, at the restart's completion).
+    PAIRING = [
+        ('ok kill, ok restart', [('kill', 500, 'ok'), ('restart', 510, 'ok')], 529, 'PASS'),
+        ('ok kill, refused restart', [('kill', 500, 'ok'), ('restart', 510, 'refused')], 529, 'UNKNOWN'),
+        ('refused kill, ok restart', [('kill', 500, 'refused'), ('restart', 510, 'ok')], 529, 'UNKNOWN'),
+        ('refused kill, refused restart', [('kill', 500, 'refused'), ('restart', 510, 'refused')], 529, 'UNKNOWN'),
+        ('refused kill before an ok pair, exit between', [('kill', 400, 'refused'), ('kill', 500, 'ok'), ('restart', 510, 'ok')],
+         450, 'UNKNOWN'),
+        ('refused kill before an ok pair, exit in the pair', [('kill', 400, 'refused'), ('kill', 500, 'ok'), ('restart', 510, 'ok')],
+         529, 'PASS'),
+        ('two kills one restart, exit after the first kill', [('kill', 500, 'ok'), ('kill', 505, 'ok'), ('restart', 510, 'ok')],
+         502, 'UNKNOWN'),
+        ('two kills one restart, exit after the second kill', [('kill', 500, 'ok'), ('kill', 505, 'ok'), ('restart', 510, 'ok')],
+         529, 'PASS'),
+        ('restart with no kill', [('restart', 510, 'ok')], 529, 'UNKNOWN'),
+        ('exit before the ok kill', [('kill', 500, 'ok'), ('restart', 510, 'ok')], 499, 'UNKNOWN'),
+    ]
+
+    def pairing_run(self, ops, exit_at, probe):
+        r = Run()
+        last_kill = last_restart = None
+        for verb, at, outcome in ops:
+            if verb == 'kill':
+                q = r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, at, at + 0.01,
+                                outcome=outcome)
+                if outcome == 'ok':
+                    last_kill = q
+            else:
+                q = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, at, 530, outcome=outcome)
+                if outcome == 'ok':
+                    last_restart = q
+        if probe and last_kill is not None and last_restart is not None:
+            r.kill_seq = last_kill
+            r.answering(last_restart, 530, recorded_at=530)
+            r.outage(last_restart, 530, kill_mono_ns=r.recs[[x['seq'] for x in r.recs].index(last_kill)]['mono_ns'])
+        restart(r, 540, exit_at=exit_at, reason='lease_expired')
+        return r.judge(untyped_share=1.0)
+
+    def test_pairing_table_without_probe_records(self):
+        for name, ops, exit_at, want in self.PAIRING:
+            with self.subTest(name):
+                v = self.pairing_run(ops, exit_at, probe=False)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    def test_pairing_table_with_probe_records(self):
+        for name, ops, exit_at, want in self.PAIRING:
+            with self.subTest(name):
+                v = self.pairing_run(ops, exit_at, probe=True)
+                self.assertEqual(v['verdict'], want, text(v))
+
     # The slack each attributed window used is printed.
     def test_green_the_note_prints_the_completion_slack_used(self):
         r = Run()

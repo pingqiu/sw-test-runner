@@ -146,16 +146,17 @@ Validity conditions (the soak model's text, then how it is read here):
       The share is untyped / counted (0 when none). A unit_restart is
       typed by the restart table (attribute_restarts): its reason is the
       holder's last-exit record (the unit reads it, unit_restart.reason);
-      a master-fault window opens only for a kill and a restart of the
-      blockmaster that both answered ok in the history (a refused, failed
-      or unanswered one opens none), and none when its realized_outage
-      record is not 'observed'; it runs from the kill's invoke to the
-      master_answering record for that kill and restart (the master's
-      answering probe: kill_seq, restart_seq, answering_mono_ns) +
-      MASTER_ANSWERING_SLACK_S (1 s, provisional). Only a history with no
-      probe record at all falls back to the restart's completion +
-      MASTER_EXIT_SLACK_S (8 s, unmeasured); with probe records, a window
-      without its master_answering opens none. Many to one; the
+      a master-fault window is one ok kill of the blockmaster and the ok
+      restart of that same kill (master_windows); no stamp is read from a
+      refused, failed or unanswered invoke. With the probe's records
+      (master_answering, realized_outage: kill_seq, restart_seq) it runs
+      from that kill's kill_mono_ns to the answering_mono_ns +
+      MASTER_ANSWERING_SLACK_S (1 s, provisional), and opens none when the
+      kill's realized_outage is not 'observed' or no master_answering
+      names it. A history with no probe record at all pairs the ok kill
+      with the first ok restart after it, no other kill between, and runs
+      to that restart's completion + MASTER_EXIT_SLACK_S (8 s,
+      unmeasured). Many to one; the
       slack each window used is printed. A reason outside the 75 class: typed by it. A
       master-explained reason (MASTER_REASONS) with exit 75 inside a
       window: typed. The same outside every window: UNKNOWN, named (the
@@ -377,11 +378,14 @@ class Reading:
         self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
         self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
-        # [start ns, end ns or None, the kill's seq, answering_mono_ns or None, the restart's seq or None,
-        #  the kill answered ok, the restart answered ok, why no window opens (realized_outage) or None]
-        self.master_faults = []
+        self.master_faults = []       # [start ns, end ns or None, the first invoke's seq] of each master-fault span
+        # For the restart table's windows (master_windows): every blockmaster
+        # kill and restart invoke with its answer, and the probe's records.
+        self.master_kill = {}         # kill invoke seq -> [mono_ns, outcome or None]
+        self.master_restart = {}      # restart invoke seq -> [mono_ns, outcome or None, completion mono_ns or None]
+        self.answering = []           # (kill_seq, restart_seq, answering_mono_ns) of each master_answering
+        self.outages = []             # (kill_seq, restart_seq, status, reason, kill_mono_ns) of each realized_outage
         self.probe_records = False    # a master_answering or realized_outage record is in the history
-        self._master_kills = set()    # seqs of master kill invokes (an ok answer lets the window open)
         self.unit_restarts = []       # (exit mono_ns, exit_status, seq, volume, reason) of each unit_restart
         self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
         self.header = {}              # the run_header fields (the later record wins)
@@ -472,33 +476,27 @@ class Reading:
         if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS and isinstance(t, int) \
                 and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
             if not self.master_faults or self.master_faults[-1][1] is not None:
-                self.master_faults.append([t, None, r.get('seq'), None, None, False, False, None])
+                self.master_faults.append([t, None, r.get('seq')])
             if verb == 'kill':
-                self._master_kills.add(r.get('seq'))
+                self.master_kill[r.get('seq')] = [t, None]
             if verb == 'restart':
                 self._master_restarts.add(r.get('seq'))
-                self.master_faults[-1][4] = r.get('seq')
+                self.master_restart[r.get('seq')] = [t, None, None]
         if kind == 'observe' and verb in (MASTER_ANSWERING_VERB, REALIZED_OUTAGE_VERB):
-            # The probe's records name the kill and the restart they report
-            # (kill_seq, restart_seq): paired by both, never by position.
             self.probe_records = True
-            at = res.get('answering_mono_ns')
-            for f in self.master_faults:
-                if f[4] is None or f[4] != res.get('restart_seq') or f[2] != res.get('kill_seq'):
-                    continue
-                if verb == MASTER_ANSWERING_VERB and f[3] is None and isinstance(at, int) and not isinstance(at, bool):
-                    f[3] = at  # when the master answered
-                if verb == REALIZED_OUTAGE_VERB and res.get('status') != 'observed' and f[7] is None:
-                    f[7] = 'realized_outage %s (%s)' % (res.get('status'), res.get('reason'))
-        if kind == 'complete' and r.get('of') in self._master_kills:
-            self._master_kills.discard(r.get('of'))
-            if self.master_faults and r.get('outcome') == 'ok':
-                self.master_faults[-1][5] = True
+            if verb == MASTER_ANSWERING_VERB:
+                self.answering.append((res.get('kill_seq'), res.get('restart_seq'), res.get('answering_mono_ns')))
+            else:
+                self.outages.append((res.get('kill_seq'), res.get('restart_seq'), res.get('status'), res.get('reason'),
+                                     res.get('kill_mono_ns')))
+        if kind == 'complete' and r.get('of') in self.master_kill and self.master_kill[r.get('of')][1] is None:
+            self.master_kill[r.get('of')][1] = r.get('outcome')
+        if kind == 'complete' and r.get('of') in self.master_restart and self.master_restart[r.get('of')][1] is None:
+            self.master_restart[r.get('of')][1:] = [r.get('outcome'), t if isinstance(t, int) else None]
         if kind == 'complete' and r.get('of') in self._master_restarts and isinstance(t, int):
             self._master_restarts.discard(r.get('of'))
             if self.master_faults and self.master_faults[-1][1] is None:
                 self.master_faults[-1][1] = t
-                self.master_faults[-1][6] = r.get('outcome') == 'ok'
         if kind == 'invoke' and r.get('op') and module not in RUNNER_MODULES:
             self.invokes += 1
             if isinstance(t, int):
@@ -1100,15 +1098,68 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
     return cond(status, findings=f, steps=steps)
 
 
+def _ns(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def master_windows(rd):
+    """The restart table's master-fault windows: one per ok kill of the
+    blockmaster, paired with the ok restart of that same kill; a stamp is
+    never read from a refused, failed or unanswered invoke.
+      - With the probe's records in the history (#329): the restart is the
+        one its master_answering names for that kill_seq (an ok restart
+        invoked after the kill); the window runs from the realized_outage's
+        kill_mono_ns for that kill_seq (else the ok kill's own stamp) to
+        the answering_mono_ns + MASTER_ANSWERING_SLACK_S. A realized_outage
+        for that kill not 'observed', or no master_answering for it, opens
+        none.
+      - Without them: the restart is the first ok restart after the ok
+        kill, with no other kill invoked between; the window runs from the
+        kill's stamp to that restart's completion + MASTER_EXIT_SLACK_S.
+    Returns [(kill seq, start, end, slack used, None)] for open windows and
+    [(kill seq, start, end or None, None, why none)] for an ok kill that
+    opened none (named by an exit inside its span)."""
+    out = []
+    kills = sorted((v[0], k) for k, v in rd.master_kill.items() if _ns(v[0]) is not None)
+    restarts = sorted((v[0], k) for k, v in rd.master_restart.items() if _ns(v[0]) is not None)
+    for kt, kseq in kills:
+        if rd.master_kill[kseq][1] != 'ok':
+            continue  # a refused, failed or unanswered kill opens nothing and lends no stamp
+        if rd.probe_records:
+            bad = [x for x in rd.outages if x[0] == kseq and x[2] != 'observed']
+            ans = [x for x in rd.answering if x[0] == kseq and x[1] in rd.master_restart
+                   and rd.master_restart[x[1]][1] == 'ok' and rd.master_restart[x[1]][0] > kt and _ns(x[2]) is not None]
+            km = [x[4] for x in rd.outages if x[0] == kseq and _ns(x[4]) is not None]
+            start = km[0] if km else kt
+            if bad:
+                out.append((kseq, start, None, None, 'realized_outage %s (%s)' % (bad[0][2], bad[0][3])))
+            elif not ans:
+                out.append((kseq, start, None, None, 'no master_answering for kill seq %s' % kseq))
+            else:
+                out.append((kseq, start, ans[0][2] + MASTER_ANSWERING_SLACK_S * S,
+                            '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S), None))
+            continue
+        nxt = [(rt, rseq) for rt, rseq in restarts if rt > kt and rd.master_restart[rseq][1] == 'ok']
+        if not nxt:
+            out.append((kseq, kt, None, None, 'no ok restart after it'))
+            continue
+        rt, rseq = nxt[0]
+        done = rd.master_restart[rseq][2]
+        if any(kt < t2 < rt for t2, k2 in kills if k2 != kseq):
+            out.append((kseq, kt, None if done is None else done + MASTER_EXIT_SLACK_S * S, None,
+                        'another kill before its restart seq %s' % rseq))
+        elif done is None:
+            out.append((kseq, kt, None, None, 'its restart seq %s has no completion' % rseq))
+        else:
+            out.append((kseq, kt, done + MASTER_EXIT_SLACK_S * S, 'restart completion + %d s' % MASTER_EXIT_SLACK_S, None))
+    return out
+
+
 def attribute_restarts(rd):
-    """Types each unit_restart by the restart table. A master-fault window
-    opens only for a kill and a restart of the blockmaster that both
-    answered ok and whose realized_outage, if any, is 'observed'; it runs
-    from the kill's invoke to the master_answering record for that kill
-    and restart (its answering_mono_ns) + MASTER_ANSWERING_SLACK_S. Only a
-    history with no probe record at all falls back to the restart's
-    completion + MASTER_EXIT_SLACK_S. Many to one. Records the slack used
-    per window, and names a fault that opened none.
+    """Types each unit_restart by the restart table over master_windows
+    (one ok kill and the ok restart of that kill each), many to one.
+    Records the slack used per window, and names an ok kill that opened
+    none.
       - a reason (the holder's last-exit record) outside the 75 class:
         typed by it;
       - a MASTER_REASONS reason, exit status 75, inside a window: typed
@@ -1122,27 +1173,15 @@ def attribute_restarts(rd):
     Sets rd.restarts_untyped (its list, and the renewal signals); returns
     {fault seq: [(restart seq, 'record' | 'window, no record')]}."""
     by_fault, untyped, renewal, slack = {}, [], [], {}
+    windows = master_windows(rd)
     for ex, status, seq, vol, why in rd.unit_restarts:
         hit, closed = None, None
         if status == MASTER_EXIT_STATUS and isinstance(ex, int):
-            for a, b, kseq, acc, rseq, kill_ok, restart_ok, outage in rd.master_faults:
-                shut = None
-                if not (kill_ok and restart_ok):
-                    shut = 'its kill or restart did not answer ok'
-                elif outage:
-                    shut = outage
-                elif acc is None and rd.probe_records:
-                    # the probe's records are in the history: the completion
-                    # + slack fallback is for histories without them
-                    shut = 'no master_answering for restart seq %s' % rseq
+            for kseq, a, end, used, shut in windows:
                 if shut:
-                    if closed is None and a <= ex and (b is None or ex <= b + MASTER_EXIT_SLACK_S * S):
-                        closed = 'master fault seq %s opened none: %s' % (kseq, shut)
+                    if closed is None and a <= ex and (end is None or ex <= end):
+                        closed = 'master kill seq %s opened none: %s' % (kseq, shut)
                     continue
-                if acc is not None:
-                    end, used = acc + MASTER_ANSWERING_SLACK_S * S, '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S)
-                else:
-                    end, used = b + MASTER_EXIT_SLACK_S * S, 'restart completion + %d s' % MASTER_EXIT_SLACK_S
                 if a <= ex <= end:
                     hit = kseq
                     slack[kseq] = used
