@@ -3,7 +3,9 @@
 package v3block
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
@@ -119,6 +122,8 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 	const records = `{"kind":"observe","seq":1,"mono_ns":1,"client":"runner","verb":"run_header","result":{"master_answering_version":1}}
 {"kind":"invoke","seq":2,"mono_ns":2,"client":"runner","op":"Env.Kill","verb":"kill","args":{"process":"blockmaster"}}
 {"kind":"complete","seq":3,"of":2,"mono_ns":3,"client":"runner","op":"Env.Kill","verb":"kill","outcome":"ok"}
+{"kind":"observe","seq":4,"mono_ns":4,"client":"runner","verb":"answer_counts","result":{}}
+{"kind":"end","seq":5,"mono_ns":5}
 `
 	if err := os.WriteFile(history, []byte(records), 0600); err != nil {
 		t.Fatal(err)
@@ -143,6 +148,7 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 	}
 	runChild(t, fixture, "bash", []string{"-c", actions[len(actions)-1].Params["cmd"]}, []string{
 		"CHECKERS=" + checkers, "HIST=" + history, "OUT=" + out, "RECOVERY=" + scenario.Env["recovery_deadline_seconds"],
+		"REPORT=../../scenarios/v3block/l5-restart-evidence.py", "LIVE=v001",
 	})
 	raw, err := os.ReadFile(out)
 	if err != nil {
@@ -164,5 +170,161 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 		report.HistoryError != "" || len(report.Windows) != 1 || report.Windows[0].KillSeq != 2 ||
 		!strings.Contains(report.Windows[0].Unknown, "no realized_outage observed and master_answering") {
 		t.Fatalf("missing probe pair did not produce the shared diagnostic: %s", raw)
+	}
+}
+
+func TestL5UnjoinedWorkerPreservesTheFixture(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stuck=%t", stuck), func(t *testing.T) {
+			scenario, phases := l5Scenario(t)
+			scenario.Phases = []tr.Phase{phases["teardown"], phases["collect"]}
+			fixture := testkit.NewFixture(t)
+			scenario.Env["work"] = fixture.Dir()
+			actx, history := genRunCtx(t)
+			defer closeRecords(t, actx, history)
+			actx.Vars = scenario.Env
+			key := bgKey{actx.History, "probes"}
+			if stuck {
+				bgMu.Lock()
+				bgRuns[key] = &bgRun{action: "probes", cancel: func() {}, done: make(chan struct{})}
+				bgMu.Unlock()
+				t.Cleanup(func() {
+					bgMu.Lock()
+					delete(bgRuns, key)
+					bgMu.Unlock()
+				})
+			}
+			registry := tr.NewRegistry()
+			var stops, destructive, finalized int
+			registry.RegisterFunc("v3_background", tr.TierBlock, func(ctx context.Context, a *tr.ActionContext, action tr.Action) (map[string]string, error) {
+				stops++
+				if stuck && action.Params["name"] == "probes" {
+					past, cancel := context.WithCancel(ctx)
+					cancel()
+					return v3Background(past, a, action)
+				}
+				return v3Background(ctx, a, action)
+			})
+			registry.RegisterFunc("exec", tr.TierBlock, func(_ context.Context, _ *tr.ActionContext, action tr.Action) (map[string]string, error) {
+				if action.SaveAs != "workers_settled" {
+					destructive++
+					return nil, nil
+				}
+				out, err := runChildErr(t, fixture, "bash", []string{"-c", action.Params["cmd"]}, []string{
+					"PROBES=" + action.Params["env.PROBES"], "SAMPLER=" + action.Params["env.SAMPLER"], "WORK=" + fixture.Dir(),
+				})
+				return map[string]string{"value": strings.TrimSpace(out)}, err
+			})
+			for _, action := range []string{"collect_path", "v3_history_end"} {
+				registry.RegisterFunc(action, tr.TierBlock, func(context.Context, *tr.ActionContext, tr.Action) (map[string]string, error) {
+					finalized++
+					return nil, nil
+				})
+			}
+			result := tr.NewEngine(registry, t.Logf).Run(t.Context(), scenario, actx)
+			if stops != 2 {
+				t.Fatalf("stopped %d workers, want 2", stops)
+			}
+			if stuck && (result.Status != tr.StatusFail || destructive != 0 || finalized != 0) {
+				t.Fatalf("unjoined worker reached teardown or history close: %s, %d, %d", result.Status, destructive, finalized)
+			}
+			if !stuck && (result.Status != tr.StatusPass || destructive != 3 || finalized != 2) {
+				t.Fatalf("settled fixture did not finalize: %s, %d, %d", result.Status, destructive, finalized)
+			}
+		})
+	}
+}
+
+func TestL5RecoveryRequiresWritesAndCoverage(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("requires python3")
+	}
+	_, phases := l5Scenario(t)
+	collect := phases["collect"].Actions
+	checkers, err := filepath.Abs("../../checkers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, writes, verdict string
+	}{
+		{"both probes recover", "ok", "PASS"},
+		{"healthy with covered write failures", "refused", "FAIL"},
+		{"healthy with no write coverage", "", "UNKNOWN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := testkit.NewFixture(t)
+			history, out := filepath.Join(fixture.Dir(), "history.jsonl"), filepath.Join(fixture.Dir(), "report.json")
+			var records []map[string]any
+			add := func(at int64, kind, verb string, body map[string]any) int {
+				body["kind"], body["verb"], body["client"] = kind, verb, "runner"
+				body["seq"], body["mono_ns"] = len(records)+1, at*int64(time.Second)
+				records = append(records, body)
+				return len(records)
+			}
+			note := func(at int64, verb string, res map[string]any) {
+				add(at, "observe", verb, map[string]any{"result": res})
+			}
+			invoke := func(at int64, op, verb, volume string, args map[string]any) int {
+				return add(at, "invoke", verb, map[string]any{"op": op, "volume": volume, "args": args})
+			}
+			done := func(at int64, of int, op, verb, volume, outcome string) {
+				add(at, "complete", verb, map[string]any{"of": of, "op": op, "volume": volume, "outcome": outcome})
+			}
+			note(1, "run_header", map[string]any{"master_answering_version": 1})
+			note(2, "probe_series", map[string]any{"every_seconds": 10, "volumes": []string{"v001"}})
+			note(3, "load_step", map[string]any{"step": "1x", "edge": "start"})
+			kill := invoke(4, "Env.Kill", "kill", "", map[string]any{"process": "blockmaster"})
+			done(5, kill, "Env.Kill", "kill", "", "ok")
+			restart := invoke(20, "Env.Restart", "restart", "", map[string]any{"process": "blockmaster"})
+			note(30, "master_answering", map[string]any{"process": "blockmaster", "kill_seq": kill, "restart_seq": restart,
+				"answering_mono_ns": 30 * int64(time.Second)})
+			note(30, "realized_outage", map[string]any{"process": "blockmaster", "kill_seq": kill, "restart_seq": restart,
+				"status": "observed", "answering_mono_ns": 30 * int64(time.Second)})
+			done(31, restart, "Env.Restart", "restart", "", "ok")
+			note(32, "healthy", map[string]any{"healthy": true})
+			for at := int64(35); at <= 215; at += 10 {
+				for _, probe := range []struct{ verb, outcome string }{{"read", "ok"}, {"write", tc.writes}} {
+					if probe.outcome == "" {
+						continue
+					}
+					op := "Block." + probe.verb
+					i := invoke(at, op, probe.verb, "v001", map[string]any{"probe": true})
+					done(at, i, op, probe.verb, "v001", probe.outcome)
+				}
+			}
+			note(225, "load_step", map[string]any{"step": "1x", "edge": "stop"})
+			note(226, "answer_counts", map[string]any{})
+			add(227, "end", "", map[string]any{})
+			var buf strings.Builder
+			for _, record := range records {
+				line, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf.Write(line)
+				buf.WriteByte('\n')
+			}
+			if err := os.WriteFile(history, []byte(buf.String()), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runChild(t, fixture, "bash", []string{"-c", collect[len(collect)-1].Params["cmd"]}, []string{
+				"CHECKERS=" + checkers, "HIST=" + history, "OUT=" + out, "RECOVERY=180",
+				"REPORT=../../scenarios/v3block/l5-restart-evidence.py", "LIVE=v001",
+			})
+			raw, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report struct {
+				Recovery map[string]struct{ Verdict string }
+			}
+			if err := json.Unmarshal(raw, &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.Recovery["1x"].Verdict != tc.verdict {
+				t.Fatalf("wanted %s for 1x, got %s", tc.verdict, raw)
+			}
+		})
 	}
 }

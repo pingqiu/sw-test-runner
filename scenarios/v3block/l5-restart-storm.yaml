@@ -45,6 +45,9 @@ env:
   probe_every_seconds: "10"
   sample_seconds: "2"
   series_cap_seconds: "3600"
+  probes_join: "pending"
+  sampler_join: "pending"
+  workers_settled: "pending"
 
 env_enums:
   live: ["1", "2", "3", "4", "5", "6", "7", "8"]
@@ -219,6 +222,11 @@ phases:
           l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
           if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ master_first_wait }}"}
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        cmd: stat -Lc '%d %n' "$WORK/master/authority" "$WORK/master/lifecycle" "$WORK/weed/v" "$WORK/weed/f" > "$WORK/log/state-filesystems.txt"
 
   # The live volumes: each created, attached (its holder, its kernel NVMe/TCP
   # connection), then its readiness observed: the awaits' start value.
@@ -329,19 +337,36 @@ phases:
   - name: check-2x
     actions: *check_live
 
-  - name: series-stop
-    actions:
-      - {action: v3_background, node: host, mode: stop, name: probes}
-      - {action: v3_background, node: host, mode: stop, name: sampler}
-
   - name: teardown
     always: true
     actions:
-      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
-      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true", wait_seconds: "60", timeout: 65s, save_as: probes_join}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true", wait_seconds: "60", timeout: 65s, save_as: sampler_join}
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: workers_settled
+        env.PROBES: "{{ probes_join }}"
+        env.SAMPLER: "{{ sampler_join }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          settled() {
+            case "$1" in
+              "not started") return 0 ;;
+              ""|*[!0-9]*) return 1 ;;
+              *) return 0 ;;
+            esac
+          }
+          if settled "$PROBES" && settled "$SAMPLER"; then
+            printf '%s\n' settled
+          else
+            printf 'L-5 fixture stuck: worker settlement unproven (probes=%s, sampler=%s); preserving %s\n' "$PROBES" "$SAMPLER" "$WORK" >&2
+            exit 1
+          fi
       - action: exec
         node: host
         timeout: 3m
+        when: {var: workers_settled, equals: settled}
         env.OWN: "{{ own_script }}"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
@@ -351,10 +376,11 @@ phases:
   - name: collect
     always: true
     actions:
-      - {action: v3_history_end, node: host}
+      - {action: v3_history_end, node: host, when: {var: workers_settled, equals: settled}}
       - action: exec
         node: host
         timeout: 2m
+        when: {var: workers_settled, equals: settled}
         env.WORK: "{{ work }}"
         cmd: |
           set -eu
@@ -364,36 +390,17 @@ phases:
           done
       - action: collect_path
         node: host
+        when: {var: workers_settled, equals: settled}
         path: "{{ work }}/log"
         name: daemon-logs
       - action: exec
         node: host
         timeout: 2m
+        when: {var: workers_settled, equals: settled}
         env.CHECKERS: "{{ runner_src }}/checkers"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/l5-restart-evidence.json"
         env.RECOVERY: "{{ recovery_deadline_seconds }}"
-        cmd: |
-          python3 -I - "$CHECKERS" "$HIST" "$OUT" "$RECOVERY" <<'PY'
-          import json
-          import pathlib
-          import sys
-
-          sys.path.insert(0, sys.argv[1])
-          from soak_verdict import attribute_restarts, master_windows, read
-
-          history = read(sys.argv[2])
-          report = {
-              "profile": "two-restart profile",
-              "recovery_deadline_seconds": int(sys.argv[4]),
-              "history_error": history.parse_error,
-          }
-          if not history.parse_error:
-              report["attributed_restarts"] = attribute_restarts(history)
-              report["untyped_restarts"] = history.restarts_untyped_list
-              report["master_windows"] = [
-                  dict(kill_seq=seq, start_ns=start, end_ns=end, basis=basis, unknown=unknown)
-                  for seq, start, end, basis, unknown in master_windows(history)
-              ]
-          pathlib.Path(sys.argv[3]).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-          PY
+        env.LIVE: "{{ live_volumes }}"
+        env.REPORT: "{{ runner_src }}/scenarios/v3block/l5-restart-evidence.py"
+        cmd: python3 -I "$REPORT" "$CHECKERS" "$HIST" "$OUT" "$RECOVERY" "$LIVE"

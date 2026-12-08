@@ -4815,6 +4815,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l5-restart-storm.yaml: master[3] exec timeout",
+    "value": "10s",
+    "basis": "progress: record filesystem device IDs before exercising restart faults"
+  },
+  {
     "id": "l5-restart-storm.yaml: names[0] exec timeout",
     "value": "10s",
     "basis": "unmeasured"
@@ -4875,7 +4880,22 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l5-restart-storm.yaml: teardown[0] v3_background timeout",
+    "value": "65s",
+    "basis": "progress: allow the 60s probe settlement wait to report its own result"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[1] v3_background timeout",
+    "value": "65s",
+    "basis": "progress: allow the 60s sampler settlement wait to report its own result"
+  },
+  {
     "id": "l5-restart-storm.yaml: teardown[2] exec timeout",
+    "value": "10s",
+    "basis": "progress: verify both worker receipts before cleanup"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[3] exec timeout",
     "value": "3m",
     "basis": "unmeasured"
   },

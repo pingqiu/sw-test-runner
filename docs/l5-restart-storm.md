@@ -92,3 +92,52 @@ The 180-second recovery deadline allows 30 seconds of lease TTL plus
 reattach, and one 10-second probe interval. Each restart step observes
 for at least 190 seconds after the restart action, leaving one further
 probe interval before the step ends.
+
+## Run sheet
+
+1. Before judging any step, record the runner and product SHAs, the
+   pinned build receipt, the eight live volume IDs, the probe interval,
+   and the setup and teardown results. Save `state-filesystems.txt`
+   from the daemon logs. It records the device IDs of both master stores
+   and both filer write directories. An equal master and filer device ID
+   makes this a shared-filesystem row. A missing device ID leaves the
+   filesystem qualification UNKNOWN.
+2. Use the `load_step` start and stop records for the baseline, 1x,
+   and 2x. Record their sequence numbers and the matching kill, restart,
+   `master_answering`, and `realized_outage` records for each restart.
+   Record the recovery verdict and the affected volume and operation
+   from `l5-restart-evidence.json`. A healthy observation can establish
+   status, but recovery requires successful read and write completions.
+3. Run C1 on the closed, complete history so it retains writes that
+   started before the step boundary:
+
+   ```sh
+   python3 -I checkers/history_check.py "$HISTORY" \
+     --product packs/v3block/product --checkers C1 --only --json "$ARTIFACTS/c1.json"
+   ```
+
+   For each step and live volume, record the write invoke and successful
+   completion sequences, the LBA and write `args.sha256`, and the
+   successful readback completion sequence and `result.sha256` for
+   each final acknowledged block value. Use the C1 shadow to account
+   for intervening writes. Run the step's post-checks before the next
+   fault and retain their sequence numbers. A digest disagreement
+   that C1 establishes is RED. Missing readback coverage is UNKNOWN.
+   Store verification provides a separate integrity observation.
+4. For each holder exit, join `unit_restart.old_pid` and
+   `old_start` and the proven last-exit record to the per-launch PID
+   and wait-status files under `daemon-logs/holders`. Record the
+   last-exit `decided_at` and the most recent grant's validity end from
+   that holder's log for the same launch and lease epoch. Compare both
+   on the holder's clock. The wrapper wait time and the runner's fault
+   bracket locate evidence, but neither establishes when the lease
+   ended. For a suspected post-fence success, cite the successful
+   completion and evidence that attributes it to the old incarnation
+   after its lease ended. If the incarnation, clock, lease end, or
+   success attribution is missing, record UNKNOWN and name the gap.
+5. Record both bounded worker stop results before releasing the work
+   area. If either stop leaves settlement unproven, keep the fixture,
+   record the teardown failure, and skip scenario history finalization
+   and the evidence report. The CLI can still close the file on exit.
+   An end record alone does not prove settlement. Preserve the work
+   directory and logs for follow-up.

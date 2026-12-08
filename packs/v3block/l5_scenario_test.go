@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"context"
 	"reflect"
 	"strconv"
 	"strings"
@@ -90,8 +91,13 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	if len(collect) == 0 || collect[0].Action != "v3_history_end" {
 		t.Fatal("the bundle must close its typed history before collecting artifacts")
 	}
-	if report := collect[len(collect)-1].Params["cmd"]; !strings.Contains(report, "from soak_verdict import attribute_restarts, master_windows, read") {
-		t.Fatal("the evidence report must use the shared soak reader and attribution")
+	for _, action := range collect {
+		if action.When == nil || action.When.Var != "workers_settled" || action.When.Equals != "settled" {
+			t.Fatalf("collection %s must be gated on worker settlement", action.Action)
+		}
+	}
+	if report := collect[len(collect)-1].Params["env.REPORT"]; !strings.HasSuffix(report, "/l5-restart-evidence.py") {
+		t.Fatal("missing shared restart report")
 	}
 	built, recorded := false, false
 	for _, action := range phases["build"].Actions {
@@ -104,5 +110,40 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	}
 	if !recorded {
 		t.Fatal("build the pinned product before recording its binary digests")
+	}
+}
+
+func TestL5EarlyHealthyCannotAdvanceTheNextFault(t *testing.T) {
+	scenario, phases := l5Scenario(t)
+	scenario.Phases = []tr.Phase{phases["step-1x"], phases["step-2x"]}
+	registry := tr.NewRegistry()
+	healthyCalls, stops := 0, 0
+	var elapsed time.Duration
+	// The fake never emits a write witness, and healthy always answers early.
+	for _, name := range []string{"v3_load_step", "v3_op_healthy", "v3_op_stop_master", "v3_op_restart", "sleep"} {
+		registry.RegisterFunc(name, tr.TierBlock, func(_ context.Context, _ *tr.ActionContext, action tr.Action) (map[string]string, error) {
+			switch action.Action {
+			case "v3_op_healthy":
+				healthyCalls++
+			case "v3_op_stop_master":
+				stops++
+				if stops == 2 && elapsed < 190*time.Second {
+					t.Errorf("second fault began after %s with no successful writes", elapsed)
+				}
+			case "sleep":
+				wait, err := time.ParseDuration(action.Params["duration"])
+				if err != nil {
+					return nil, err
+				}
+				if wait >= 190*time.Second {
+					elapsed += wait
+				}
+			}
+			return nil, nil
+		})
+	}
+	result := tr.NewEngine(registry, t.Logf).Run(t.Context(), scenario, &tr.ActionContext{Vars: scenario.Env})
+	if result.Status != tr.StatusPass || healthyCalls != 4 || stops != 2 {
+		t.Fatalf("early healthy control: status %s, healthy %d, stops %d", result.Status, healthyCalls, stops)
 	}
 }
