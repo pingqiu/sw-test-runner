@@ -545,6 +545,23 @@ phases:
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
         cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+      # The holder sweep: no process of this run's binaries ($WORK/bin, read
+      # from /proc/PID/exe, never a command line) outlives the teardown. A
+      # unit pass that did not settle (v3_capacity_load) may start a holder
+      # the ledger never saw; one left here makes the run INVALID.
+      - action: exec
+        node: host
+        timeout: 1m
+        env.WORK: "{{ work }}"
+        cmd: |
+          case "$WORK" in /?*/?*) ;; *) echo "holder sweep: no work dir ($WORK), nothing swept"; exit 0 ;; esac
+          left=""
+          for p in /proc/[0-9]*; do
+            e=$(readlink "$p/exe" 2>/dev/null) || continue
+            case "$e" in "$WORK"/bin/*) left="$left ${p#/proc/}:$e" ;; esac
+          done
+          [ -z "$left" ] || { echo "INVALID: this run's processes outlive its teardown:$left" >&2; exit 1; }
+          echo "holder sweep: none of $WORK/bin left"
 
   # The run's declared deviation in the history, the history closed, then
   # judged: the history checkers on the whole run, and the overload judge's

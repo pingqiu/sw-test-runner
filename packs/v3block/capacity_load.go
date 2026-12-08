@@ -85,10 +85,12 @@ const (
 	// waits for it, so it starts at most this late.
 	capacitySupervise = time.Second
 	// capacitySuperviseSettle bounds the wait, at the window's end, for the
-	// supervise pass in flight: the end cancels it, and its remote commands
-	// and its wait for RestartSec honor the cancel, so it settles at once
-	// unless a command is held. The next step (L-6: the heal) waits no longer.
-	capacitySuperviseSettle = 10 * time.Second
+	// supervise pass in flight: the end cancels its admission (its looks and
+	// its wait for RestartSec), so it settles at once unless a relaunch is
+	// already dispatched; that one settles within superviseLaunchBound
+	// (30 s, faults.go), and this bound is above it. The next step (L-6:
+	// the heal) waits no longer.
+	capacitySuperviseSettle = 45 * time.Second
 	// capacityFullCode is the cut's answer on a full store (the overload
 	// judge's FULL_CODE).
 	capacityFullCode = "remote_full"
@@ -253,7 +255,9 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 	supervised := make(chan struct{})
 	if cfg.supervise {
-		node, e, err := opConfig(actx, act, "v3_capacity_load")
+		// The pass is v3_op_healthy's unit step: its commands take that
+		// handler's declared runner deadline.
+		node, e, err := opConfig(actx, act, "v3_op_healthy")
 		if err != nil {
 			return nil, err
 		}
@@ -326,7 +330,8 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 // writes back what it changed (a relaunched holder's volume, the unit
 // policy read once) under the load's lock, so the steps after the load
 // see the new holder; a launch it made is recorded by supervise either way.
-// A pass's error is a runner error, unless the window's end cancelled it.
+// A pass's error is a runner error, unless it is the window's end cancelling
+// the pass before any relaunch (a relaunch that did not settle never is).
 func (c *capLoad) superviseLoop(ctx context.Context, node runner, e opEnv) {
 	tick := time.NewTicker(capacitySupervise)
 	defer tick.Stop()
@@ -346,7 +351,7 @@ func (c *capLoad) superviseLoop(ctx context.Context, node runner, e opEnv) {
 			}
 		}
 		c.mu.Unlock()
-		if err != nil && ctx.Err() == nil {
+		if err != nil && !(ctx.Err() != nil && errors.Is(err, context.Canceled) && !errors.Is(err, errLaunchUnsettled)) {
 			c.runnerError("supervise: " + err.Error())
 			return
 		}
@@ -358,9 +363,12 @@ func (c *capLoad) superviseLoop(ctx context.Context, node runner, e opEnv) {
 }
 
 // settleSupervise waits up to settle for the supervise loop, whose context
-// the window's end has cancelled. One that does not settle is stuck: its
-// later changes are not written back, and the load answers a runner error
-// (the step fails; nothing is torn down by the load itself).
+// the window's end has cancelled. One that does not settle is stuck, and
+// the run is no longer evidence: its later changes are not written back,
+// the history is latched (every later record refused, no end record, so
+// nothing judges it), and the load answers a runner error. The scenario's
+// teardown still runs (the box is released); its holder sweep finds a
+// holder the stuck pass started after the teardown.
 func (c *capLoad) settleSupervise(done <-chan struct{}, settle time.Duration) bool {
 	t := time.NewTimer(settle)
 	defer t.Stop()
@@ -369,10 +377,14 @@ func (c *capLoad) settleSupervise(done <-chan struct{}, settle time.Duration) bo
 		return true
 	case <-t.C:
 	}
+	why := fmt.Sprintf("supervise: the pass in flight did not settle within %s of the window's end (stuck: its result is not written back, the history is latched)", settle)
 	c.mu.Lock()
 	c.superviseStuck = true
 	c.mu.Unlock()
-	c.runnerError(fmt.Sprintf("supervise: the pass in flight did not settle within %s of the window's end (stuck: its result is not written back)", settle))
+	if c.actx.History != nil {
+		c.actx.History.Latch(errors.New(why))
+	}
+	c.runnerError(why)
 	return false
 }
 

@@ -264,6 +264,19 @@ func (h *History) Close() error {
 	return errors.Join(endErr, err)
 }
 
+// Latch latches the history broken on purpose, as a failed append does:
+// every later record is refused and Close writes no end record, so no
+// checker passes it. For a runner that cannot prove a writer of its own has
+// stopped (a worker that did not settle): what that writer still records
+// would land in a history judged whole. The first latch's reason stays.
+func (h *History) Latch(reason error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.broken == nil {
+		h.broken = fmt.Errorf("latched: %w", reason)
+	}
+}
+
 // appendLocked stamps seq and the clock, writes one line and syncs it. Any
 // write or sync failure latches the history broken.
 func (h *History) appendLocked(r *HistoryRecord) error {

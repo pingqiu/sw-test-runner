@@ -20,6 +20,7 @@ package v3block
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -1185,7 +1186,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		launchTS              int64
 		oldPID, oldStart, out string
 		res                   map[string]any
-		launched              bool
+		launched, unsettled   bool
 	}
 	var vols []*opVolume
 	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
@@ -1235,9 +1236,20 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 				case <-time.After(wait):
 				}
 			}
+			// Admission ends here: a cancel before it launches nothing. From
+			// the launch on, the start, its identity and its ownership record
+			// settle under a bound of their own, never cut short by ctx: a
+			// launch cancelled after it took effect would leave a holder that
+			// nothing owns.
+			if ctx.Err() != nil {
+				return
+			}
+			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), superviseLaunchBound)
+			defer lcancel()
 			stamp := func() { r.launchTS = actx.History.Now() }
-			r.out, r.res = e.launchHolder(ctx, lim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
+			r.out, r.res = e.launchHolder(lctx, lim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
 			r.launched = true
+			r.unsettled = lctx.Err() != nil
 		}()
 	}
 	wg.Wait()
@@ -1270,8 +1282,27 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		actx.Log("  unit_restart(%s): exit %d, pid %s -> %s (%s), launched %.3f s after due", v.Name, x.status, x.oldPID, v.PID, x.out,
 			float64(x.launchTS-x.dueTS)/1e9)
 	}
+	var unsettled []string
+	for _, x := range due {
+		if x.unsettled {
+			unsettled = append(unsettled, x.v.Name)
+		}
+	}
+	if len(unsettled) > 0 {
+		return fmt.Errorf("%w: %s (bound %s): a holder may run that the run does not own", errLaunchUnsettled, strings.Join(unsettled, " "), superviseLaunchBound)
+	}
 	return ctx.Err()
 }
+
+// superviseLaunchBound bounds one relaunch from its dispatch to its
+// recorded ownership: the start, its identity read, the ownership record
+// and one look (launchHolder with bound 0).
+var superviseLaunchBound = 30 * time.Second
+
+// errLaunchUnsettled: a relaunch did not settle within superviseLaunchBound,
+// so its ownership is unproven. Never a cancel: a caller that tolerates its
+// own cancel must still stop on it.
+var errLaunchUnsettled = errors.New("unit relaunch did not settle")
 
 // superviseSessions bounds the remote commands the concurrent relaunches
 // run at once over the node's one connection: sshd allows 10 sessions per

@@ -581,6 +581,45 @@ func TestCapacityLoadRefusesBadParams(t *testing.T) {
 	}
 }
 
+// superviseWorker starts l.superviseLoop as a fixture-owned worker,
+// registered before it starts: the fixture cancels it (and releases h, if
+// given) and joins it within grace even when the test fails early.
+func superviseWorker(t *testing.T, l *capLoad, node runner, e opEnv, h *heldNode) (context.CancelFunc, chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	fx := testkit.NewFixture(t)
+	fx.OwnWorker(func() {
+		cancel()
+		if h != nil {
+			h.free()
+		}
+	}, done, 5*time.Second)
+	go func() {
+		defer close(done)
+		l.superviseLoop(ctx, node, e)
+	}()
+	return cancel, done
+}
+
+func newSuperviseLoad(actx *tr.ActionContext) *capLoad {
+	l := &capLoad{actx: actx}
+	l.fail = make(chan struct{})
+	return l
+}
+
+// waitClosed waits, up to 5 s, for ch to close.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	ctx, stop := testkit.Deadline(t, context.Background(), 5*time.Second)
+	defer stop()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		t.Fatalf("%s: not within 5 s", what)
+	}
+}
+
 // supervise true: a pass of the load's unit relaunches a holder that exited
 // 75 and writes the new holder back to the run's vars (the steps after the
 // load see it); a holder that exited 78 is left alone. The loop runs until
@@ -598,11 +637,8 @@ func TestCapacityLoadSuperviseRelaunchesBackIntoTheRun(t *testing.T) {
 			actx, p, e := faultSetup(t)
 			exited(t, actx)
 			f := unitNode(exitAnswer(c.status, 10*time.Second))
-			l := &capLoad{actx: actx}
-			l.fail = make(chan struct{})
-			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan struct{})
-			go func() { defer close(done); l.superviseLoop(ctx, f, e) }()
+			l := newSuperviseLoad(actx)
+			cancel, done := superviseWorker(t, l, f, e, nil)
 			wctx, stop := testkit.Deadline(t, context.Background(), 5*time.Second)
 			defer stop()
 			if err := testkit.Poll(wctx, 20*time.Millisecond, func(context.Context) (bool, error) {
@@ -633,9 +669,9 @@ func TestCapacityLoadSuperviseRelaunchesBackIntoTheRun(t *testing.T) {
 	}
 }
 
-// heldNode holds the first command containing match until release, or,
-// with honor, until its context ends: a remote command that hangs. life
-// (the test's deadline) ends a hold that ignores its context.
+// heldNode holds the first command containing match until it is freed, or,
+// with honor, until that command's context ends: a remote command that
+// hangs. life (the test's deadline) ends a hold that ignores its context.
 type heldNode struct {
 	runner
 	match   string
@@ -644,11 +680,14 @@ type heldNode struct {
 	release chan struct{}
 	entered chan struct{}
 	once    sync.Once
+	freed   sync.Once
 }
 
 func newHeldNode(life context.Context, inner runner, match string, honor bool) *heldNode {
 	return &heldNode{runner: inner, match: match, honor: honor, life: life, release: make(chan struct{}), entered: make(chan struct{})}
 }
+
+func (h *heldNode) free() { h.freed.Do(func() { close(h.release) }) }
 
 func (h *heldNode) hold(ctx context.Context, cmd string) error {
 	if !strings.Contains(cmd, h.match) {
@@ -691,66 +730,107 @@ func TestCapacityLoadSuperviseStartsNoPassAfterTheWindow(t *testing.T) {
 	f := unitNode(exitAnswer(75, 10*time.Second))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	l := &capLoad{actx: actx}
-	l.fail = make(chan struct{})
-	l.superviseLoop(ctx, f, e)
+	newSuperviseLoad(actx).superviseLoop(ctx, f, e)
 	if len(f.calls) != 0 || vol1(t, actx).PID != "4242" {
 		t.Errorf("a pass ran after the cancel: %v", f.calls)
 	}
 }
 
-// A pass held in a remote command that honors its context ends with the
-// window: the load settles within its bound, not the command's.
-func TestCapacityLoadSuperviseHeldPassEndsOnTheWindow(t *testing.T) {
+// Admission is cancellable: a pass held in a look before any launch (a
+// command that honors its context) ends with the window, settled at once,
+// with no launch and no runner error.
+func TestCapacityLoadSuperviseHeldAdmissionEndsOnTheWindow(t *testing.T) {
 	actx, _, e := faultSetup(t)
 	exited(t, actx)
 	life, stop := testkit.Deadline(t, context.Background(), 10*time.Second)
 	defer stop()
-	h := newHeldNode(life, unitNode(exitAnswer(75, 10*time.Second)), "/proc/4242", true)
-	defer close(h.release)
-	l := &capLoad{actx: actx}
-	l.fail = make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); l.superviseLoop(ctx, h, e) }()
-	select {
-	case <-h.entered:
-	case <-life.Done():
-		t.Fatal("the pass never reached the held command")
-	}
+	f := unitNode(exitAnswer(75, 10*time.Second))
+	h := newHeldNode(life, f, "/proc/4242", true)
+	l := newSuperviseLoad(actx)
+	cancel, done := superviseWorker(t, l, h, e, h)
+	waitClosed(t, h.entered, "the pass reaching the held look")
 	start := time.Now()
 	cancel()
 	if !l.settleSupervise(done, 2*time.Second) {
-		t.Fatal("a cancelled pass did not settle")
+		t.Fatal("a cancelled admission did not settle")
 	}
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("settled %s after the cancel", took)
 	}
-	if l.failed() || vol1(t, actx).PID != "4242" {
-		t.Errorf("errors %v, pid %s", l.errs, vol1(t, actx).PID)
+	if l.failed() || vol1(t, actx).PID != "4242" || f.issued("setsid") {
+		t.Errorf("errors %v, pid %s, launched %v", l.errs, vol1(t, actx).PID, f.issued("setsid"))
+	}
+}
+
+// The launch boundary: the window ends while the relaunch's start command
+// is in flight (it honors its own context). The launch is not cut short: it
+// completes, its holder is written back into the run's vars and recorded
+// as unit_restart, and the pass is no runner error.
+func TestCapacityLoadSuperviseLaunchInFlightSettlesPastTheWindow(t *testing.T) {
+	actx, p, e := faultSetup(t)
+	exited(t, actx)
+	life, stop := testkit.Deadline(t, context.Background(), 10*time.Second)
+	defer stop()
+	f := unitNode(exitAnswer(75, 10*time.Second))
+	h := newHeldNode(life, f, "setsid", true)
+	l := newSuperviseLoad(actx)
+	cancel, done := superviseWorker(t, l, h, e, h)
+	waitClosed(t, h.entered, "the launch reaching its start command")
+	cancel()
+	h.free()
+	if !l.settleSupervise(done, 5*time.Second) {
+		t.Fatal("the launch did not settle")
+	}
+	if l.failed() {
+		t.Fatalf("runner error %v", l.errs)
+	}
+	if v := vol1(t, actx); v.PID != "5555" || v.PIDStart != "200" {
+		t.Errorf("the launched holder is not in the run's vars: %+v", v)
+	}
+	if !f.issued("/own.sh record") {
+		t.Error("the launched holder's ownership was not recorded")
+	}
+	if us := unitRecords(closeRecords(t, actx, p)); len(us) != 1 || us[0].Result["new_pid"] != "5555" {
+		t.Errorf("unit records %+v", us)
+	}
+}
+
+// A launch that does not settle within superviseLaunchBound is a runner
+// error even though the window has ended: its ownership is unproven.
+func TestCapacityLoadSuperviseUnsettledLaunchIsARunnerError(t *testing.T) {
+	old := superviseLaunchBound
+	superviseLaunchBound = 200 * time.Millisecond
+	defer func() { superviseLaunchBound = old }()
+	actx, _, e := faultSetup(t)
+	exited(t, actx)
+	life, stop := testkit.Deadline(t, context.Background(), 10*time.Second)
+	defer stop()
+	h := newHeldNode(life, unitNode(exitAnswer(75, 10*time.Second)), "setsid", true)
+	l := newSuperviseLoad(actx)
+	cancel, done := superviseWorker(t, l, h, e, h)
+	waitClosed(t, h.entered, "the launch reaching its start command")
+	cancel()
+	if !l.settleSupervise(done, 5*time.Second) {
+		t.Fatal("the pass did not end after its launch bound")
+	}
+	if !l.failed() || !strings.Contains(strings.Join(l.errs, " "), "did not settle") {
+		t.Errorf("errors %v, want the unsettled launch as a runner error", l.errs)
 	}
 }
 
 // A pass held in a command that ignores its context is stuck: the settle
-// answers false on its bound with a runner error, and the relaunch the pass
-// makes once released is not written back into the run's vars.
-func TestCapacityLoadSuperviseStuckPassIsNotWrittenBack(t *testing.T) {
+// answers false on its bound with a runner error, the history is latched
+// (a later record is refused, so nothing judges the run), and the relaunch
+// the pass makes once freed is not written back into the run's vars.
+func TestCapacityLoadSuperviseStuckPassLatchesTheHistory(t *testing.T) {
 	actx, _, e := faultSetup(t)
 	exited(t, actx)
-	inner := unitNode(exitAnswer(75, 10*time.Second))
 	life, stop := testkit.Deadline(t, context.Background(), 10*time.Second)
 	defer stop()
-	h := newHeldNode(life, inner, "/proc/4242", false)
-	l := &capLoad{actx: actx}
-	l.fail = make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); l.superviseLoop(ctx, h, e) }()
-	select {
-	case <-h.entered:
-	case <-life.Done():
-		t.Fatal("the pass never reached the held command")
-	}
+	h := newHeldNode(life, unitNode(exitAnswer(75, 10*time.Second)), "/proc/4242", false)
+	l := newSuperviseLoad(actx)
+	cancel, done := superviseWorker(t, l, h, e, h)
+	waitClosed(t, h.entered, "the pass reaching the held look")
 	cancel()
 	start := time.Now()
 	if l.settleSupervise(done, 200*time.Millisecond) {
@@ -762,12 +842,11 @@ func TestCapacityLoadSuperviseStuckPassIsNotWrittenBack(t *testing.T) {
 	if !l.failed() || !strings.Contains(strings.Join(l.errs, " "), "stuck") {
 		t.Errorf("errors %v, want a stuck runner error", l.errs)
 	}
-	close(h.release)
-	select {
-	case <-done:
-	case <-life.Done():
-		t.Fatal("the released pass did not end")
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "late"}); err == nil || !strings.Contains(err.Error(), "latched") {
+		t.Errorf("a record after the stuck settle: %v, want the latched history's refusal", err)
 	}
+	h.free()
+	waitClosed(t, done, "the freed pass ending")
 	if pid := vol1(t, actx).PID; pid != "4242" {
 		t.Errorf("a stuck pass wrote pid %s back", pid)
 	}

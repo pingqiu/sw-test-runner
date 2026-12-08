@@ -3,8 +3,10 @@ package testrunner
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -152,6 +154,35 @@ func TestHistoryLatchesAFailedAppend(t *testing.T) {
 	_ = h.Close()
 	if b, _ := os.ReadFile(filepath.Join(dir, "other.jsonl")); len(b) != 0 {
 		t.Errorf("the latched history was closed with an end record: %q", b)
+	}
+}
+
+// Latch: every later record is refused, Close writes no end record, and
+// the records before it stay.
+func TestHistoryLatchRefusesLaterRecordsAndTheEnd(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := OpenHistory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Invoke(HistoryRecord{Op: "HolderInterface.Write", Verb: "write"}); err != nil {
+		t.Fatal(err)
+	}
+	h.Latch(errors.New("a worker did not settle"))
+	h.Latch(errors.New("a second reason"))
+	err = h.Observe(HistoryObserve, HistoryRecord{Verb: "late"})
+	if err == nil || !strings.Contains(err.Error(), "latched: a worker did not settle") {
+		t.Fatalf("a record after the latch: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), string(rune(10))); n != 1 || strings.Contains(string(b), `"kind":"end"`) || strings.Contains(string(b), "late") {
+		t.Errorf("history after the latch and close: %q", b)
 	}
 }
 
