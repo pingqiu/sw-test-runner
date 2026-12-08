@@ -294,12 +294,6 @@ MASTER_REASONS = ('lease_expired', 'revoke_ack_unconfirmed', 'assignment_timeout
 # inside a master window too, unless a declared fault of their kind explains
 # them (none is declared yet).
 AMBIGUOUS_REASONS = ('startup_probe_timeout', 'remote_unavailable', 'master_too_old')
-# The unit's exit time (exit_ts, or the stamp minus exited_ms_before) is an
-# upper bound: read after the host's age sample, it is never earlier than
-# the exit but may be later by that read's latency. An exit is inside a
-# window only when exit time - this bound is at or after the kill, so a
-# pre-kill exit read late is never attributed. Unmeasured.
-EXIT_TS_UNCERTAINTY_S = 1
 EXIT_REASON_FIELD = 'reason'
 EXPECT_ROW_FIELD = 'expect_row'
 RUNNER_MODULES = ('Env', 'Runner')
@@ -1141,46 +1135,53 @@ def _ns(v):
 
 
 def unit_restart_inputs(r):
-    """A unit_restart's (exit ns or None, exit status, reason or None, why
-    its inputs are not canonical or None). The exit status is an integer.
-    The exit time is exit_ts from a whole, consistent launch-timing bundle
-    (history_check.unit_timing), or for a record without one the stamp
-    minus a valid non-negative exited_ms_before; never the stamp alone. A
-    reason types the exit only with its provenance: reason_source
-    last_exit_record and last_exit agreeing with the event (its reason, code
-    = the exit status, pid = the exited old_pid, a decided_at). A record
-    that carries last-exit fields that do not agree is a defect, never an
-    absent record."""
+    """A unit_restart's ((exit lower ns, exit upper ns) or None, exit
+    status, reason or None, why its inputs are not canonical or None), by
+    the producer's contract, fail-closed:
+      - the exit status an integer, exited_ms_before a non-negative
+        number, the launch-timing bundle whole and
+        consistent where present (history_check.unit_timing);
+      - the exit time bounded: exit_time_bounded true, exit_ts_lower_ns <=
+        exit_ts_upper_ns integers (the last live and the first gone
+        observation of the same pid/start), the upper not after the record;
+        anything else has no exit time;
+      - reason_state 'proven': a reason with reason_source
+        last_exit_record and a last_exit agreeing with the event (reason,
+        code = exit status, pid = old_pid, pid_start = old_start, a
+        decided_at); 'missing': no record (no reason, no last_exit), only the
+        no-record row applies; any other state, or none: a defect."""
     res = r.get('result') if isinstance(r.get('result'), dict) else {}
     t = r.get('mono_ns')
-    if _ns(t) is None:
-        return None, res.get('exit_status'), None, 'mono_ns %r is not an integer' % (t,)
     status = res.get('exit_status')
+    if _ns(t) is None:
+        return None, status, None, 'mono_ns %r is not an integer' % (t,)
     if _ns(status) is None:
         return None, status, None, 'exit_status %r is not an integer' % (status,)
     timing, bad = hc.unit_timing(r)
     if bad:
         return None, status, None, 'launch timing: %s' % bad
-    if timing:
-        ex = timing[0]
-    else:
-        ago = res.get('exited_ms_before')
-        if _ns(t) is None or not isinstance(ago, (int, float)) or isinstance(ago, bool) or ago != ago or ago < 0:
-            return None, status, None, 'no exit time (exited_ms_before %r, no exit_ts)' % (ago,)
-        ex = t - int(ago * 10 ** 6)
-    why = res.get(EXIT_REASON_FIELD)
-    le = res.get('last_exit')
-    if why is None and le is None and res.get('reason_source') is None:
-        return ex, status, None, None  # no record (reason_unknown says why)
-    if not (isinstance(why, str) and why):
-        return ex, status, None, 'last-exit fields without a reason (%r, source %r)' % (why, res.get('reason_source'))
-    pid = res.get('old_pid')
-    if res.get('reason_source') != 'last_exit_record' or not isinstance(le, dict):
-        return ex, status, None, 'reason %s without its last-exit record' % why
-    if le.get('reason') != why or _ns(le.get('code')) != status or str(le.get('pid')) != str(pid) \
+    ago = res.get('exited_ms_before')
+    if not isinstance(ago, (int, float)) or isinstance(ago, bool) or ago != ago or ago < 0:
+        return None, status, None, 'exited_ms_before %r is not a non-negative number' % (ago,)
+    lo, hi = res.get('exit_ts_lower_ns'), res.get('exit_ts_upper_ns')
+    if res.get('exit_time_bounded') is not True or _ns(lo) is None or _ns(hi) is None or lo > hi or hi > t:
+        return None, status, None, 'the exit time is not bounded (exit_time_bounded %r, %r to %r)' % (
+            res.get('exit_time_bounded'), lo, hi)
+    ex = (lo, hi)
+    state, why, le = res.get('reason_state'), res.get(EXIT_REASON_FIELD), res.get('last_exit')
+    if state == 'missing':
+        if why is not None or le is not None or res.get('reason_source') is not None:
+            return None, status, None, 'reason_state missing with last-exit fields (%r, %r)' % (why, le)
+        return ex, status, None, None
+    if state != 'proven':
+        return None, status, None, 'reason_state %r: the last-exit reason is not proven' % (state,)
+    if not (isinstance(why, str) and why) or res.get('reason_source') != 'last_exit_record' or not isinstance(le, dict):
+        return None, status, None, 'reason_state proven without a reason and its last-exit record (%r, %r)' % (why, le)
+    if le.get('reason') != why or _ns(le.get('code')) != status or str(le.get('pid')) != str(res.get('old_pid')) \
+            or str(le.get('pid_start')) != str(res.get('old_start')) or res.get('old_start') in (None, '') \
             or not (isinstance(le.get('decided_at'), str) and le.get('decided_at')):
-        return ex, status, None, 'reason %s: its last-exit record does not agree with the event (%r; exit %s, old_pid %r)' % (
-            why, le, status, pid)
+        return None, status, None, 'reason %s: its last-exit record does not agree with the event (%r; exit %s, old_pid %r, ' \
+            'old_start %r)' % (why, le, status, res.get('old_pid'), res.get('old_start'))
     return ex, status, why, None
 
 
@@ -1286,7 +1287,7 @@ def attribute_restarts(rd):
     """Types each unit_restart by the restart table over master_windows
     (one ok kill and the ok restart of that kill each), many to one, from
     canonical inputs only (unit_restart_inputs; a defect is UNKNOWN). An
-    exit is inside a window from the kill + EXIT_TS_UNCERTAINTY_S. Records
+    exit is inside a window when its whole bound is. Records
     the slack used per window, and names an ok kill that opened none.
     AMBIGUOUS_REASONS are UNKNOWN in a window too.
       - a reason (the holder's last-exit record) outside the 75 class:
@@ -1308,18 +1309,19 @@ def attribute_restarts(rd):
             untyped.append((seq, vol, status, 'inputs not canonical: %s' % rd.restart_defects[i]))
             continue
         hit, closed = None, None
-        if status == MASTER_EXIT_STATUS and isinstance(ex, int):
+        if status == MASTER_EXIT_STATUS and ex is not None:
+            lo, hi = ex
             for kseq, a, end, used, shut in windows:
                 if shut:
-                    if a <= ex and (end is None or ex <= end):  # the latest such kill names it
+                    if a <= hi and (end is None or lo <= end):  # the latest such kill names it
                         closed = 'master kill seq %s opened none: %s' % (kseq, shut)
                     continue
-                if a + EXIT_TS_UNCERTAINTY_S * S <= ex <= end:
+                if a <= lo and hi <= end:  # the whole exit bound inside the window
                     hit = kseq
                     slack[kseq] = used
                     break
-                if a <= ex <= end and closed is None:
-                    closed = 'exit within %d s of master kill seq %s: it may precede the kill' % (EXIT_TS_UNCERTAINTY_S, kseq)
+                if a <= hi and lo <= end:
+                    closed = 'exit bound %d to %d ns not inside master kill seq %s window' % (lo, hi, kseq)
         if why and status != MASTER_EXIT_STATUS:
             continue
         if why and why in AMBIGUOUS_REASONS:

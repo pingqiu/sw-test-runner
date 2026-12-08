@@ -424,18 +424,30 @@ class V4Teardown(unittest.TestCase):
         self.assertEqual(v['conditions']['V4']['status'], 'not shown')
 
 
+DROP = object()  # restart(..., field=DROP) leaves the field out
+
+
 def restart(r, at, reason=None, status=75, exit_at=None, volume='v01', **extra):
     """A unit_restart as the producer writes it: with exit_at, a whole
     launch-timing bundle (exit_ts on the history's clock); with a reason,
     its last-exit record provenance. extra overrides any result field."""
-    res = {'volume': volume, 'exit_status': status, 'exited_ms_before': 5000, 'old_pid': '1', 'new_pid': '2'}
+    stamp = r.base + int(at * S)
+    res = {'volume': volume, 'exit_status': status, 'exited_ms_before': 5000, 'old_pid': '1', 'old_start': '100',
+           'new_pid': '2', 'reason_state': 'missing', 'reason_unknown': 'no last-exit record'}
+    ex = stamp - 5 * S
     if exit_at is not None:
-        ex, stamp = r.base + int(exit_at * S), r.base + int(at * S)
+        ex = r.base + int(exit_at * S)
         res.update(exit_ts=ex, due_ts=ex, launch_ts=ex, restart_sec=0, exited_ms_before=max(0, (stamp - ex) // 10 ** 6))
+    # the exit bounded by the last live and the first gone observation
+    res.update(exit_time_bounded=True, exit_ts_lower_ns=ex, exit_ts_upper_ns=ex)
     if reason is not None:
-        res.update(reason=reason, reason_source='last_exit_record',
-                   last_exit={'code': status, 'reason': reason, 'pid': 1, 'decided_at': '2026-12-08T00:00:00Z'})
+        del res['reason_unknown']
+        res.update(reason=reason, reason_source='last_exit_record', reason_state='proven',
+                   last_exit={'code': status, 'reason': reason, 'pid': 1, 'pid_start': '100',
+                              'decided_at': '2026-12-08T00:00:00Z'})
     res.update(extra)
+    for k in [k for k, v in res.items() if v is DROP]:
+        del res[k]
     return r.obs('unit_restart', at, res, client='runner')
 
 
@@ -778,18 +790,43 @@ class V5MasterWindow(unittest.TestCase):
             kw = {'exit_ts': r.base + 545 * S, 'due_ts': r.base + 545 * S, 'launch_ts': r.base + 545 * S}
         elif case == '3 no exit status, a bare lease_expired':
             kw = {'exit_status': None}
-        elif case == '3 an exit within the uncertainty after the kill':
-            exit_at = 500 + sv.EXIT_TS_UNCERTAINTY_S / 2
+        elif case == '3 exit_time_bounded false':
+            kw = {'exit_time_bounded': False, 'exit_ts_lower_ns': DROP, 'exit_ts_upper_ns': DROP}
+        elif case == '3 no exit bound fields':
+            kw = {'exit_time_bounded': DROP, 'exit_ts_lower_ns': DROP, 'exit_ts_upper_ns': DROP}
+        elif case == '3 an exit bound reaching before the kill':
+            kw = {'exit_ts_lower_ns': r.base + 499 * S}
+        elif case == '3 an exit bound past the window':
+            kw = {'exit_ts_upper_ns': r.base + 545 * S}
+        elif case == '3 an exit bound with lower after upper':
+            kw = {'exit_ts_lower_ns': r.base + 529 * S + 1, 'exit_ts_upper_ns': r.base + 529 * S}
         elif case == '4 a status 78 reason without its record':
-            restart(r, 540, exit_at=529, status=78, reason='moved', reason_source=None, last_exit=None)
+            restart(r, 540, exit_at=529, status=78, reason='moved', reason_source=DROP, last_exit=DROP)
+            return r.judge(untyped_share=1.0)
+        elif case == '4 reason_state unproven':
+            restart(r, 540, exit_at=529, reason_state='unproven')
+            return r.judge(untyped_share=1.0)
+        elif case == '4 reason_state contradictory':
+            restart(r, 540, exit_at=529, reason_state='contradictory')
+            return r.judge(untyped_share=1.0)
+        elif case == '4 no reason_state':
+            restart(r, 540, exit_at=529, reason_state=DROP)
+            return r.judge(untyped_share=1.0)
+        elif case == '4 proven for another incarnation (pid_start)':
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '99', 'decided_at': 'x'}}
+        elif case == '4 a proven reason state with no reason':
+            restart(r, 540, exit_at=529, reason_state='proven')
+            return r.judge(untyped_share=1.0)
+        elif case == '0 missing: the no-record row':
+            restart(r, 540, exit_at=529)
             return r.judge(untyped_share=1.0)
         elif case == '4 a last-exit record for another pid':
-            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 99, 'decided_at': 'x'}}
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 99, 'pid_start': '100', 'decided_at': 'x'}}
         elif case == '4 a last-exit record for another code':
-            kw = {'last_exit': {'code': 1, 'reason': 'lease_expired', 'pid': 1, 'decided_at': 'x'}}
+            kw = {'last_exit': {'code': 1, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': 'x'}}
         elif case == '4 last-exit fields without a reason':
             restart(r, 540, exit_at=529, reason_source='last_exit_record',
-                    last_exit={'code': 75, 'reason': 'lease_expired', 'pid': 1, 'decided_at': 'x'})
+                    last_exit={'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': 'x'})
             return r.judge(untyped_share=1.0)
         elif case == '5 startup_probe_timeout in a master window':
             restart(r, 540, exit_at=529, reason='startup_probe_timeout')
@@ -818,11 +855,21 @@ class V5MasterWindow(unittest.TestCase):
         ('3 a negative exited_ms_before', 'UNKNOWN'),
         ('3 an exit_ts after its record', 'UNKNOWN'),
         ('3 no exit status, a bare lease_expired', 'UNKNOWN'),
-        ('3 an exit within the uncertainty after the kill', 'UNKNOWN'),
+        ('3 exit_time_bounded false', 'UNKNOWN'),
+        ('3 no exit bound fields', 'UNKNOWN'),
+        ('3 an exit bound reaching before the kill', 'UNKNOWN'),
+        ('3 an exit bound past the window', 'UNKNOWN'),
+        ('3 an exit bound with lower after upper', 'UNKNOWN'),
         ('4 a status 78 reason without its record', 'UNKNOWN'),
         ('4 a last-exit record for another pid', 'UNKNOWN'),
         ('4 a last-exit record for another code', 'UNKNOWN'),
         ('4 last-exit fields without a reason', 'UNKNOWN'),
+        ('4 reason_state unproven', 'UNKNOWN'),
+        ('4 reason_state contradictory', 'UNKNOWN'),
+        ('4 no reason_state', 'UNKNOWN'),
+        ('4 proven for another incarnation (pid_start)', 'UNKNOWN'),
+        ('4 a proven reason state with no reason', 'UNKNOWN'),
+        ('0 missing: the no-record row', 'PASS'),
         ('5 startup_probe_timeout in a master window', 'UNKNOWN'),
         ('5 remote_unavailable in a master window', 'UNKNOWN'),
         ('5 master_too_old in a master window', 'UNKNOWN'),
