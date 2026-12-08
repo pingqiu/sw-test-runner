@@ -65,7 +65,8 @@ class Run:
             self.op('write', 'v01', {'lba': 1, 'sha256': 'a' * 64}, 'ok', {}, t + 1)
             t += interval
         if end_at >= window:
-            self.obs('cgroup_end', end_at + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': [], 'outcome': 'ok',
+            # the real clean record: no live leaf is null on the wire (v3CgroupEnd's nil list)
+            self.obs('cgroup_end', end_at + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': None, 'outcome': 'ok',
                                                   'subtree': '/sys/fs/cgroup/run'}, client='')
             self.obs('gen_coverage', end_at + 2, {'ended': 'planned duration'}, client='gen')
             self.obs('session_end', end_at + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
@@ -141,7 +142,7 @@ class Run:
                     fh.write(self.table if isinstance(self.table, str) else json.dumps(self.table))
             else:
                 tp = None
-            return sv.judge(hist, checks, (checkers or CHECKERS).split(','), window_s=self.window, gap_limit_s=gap,
+            return sv.judge(hist, checks, (CHECKERS if checkers is None else checkers).split(','), window_s=self.window, gap_limit_s=gap,
                             untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, expectations=tp,
                             **dict(kw, sampler_streams=kinds))
         finally:
@@ -177,6 +178,8 @@ class V1Window(unittest.TestCase):
 
     def test_red_a_history_ending_at_20h_of_a_24h_window_is_unknown(self):
         r = Run(window=24 * H, end_at=20 * H)
+        r.obs('cgroup_end', 20 * H + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': [], 'outcome': 'ok',
+                                           'subtree': '/sys/fs/cgroup/run'}, client='')
         r.obs('gen_coverage', 20 * H + 2, {'ended': 'planned duration'}, client='gen')
         r.obs('session_end', 20 * H + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
         r.obs('resource_sampling_end', 20 * H + 4, {'stopped_by': 'until'})
@@ -224,6 +227,25 @@ class V1Window(unittest.TestCase):
         v = r.judge(kinds=('holder', 'volume@2'))
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('volume slot 1', text(v))
+
+    def test_red_no_declared_streams_is_not_met(self):
+        v = Run().judge(kinds=None)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('--sampler-streams', text(v))
+
+    def test_red_a_slot_stream_with_a_gap_is_not_met(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result']['slot'] = 0
+        t = 0
+        while t <= r.window:
+            if not 1000 <= t <= 1500:
+                r.obs('resource_sample', t, {'kind': 'volume', 'state': 'absent', 'tick': 1, 'slot': 1}, volume='v02')
+            t += 60
+        v = r.judge(kinds=('holder', 'volume@2'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('sampler stream volume slot 1: observation gap', text(v))
 
     def test_green_every_declared_slot_stream_writing_passes(self):
         r = Run()
@@ -641,6 +663,14 @@ class V2EnvBounds(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('stuck', text(v))
 
+    def test_red_busy_answers_cleared_past_600_s_are_a_stuck_intent_unknown(self):
+        r = Run()
+        busy(r, 3, 500)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 1200, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('cleared 700 s after', text(v))
+
     def test_red_queue_full_past_600_s_is_a_stuck_intent_unknown(self):
         r = Run()
         busy(r, 2, 500, step=601, code='queue_full')
@@ -653,6 +683,7 @@ class V2EnvBounds(unittest.TestCase):
         busy(r, 3, 500)
         r.op('snapshot_delete', 'v02', {}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
         busy(r, 3, 700)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 800, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
 
@@ -951,7 +982,7 @@ class CLI(unittest.TestCase):
                 fh.write('1\n')
             out = os.path.join(d, 'v.json')
             code = sv.main([hist, '--checks', checks, '--checkers', CHECKERS, '--window', str(r.window), '--gap-limit', '300',
-                            '--untyped-share', '0.05', '--teardown-rc', rc1, '--json', out])
+                            '--untyped-share', '0.05', '--teardown-rc', rc1, '--sampler-streams', ' '.join(KINDS), '--json', out])
             self.assertEqual(code, 1)
             with open(out, encoding='utf-8') as fh:
                 self.assertEqual(json.load(fh)['verdict'], 'INVALID')

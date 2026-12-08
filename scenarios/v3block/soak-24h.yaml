@@ -56,10 +56,11 @@
 # UNKNOWN or INVALID, is the soak verdict's (checkers/soak_verdict.py, the
 # judge's last step, soak-verdict.json in the artifacts): the checkers'
 # verdicts with the soak's validity conditions, V1 the window and its
-# observation gaps (soak_window_seconds, soak_gap_limit_seconds), V2 the
-# expectation rows, V3 the budgets (the capacity preflight's record and the
+# observation gaps (soak_window_seconds, soak_gap_limit_seconds) and the
+# declared sampler streams (soak_sampler_streams), V2 the expectation rows, V3 the budgets (the capacity preflight's record and the
 # typed budget stops), V4 the owned start and teardown (the exit status
-# each owned step writes under the artifacts' owned/), V5 the typed
+# each owned step writes under the artifacts' owned/, and the guest
+# leaves' cgroup_end record), V5 the typed
 # terminal states (soak_untyped_share).
 #
 # Inputs staged on the host before the run (never fetched by it): mirror (a
@@ -72,7 +73,14 @@
 
 name: v3block-soak-24h
 timeout: 28h
-always_timeout: 15m
+# The always phases share one bound (the engine's cleanup context, from
+# the first always step): the guest leaves (v3_cgroup_end, reads only), the
+# teardown (2m + 3m), the history's end, the logs (2m) and their
+# collection, the checkers (10m) and the soak verdict (30m): 47m of
+# declared step bounds and the unbounded reads, so 60m leaves the verdict
+# its whole 30m even when every earlier step runs to its bound
+# (TestSoak24hAlwaysPathLeavesTheVerdictItsBound).
+always_timeout: 60m
 
 env:
   product_src: ""
@@ -239,6 +247,11 @@ env:
   soak_window_seconds: "86400"
   soak_gap_limit_seconds: "300"
   soak_untyped_share: "0.05"
+  # The sampler streams the verdict requires (V1): the volume of each of
+  # the generator's 32 pool slots (a sample of a slot's occupant names its
+  # slot, 0..31: volume@32 is the pool's size), and the holder, host,
+  # master and store series. A declared stream that never wrote is a gap.
+  soak_sampler_streams: "volume@32 holder host master store"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -704,4 +717,4 @@ phases:
         env.VERDICT: "{{ runner_src }}/checkers/soak_verdict.py"
         env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"

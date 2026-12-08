@@ -5,7 +5,7 @@ start and teardown steps.
 
 python3 -I soak_verdict.py HISTORY.jsonl[.gz] --checks CHECKS.json
     --checkers C0,C1,... --window SECONDS --gap-limit SECONDS
-    --untyped-share FRACTION --expectations TABLE.json
+    --untyped-share FRACTION --expectations TABLE.json --sampler-streams "STREAMS"
     [--start-rc FILE]... [--teardown-rc FILE]... [--json OUT]
 
 The exit code is 0 only for PASS. Nothing here re-judges a product rule:
@@ -21,13 +21,21 @@ Validity conditions (the soak model's text, then how it is read here):
       (resource_sampling_start or gen_header; else the history's first
       record, said) and ends --window seconds later. On the history's clock
       (mono_ns, to the second), within the window: the largest gap between
-      consecutive records of the history, and of each sampler series (the
+      consecutive observations of the history (observe records only, not
+      the generator's own gen_* records and not a sample that read nothing:
+      operations alone never cover a gap in what was observed), and of each
+      sampler series (the
       resource_sample records of one kind: holder, volume, store, master; a
       sample whose state is "unread" is no observation, and a ledger sample
       records a failed enumeration, so it is none either), the window's
       start and end counting as its bounds: a gap above the limit, or a
       last observation more than the limit before the window's end, is
-      not met. Each of the soak's activities (ACTIVITIES: the generator,
+      not met. The scenario declares its sampler streams
+      (--sampler-streams, required): "kind" (every sample of that kind) or
+      "kind@N" (slots 0..N-1, each its own stream by the sample's slot); a
+      declared stream with no readable sample in the window is not met,
+      named ("volume slot 1"), and so is a slot stream's gap above the
+      limit. Each of the soak's activities (ACTIVITIES: the generator,
       the session, the sampler) must write its end record no earlier than
       the limit before the window's end; an end record missing, or one
       earlier, is not met (its typed stop said). A history that does not
@@ -38,24 +46,35 @@ Validity conditions (the soak model's text, then how it is read here):
       here against the expectation table (--expectations, the runner's
       packs/v3block/product/expectations.json: rows {id, expect, codes,
       env, facts, proposed, ...}). The table absent or unreadable: not met
-      ("no expectation table"; the expectation source is unverified). Every
+      ("no expectation table"; the expectation source is unverified). A
       product invoke (an op whose module is not the runner's,
-      RUNNER_MODULES) must carry args.expect_row (EXPECT_ROW_FIELD) naming
-      a row of the table that is not marked proposed false: one missing,
-      naming no row or naming a row not proposed is not met (a generator
-      defect), counted and the first few named. Then each such op's
-      completion is judged against its row:
+      RUNNER_MODULES) is generated when the producer says so: inside the
+      generator's run (its first gen_step to its gen_coverage) on a volume
+      the generator named before it (a gen_step's volume or params, a
+      gen_slot's name). The others (the session's setup and checkpoints, on
+      its own volume) are counted, not_generated, and carry no row of their
+      own. Every generated invoke must carry args.expect_row
+      (EXPECT_ROW_FIELD), and every invoke that carries one must name a row
+      of the table, not marked proposed false, whose action lists the
+      invoke's verb: a row missing, unknown, not proposed or for another
+      action (a write tagged observe.volume) is not met (a generator
+      defect), counted and the first few named. Then each op with a valid
+      row is judged against it:
         - inside when its outcome is one of the row's expect (ok, refused,
           refused_effect; not_ok admits every answer not ok, unknown an
           unknown, observe every answer) and, for a refusal, its
           result.code is one of the row's codes;
         - or when its code is one of the row's env classes (env, and any
           code named in expect) within its bound (ENV bounds):
-          layout_busy / queue_full while they clear (BUSY_CODES: the same
-          volume and operation kind answering busy more than BUSY_MAX_ANSWERS consecutive
-          times, or BUSY_MAX_S after its first busy answer, is not env:
-          an L2 stuck-intent finding, FAIL if the row says so (stuck_fail),
-          else UNKNOWN); remote_full until the first remote_full +
+          layout_busy / queue_full only once they clear (BUSY_CODES: a
+          busy answer is inside only when a later answer of the same volume
+          and operation kind that is not busy clears it, the sequence at
+          most BUSY_MAX_ANSWERS answers and the clear within BUSY_MAX_S of
+          its first busy answer; more answers, a later clear, or no clear
+          at all (the runner re-issues a busy answer at most three times:
+          an exhausted sequence is never credited for want of a fourth) is
+          not env: an L2 stuck-intent finding, FAIL if the row says so
+          (stuck_fail), else UNKNOWN); remote_full until the first remote_full +
           FULL_TOLERANCE_S; remote_unavailable while the op overlaps a
           master-fault window (a runner kill or restart of the master,
           MASTER_PROCESS: from the fault's invoke to its restart's
@@ -81,7 +100,9 @@ Validity conditions (the soak model's text, then how it is read here):
       min(TTL, TTL - skew/2), is FAIL (served past its lease).
   V3  The soak's own resources are budgeted; reaching one ends the run as
       INVALID with a typed stop. Read here: the capacity preflight's record
-      (capacity_preflight; missing: not shown; refused: not met), and every
+      (capacity_preflight; refused true: not met; missing, refused not
+      exactly false, or resources not a non-empty list whose every entry
+      is ok true: not shown), and every
       typed stop an activity records that names a budget (BUDGET_STOPS: the
       generator's "store capacity", "pool exhausted" (the names) and "ops"
       (gen_ops, the basis of the store and names budgets), in gen_stop or
@@ -103,7 +124,10 @@ Validity conditions (the soak model's text, then how it is read here):
       mount's unmount and the ownership teardown; --start-rc: the start's
       preflight, which refuses on a leftover of an earlier run). A status
       not 0 is not met; a file missing or not a number, or no file declared,
-      is not shown.
+      is not shown. And the owned cgroup proof (cgroup_end): none is not
+      shown; one whose outcome is not ok, with a live leaf, or with the
+      run's subtree not read (subtree_unknown) is not met, whatever the
+      exit statuses say.
   V5  Typed observation. Every terminal state the run observes is typed;
       untyped terminal states above the declared share (--untyped-share)
       make the run UNKNOWN. The terminal states counted: every unit_restart
@@ -114,18 +138,26 @@ Validity conditions (the soak model's text, then how it is read here):
       code. An ok completion is typed by its outcome and is not counted.
       A completion not ok later than the first remote_full + FULL_TOLERANCE_S
       is the environment's (V3) and is not counted (excluded_after_full).
-      The share is untyped / counted (0 when none). Until the last-exit
+      The share is untyped / counted (0 when none). An untyped
+      unit_restart has no tolerance of its own: any is not met, whatever
+      the share (until a producer fills the reason, every relaunch makes
+      the run UNKNOWN). Until the last-exit
       records exist, lease-fence attribution is UNKNOWN by rule: reported
       (lease_fence_attribution) whenever a unit_restart carries no reason;
       it decides nothing by itself, the share does.
 
 The checkers (--checkers, the scenario's deciding set, judged from --checks)
+must hold every REQUIRED_CHECKERS checker (the soak's set, SOAK_CHECKERS,
+and the safety set but for NOT_REQUIRED, each with its reason: VF, the
+generator issuing no store verify): a list that lacks one is INVALID (an
+-env could shrink the set to a PASS). A longer list is judged whole. They
 are of two classes. The safety set (SAFETY_CHECKERS: DUR, VF, C1) judges
 what the product must never do whatever the run's resources: an
 acknowledged write lost, a read that does not verify, a write not
 linearizable. The others are answer-class (C0-style: an answer outside its
 class), which a full store or a leftover holder can cause. Each checker:
-a named checker missing from the file, blocked, or UNKNOWN is UNKNOWN; a
+a named checker missing from the file, blocked, UNKNOWN or any other verdict
+(KNOWN_ISSUE among them) is UNKNOWN; a
 FAIL whose findings are coverage only (fail_kind "coverage": the history
 lacks what is needed to judge) shows no rule violated, so it is UNKNOWN,
 never FAIL; any other FAIL is a violation shown by a typed record: FAIL.
@@ -237,6 +269,17 @@ MAX_LISTED = 20
 # verify or a non-linearizable write. Every other checker is answer-class
 # and yields to INVALID.
 SAFETY_CHECKERS = ('DUR', 'VF', 'C1')
+# The soak's deciding set (soak-24h.yaml env checkers). The verdict refuses
+# (INVALID) a --checkers list that lacks any of REQUIRED_CHECKERS: a list
+# shrunk by -env would judge less than the soak claims.
+SOAK_CHECKERS = ('C0', 'C1', 'C2', 'C3', 'C5', 'C6', 'C7', 'DUR', 'MO', 'RG')
+# A safety checker the soak does not require, with the reason.
+NOT_REQUIRED = {'VF': 'the soak generator issues no store verify (its weights draw none), so VF would read not exercised; '
+                      'what a read returns is judged by DUR (acknowledged writes read back) and C1'}
+REQUIRED_CHECKERS = tuple(sorted(set(SOAK_CHECKERS) | (set(SAFETY_CHECKERS) - set(NOT_REQUIRED))))
+GEN_CLIENT = 'gen'
+GEN_STEP_VERB, GEN_SLOT_VERB, GEN_END_VERB = 'gen_step', 'gen_slot', 'gen_coverage'
+CGROUP_END_VERB = 'cgroup_end'
 # The product's answer that the chunk store has no space (result.code), and
 # how long after the first one the run may go on: the filer's metadata path
 # stalls some 16 minutes after the store fills.
@@ -263,8 +306,13 @@ class Reading:
         self.ended = False
         self.first = None
         self.start = None             # the window's start (seconds), from START_VERBS
-        self.seconds = set()          # every record's second
+        self.seconds = set()          # every observation's second (OBSERVATION: no invoke, completion or proposal)
         self.series = {}              # sample kind -> the seconds of its readable samples
+        self.slot_series = {}         # (sample kind, slot) -> the seconds of its readable samples
+        self.cgroup_ends = []         # cgroup_end records (the owned cgroup proof)
+        self.gen_on = False           # inside the generator's run: its first gen_step to its gen_coverage
+        self.gen_volumes = set()      # the volumes the generator names (gen_step volume and params, gen_slot name)
+        self.not_generated = 0        # product invokes outside the generator's run or on a volume it never named
         self.ends = {}                # end verb -> (second, record)
         self.gen_stops = []           # gen_stop records
         self.preflight = None
@@ -305,22 +353,44 @@ class Reading:
     def feed(self, r):
         t = r.get('mono_ns')
         sec = t // S if isinstance(t, int) else None
-        if sec is not None:
-            self.seconds.add(sec)
-            if self.first is None or sec < self.first:
-                self.first = sec
         kind, verb = r.get('kind'), r.get('verb')
         res = r.get('result') if isinstance(r.get('result'), dict) else {}
+        if sec is not None:
+            if self.first is None or sec < self.first:
+                self.first = sec
+            # An observation: an observe record of the system, not the
+            # generator's own proposal, nor a sample that read nothing.
+            # Operations alone never cover a gap in what was observed.
+            readable = not (verb == SAMPLE_VERB and (res.get('kind') in NOT_AN_OBSERVATION_KINDS
+                                                       or res.get('state') == UNREAD_STATE))
+            if kind == 'observe' and r.get('client') != GEN_CLIENT and readable:
+                self.seconds.add(sec)
         if kind == 'end':
             self.ended = True
+        if kind == 'observe' and r.get('client') == GEN_CLIENT:
+            if verb == GEN_STEP_VERB:
+                self.gen_on = True
+                if isinstance(r.get('volume'), str) and r['volume']:
+                    self.gen_volumes.add(r['volume'])
+                params = res.get('params') if isinstance(res.get('params'), dict) else {}
+                self.gen_volumes.update(v for v in params.values() if isinstance(v, str) and v)
+            elif verb == GEN_SLOT_VERB and isinstance(res.get('name'), str):
+                self.gen_volumes.add(res['name'])
+            elif verb == GEN_END_VERB:
+                self.gen_on = False
         if kind == 'observe':
             if verb in START_VERBS and sec is not None and (self.start is None or sec < self.start):
                 self.start = sec
+            if verb == CGROUP_END_VERB:
+                self.cgroup_ends.append(r)
             if verb == SAMPLE_VERB and sec is not None:
                 k = res.get('kind')
                 s = self.series.setdefault(k, set())
                 if k not in NOT_AN_OBSERVATION_KINDS and res.get('state') != UNREAD_STATE:
                     s.add(sec)
+                    slot = res.get('slot')
+                    if isinstance(slot, int) and not isinstance(slot, bool):
+                        self.slot_series.setdefault((k, slot), set()).add(sec)
             for _, end_verb, _, _, _ in ACTIVITIES:
                 if verb == end_verb and end_verb not in self.ends:
                     self.ends[end_verb] = (sec, r)
@@ -364,9 +434,15 @@ class Reading:
             req = next((args[k] for k in REQUEST_ARGS if isinstance(args.get(k), str) and args.get(k)), None)
             if req is not None:
                 self.v2_requests[r.get('seq')] = req
+            # Generated: inside the generator's run, on a volume the
+            # generator named before it (producer evidence). The session's
+            # setup and checkpoints, on its own volume, are not.
+            generated = self.gen_on and r.get('volume', '') in self.gen_volumes
+            if not generated:
+                self.not_generated += 1
             self.v2_invokes[r.get('seq')] = (t if isinstance(t, int) else None, verb, r.get('volume', ''),
-                                             row if isinstance(row, str) and row else None)
-            if not (isinstance(row, str) and row):
+                                             row if isinstance(row, str) and row else None, generated)
+            if generated and not (isinstance(row, str) and row):
                 self.invokes_without_row += 1
                 if self.without_row_example is None:
                     self.without_row_example = '%s %s seq %s' % (verb, r.get('volume', ''), r.get('seq'))
@@ -415,7 +491,7 @@ def cond(status, **kw):
     return dict(kw, status=status)
 
 
-def judge_v1(rd, window, limit, reasons):
+def judge_v1(rd, window, limit, reasons, sampler_streams=None):
     f = []
     out = cond('met')
     if rd.parse_error:
@@ -451,6 +527,31 @@ def judge_v1(rd, window, limit, reasons):
         if len(o) > MAX_LISTED:
             f.append('sampler series %s: %d more gaps above the limit' % (k, len(o) - MAX_LISTED))
     out['series'] = series
+    # The declared sampler streams (--sampler-streams): "kind" (every sample
+    # of that kind) or "kind@N" (each slot 0..N-1 its own stream, by the
+    # sample's slot). A declared stream that never wrote is a gap of the
+    # whole window, never coverage by the streams that did.
+    streams = {}
+    if sampler_streams is None:
+        f.append('the sampler streams are not declared (--sampler-streams): a stream that never wrote cannot be told')
+    for decl in (sampler_streams or ()):
+        k, _, n = decl.partition('@')
+        if not k or (n and not (n.isdigit() and int(n) > 0)):
+            f.append('sampler stream %r is not "kind" or "kind@N"' % decl)
+            continue
+        keys = [(k, None)] if not n else [(k, i) for i in range(int(n))]
+        for kk, slot in keys:
+            name = k if slot is None else '%s slot %d' % (k, slot)
+            pts = rd.series.get(k, set()) if slot is None else rd.slot_series.get((k, slot), set())
+            o, bg = gaps(pts, start, end, limit)
+            streams[name] = {'samples_seconds': len([p for p in pts if start <= p <= end]), 'max_gap_seconds': bg[1] - bg[0]}
+            if not any(start <= p <= end for p in pts):
+                f.append('declared sampler stream %s wrote no readable sample in the window' % name)
+            elif slot is not None:
+                for a, b in o[:MAX_NAMED]:
+                    f.append('sampler stream %s: observation gap of %d s (above the %d s limit) from %s to %s'
+                             % (name, b - a, limit, rel(a), rel(b)))
+    out['streams'] = streams
     acts = {}
     for name, verb, field, planned, _ in ACTIVITIES:
         got = rd.ends.get(verb)
@@ -544,7 +645,7 @@ def settled(rd, settles, row, of, t):
     req = rd.v2_requests.get(of)
     if req is None or t is None:
         return False
-    _, verb, vol, _ = rd.v2_invokes[of]
+    _, verb, vol, _, _ = rd.v2_invokes[of]
     codes = row.get('codes') or []
     return any(t2 is not None and t2 > t and (o == 'ok' or (o in ('refused', 'refused_effect') and c in codes))
                for t2, o, c in settles.get((verb, vol, req), ()))
@@ -608,7 +709,7 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
 
 def judge_v2(rd, expectations, reasons):
     out = cond('met', product_invokes=rd.invokes, without_expect_row=rd.invokes_without_row, field=EXPECT_ROW_FIELD,
-               table=expectations)
+               table=expectations, not_generated=rd.not_generated)
     rows, err = load_table(expectations)
     if rows is None:
         out.update(status='not met', source='no table')
@@ -616,20 +717,31 @@ def judge_v2(rd, expectations, reasons):
                            'cannot be told a product FAIL or an INVALID generator' % err]
         reasons.append('V2: ' + out['findings'][0])
         return out
-    defects = {'missing': [], 'unknown': [], 'not proposed': []}
-    for seq, (_, verb, vol, rid) in rd.v2_invokes.items():
+    # Every generated invoke must name a row; every invoke that names one
+    # (generated or not) must name a row of the table, proposed, whose
+    # action lists the invoke's verb. A call the generator did not make
+    # (the session's setup and checkpoints) carries no row of its own and is
+    # counted (not_generated), not judged against one.
+    defects = {'missing': [], 'unknown': [], 'not proposed': [], 'another action': []}
+    bad_row = set()
+    for seq, (_, verb, vol, rid, generated) in rd.v2_invokes.items():
         name = '%s %s seq %s' % (verb, vol, seq)
         if rid is None:
-            defects['missing'].append(name)
+            if generated:
+                defects['missing'].append(name)
         elif rid not in rows:
             defects['unknown'].append('%s (row %s)' % (name, rid))
         elif rows[rid].get('proposed', True) is False:
             defects['not proposed'].append('%s (row %s)' % (name, rid))
+        elif not (isinstance(rows[rid].get('action'), list) and verb in rows[rid]['action']):
+            defects['another action'].append('%s (row %s, for %s)' % (name, rid, rows[rid].get('action')))
+            bad_row.add(seq)
     f = []
     texts = {'missing': 'carry no expectation row (args.%s)' % EXPECT_ROW_FIELD,
              'unknown': 'name a row not in the table',
-             'not proposed': 'name a row marked not proposed'}
-    for k in ('missing', 'unknown', 'not proposed'):
+             'not proposed': 'name a row marked not proposed',
+             'another action': 'name a row for another action (its action does not list the verb)'}
+    for k in ('missing', 'unknown', 'not proposed', 'another action'):
         got = defects[k]
         if got:
             f.append('%d of %d product operations %s (the first: %s): a generator defect'
@@ -651,16 +763,17 @@ def judge_v2(rd, expectations, reasons):
     counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
     fails, stuck, missing = [], [], {}
     busy = {}
+    pending = {}  # (volume, verb) -> the busy answers inside their bound, credited only when a later answer clears them
     settles = {}
     for t, of, cseq, outcome, code in rd.v2_completions:
         req = rd.v2_requests.get(of)
         if req is not None and of in rd.v2_invokes:
-            _, verb, vol, _ = rd.v2_invokes[of]
+            _, verb, vol, _, _ = rd.v2_invokes[of]
             settles.setdefault((verb, vol, req), []).append((t, outcome, code))
     done = sorted((x for x in rd.v2_completions if x[1] in rd.v2_invokes),
                   key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
     for t, of, cseq, outcome, code in done:
-        it, verb, vol, rid = rd.v2_invokes[of]
+        it, verb, vol, rid, _ = rd.v2_invokes[of]
         # Busy state per (volume, operation kind): only snapshot and
         # snapshot_delete answers reflect the list slot, and only a non-busy
         # answer of the same kind clears it (I/O between busy answers on the
@@ -673,10 +786,20 @@ def judge_v2(rd, expectations, reasons):
             st[0] += 1
             state = tuple(st)
         else:
-            busy.pop(key, None)
+            st = busy.pop(key, None)
             state = (0, 0)
+            # A busy sequence is env only when it clears: a later answer
+            # that is not busy, within BUSY_MAX_S of its first busy answer.
+            for line in pending.pop(key, ()):
+                if st is not None and st[0] <= BUSY_MAX_ANSWERS and t is not None and t - st[1] <= BUSY_MAX_S * S:
+                    counts['inside'] += 1
+                else:
+                    counts['unknown'] += 1
+                    stuck.append(line + ': L2 stuck intent: cleared %.0f s after the first busy answer (env only while it '
+                                 'clears: at most %d answers or %d s)' % (((t - st[1]) / S) if st and t is not None else 0,
+                                                                           BUSY_MAX_ANSWERS, BUSY_MAX_S))
         row = rows.get(rid) if rid else None
-        if row is None or row.get('proposed', True) is False:
+        if row is None or row.get('proposed', True) is False or of in bad_row:
             continue
         counts['judged'] += 1
         lacking = [x for x in (row.get('facts') or []) if not fact_recorded(rd, x, vol)]
@@ -690,15 +813,23 @@ def judge_v2(rd, expectations, reasons):
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
-        counts[got] += 1
-        if got == 'inside':
-            continue
         codes = row.get('codes') or []
         line = ('op seq %s (%s %s, invoke seq %s): row %s expects %s%s%s, observed %s%s%s'
                 % (cseq, verb, vol, of, rid, row.get('expect'), (' with code %s' % '|'.join(codes)) if codes else '',
                    (' (env %s)' % '|'.join(row.get('env') or [])) if row.get('env') else '',
                    outcome, (' code %s' % code) if code else '', (': ' + why) if why else ''))
+        if got == 'inside' and code in BUSY_CODES:
+            pending.setdefault(key, []).append(line)
+            continue
+        counts[got] += 1
+        if got == 'inside':
+            continue
         (fails if got == 'fail' else stuck).append(line)
+    for key in sorted(pending):
+        for line in pending[key]:
+            counts['unknown'] += 1
+            stuck.append(line + ': L2 stuck intent: never cleared (the runner re-issues a busy answer at most %d times; '
+                         'an exhausted sequence with no clearing answer is not credited as inside)' % BUSY_MAX_ANSWERS)
     out['rows'] = counts
     out['facts_missing'] = {x: sum(v.values()) for x, v in missing.items()}
     out['row_fails'] = fails[:MAX_LISTED]
@@ -727,12 +858,23 @@ def judge_v2(rd, expectations, reasons):
 def judge_v3(rd, reasons):
     f, shown = [], True
     p = rd.preflight
+    res = (p.get('result') if isinstance(p.get('result'), dict) else {}) if p is not None else {}
+    resources = res.get('resources')
     if p is None:
         shown = False
         f.append('no %s record: the run\'s budgets are not shown declared and checked' % PREFLIGHT_VERB)
-    elif (p.get('result') or {}).get('refused'):
-        bad = [x.get('resource') for x in (p['result'].get('resources') or []) if isinstance(x, dict) and not x.get('ok')]
+    elif res.get('refused') is True:
+        bad = [x.get('resource') for x in (resources or []) if isinstance(x, dict) and x.get('ok') is not True]
         f.append('the capacity preflight refused the run (seq %s): %s' % (p.get('seq'), ', '.join(map(str, bad)) or 'refused'))
+    elif res.get('refused') is not False:
+        shown = False
+        f.append('the capacity preflight (seq %s) records refused %r, not false: the run\'s budgets are not shown checked'
+                 % (p.get('seq'), res.get('refused')))
+    elif not (isinstance(resources, list) and resources
+              and all(isinstance(x, dict) and x.get('ok') is True for x in resources)):
+        shown = False
+        f.append('the capacity preflight (seq %s) does not show every resource ok true (resources %r): the run\'s budgets '
+                 'are not shown checked' % (p.get('seq'), resources))
     stops = []
     budgets = {verb: (name, field, b) for name, verb, field, _, b in ACTIVITIES}
     for r in rd.gen_stops:
@@ -754,7 +896,8 @@ def judge_v3(rd, reasons):
     late = ft['status'] == 'not met'
     if late:
         f.append(ft.pop('finding'))
-    out = cond('met' if not f else ('not met' if (stops or late or p is not None) else 'not shown'), findings=f,
+    refused = p is not None and res.get('refused') is True
+    out = cond('met' if not f else ('not met' if (stops or late or refused) else 'not shown'), findings=f,
                full_tolerance=ft)
     for x in f:
         reasons.append('V3: ' + x)
@@ -800,9 +943,30 @@ def read_rc(path):
         return None, 'its content %r is not an exit status' % txt[:40]
 
 
-def judge_v4(start_rcs, teardown_rcs, reasons):
+def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
     f, missing, failed = [], False, False
     steps = {}
+    # The owned cgroup proof (cgroup_end: every receipt ended, no guest leaf
+    # live, the run's subtree read): absent is not shown; not ok, a live
+    # leaf or a subtree not read is not met, whatever the exit statuses say.
+    if rd is not None and not rd.parse_error:
+        if not rd.cgroup_ends:
+            missing = True
+            f.append('no %s record: the run\'s owned cgroups are not shown cleared' % CGROUP_END_VERB)
+        for r in rd.cgroup_ends:
+            res = r.get('result') if isinstance(r.get('result'), dict) else {}
+            why = []
+            if res.get('outcome') != 'ok':
+                why.append('outcome %r%s' % (res.get('outcome'), (' (%s)' % res['reason']) if res.get('reason') else ''))
+            # live_leaves: none is null on the wire (a nil list), or empty.
+            if res.get('live_leaves') not in (None, []):
+                why.append('live leaves %r' % (res.get('live_leaves'),))
+            if res.get('subtree_unknown') or not res.get('subtree'):
+                why.append('the run\'s subtree not read (%s)' % (res.get('subtree_unknown') or 'no subtree'))
+            if why:
+                failed = True
+                f.append('%s seq %s: %s: what the run owns is not shown cleared (the next run is INVALID until it is cleaned)'
+                         % (CGROUP_END_VERB, r.get('seq'), '; '.join(why)))
     for role, files in (('start', start_rcs), ('teardown', teardown_rcs)):
         if not files:
             missing = True
@@ -841,6 +1005,12 @@ def judge_v5(rd, share, reasons):
                excluded_after_full=len(rd.not_ok) - len(rd.counted),
                lease_fence_attribution=lfa)
     f = []
+    if rd.restarts_untyped:
+        # An untyped holder exit has no tolerance of its own: the share is
+        # for answers, not for a relaunch nobody can attribute.
+        out['status'] = 'not met'
+        f.append('%d of %d unit_restart records carry no %s (the holder\'s last-exit record): an untyped relaunch is never '
+                 'inside the share' % (rd.restarts_untyped, rd.restarts, EXIT_REASON_FIELD))
     if got > share:
         out['status'] = 'not met'
         ex = ', '.join('%s %s seq %s' % (v, o, s) for s, v, o in rd.completions_untyped[:5])
@@ -908,7 +1078,8 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
           expectations=None, sampler_streams=None):
     reasons = []
     rd = read(history)
-    conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons)}
+    conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons,
+                            None if sampler_streams is None else list(sampler_streams))}
     if rd.parse_error:
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
@@ -916,10 +1087,17 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         conds['V2'] = judge_v2(rd, expectations, reasons)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
-    conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons)
+    conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd)
     for c, v in conds.items():
         v['class_if_not_met'] = CLASS_OF[c]
-    table, fails, unknowns, findings = judge_checkers(checks, [c for c in checkers if c], reasons)
+    names = [c for c in checkers if c]
+    short = [c for c in REQUIRED_CHECKERS if c not in names]
+    checker_set = {'required': list(REQUIRED_CHECKERS), 'given': names, 'missing': short,
+                   'not_required': dict(NOT_REQUIRED)}
+    if short:
+        reasons.append('checkers: the list (%s) is not the soak\'s deciding set: it lacks %s, so the run would judge less '
+                       'than the soak claims' % (','.join(names) or 'none', ', '.join(short)))
+    table, fails, unknowns, findings = judge_checkers(checks, names, reasons)
     bad = lambda c: conds[c]['status'] in ('not met', 'not shown')  # noqa: E731
     v2 = conds['V2']
     v2_unverified = v2['status'] == 'not met' and v2.get('source') == 'no table'
@@ -932,6 +1110,8 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         unknowns.append('V2')
     safety = [c for c in fails if c in SAFETY_CHECKERS]
     invalid = ['%s %s' % (c, conds[c]['status']) for c in ('V3', 'V4') if bad(c)]
+    if short:
+        invalid.insert(0, 'the checker list not the deciding set')
     if v2['status'] == 'not met' and v2.get('source') in ('generator', 'table'):
         invalid.insert(0, 'V2 not met (%s)' % ('a generator defect' if v2['source'] == 'generator'
                                               else 'an env class in the table with no bound'))
@@ -960,11 +1140,12 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         verdict = 'UNKNOWN'
     else:
         verdict = 'PASS'
-    return {'verdict': verdict, 'reasons': reasons, 'conditions': conds, 'checkers': table,
+    return {'verdict': verdict, 'reasons': reasons, 'conditions': conds, 'checkers': table, 'checker_set': checker_set,
             'product_findings': findings,
             'inputs': {'history': history, 'checks': checks, 'checkers': list(checkers), 'window_seconds': window_s,
                        'gap_limit_seconds': gap_limit_s, 'untyped_share': untyped_share,
-                       'start_rcs': list(start_rcs), 'teardown_rcs': list(teardown_rcs), 'expectations': expectations}}
+                       'start_rcs': list(start_rcs), 'teardown_rcs': list(teardown_rcs), 'expectations': expectations,
+                       'sampler_streams': None if sampler_streams is None else list(sampler_streams)}}
 
 
 def main(argv):
@@ -978,10 +1159,12 @@ def main(argv):
     p.add_argument('--start-rc', action='append', default=[], help='an owned start step\'s exit status file (repeatable)')
     p.add_argument('--teardown-rc', action='append', default=[], help='an owned teardown step\'s exit status file (repeatable)')
     p.add_argument('--expectations', help='the expectation table (packs/v3block/product/expectations.json); absent: V2 not met')
+    p.add_argument('--sampler-streams', required=True,
+                   help='the sampler streams the scenario declares, space separated: kind, or kind@N for slots 0..N-1')
     p.add_argument('--json')
     a = p.parse_args(argv)
     v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
-              a.start_rc, a.teardown_rc, a.expectations)
+              a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split())
     text = json.dumps(v, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:
