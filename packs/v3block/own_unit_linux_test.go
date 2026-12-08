@@ -93,6 +93,81 @@ func unitRun(t *testing.T) (work, tok, unitFile string) {
 	return work, strings.TrimSpace(out), unitFile
 }
 
+// callerNetnsProperty is the NetworkNamespacePath a unit spawned by this
+// test process must get: "" when it runs in the root network namespace
+// (/proc/self/ns/net is /proc/1/ns/net), else its named namespace's path
+// (the name ip netns identify, which the script reads, finds).
+func callerNetnsProperty(t *testing.T) string {
+	t.Helper()
+	self, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatalf("the caller's network namespace: %v", err)
+	}
+	root, err := os.Readlink("/proc/1/ns/net")
+	if err == nil && root == self {
+		return ""
+	}
+	// The name as ip netns identify finds it: the /var/run/netns entry with
+	// the namespace's device and inode. None (unnamed, or /proc/1 not
+	// readable and not named): the script passes none.
+	var me syscall.Stat_t
+	if err := syscall.Stat("/proc/self/ns/net", &me); err != nil {
+		t.Fatalf("the caller's network namespace: %v", err)
+	}
+	entries, err := os.ReadDir("/var/run/netns")
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("/var/run/netns: %v", err)
+	}
+	for _, e := range entries {
+		var st syscall.Stat_t
+		if syscall.Stat(filepath.Join("/var/run/netns", e.Name()), &st) == nil && st.Dev == me.Dev && st.Ino == me.Ino {
+			return "NetworkNamespacePath=/var/run/netns/" + e.Name()
+		}
+	}
+	return ""
+}
+
+// checkUnitNetns: no namespace property when want is "", else exactly one,
+// want.
+func checkUnitNetns(t *testing.T, args, want string) {
+	t.Helper()
+	n := strings.Count(args, "NetworkNamespacePath")
+	switch {
+	case want == "" && n != 0:
+		t.Errorf("a root-namespace caller got a namespace:\n%s", args)
+	case want != "" && (n != 1 || !strings.Contains(args, "\n"+want+"\n")):
+		t.Errorf("a caller in a named namespace: want exactly %q:\n%s", want, args)
+	}
+}
+
+// The unit joins its caller's network namespace whatever namespace the
+// test itself runs in: a caller in the root namespace (ip netns identify
+// prints nothing) passes no NetworkNamespacePath, a caller in a named one
+// exactly that namespace's path.
+func TestOwnSpawnUnitJoinsTheCallersNamespace(t *testing.T) {
+	needLinux(t)
+	for name, c := range map[string]struct{ ns, want string }{
+		"root namespace":  {"", ""},
+		"named namespace": {"ns-t", "NetworkNamespacePath=/x/netns/ns-t"},
+	} {
+		work, tok, unitFile := unitRun(t)
+		sd, env := fakeSystemd(t)
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "ip"), []byte("#!/bin/bash\n[ \"$*\" = \"netns identify\" ] || exit 2\necho "+c.ns+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env = append(env, "PATH="+bin+":"+os.Getenv("PATH"), "OWN_NETNS_DIR=/x/netns")
+		out, code := own(t, env, "spawn", work, tok, "blockvolume-a-v001", "--log", filepath.Join(work, "log", "h.log"), "--unit", unitFile, "--", "sleep", "60")
+		if code != 0 {
+			t.Fatalf("%s: spawn --unit: %d %q", name, code, out)
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, filepath.Join(sd, "mainpid")))); err == nil {
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		}
+		checkUnitNetns(t, readFile(t, filepath.Join(sd, "run.args")), c.want)
+	}
+}
+
 // spawn --unit: the unit is recorded in WORK/units before systemd-run, runs
 // with the unit file's restart and stop properties and appends to the log;
 // the start records itself in the ledger (unit-exec, which execs the
@@ -134,9 +209,9 @@ func TestOwnSpawnUnitRunsTheProductRestartPolicy(t *testing.T) {
 			t.Errorf("systemd-run without %q:\n%s", want, args)
 		}
 	}
-	if strings.Contains(args, "NetworkNamespacePath") {
-		t.Errorf("a root-namespace caller got a namespace:\n%s", args)
-	}
+	// The unit joins the caller's own network namespace: none for a caller
+	// in the root namespace, exactly its named namespace otherwise.
+	checkUnitNetns(t, args, callerNetnsProperty(t))
 	if strings.Contains(args, "ExecStart=") || strings.Contains(args, "MemoryMax") || strings.Contains(args, "User=") {
 		t.Errorf("only the restart and stop properties are passed:\n%s", args)
 	}
