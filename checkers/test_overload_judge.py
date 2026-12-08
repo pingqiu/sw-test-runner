@@ -1321,8 +1321,11 @@ class Failover(unittest.TestCase):
 
     # The v1.1.3 known issue (the re-grant's busy-writer refusal, OWNER 144):
     # exact text only; L3 is KNOWN_ISSUE when it is counted, never PASS.
-    def busy_answer(self, detail, also=None):
+    def busy_answer(self, detail, also=None, fixed=False):
         def edit(s):
+            if fixed:
+                s.observe(0, 'run_header', {'product_sha': 'a' * 40, 'typed_busy_build': True,
+                                            'blockmaster_go_env': 'GOFLAGS= GOENV=off GOWORK=off'})
             s.op(FSTEPS['2x'][0] + 150 * S, 'write', 'v003', 2 * MS, outcome='unknown', result={'detail': detail},
                  args={'lba': 900, 'sha256': 'busy'})
             if also is not None:
@@ -1341,6 +1344,11 @@ class Failover(unittest.TestCase):
         f = ' '.join(out['lines']['L3']['findings'])
         self.assertIn('OWNER 144', f)
         self.assertIn('v1.1.4 typed-BUSY', f)
+
+    def test_fixed_failover_build_fails_on_legacy_untyped_busy(self):
+        out = self.busy_answer('workspace lease: authority writer busy; retry', fixed=True)
+        self.assertEqual(out['lines']['L3']['verdict'], 'FAIL', out['lines']['L3'])
+        self.assertNotIn('known_issues', out)
 
     def test_red_the_busy_text_beside_another_untyped_answer_fails_l3(self):
         out = self.busy_answer('workspace lease: authority writer busy; retry', also='some other error')

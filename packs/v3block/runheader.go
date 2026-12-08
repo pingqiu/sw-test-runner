@@ -108,6 +108,24 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			res[k] = v
 		}
 	}
+	if v := act.Params["blockmaster_go_env"]; v != "" {
+		if v != "GOFLAGS= GOENV=off GOWORK=off" {
+			return nil, fmt.Errorf("v3_run_header: unexpected blockmaster Go build environment %q", v)
+		}
+		res["blockmaster_go_env"] = v
+	}
+	if v := act.Params["typed_busy_build"]; v != "" {
+		if _, ok := res["product_sha"]; !ok {
+			return nil, fmt.Errorf("v3_run_header: typed_busy_build requires product_sha")
+		}
+		if _, ok := res["blockmaster_go_env"]; !ok {
+			return nil, fmt.Errorf("v3_run_header: typed_busy_build requires blockmaster_go_env")
+		}
+		if v != "true" && v != "false" {
+			return nil, fmt.Errorf("v3_run_header: typed_busy_build %q is not true or false", v)
+		}
+		res["typed_busy_build"] = v == "true"
+	}
 	for _, k := range runHeaderGiven {
 		if v, ok := act.Params[k]; ok {
 			res[k] = v

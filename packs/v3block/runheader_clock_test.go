@@ -92,8 +92,8 @@ func TestRunHeaderRecordsTheBuilds(t *testing.T) {
 		return obs, rerr
 	}
 	const prod, runner = "0123456789abcdef0123456789abcdef01234567", "fedcba9"
-	recs, err := run(map[string]string{"product_sha": prod, "runner_sha": runner, "build_tags": "swblock_lab_bigvol"})
-	if err != nil || len(recs) != 1 || recs[0].Result["product_sha"] != prod || recs[0].Result["runner_sha"] != runner || recs[0].Result["build_tags"] != "swblock_lab_bigvol" {
+	recs, err := run(map[string]string{"product_sha": prod, "runner_sha": runner, "build_tags": "swblock_lab_bigvol", "typed_busy_build": "true", "blockmaster_go_env": "GOFLAGS= GOENV=off GOWORK=off"})
+	if err != nil || len(recs) != 1 || recs[0].Result["product_sha"] != prod || recs[0].Result["runner_sha"] != runner || recs[0].Result["build_tags"] != "swblock_lab_bigvol" || recs[0].Result["typed_busy_build"] != true || recs[0].Result["blockmaster_go_env"] != "GOFLAGS= GOENV=off GOWORK=off" {
 		t.Fatalf("%+v %v", recs, err)
 	}
 	recs, err = run(map[string]string{"product_sha": "", "runner_sha": ""})
@@ -106,7 +106,9 @@ func TestRunHeaderRecordsTheBuilds(t *testing.T) {
 		}
 	}
 	for _, bad := range []map[string]string{
-		{"product_sha": "{{ product_sha }}"}, {"runner_sha": "ok"}, {"product_sha": "abc12"},
+		{"typed_busy_build": "true"}, {"product_sha": prod, "typed_busy_build": "true"},
+		{"blockmaster_go_env": "GOFLAGS=-overlay=somewhere GOENV=off GOWORK=off"},
+		{"product_sha": prod, "typed_busy_build": "maybe", "blockmaster_go_env": "GOFLAGS= GOENV=off GOWORK=off"}, {"product_sha": "{{ product_sha }}"}, {"runner_sha": "ok"}, {"product_sha": "abc12"},
 		{"runner_sha": "0123456789ABCDEF0123456789abcdef01234567"}, {"product_sha": prod + " dirty"},
 	} {
 		if recs, err := run(bad); err == nil || len(recs) != 0 {
