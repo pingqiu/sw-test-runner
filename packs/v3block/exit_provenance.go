@@ -6,7 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,10 +19,11 @@ import (
 const lastExitSnapshotMissing = "missing"
 
 // holderExitWitness belongs to one verified non-zombie PID and start
-// time. LiveFrom is sampled before the most recent successful /proc read.
+// time on one boot. LiveFrom is sampled before the most recent successful /proc read.
 // FirstWall and Baseline identify the first observed state of its exit file.
 type holderExitWitness struct {
 	PID, PIDStart string
+	Boot          string
 	LiveFrom      int64
 	FirstWall     int64
 	Baseline      string
@@ -33,14 +38,82 @@ func lastExitRecordPath(argv []string) string {
 	return path.Join(root, ".last-exit-"+hex.EncodeToString(d[:16])+".json")
 }
 
-func exitFilePresentCmd(file string) string {
-	return fmt.Sprintf(`if [ ! -r %[1]s ] || [ ! -x %[1]s ]; then exit 3; fi; if [ ! -e %[2]s ] && [ ! -L %[2]s ]; then echo missing; else printf 'present\n'; head -c 65537 -- %[2]s; fi`,
-		shellQuote(path.Dir(file)), shellQuote(file))
+const exitEvidenceLookup = `
+import os
+import stat
+import sys
+import time
+
+def sidecar(path):
+    parent, name = os.path.split(path)
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        except FileNotFoundError:
+            return b"missing\n"
+        with os.fdopen(fd, "rb") as entry:
+            if not stat.S_ISREG(os.fstat(entry.fileno()).st_mode):
+                raise ValueError("last-exit record is not a regular file")
+            return b"present\n" + entry.read(65537)
+    finally:
+        os.close(directory)
+
+def process(path, start, record):
+    try:
+        with open(path, "rb") as proc:
+            data = proc.read(4097)
+    except FileNotFoundError:
+        return b"absent\n"
+    _, delimiter, fields = data.rpartition(b") ")
+    fields = fields.split()
+    if len(data) > 4096 or not delimiter or len(fields) < 20 or not fields[19].isdigit():
+        raise ValueError("invalid proc stat")
+    if fields[0] in (b"Z", b"X", b"x"):
+        return b"absent\n"
+    identity = b"start " + fields[19] + b"\n"
+    if record and fields[19] == start.encode():
+        now = time.time_ns()
+        try:
+            evidence = sidecar(record)
+        except (OSError, ValueError):
+            return identity
+        return identity + str(now).encode() + b"\n" + evidence
+    return identity
+
+def boot():
+    with open("/proc/sys/kernel/random/boot_id", "rb") as identity:
+        return identity.read(128).strip()
+
+mode, *args = sys.argv[1:]
+try:
+    before = boot()
+    result = process(*args) if mode == "process" else sidecar(*args)
+    if not before or boot() != before:
+        raise ValueError("boot changed during lookup")
+    sys.stdout.buffer.write(b"boot " + before + b"\n" + result)
+except (OSError, ValueError) as error:
+    print(error, file=sys.stderr)
+    sys.exit(3)
+`
+
+func exitEvidenceCmd(args ...string) string {
+	return "python3 -I -c " + shellQuote(exitEvidenceLookup) + " " + strings.Join(quoteAll(args), " ")
 }
 
-func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, argv []string, now func() int64) string {
+var bootIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+func splitExitEvidence(out string) (bootID, evidence string) {
+	first, rest, _ := strings.Cut(out, "\n")
+	if id, ok := strings.CutPrefix(first, "boot "); ok && bootIDPattern.MatchString(id) {
+		return id, rest
+	}
+	return "", out
+}
+
+func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, argv []string, now func() int64) (state, bootID string) {
 	if !digits.MatchString(v.PID) || !digits.MatchString(v.PIDStart) {
-		return procUnreadable
+		return procUnreadable, ""
 	}
 	witness := v.ExitWitness
 	if witness == nil || witness.PID != v.PID || witness.PIDStart != v.PIDStart {
@@ -48,28 +121,29 @@ func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, ar
 	}
 	// A zombie still has a /proc stat entry. Its presence gives no lower
 	// bound on the exit. Confirm the exact start tick and a live state.
-	command := fmt.Sprintf(`p=/proc/%s/stat; if [ ! -e "$p" ]; then echo absent; exit 0; fi; s=$(cat "$p") || exit 3; s=${s##*) }; set -- $s; [ -n "${20}" ] || exit 3; case "$1" in Z|X|x) echo absent; exit 0;; esac; printf 'start %%s\n' "${20}"`, v.PID)
-	if file := lastExitRecordPath(argv); witness.Baseline == "" && file != "" {
-		// The first sample adds a remote wall stamp and the existing
-		// record's bytes. If this record raced the sample it becomes
-		// the baseline and cannot later be mistaken for a fresh record.
-		command += fmt.Sprintf(`; [ "${20}" = %s ] || exit 0; date +%%s%%N || exit 3; %s`, shellQuote(v.PIDStart), exitFilePresentCmd(file))
+	file := ""
+	if witness.Baseline == "" {
+		file = lastExitRecordPath(argv)
 	}
 	from := now()
-	out, _, code, err := node.Run(ctx, command)
+	out, _, code, err := node.Run(ctx, exitEvidenceCmd("process", "/proc/"+v.PID+"/stat", v.PIDStart, file))
 	if err != nil || code != 0 {
-		return procUnreadable
+		return procUnreadable, ""
 	}
-	identity, extra, _ := strings.Cut(out, "\n")
+	bootID, evidence := splitExitEvidence(out)
+	identity, extra, _ := strings.Cut(evidence, "\n")
 	if identity == "absent" {
-		return procGone
+		return procGone, bootID
 	}
 	start, ok := strings.CutPrefix(identity, "start ")
 	if !ok || !digits.MatchString(start) {
-		return procUnreadable
+		return procUnreadable, ""
 	}
 	if start != v.PIDStart {
-		return procGone
+		return procGone, bootID
+	}
+	if witness.Boot != bootID {
+		witness = &holderExitWitness{PID: v.PID, PIDStart: v.PIDStart, Boot: bootID}
 	}
 	witness.LiveFrom = from
 	if witness.Baseline == "" {
@@ -81,7 +155,7 @@ func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, ar
 		}
 	}
 	v.ExitWitness = witness
-	return procRunning
+	return procRunning, bootID
 }
 
 func exitRecordFingerprint(raw string) string {
@@ -95,23 +169,30 @@ func exitRecordFingerprint(raw string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(record))))
 }
 
-func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64) map[string]any {
+func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64, goneBoot string, registry func() map[string]int) map[string]any {
 	file := lastExitRecordPath(argv)
 	if file == "" {
-		return lastExitUnconfirmed("missing", "the holder has no last-exit file")
+		return lastExitUnconfirmed("unproven", "the holder's last-exit path is unknown")
 	}
-	out, _, code, err := node.Run(ctx, exitFilePresentCmd(file))
+	out, _, code, err := node.Run(ctx, exitEvidenceCmd("sidecar", file))
 	if err != nil || code != 0 {
 		return lastExitUnconfirmed("unproven", "the last-exit file could not be read")
 	}
-	return incarnationLastExit(out, v, status, exitWall)
+	boot, evidence := splitExitEvidence(out)
+	if boot == "" || boot != goneBoot {
+		return lastExitUnconfirmed("unproven", "the last-exit lookup did not establish the exit observation's boot")
+	}
+	if w := v.ExitWitness; w != nil && w.Boot != boot {
+		return lastExitUnconfirmed("unproven", "the holder was observed live on a different boot")
+	}
+	return incarnationLastExit(evidence, v, status, exitWall, boot, registry)
 }
 
 func lastExitUnconfirmed(state, detail string) map[string]any {
 	return map[string]any{"reason_state": state, "reason_unknown": detail}
 }
 
-func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64) map[string]any {
+func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, boot string, registry func() map[string]int) map[string]any {
 	digest := exitRecordFingerprint(raw)
 	if digest == lastExitSnapshotMissing {
 		return lastExitUnconfirmed("missing", "no last-exit record")
@@ -136,7 +217,7 @@ func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64) ma
 		return lastExitUnconfirmed("contradictory", "last-exit record disagrees with the exited holder")
 	}
 	witness := v.ExitWitness
-	if witness == nil || witness.PID != v.PID || witness.PIDStart != v.PIDStart ||
+	if witness == nil || boot == "" || witness.Boot != boot || witness.PID != v.PID || witness.PIDStart != v.PIDStart ||
 		witness.FirstWall <= 0 || witness.Baseline == "" || exitWall <= 0 {
 		return lastExitUnconfirmed("unproven", "no first live sample of the exited incarnation")
 	}
@@ -144,7 +225,65 @@ func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64) ma
 	if digest == witness.Baseline || decided < witness.FirstWall || decided > exitWall {
 		return lastExitUnconfirmed("contradictory", "last-exit record predates the incarnation sample or falls after wait")
 	}
+	reasons := registry()
+	if reasons == nil {
+		return lastExitUnconfirmed("unproven", "the exited build's reason registry is unavailable")
+	}
+	if class, registered := reasons[record.Reason]; !registered || class != status {
+		return lastExitUnconfirmed("contradictory", "the exited build's registry does not register this reason for the status")
+	}
 	return map[string]any{"reason": record.Reason, "reason_source": "last_exit_record", "reason_state": "proven",
 		"last_exit": map[string]any{"code": status, "reason": record.Reason, "pid": record.Facts.PID,
-			"pid_start": witness.PIDStart, "decided_at": record.DecidedAt}}
+			"pid_start": witness.PIDStart, "boot_id": boot, "decided_at": record.DecidedAt}}
+}
+
+func readHolderExitRegistry(ctx context.Context, node runner, src, commit string) map[string]int {
+	if src == "" || !sessionCommitID.MatchString(commit) {
+		return nil
+	}
+	out, _, status, err := node.Run(ctx, "git -C "+shellQuote(src)+" show "+shellQuote(commit+":./cmd/blockvolume/last_exit.go"))
+	if status != 0 || err != nil {
+		return nil
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "last_exit.go", out, parser.SkipObjectResolution)
+	if err != nil {
+		return nil
+	}
+	for _, declaration := range file.Decls {
+		if gen, ok := declaration.(*ast.GenDecl); ok && gen.Tok == token.VAR {
+			for _, spec := range gen.Specs {
+				value := spec.(*ast.ValueSpec)
+				if len(value.Names) == 1 && value.Names[0].Name == "holderExitReasons" && len(value.Values) == 1 {
+					return parseHolderExitRegistry(value.Values[0])
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func parseHolderExitRegistry(expr ast.Expr) map[string]int {
+	literal, ok := expr.(*ast.CompositeLit)
+	if !ok || len(literal.Elts) == 0 {
+		return nil
+	}
+	reasons := make(map[string]int, len(literal.Elts))
+	for _, entry := range literal.Elts {
+		pair, ok := entry.(*ast.KeyValueExpr)
+		if !ok {
+			return nil
+		}
+		key, keyOK := pair.Key.(*ast.BasicLit)
+		value, valueOK := pair.Value.(*ast.BasicLit)
+		if !keyOK || key.Kind != token.STRING || !valueOK || value.Kind != token.INT {
+			return nil
+		}
+		reason, reasonErr := strconv.Unquote(key.Value)
+		status, statusErr := strconv.Atoi(value.Value)
+		if reasonErr != nil || statusErr != nil {
+			return nil
+		}
+		reasons[reason] = status
+	}
+	return reasons
 }

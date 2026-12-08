@@ -4,9 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+const (
+	exitBootA = "272a6827-0da5-4929-861d-9ab56258295b"
+	exitBootB = "22698207-2730-4dca-80df-ba4c041fa067"
+)
+
+func exitEvidence(boot, payload string) string { return "boot " + boot + "\n" + payload }
 
 func holderExitJSON(wall int64) string {
 	return "present\n" + fmt.Sprintf(`{"version":1,"code":75,"reason":"lease_expired","facts":{"pid":4242,"volume_id":"v1"},"decided_at":%q}`,
@@ -16,9 +24,16 @@ func holderExitJSON(wall int64) string {
 func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	const first = int64(1_999_999_900_000_000_000)
 	good := holderExitJSON(first + int64(time.Second))
+	t.Run("absent configuration is not evidence of a missing file", func(t *testing.T) {
+		r := readIncarnationLastExit(t.Context(), &fakeNode{}, &opVolume{}, nil, 75, first, exitBootA, nil)
+		if r["reason_state"] != "unproven" {
+			t.Fatalf("result: %+v", r)
+		}
+	})
 	for _, tc := range []struct {
 		name, baseline, record, state string
 		witnessStart                  string
+		status                        int
 	}{
 		{name: "new record", baseline: "missing", record: good, state: "proven", witnessStart: "100"},
 		{name: "different incarnation", baseline: "missing", record: good, state: "unproven", witnessStart: "99"},
@@ -26,12 +41,19 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 		{name: "older decision", baseline: "missing", record: holderExitJSON(first - 1), state: "contradictory", witnessStart: "100"},
 		{name: "future decision", baseline: "missing", record: holderExitJSON(first + int64(3*time.Second)), state: "contradictory", witnessStart: "100"},
 		{name: "file says missing", baseline: "missing", record: "present\nmissing", state: "contradictory", witnessStart: "100"},
+		{name: "unregistered reason", baseline: "missing", record: strings.Replace(good, "lease_expired", "invented", 1), state: "contradictory", witnessStart: "100"},
+		{name: "registered in a different class", baseline: "missing", record: strings.Replace(good, `"code":75`, `"code":78`, 1), status: 78, state: "contradictory", witnessStart: "100"},
 		{name: "no record", baseline: "missing", record: "missing", state: "missing", witnessStart: "100"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := &opVolume{Name: "v1", PID: "4242", PIDStart: "100",
-				ExitWitness: &holderExitWitness{PID: "4242", PIDStart: tc.witnessStart, FirstWall: first, Baseline: exitRecordFingerprint(tc.baseline)}}
-			r := incarnationLastExit(tc.record, v, 75, first+int64(2*time.Second))
+				ExitWitness: &holderExitWitness{PID: "4242", PIDStart: tc.witnessStart, Boot: exitBootA, FirstWall: first, Baseline: exitRecordFingerprint(tc.baseline)}}
+			status := tc.status
+			if status == 0 {
+				status = 75
+			}
+			r := incarnationLastExit(tc.record, v, status, first+int64(2*time.Second), exitBootA,
+				func() map[string]int { return map[string]int{"lease_expired": 75} })
 			if r["reason_state"] != tc.state || (r["reason"] != nil) != (tc.state == "proven") {
 				t.Fatalf("result: %+v", r)
 			}
@@ -43,14 +65,28 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 }
 
 func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
-	for _, observed := range []bool{false, true} {
-		name := "without live evidence"
-		if observed {
-			name = "same incarnation was observed live"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, liveBoot string
+		bounded        bool
+	}{
+		{"without live evidence", "", false},
+		{"same incarnation was observed live", exitBootA, true},
+		{"same PID and start ticks on a different boot", exitBootB, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			const wall = int64(1_999_999_900_000_000_000)
 			actx, history, env := faultSetup(t)
+			actx.Vars["product_src"] = "/src"
+			policy, err := parseUnit(testUnit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy.Commit = productSHA
+			policyJSON, err := json.Marshal(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			actx.Vars[unitPolicyVar] = string(policyJSON)
 			exited(t, actx)
 			argv := append(slices.Clone(holderArgv), "--durable-root", "/w/vol/a-v1")
 			raw, err := json.Marshal(argv)
@@ -61,10 +97,13 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 			v.Extra["launch_argv"] = string(raw)
 			saveVolume(actx, v)
 			node := unitNode(exitAnswer(75, time.Minute)).
-				on(lastExitRecordPath(argv), ok(holderExitJSON(wall+int64(time.Second))))
-			if observed {
+				on(lastExitRecordPath(argv), ok(exitEvidence(exitBootA, holderExitJSON(wall+int64(time.Second))))).
+				on(productSHA+":./cmd/blockvolume/last_exit.go", ok(`package main; var holderExitReasons = map[string]int{"lease_expired":75}`))
+			node.rules[1].answers = []fakeAnswer{ok(exitEvidence(exitBootA, "absent\n"))}
+			if tc.liveBoot != "" {
 				node.rules[1].answers = []fakeAnswer{
-					ok(fmt.Sprintf("start 100\n%d\nmissing\n", wall)), ok("absent\n"),
+					ok(exitEvidence(tc.liveBoot, fmt.Sprintf("start 100\n%d\nmissing\n", wall))),
+					ok(exitEvidence(exitBootA, "absent\n")),
 				}
 				if err := env.supervise(t.Context(), actx, node); err != nil {
 					t.Fatal(err)
@@ -78,10 +117,10 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 				t.Fatalf("expected one relaunch: %+v", recs)
 			}
 			r := recs[0].Result
-			if r["exit_time_bounded"] != observed {
+			if r["exit_time_bounded"] != tc.bounded {
 				t.Fatalf("exit time: %+v", r)
 			}
-			if !observed {
+			if !tc.bounded {
 				if r["exit_ts_lower_ns"] != nil || r["exit_ts_upper_ns"] != nil || r["reason_state"] != "unproven" {
 					t.Fatalf("post-wait stamp invented an exit or reason bound: %+v", r)
 				}

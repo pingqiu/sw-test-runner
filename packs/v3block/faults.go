@@ -1160,6 +1160,15 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		return err
 	}
 	lim := newSessionLimit(node, superviseSessions)
+	// The unit commit identifies the old holder only for a single-build run.
+	// In an upgrade it identifies the relaunch binary, so its registry cannot
+	// certify the exited holder.
+	registry := sync.OnceValue(func() map[string]int {
+		if opParamVars(actx, "builds") != "" {
+			return nil
+		}
+		return readHolderExitRegistry(ctx, lim, actx.Vars["product_src"], pol.Commit)
+	})
 	type relaunch struct {
 		v                     *opVolume
 		status                int
@@ -1167,6 +1176,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		argv                  []string
 		exitTS, dueTS         int64
 		exitWall, goneBy      int64
+		goneBoot              string
 		witness               *holderExitWitness
 		lastExit              map[string]any
 		launchTS              int64
@@ -1193,7 +1203,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		if json.Unmarshal([]byte(v.Extra["launch_argv"]), &argv) != nil || len(argv) == 0 {
 			continue
 		}
-		state := observeHolderExitIdentity(ctx, lim, v, argv, actx.History.Now)
+		state, goneBoot := observeHolderExitIdentity(ctx, lim, v, argv, actx.History.Now)
 		goneBy := actx.History.Now()
 		if state == procRunning {
 			saveVolume(actx, v)
@@ -1209,13 +1219,13 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 			continue
 		}
 		r := &relaunch{v: v, status: status, ago: ago, argv: argv, exitTS: now - ago.Nanoseconds(),
-			exitWall: exitWall, goneBy: goneBy, witness: v.ExitWitness, oldPID: v.PID, oldStart: v.PIDStart}
+			exitWall: exitWall, goneBy: goneBy, goneBoot: goneBoot, witness: v.ExitWitness, oldPID: v.PID, oldStart: v.PIDStart}
 		r.dueTS = r.exitTS + pol.restartSec().Nanoseconds()
 		due = append(due, r)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall)
+			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, registry)
 			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
 				select {
 				case <-ctx.Done():
@@ -1244,7 +1254,8 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 			r["detail"] = d
 		}
 		r["exit_time_bounded"] = false
-		if w := x.witness; w != nil && w.PID == x.oldPID && w.PIDStart == x.oldStart && w.LiveFrom <= x.goneBy {
+		if w := x.witness; w != nil && x.goneBoot != "" && w.Boot == x.goneBoot &&
+			w.PID == x.oldPID && w.PIDStart == x.oldStart && w.LiveFrom <= x.goneBy {
 			r["exit_time_bounded"] = true
 			r["exit_ts_lower_ns"], r["exit_ts_upper_ns"] = w.LiveFrom, x.goneBy
 		}
