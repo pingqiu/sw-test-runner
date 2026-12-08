@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
 )
 
 const (
@@ -43,6 +45,8 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 		{name: "older decision", baseline: "missing", record: holderExitJSON(first - 1), state: "contradictory", witnessStart: "100"},
 		{name: "future decision", baseline: "missing", record: holderExitJSON(first + int64(3*time.Second)), state: "contradictory", witnessStart: "100"},
 		{name: "file says missing", baseline: "missing", record: "present\nmissing", state: "contradictory", witnessStart: "100"},
+		{name: "another holder PID", baseline: "missing", record: strings.Replace(good, `"pid":4242`, `"pid":1111`, 1), state: "contradictory", witnessStart: "100"},
+		{name: "wrapper status disagrees", baseline: "missing", record: good, status: 78, state: "contradictory", witnessStart: "100"},
 		{name: "unregistered reason", baseline: "missing", record: strings.Replace(good, "lease_expired", "invented", 1), state: "contradictory", witnessStart: "100"},
 		{name: "registered in a different class", baseline: "missing", record: strings.Replace(good, `"code":75`, `"code":78`, 1), status: 78, state: "contradictory", witnessStart: "100"},
 		{name: "no record", baseline: "missing", record: "missing", state: "missing", witnessStart: "100"},
@@ -110,7 +114,7 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 			v.Extra["launch_argv"] = string(raw)
 			saveVolume(actx, v)
 			node := unitNode(exitAnswer(75, time.Minute)).
-				on(lastExitRecordPath(argv), ok(exitEvidence(exitBootA, holderExitJSON(wall+int64(time.Second))))).
+				on(lastExitFile(argv), ok(exitEvidence(exitBootA, holderExitJSON(wall+int64(time.Second))))).
 				on(productSHA+":./cmd/blockvolume/last_exit.go", ok(`package main; var holderExitReasons = map[string]int{"lease_expired":75}`))
 			node.rules[1].answers = []fakeAnswer{ok(exitEvidence(exitBootA, "absent\n"))}
 			if tc.liveBoot != "" {
@@ -128,6 +132,9 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 			recs := unitRecords(closeRecords(t, actx, history))
 			if len(recs) != 1 {
 				t.Fatalf("expected one relaunch: %+v", recs)
+			}
+			if readsTheLog(node) {
+				t.Fatal("the holder's log was read")
 			}
 			r := recs[0].Result
 			if r["exit_time_bounded"] != tc.bounded {
@@ -149,5 +156,19 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 				t.Fatalf("wrong exit evidence: %+v", r)
 			}
 		})
+	}
+}
+
+func TestRunHeaderDeclaresMasterAnsweringWithoutProbeRecords(t *testing.T) {
+	actx, history := genRunCtx(t)
+	if _, err := v3RunHeader(t.Context(), actx, tr.Action{Params: map[string]string{
+		"product_loop_interval": "",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	observations := closeRecords(t, actx, history)
+	if len(observations) != 1 || observations[0].Verb != "run_header" ||
+		observations[0].Result["master_answering_version"] != float64(1) {
+		t.Fatalf("expected only the header with master_answering_version=1, got %+v", observations)
 	}
 }

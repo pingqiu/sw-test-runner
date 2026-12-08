@@ -1185,7 +1185,6 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		launchTS              int64
 		oldPID, oldStart, out string
 		res                   map[string]any
-		lastExit              map[string]any // the reason fields from the product's last-exit record (lastexit.go)
 		launched              bool
 	}
 	var vols []*opVolume

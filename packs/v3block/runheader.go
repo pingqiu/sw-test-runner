@@ -173,7 +173,9 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	if actx.History == nil {
 		return nil, fmt.Errorf("v3_run_header: no history (a run bundle is needed)")
 	}
-	res := map[string]any{}
+	// This runner can emit both master_answering and realized_outage. Record
+	// the capability even in a history containing neither observation.
+	res := map[string]any{"master_answering_version": 1}
 	for _, k := range runHeaderFields {
 		v, ok := act.Params[k]
 		if !ok {

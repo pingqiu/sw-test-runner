@@ -3,13 +3,11 @@ package v3block
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -28,15 +26,6 @@ type holderExitWitness struct {
 	LiveFrom         int64
 	FirstWall        int64
 	Baseline         string
-}
-
-func lastExitRecordPath(argv []string) string {
-	root, vol := argvFlag(argv, "--durable-root"), argvFlag(argv, "--volume-id")
-	if root == "" || vol == "" || vol == "." || vol == ".." || strings.ContainsAny(vol, "/\\") {
-		return ""
-	}
-	d := sha256.Sum256([]byte(vol))
-	return path.Join(root, ".last-exit-"+hex.EncodeToString(d[:16])+".json")
 }
 
 const exitEvidenceLookup = `
@@ -145,7 +134,7 @@ func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, ar
 	// bound on the exit. Confirm the exact start tick and a live state.
 	file := ""
 	if witness.Baseline == "" {
-		file = lastExitRecordPath(argv)
+		file = lastExitFile(argv)
 	}
 	from := now()
 	out, _, code, err := node.Run(ctx, exitEvidenceCmd("process", "/proc/"+v.PID+"/stat", v.PIDStart, file))
@@ -200,7 +189,7 @@ func exitRecordFingerprint(raw string) string {
 }
 
 func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64, goneBoot, holderSHA string, registry func() map[string]int) map[string]any {
-	file := lastExitRecordPath(argv)
+	file := lastExitFile(argv)
 	if file == "" {
 		return lastExitUnconfirmed("unproven", "the holder's last-exit path is unknown")
 	}
