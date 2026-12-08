@@ -126,60 +126,66 @@ func TestHealthyAnswerResolvesOnlyOnTrue(t *testing.T) {
 // or Exec directly (past any loop or model check), a broken model's sweep,
 // and a replay of a recorded step carrying it.
 func TestExecBoundaryRefusesTheScenarioOnlyExpect(t *testing.T) {
-	ran := 0
-	handlers := map[string]tr.ActionHandlerFunc{"write": func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-		ran++
-		seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X.write", Verb: "write", Volume: act.Params["volume"]})
-		_ = actx.History.Complete(seq, tr.OutcomeOK, nil)
-		return map[string]string{"value": tr.OutcomeOK}, nil
-	}}
-	r := Runner{Name: "toy", Node: "n", Driver: toyDriver{}, Handlers: handlers}
-	ctx := func() *tr.ActionContext {
-		p := filepath.Join(t.TempDir(), "history.jsonl")
-		h, err := tr.OpenHistory(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = h.Close() })
-		return &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
-	}
-	bad := Op{No: 1, Action: "write", Volume: "a", Params: map[string]string{"volume": "a", "expect": ScenarioOnlyExpect}}
-	refused := func(what string, err error) {
-		t.Helper()
-		if err == nil || !strings.Contains(err.Error(), "never a generated plan's") {
-			t.Errorf("%s: %v", what, err)
-		}
-	}
-	_, err := r.Exec(context.Background(), ctx(), bad)
-	refused("Exec", err)
-	_, err = r.Step(context.Background(), ctx(), bad)
-	refused("Step", err)
-	// A broken model's sweep (the end-of-run read-back) carrying it.
-	refused("the sweep", r.sweep(context.Background(), ctx(), []Op{bad}))
-	if ran != 0 {
-		t.Fatalf("the handler ran %d time(s)", ran)
-	}
-	// Green beside it: the same operation without the declaration runs.
-	good := bad
-	good.Params = map[string]string{"volume": "a"}
-	if _, err := r.Exec(context.Background(), ctx(), good); err != nil || ran != 1 {
-		t.Fatalf("an ordinary operation: %v (ran %d)", err, ran)
-	}
-	// A replay of a recorded step that carries it.
-	src := filepath.Join(t.TempDir(), "src.jsonl")
-	h, err := tr.OpenHistory(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: map[string]any{"generator": "toy/1", "seed": "1", "ops": 1}})
-	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_step", Volume: "a", Result: map[string]any{"opno": 1, "action": "write", "params": map[string]any{"volume": "a", "expect": ScenarioOnlyExpect}}})
-	seq, _ := h.Invoke(tr.HistoryRecord{Op: "X.write", Verb: "write", Volume: "a"})
-	_ = h.Complete(seq, tr.OutcomeUnknown, nil)
-	_ = h.Close()
-	ran = 0
-	_, err = r.Replay(context.Background(), ctx(), src)
-	refused("the replay", err)
-	if ran != 0 {
-		t.Fatalf("the replay ran the handler %d time(s)", ran)
+	// expect not_ok (a written scenario step's) and expect recovering (the
+	// probe series') alike.
+	for _, expect := range []string{ScenarioOnlyExpect, ProbeSeriesOnlyExpect} {
+		t.Run(expect, func(t *testing.T) {
+			ran := 0
+			handlers := map[string]tr.ActionHandlerFunc{"write": func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				ran++
+				seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X.write", Verb: "write", Volume: act.Params["volume"]})
+				_ = actx.History.Complete(seq, tr.OutcomeOK, nil)
+				return map[string]string{"value": tr.OutcomeOK}, nil
+			}}
+			r := Runner{Name: "toy", Node: "n", Driver: toyDriver{}, Handlers: handlers}
+			ctx := func() *tr.ActionContext {
+				p := filepath.Join(t.TempDir(), "history.jsonl")
+				h, err := tr.OpenHistory(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = h.Close() })
+				return &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+			}
+			bad := Op{No: 1, Action: "write", Volume: "a", Params: map[string]string{"volume": "a", "expect": expect}}
+			refused := func(what string, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), "never a generated plan's") {
+					t.Errorf("%s: %v", what, err)
+				}
+			}
+			_, err := r.Exec(context.Background(), ctx(), bad)
+			refused("Exec", err)
+			_, err = r.Step(context.Background(), ctx(), bad)
+			refused("Step", err)
+			// A broken model's sweep (the end-of-run read-back) carrying it.
+			refused("the sweep", r.sweep(context.Background(), ctx(), []Op{bad}))
+			if ran != 0 {
+				t.Fatalf("the handler ran %d time(s)", ran)
+			}
+			// Green beside it: the same operation without the declaration runs.
+			good := bad
+			good.Params = map[string]string{"volume": "a"}
+			if _, err := r.Exec(context.Background(), ctx(), good); err != nil || ran != 1 {
+				t.Fatalf("an ordinary operation: %v (ran %d)", err, ran)
+			}
+			// A replay of a recorded step that carries it.
+			src := filepath.Join(t.TempDir(), "src.jsonl")
+			h, err := tr.OpenHistory(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: map[string]any{"generator": "toy/1", "seed": "1", "ops": 1}})
+			_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_step", Volume: "a", Result: map[string]any{"opno": 1, "action": "write", "params": map[string]any{"volume": "a", "expect": expect}}})
+			seq, _ := h.Invoke(tr.HistoryRecord{Op: "X.write", Verb: "write", Volume: "a"})
+			_ = h.Complete(seq, tr.OutcomeUnknown, nil)
+			_ = h.Close()
+			ran = 0
+			_, err = r.Replay(context.Background(), ctx(), src)
+			refused("the replay", err)
+			if ran != 0 {
+				t.Fatalf("the replay ran the handler %d time(s)", ran)
+			}
+		})
 	}
 }

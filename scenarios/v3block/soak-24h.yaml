@@ -257,6 +257,14 @@ env:
   interval_seconds: "30"
   checkpoint_prefix: "cp"
   keep_last: "8"
+  # The run facts the run header records for the expectation rows: the
+  # master's lease settings (--workspace-max-clock-skew; 20s is its
+  # default; the TTL is the product's fixed workspace lease TTL, no flag
+  # sets it, recorded only), and retention: the session volume's
+  # checkpoints are pruned by its retention while keep_last > 0, the
+  # generator's pool and spare names have no retention policy.
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
   tree_exclude: "node_modules/.cache"
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
@@ -422,6 +430,7 @@ phases:
         node: host
         timeout: 3m
         save_as: bm_pid
+        env.SKEW: "{{ workspace_max_clock_skew }}"
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
@@ -434,7 +443,42 @@ phases:
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+            --workspace-rpc --workspace-max-clock-skew "$SKEW" --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+      # Listening is not serving: blockmaster accepts connections before it
+      # answers (its startup census, the spec's load). Wait, bounded, until
+      # it answers: v3ctl resolve of a volume not created yet answers refused
+      # (NotFound, exit 1) once it serves; a transport failure is unknown
+      # (exit 3) and is retried.
+      - action: exec
+        node: host
+        timeout: 4m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        # The wait's bound, seconds: checked before each call, each call
+        # clamped to the time left (at most 10 s), an answer after it refused.
+        env.BOUND: "180"
+        cmd: |
+          set -u
+          end=$(( $(date +%s) + BOUND ))
+          while :; do
+            left=$(( end - $(date +%s) ))
+            [ "$left" -gt 0 ] || { echo "blockmaster did not answer within $BOUND s: $(tail -c 300 "$WORK/log/serve-wait.json" 2>/dev/null)" >&2; exit 1; }
+            call=$left; [ "$call" -gt 10 ] && call=10
+            "$WORK/bin/v3ctl" resolve --master 127.0.0.1:$MP --volume v001 --timeout "${call}s" > "$WORK/log/serve-wait.json" 2>&1; rc=$?
+            [ "$(date +%s)" -lt "$end" ] || { echo "blockmaster answered (exit $rc) after the $BOUND s bound: refused" >&2; exit 1; }
+            case $rc in 0|1) echo "blockmaster serves (v3ctl resolve exit $rc)"; exit 0 ;; esac
+            left=$(( end - $(date +%s) )); pause=2; [ "$left" -lt "$pause" ] && pause=$left
+            [ "$pause" -gt 0 ] && sleep "$pause"
+          done
+      # The run's settings the checkers read from the history alone.
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        workspace_ttl: "{{ workspace_ttl }}"
+        workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
+        retention_keep_last: "{{ session_volume }}={{ keep_last }}"
+        retention_checkpoint: "{{ session_volume }}={{ checkpoint }}"
+        retention_off: "{{ gen_pool }} {{ spare_volumes }}"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).
   # The capacities against the budgets, before anything consumes them:

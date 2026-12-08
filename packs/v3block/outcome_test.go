@@ -564,3 +564,122 @@ func TestV3ctlCreateKeepsUnshownCodesUnknown(t *testing.T) {
 		t.Error("v3ctl create does not refuse the reserved name (a checker requires that refusal)")
 	}
 }
+
+// The chunk-control answers of a full or busy store (remote_full,
+// queue_full, layout_busy, cut_stalled) are typed and retryable, but no
+// product line states that the call changed nothing, so each decodes
+// unknown. The test asks for more than unknown by absence: each (call,
+// code) the product can answer has its own explicit unknown row, the code
+// recorded on purpose with its reason (outcomes.json).
+func TestChunkStoreFullAndBusyAnswersAreExplicitUnknown(t *testing.T) {
+	chunkCut := opPath{"cut", "ops chunk cut"}
+	body := func(code, msg string) string {
+		return `{"code":"` + code + `","message":"` + msg + `","retryable":true}`
+	}
+	for _, c := range []struct {
+		op        opPath
+		code, msg string
+	}{
+		{chunkCut, "remote_full", "storage: chunk store full: chunkstore: assign: no free volumes left"},
+		{chunkSnapshot, "remote_full", "storage: chunk store full: chunkstore: assign: no free volumes left"},
+		{chunkCut, "cut_stalled", "storage: cut_stalled"},
+		{chunkSnapshot, "cut_stalled", "storage: cut_stalled"},
+		{chunkCut, "layout_busy", "layout: another transaction is open: clean(c-1)"},
+		{chunkSnapshot, "layout_busy", "layout: another transaction is open: clean(c-1)"},
+		{chunkCut, "queue_full", "layout: another transaction is open: pending list queue is full"},
+		{chunkSnapshot, "queue_full", "layout: another transaction is open: pending list queue is full"},
+		{chunkSnapDelHolder, "layout_busy", "layout: another transaction is open"},
+		{chunkSnapDelStore, "layout_busy", "layout: another transaction is open"},
+		{chunkSnapDelHolder, "queue_full", "layout: another transaction is open: pending list queue is full"},
+		{chunkSnapDelStore, "queue_full", "layout: another transaction is open: pending list queue is full"},
+	} {
+		if got, _ := chunkOutcome(c.op, body(c.code, c.msg), 1); got != tr.OutcomeUnknown {
+			t.Errorf("%s from %s: %s, want unknown", c.code, c.op, got)
+		}
+		if !outcomes.hasRow(c.op.action, c.op.path, c.code, "unknown") {
+			t.Errorf("%s from %s: no explicit unknown row (unknown only by absence)", c.code, c.op)
+		}
+	}
+}
+
+// queue_full on a cut or a snapshot has no product emitter at the pin: only
+// the snapshot delete's intent emits it, and the list publication that
+// would is called by no product path. Those two rows say so (no_emitter,
+// with the code lines), so an answer there is a finding to report, never
+// a known environment answer. Exactly those rows carry the mark, and the
+// loader refuses the mark on a row that is not unknown or that cites no code.
+func TestQueueFullWithoutAnEmitterIsMarked(t *testing.T) {
+	var marked []string
+	for _, r := range outcomes.Rows {
+		if r.NoEmitter != "" {
+			marked = append(marked, r.Action+" "+r.Code)
+			if r.Outcome != "unknown" || !strings.Contains(r.NoEmitter, ".go:") {
+				t.Errorf("%s %s: no_emitter %q on a %s row", r.Action, r.Code, r.NoEmitter, r.Outcome)
+			}
+		}
+	}
+	if strings.Join(marked, ", ") != "cut queue_full, snapshot queue_full" {
+		t.Errorf("rows marked no_emitter: %v, want the cut and snapshot queue_full rows", marked)
+	}
+	for name, row := range map[string]string{
+		"a refused row": `{"action": "cut", "path": "ops chunk cut", "code": "x", "outcome": "refused", "cite": "a.go:1", "no_emitter": "b.go:2"}`,
+		"no code line":  `{"action": "cut", "path": "ops chunk cut", "code": "x", "outcome": "unknown", "cite": "a.go:1", "no_emitter": "nothing calls it"}`,
+	} {
+		if _, err := loadOutcomes([]byte(`{"product": "p", "read_at": "r", "rows": [` + row + `]}`)); err == nil {
+			t.Errorf("red control, %s: loaded", name)
+		}
+	}
+	green := `{"action": "cut", "path": "ops chunk cut", "code": "x", "outcome": "unknown", "cite": "a.go:1", "no_emitter": "b.go:2 (no caller)"}`
+	if _, err := loadOutcomes([]byte(`{"product": "p", "read_at": "r", "rows": [` + green + `]}`)); err != nil {
+		t.Errorf("green control: %v", err)
+	}
+}
+
+// cut_busy from a cut is the product's admission refusal: the holder
+// answers it before admission (a manual handle limit, a live detach
+// handle, the capture lock held), deletes the handle it reserved, and the
+// CLI exits 4 only while it holds no cut id. Nothing was cut, so it
+// decodes refused, from an explicit row. The same code from a snapshot
+// has no such row and stays unknown (the red control).
+func TestCutBusyIsTheCutsAdmissionRefusal(t *testing.T) {
+	chunkCut := opPath{"cut", "ops chunk cut"}
+	busy := `{"code":"cut_busy","message":"storage: cut_busy: handles_full","retryable":true}`
+	if got, _ := chunkOutcome(chunkCut, busy, 4); got != tr.OutcomeRefused {
+		t.Errorf("cut_busy from a cut: %s, want refused", got)
+	}
+	if !outcomes.hasRow("cut", "ops chunk cut", "cut_busy", "refused") {
+		t.Error("cut_busy from a cut: no explicit refused row")
+	}
+	if got, _ := chunkOutcome(chunkSnapshot, busy, 4); got != tr.OutcomeUnknown {
+		t.Errorf("cut_busy from a snapshot: %s, want unknown", got)
+	}
+	// The row is keyed on the CLI's exit 4 too: a cut_busy the CLI ends
+	// with another exit (after it printed a cut id) never matches it.
+	for _, exit := range []int{1, 3} {
+		if got, _ := chunkOutcome(chunkCut, busy, exit); got != tr.OutcomeUnknown {
+			t.Errorf("cut_busy from a cut with exit %d: %s, want unknown", exit, got)
+		}
+	}
+}
+
+// A row's exit narrows a refusal to the calls that ended with that exit;
+// on an unknown row it is refused at load, as message_contains is.
+func TestOutcomeRowExitNarrowsARefusalOnly(t *testing.T) {
+	const head = `{"product": "block", "read_at": "x", "about": "a", "rows": [`
+	ok := head + `{"action": "cut", "path": "ops chunk cut", "code": "busy", "outcome": "refused", "exit": 4, "cite": "x.go:1", "why": "w"}]}`
+	tab, err := loadOutcomes([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := opPath{"cut", "ops chunk cut"}
+	if got, _ := tab.decideExit(p, "busy", "m", 4); got != tr.OutcomeRefused {
+		t.Errorf("exit 4: %s, want refused", got)
+	}
+	if got, _ := tab.decideExit(p, "busy", "m", 1); got != tr.OutcomeUnknown {
+		t.Errorf("exit 1: %s, want unknown", got)
+	}
+	bad := head + `{"action": "cut", "path": "ops chunk cut", "code": "busy", "outcome": "unknown", "exit": 4, "cite": "x.go:1", "why": "w"}]}`
+	if _, err := loadOutcomes([]byte(bad)); err == nil || !strings.Contains(err.Error(), "exit narrows a refusal only") {
+		t.Errorf("an exit on an unknown row: err %v, want refused at load", err)
+	}
+}

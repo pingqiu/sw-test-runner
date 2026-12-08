@@ -1,0 +1,563 @@
+# L-7, capacity storm (C3), judged by the overload judge
+# (checkers/overload_judge.py --cell capacity), one judgment per rated
+# step. A SKELETON: lab only, never run on a workstation; it wires the
+# judge's producers.
+#
+# weed 4.56 only. One host, N volumes (count: the smoke's volume count, the
+# same N at every step; pool names them v001..v00N), one holder each, a
+# small store (weed_volume_max slots of weed_volume_size_mb), M2's setup and
+# teardown. The load (v3_capacity_load): per volume, writes of the load's
+# lbas (load_lbas, below load_blocks; the probe lbas lie above) and a cut
+# every cut_every writes, one cut in flight per volume, writes going on
+# during a cut (the WAL serves them); each a typed operation in the
+# history. The rate is stepped, not N. The steps, in order:
+#   - baseline: closed loop at inflight 1 until each verb (write, cut) has
+#     baseline_min_ok ok completions (the judge's 2x latency bound needs
+#     MIN_BASELINE of each), baseline_duration its cap; its achieved rate
+#     saved as measured_rate. It measures; it has no fill and no add, so
+#     the judge gives it L1-L3 (and START, VERSION, COVERAGE) and prints
+#     L4 and U5 not applicable.
+#   - 1x, 2x: the open loop at the base rate x 1 and x 2 under the in-flight
+#     cap load_max_inflight (a slot the cap blocks is shed and counted).
+#     The base rate is recorded_rate when set: the baseline measured in the
+#     smoke on the gate's box class and build, the median of at least 3
+#     runs, recorded before any gate run and never re-measured inside the
+#     gate window (Q3). Unset, the base is this run's measured_rate and the
+#     summary says rate_source this_run (a gate run on it is not a gate
+#     result). Each step: the load until the store is full (a load cut
+#     answering remote_full, or a store sample with no writable volume),
+#     then hold more (fill_max caps the fill; not full by then, the step
+#     skips the add and the load after it, and the judge answers UNKNOWN:
+#     the cell did not run); then the capacity add, a further weed volume
+#     server (v3_op_weed_volume_add: a ledgered process, torn down by its
+#     recorded name; verb store_add; weed-volume-2 at 1x, weed-volume-3 at
+#     2x, each on free ports of the run's block and its own directory, with
+#     add_max slots); then the load again for after_duration, each volume's
+#     cut first, so every volume has a cut within L4's 60 s of the add's ok
+#     answer (cut_timeout_seconds below 60). hold + the add + after fit the
+#     judge's 900 s window after the first full answer (U5). Before the
+#     2x window opens, a room add (weed-volume-room, add_max slots) when 1x
+#     filled the store: the 1x after-load can fill the 1x add's slots, and
+#     2x must start with room to fill.
+# Each step is v3_load_step start (crash none), its window, v3_load_step
+# stop; then the step's end: every live volume's probe lbas read (the typed
+# read that settles an unknown probe write), observed and verified, and a
+# hold of recovery_hold.
+# Beside all the steps (v3_background): the resource sampler (holders, the
+# host's memory, and the store sample: the weed master's writable volumes)
+# and the probe series. After the teardown the history is closed and
+# judged: the history checkers, and the overload judge on baseline, 1x and 2x
+# (--cell capacity --recovery-from store_add: L4 from the add's ok record,
+# each volume's next load cut answering ok within 60 s; U5 the window
+# after the first full answer) against budgets.json (written below from
+# the env, exactly the judge's BUDGET_KEYS).
+# The store's version is read, not only stated: v3_weed_version records
+# what the run's weed binary reports beside weed_version (the judge's
+# VERSION line: another version is UNKNOWN, environment: version).
+#
+# Sizing (unmeasured until the smoke): the baseline's slowest operation is
+# taken as baseline_op_seconds, so baseline_duration gives at least
+# baseline_min_ok cuts (a test states the arithmetic); the baseline uploads
+# at most (baseline_min_ok + N) cuts of cut_every 4 MiB chunks, under half
+# the store, so 1x starts with room to fill.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l7a -env recorded_rate=<ops/s> \
+#     scenarios/v3block/l7-capacity-storm.yaml
+#
+# A baseline-only run (a measured rate toward the recorded_rate median,
+# Q3): the same command with -env steps=baseline and without
+# recorded_rate; the rated steps dispatch nothing and the judge reads
+# no 1x or 2x window (UNKNOWN), so the run never PASSes.
+
+name: v3block-l7-capacity-storm
+timeout: 3h
+always_timeout: 20m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  # The store's declared version: U5 and the put refused just after the
+  # add were measured on 4.52 and 4.56; this cell runs 4.56.
+  weed_version: "4.56"
+  port_base: "20000"
+  run_tag: ""
+  # The overload judge times recovery and latency: the host alone.
+  exclusive: "true"
+  work_prefix: "/root/l7-run-"
+  # N, the smoke's volume count, and its names (v001..v00N, checked below).
+  count: "4"
+  pool: "v001 v002 v003 v004"
+  # The store: weed_volume_max slots of weed_volume_size_mb (2 GiB); each
+  # capacity add brings add_max more slots.
+  weed_volume_size_mb: "64"
+  weed_volume_max: "32"
+  add_max: "8"
+  # The load: its lbas (one per write, each the first block of a 4 MiB
+  # chunk), the range the probe lbas stay out of, the writes per cut and
+  # each cut's own timeout (inside L4's 60 s).
+  load_lbas: "0 1024"
+  load_blocks: "2048"
+  cut_every: "2"
+  cut_timeout_seconds: "50"
+  load_max_inflight: "64"
+  # The baseline: until baseline_min_ok ok writes and cuts (the judge's
+  # MIN_BASELINE), baseline_duration its cap, sized on baseline_op_seconds.
+  baseline_min_ok: "100"
+  baseline_duration: "15m"
+  baseline_op_seconds: "2s"
+  # The rated steps: the fill's cap, the hold after the first full answer,
+  # the load after the add (the cell row's 300 s each).
+  fill_max: "30m"
+  hold: "300s"
+  after_duration: "300s"
+  # The 1x base rate, operations per second: the recorded baseline (see
+  # the header). Empty: this run's measured baseline, rate_source this_run.
+  recorded_rate: ""
+  # steps: all runs every step; baseline runs the baseline only (no rated
+  # load, add or crash), a measured rate toward the recorded_rate median
+  # (Q3). The judge then reads no 1x or 2x window (UNKNOWN).
+  steps: "all"
+  # Each fill's answer (full or not_full), set by the step.
+  full_1x: ""
+  full_2x: ""
+  # The probe series: its lbas (at or above load_blocks), its period (the
+  # spec's 10 s) and its client (never the load's). The sampler's period.
+  # Both run at most series_cap_seconds.
+  probe_lbas: "3000"
+  probe_every_seconds: "10"
+  probe_client: "probe"
+  sample_seconds: "10"
+  series_cap_seconds: "10800"
+  probe_lead: "60s"
+  recovery_hold: "90s"
+  # The overload judge's budget lines (the scenario's, BUDGET_KEYS).
+  min_samples: "30"
+  rss_mib_max: "128"
+  rss_slope_mib_h_max: "2"
+  host_mem_pct_max: "80"
+  fds_max: "1024"
+  # Each judge step's bound.
+  judge_timeout: "10m"
+  # The history checkers on the whole run: C0's structural subset (every
+  # invoke completed, no fault left applied, a fault operation not ok is a
+  # runner failure). The history is concurrent, so C0's refusal rule and C1
+  # are written not applicable (the judge step names the precondition): the
+  # data is the overload judge's L1 on the probe view, the load's answers
+  # its L3 (the outcomes table).
+  checkers: "C0S"
+  chunk_path: "/l7"
+  # The product's chunk collection and replication (its weed layout), given
+  # to the blockmaster and to the store sample: the sample counts only
+  # that layout's writable volumes. 000 is the weed master's default here.
+  chunk_collection: ""
+  chunk_replication: "000"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  count: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  steps: ["all", "baseline"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      # Refused before anything is acquired: a pool that is not
+      # v001..v<count>.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.COUNT: "{{ count }}"
+        env.POOL: "{{ pool }}"
+        cmd: |
+          set -eu
+          want=""; for i in $(seq 1 "$COUNT"); do want="$want v00$i"; done
+          [ "$(echo $POOL)" = "$(echo $want)" ] || { echo "pool '$POOL' is not v001..v00$COUNT" >&2; exit 2; }
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ pool }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # A free port of the run's block for the capacity adds (the
+      # listeners take +0..+3, the volumes +10 on): weed master port + 4.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_port_1x
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "4"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_grpc_port_1x
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "5"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_port_2x
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "6"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_grpc_port_2x
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "7"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_port_room
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "8"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: add_grpc_port_room
+        env.MP: "{{ weed_master_port }}"
+        env.OFF: "9"
+        cmd: echo $((MP + OFF))
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}}'
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
+          python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          cat "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/l7-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+      - {action: v3_weed_version, node: host, weed: "{{ weed }}", declared: "{{ weed_version }}"}
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.CC: "{{ chunk_collection }}"
+        env.CR: "{{ chunk_replication }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            --chunk-collection "$CC" --chunk-replication "$CR"
+      # Listening is not serving: blockmaster accepts connections before it
+      # answers (its startup census, the spec's load). Wait, bounded, until
+      # it answers: v3ctl resolve of a volume not created yet answers refused
+      # (NotFound, exit 1) once it serves; a transport failure is unknown
+      # (exit 3) and is retried.
+      - action: exec
+        node: host
+        timeout: 4m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        # The wait's bound, seconds: checked before each call, each call
+        # clamped to the time left (at most 10 s), an answer after it refused.
+        env.BOUND: "180"
+        cmd: |
+          set -u
+          end=$(( $(date +%s) + BOUND ))
+          while :; do
+            left=$(( end - $(date +%s) ))
+            [ "$left" -gt 0 ] || { echo "blockmaster did not answer within $BOUND s: $(tail -c 300 "$WORK/log/serve-wait.json" 2>/dev/null)" >&2; exit 1; }
+            call=$left; [ "$call" -gt 10 ] && call=10
+            "$WORK/bin/v3ctl" resolve --master 127.0.0.1:$MP --volume v001 --timeout "${call}s" > "$WORK/log/serve-wait.json" 2>&1; rc=$?
+            [ "$(date +%s)" -lt "$end" ] || { echo "blockmaster answered (exit $rc) after the $BOUND s bound: refused" >&2; exit 1; }
+            case $rc in 0|1) echo "blockmaster serves (v3ctl resolve exit $rc)"; exit 0 ;; esac
+            left=$(( end - $(date +%s) )); pause=2; [ "$left" -lt "$pause" ] && pause=$left
+            [ "$pause" -gt 0 ] && sleep "$pause"
+          done
+
+  # Every live volume created and attached (v00k when count >= k).
+  - name: volumes
+    actions:
+      - {action: v3_op_create, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: v3_op_attach, node: host, volume: v008, when: {var: count, in: ["8"]}}
+
+  # The sampler and the probe series, beside every step until series-stop.
+  - name: series-start
+    actions:
+      - action: v3_background
+        node: host
+        mode: start
+        name: sampler
+        run: v3_sample_resources
+        volumes: "{{ pool }}"
+        master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        store_collection: "{{ chunk_collection }}"
+        store_replication: "{{ chunk_replication }}"
+        interval_seconds: "{{ sample_seconds }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - action: v3_background
+        node: host
+        mode: start
+        name: probes
+        run: v3_probe_series
+        volumes: "{{ pool }}"
+        lbas: "{{ probe_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        every_seconds: "{{ probe_every_seconds }}"
+        probe_client: "{{ probe_client }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - {action: sleep, node: host, duration: "{{ probe_lead }}"}
+
+  - name: step-baseline
+    actions:
+      - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
+      - {action: v3_capacity_load, node: host, step: baseline, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ baseline_duration }}", min_ok: "{{ baseline_min_ok }}", inflight: "1", save_as: measured_rate}
+      - {action: v3_load_step, node: host, step: baseline, edge: stop}
+  - name: step-baseline-end
+    actions: &step_end
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v002, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v003, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v004, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v005, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v006, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v007, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v008, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["8"]}}
+      - {action: v3_op_observe, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: v3_op_verify, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: sleep, node: host, duration: "{{ recovery_hold }}"}
+
+
+  - name: step-1x
+    actions:
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", save_as: full_1x, when: {var: steps, equals: all}}
+      # The capacity add, how an operator adds capacity: L4's anchor.
+      - action: v3_op_weed_volume_add
+        node: host
+        name: weed-volume-2
+        weed: "{{ weed }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        port: "{{ add_port_1x }}"
+        grpc_port: "{{ add_grpc_port_1x }}"
+        dir: "{{ work }}/weed/v-add-1x"
+        max: "{{ add_max }}"
+        when: {var: full_1x, equals: full}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_duration }}", cut_first: "true", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", when: {var: full_1x, equals: full}}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop, when: {var: steps, equals: all}}
+  - name: step-1x-end
+    actions: *step_end
+
+  - name: step-2x
+    actions:
+      # The room for 2x, before its window opens: the 1x after-load can fill
+      # the 1x add's slots, and a 2x started on a full store measures no
+      # fill. Only when 1x filled the store; outside the 2x window, so no 2x
+      # line reads it and L4's anchor stays the 2x add.
+      - action: v3_op_weed_volume_add
+        node: host
+        name: weed-volume-room
+        weed: "{{ weed }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        port: "{{ add_port_room }}"
+        grpc_port: "{{ add_grpc_port_room }}"
+        dir: "{{ work }}/weed/v-add-room"
+        max: "{{ add_max }}"
+        when: {var: full_1x, equals: full}
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", save_as: full_2x, when: {var: steps, equals: all}}
+      # The capacity add, how an operator adds capacity: L4's anchor.
+      - action: v3_op_weed_volume_add
+        node: host
+        name: weed-volume-3
+        weed: "{{ weed }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        port: "{{ add_port_2x }}"
+        grpc_port: "{{ add_grpc_port_2x }}"
+        dir: "{{ work }}/weed/v-add-2x"
+        max: "{{ add_max }}"
+        when: {var: full_2x, equals: full}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_duration }}", cut_first: "true", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", when: {var: full_2x, equals: full}}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop, when: {var: steps, equals: all}}
+  - name: step-2x-end
+    actions: *step_end
+
+  - name: series-stop
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes}
+      - {action: v3_background, node: host, mode: stop, name: sampler}
+
+  # The series first (a run that failed between their start and stop),
+  # then only what this run acquired.
+  - name: teardown
+    always: true
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # The history closed, then judged: the history checkers on the whole run,
+  # and the overload judge's capacity cell on 1x and 2x (each its own
+  # verdict file; exit 0 PASS, 1 FAIL, 3 UNKNOWN).
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        env.NA: "concurrent history: one-at-a-time precondition"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell capacity --recovery-from store_add --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell capacity --recovery-from store_add --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell capacity --recovery-from store_add --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"

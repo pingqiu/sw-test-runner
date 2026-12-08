@@ -59,6 +59,7 @@ func RegisterPack(r *tr.Registry) {
 	// Typed operations (ops.go): one operator operation on one volume, each
 	// recording invoke and complete in the run's history; they decide nothing.
 	r.RegisterFunc("v3_op_spec", tr.TierDevOps, v3OpSpec)
+	r.RegisterFunc("v3_renew_volumes", tr.TierDevOps, v3RenewVolumes)
 	r.RegisterFunc("v3_history_end", tr.TierBlock, v3HistoryEnd)
 	// The M1 random run (gen.go, genrun.go): proposals through the same typed operations.
 	r.RegisterFunc("v3_gen_run", tr.TierBlock, v3GenRun)
@@ -86,24 +87,41 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_cgroup_end", tr.TierDevOps, v3CgroupEnd)
 	// The soak's capacity preflight (capacity.go): refuses a run whose capacities are below its declared budgets.
 	r.RegisterFunc("v3_capacity_preflight", tr.TierDevOps, v3CapacityPreflight)
+	// The overload judge's producers: the step window (loadstep.go), the probe
+	// series (probeseries.go), and a long observer run beside the phases that
+	// follow, stopped by name (background.go).
+	r.RegisterFunc("v3_load_step", tr.TierBlock, v3LoadStep)
+	r.RegisterFunc("v3_probe_series", tr.TierBlock, v3ProbeSeries)
+	r.RegisterFunc("v3_background", tr.TierBlock, v3Background)
+	// The L-8 load: stepped-rate snapshot create and delete churn through the
+	// typed handlers, one load_summary at its end (churn.go).
+	r.RegisterFunc("v3_snapshot_churn", tr.TierBlock, v3SnapshotChurn)
+	// The L-7 capacity storm's write load (capacity_load.go).
+	r.RegisterFunc("v3_capacity_load", tr.TierBlock, v3CapacityLoad)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).
 	r.AddScenarioCheck(sessionCommitCheck)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
-		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),
+		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": probeSerial(driven("v3_op_write")), "v3_op_read": probeSerial(driven("v3_op_read")),
 		"v3_op_snapshot": driven("v3_op_snapshot"), "v3_op_snapshot_delete": driven("v3_op_snapshot_delete"), "v3_op_restore": driven("v3_op_restore"),
 		"v3_op_release": driven("v3_op_release"), "v3_op_retain": driven("v3_op_retain"), "v3_op_retain_policy": driven("v3_op_retain_policy"), "v3_op_stop": driven("v3_op_stop"), "v3_op_move": driven("v3_op_move"), "v3_op_move_same": driven("v3_op_move_same"), "v3_op_delete": driven("v3_op_delete"),
 		"v3_op_observe": driven("v3_op_observe"), "v3_op_cut": driven("v3_op_cut"), "v3_op_verify": driven("v3_op_verify"), "v3_op_verify_orphans": driven("v3_op_verify_orphans"), "v3_op_flush": driven("v3_op_flush"), "v3_op_fill": driven("v3_op_fill"), "v3_op_maintenance": driven("v3_op_maintenance"), "v3_op_ready": driven("v3_op_ready"), "v3_op_format_level": driven("v3_op_format_level"),
 		// Process faults (faults.go): kill and restart by recorded identity, and the healthy observation.
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_await_maintenance": v3OpAwaitMaintenance, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
+		// The exit of a volume's current holder after a start: its code and the product's reason (holderexit.go).
+		"v3_op_holder_exit": v3OpHolderExit,
 		// The format gate's operator commands (formatgate.go): finalize-format and retire-host.
 		"v3_op_finalize_format": v3OpFinalizeFormat, "v3_op_retire_host": v3OpRetireHost,
 		// A CPU profile of a volume's holder (cpuprofile.go): SIGUSR1 to its recorded identity.
 		"v3_op_cpu_profile": v3OpCpuProfile,
 		// A heap profile of a volume's holder (heapprofile.go): a GET of its lab route on the status listener.
 		"v3_op_heap_profile": v3OpHeapProfile,
+		// A second weed volume server through the run's ledger (weedadd.go): the capacity return of L-7.
+		"v3_op_weed_volume_add": v3OpWeedVolumeAdd,
+		// The store's version as its weed binary reports it (weedversion.go): the capacity cell's VERSION line.
+		"v3_weed_version": v3WeedVersion,
 		// Benchmark 1's scripted guest session with its checkpoint driver (session.go).
 		"v3_op_session": v3OpSession,
 		// Store faults (actions.json): a pause of the store process and its continue.

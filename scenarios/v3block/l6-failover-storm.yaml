@@ -1,0 +1,602 @@
+# L-6, failover storm (multi-volume cut at scale), judged by the overload
+# judge (checkers/overload_judge.py --cell failover), one judgment per step.
+# A SKELETON: lab only, never run on a workstation; it wires the judge's
+# producers.
+#
+# Many holders lose blockmaster at once, fence, and come back at once after
+# the heal: blockmaster's re-grant path (many expired leases re-granted
+# together after the barrier), the holders' fence path, and the renewals of
+# the volumes that were not cut, answered while the re-grants run.
+#
+# T8's single-host topology (m2-netcut.yaml / t8-netcut.yaml's build,
+# topology and master phases): host 0 is the run's network namespace,
+# blockmaster stays on the root's loopback. N volumes (count, the smoke's
+# volume count, the same N at every step: pool v001..v008), one holder each.
+# The run plan's group split (v3_run_plan cut_groups 2): host 0's holders
+# (cut_volumes, N/2 of them) halve into group A (K = N/4: cut_group_a) and
+# group B (K: cut_group_b), each dialing blockmaster through its own owned
+# TCP relay on the veth's root end (relay A on cut_relay_port, relay B on
+# cut_relay_port_b; scenarios/v3block/tcp-relay.py, two ledgered
+# instances); the other N/2 holders live on the root (host 1) and are never
+# cut: the bystanders. Q2 is option (c), two relays in one namespace; the
+# cut is by port per group, so a second namespace (option b) could be
+# added later without changing the judge.
+#
+# Chunk-backed holders only: every volume is created and attached by
+# v3_op_create / v3_op_attach, whose holder runs --durable-impl
+# walstore-chunk with --chunk-filer (packs/v3block/product/actions.json,
+# v3_op_attach argv). That is why a cut holder relaunches once per cut
+# (R3a): the restarted chunk holder has no start-wait deadline until
+# blockmaster's first reply (seaweed-block core/host/volume/master_wait.go:
+# 245-248 at d0504edd4, wired as the chunk start path), so it waits while
+# the cut holds and does not exit again. walstore (no chunk store) burns
+# its start limit there: the #13422 known issue, fixed in v1.1.4, not part
+# of this cell.
+#
+# The steps (the rate is the number of holders cut at once; N fixed):
+#   - baseline: no cut; the load and the probe series for
+#     baseline_duration (the judge's 2x latency bound needs 100 baseline
+#     completions of each kind).
+#   - 1x: the load for pre_seconds, then the cut of group A
+#     (v3_op_fault_apply_net grouped: its relay port as the only server
+#     port, its holders' data and ctrl as the host ports, its relay as the
+#     probe port), the load for hold_seconds (H = 60 s), the heal
+#     (v3_op_fault_restore_net grouped, the same probe port), the load for
+#     after_seconds.
+#   - 2x: the same with groups A and B in one table: both relays' ports,
+#     both groups' host ports, and both relay ports as probe ports, each
+#     relay's cut proven by its own probe (m0-own.sh cut with a probe port
+#     list, the probe field PORT:answer for each), both recorded; the
+#     judge's CUT line is UNKNOWN unless both are proven.
+# H = 60 s: a cut holder's last renewal is at or before the cut, so its
+# lease deadline is at most cut + 30 s (core/authority/authority.go:270)
+# and its re-grant barrier at most cut + 50 s (the deadline + the 20 s skew,
+# core/authority/workspace.go:485-489); at the heal every barrier has
+# passed, so recovery is timed from the heal (L4: every cut volume's probe
+# ok within 60 s of the heal's ok record, --recovery-from fault_restore).
+# From one heal to the next cut at least 600 s (after_seconds + the step's
+# end + recovery_hold_seconds + pre_seconds): the unit's start limit (10
+# starts in 600 s, deploy/systemd/sw-blockvolume.service:10-11) then sees at
+# most the initial start and one relaunch per cut in any window (a test).
+#
+# The probes sit on the holder's side of the cut, as in m2-netcut: the
+# guest in the root namespace reaches each host-0 holder's NVMe on the
+# namespace's address, and the NVMe and status ports are never in the cut
+# table (only the groups' relay ports and their holders' data and ctrl
+# ports are), so a cut volume's probe write is answered inside the cut
+# until its fence: answers before the fence are judged by C0/C1 (the
+# judge's L1, on the probe view), answers past it by the judge's FENCE
+# line (NH's V1 on the step's cut set), never marked not exercised.
+#
+# DEVIATIONS (declared; the run header records the first): the holder-host
+# identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised, host 0 is
+# registered with the relays' address too; a cut holder keeps weed and the
+# filer (the group cut drops only its relay and its holders' data and
+# ctrl), so the lease lapse alone is the fault this cell loads.
+#
+# The cluster's format level is read before any create
+# (v3_op_format_level, recorded) and the run refused unless it is 1: R3's
+# barrier arithmetic holds at level 1 only (at level 0 the barrier also
+# waits for the persisted lease horizon).
+#
+# The load (v3_capacity_load, closed loop at inflight 1, the same at every
+# step): writes of the load's lbas on every volume; cut_every is the
+# load's maximum, so it runs no cut in practice (a write load). Beside all
+# the steps (v3_background): the resource sampler and the probe series.
+# Each step is v3_load_step start (crash none: the cut's relaunches are no
+# kill), its window, v3_load_step stop; then the step's end: every volume's
+# probe lbas read (the typed read that settles an unknown probe write),
+# observed and verified, and a hold of recovery_hold_seconds. After the
+# teardown the history is closed and judged: the history checkers, and
+# the overload judge on baseline, 1x and 2x (--cell failover
+# --recovery-from fault_restore) against budgets.json (exactly the judge's
+# BUDGET_KEYS).
+#
+# Refused before anything is acquired: exclusive other than true, a pool
+# that is not v001..v<count>, cut_groups other than 2, steps spaced under
+# 600 s from a heal to the next cut, a hold under 60 s; after the plan, no
+# groups or no second relay; after the master starts, a format level other
+# than 1.
+#
+# One host, run as root (kernel NVMe/TCP, ip netns). Linux only.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed-4.56 -env port_base=22000 -env run_tag=l6a \
+#     scenarios/v3block/l6-failover-storm.yaml
+
+name: v3block-l6-failover-storm
+timeout: 3h
+always_timeout: 20m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  weed_version: "4.56"
+  port_base: "22000"
+  run_tag: ""
+  # The fence, re-grant and recovery bounds are timing rules: the host alone.
+  exclusive: "true"
+  work_prefix: "/root/l6-run-"
+  # N and its names; host 0's holders (N/2: groups A and B, K = N/4 each,
+  # split by the run plan in order); the rest are the bystanders.
+  count: "8"
+  pool: "v001 v002 v003 v004 v005 v006 v007 v008"
+  cut_volumes: "v001 v002 v003 v004"
+  cut_groups: "2"
+  # The cut (v3_op_fault_apply_net). Its fail-safe deletes the table by
+  # itself after cut_failsafe_seconds whatever happens to the run, and must
+  # exceed the longest cut (cut_max_seconds: the hold plus the load's
+  # stop) plus the re-grant barrier (regrant_seconds, checks.json recovery
+  # regrant).
+  cut_max_seconds: "120"
+  regrant_seconds: "65"
+  cut_failsafe_seconds: "300"
+  # The step's timeline, seconds: the load before the cut, the hold (H),
+  # the load after the heal, the hold after the step's end. From a heal to
+  # the next cut: after + the step's end + recovery_hold + pre >= 600.
+  pre_seconds: "240"
+  hold_seconds: "60"
+  after_seconds: "300"
+  recovery_hold_seconds: "120"
+  baseline_duration: "15m"
+  # The format level R3 needs.
+  format_level: "1"
+  # The load: its lbas (below load_blocks; the probe lbas lie above), and
+  # cut_every at the load's maximum (writes only in practice).
+  load_lbas: "0 1024"
+  load_blocks: "2048"
+  cut_every: "1073741824"
+  cut_timeout_seconds: "50"
+  # The probe series and the sampler.
+  probe_lbas: "3000"
+  probe_every_seconds: "10"
+  probe_client: "probe"
+  sample_seconds: "10"
+  series_cap_seconds: "10800"
+  probe_lead: "60s"
+  # The overload judge's budget lines (the scenario's, BUDGET_KEYS).
+  min_samples: "30"
+  rss_mib_max: "128"
+  rss_slope_mib_h_max: "2"
+  host_mem_pct_max: "80"
+  fds_max: "1024"
+  judge_timeout: "10m"
+  # The history checkers on the whole run: C0's structural subset (every
+  # invoke completed, no fault left applied, a fault operation not ok is a
+  # runner failure). The history is concurrent, so C0's refusal rule and C1
+  # are written not applicable (the judge step names the precondition): the
+  # data, and the fenced probes' not_ok / recovering declarations, are the
+  # overload judge's L1 (C0 and C1 on the probe view), the load's answers
+  # its L3.
+  checkers: "C0S"
+  chunk_path: "/l6"
+  chunk_collection: ""
+  chunk_replication: "000"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  # blockmaster on the root's loopback (host 0's groups dial their relays:
+  # v3_op_spec cut_master, cut_master_b); weed and the filer on the veth's
+  # root end.
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "{{ cut_root_addr }}:{{ weed_filer_grpc_port }}"
+  deviation: "the holder-host identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised; host 0 is registered with the relays' address too; a cut holder keeps weed and the filer (each group's cut drops only its relay and its holders' data and ctrl)"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      # The guard, before anything is acquired.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.EXCL: "{{ exclusive }}"
+        env.COUNT: "{{ count }}"
+        env.POOL: "{{ pool }}"
+        env.GROUPS: "{{ cut_groups }}"
+        env.PRE: "{{ pre_seconds }}"
+        env.HOLD: "{{ hold_seconds }}"
+        env.AFTER: "{{ after_seconds }}"
+        env.RH: "{{ recovery_hold_seconds }}"
+        cmd: |
+          set -eu
+          [ "$EXCL" = true ] || { echo "exclusive $EXCL: this scenario runs only with the host alone (exclusive true): refused before the claim" >&2; exit 2; }
+          want=""; for i in $(seq 1 "$COUNT"); do want="$want $(printf 'v%03d' "$i")"; done
+          [ "$(echo $POOL)" = "$(echo $want)" ] || { echo "pool '$POOL' is not v001..v$(printf '%03d' "$COUNT")" >&2; exit 2; }
+          [ "$GROUPS" = 2 ] || { echo "cut_groups $GROUPS: the failover cell cuts two groups (A at 1x, A and B at 2x): refused before the build" >&2; exit 2; }
+          for n in "$PRE" "$HOLD" "$AFTER" "$RH"; do case "$n" in ''|*[!0-9]*) echo "not a number of seconds: $n" >&2; exit 2 ;; esac; done
+          [ $((AFTER + RH + PRE)) -ge 600 ] || { echo "steps spaced $((AFTER + RH + PRE)) s from a heal to the next cut, under 600 s (the unit's start-limit window): refused before the build" >&2; exit 2; }
+          [ "$HOLD" -ge 60 ] || { echo "hold $HOLD s under 60 s: a re-grant barrier (cut + 50 s at most) may still run at the heal: refused before the build" >&2; exit 2; }
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ pool }}"
+        cut_volumes: "{{ cut_volumes }}"
+        cut_groups: "{{ cut_groups }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The topology the cuts need: two groups, two relays, on the T8 link.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.RA: "{{ cut_root_addr }}"
+        env.GA: "{{ cut_group_a }}"
+        env.GB: "{{ cut_group_b }}"
+        env.RPA: "{{ cut_relay_port }}"
+        env.RPB: "{{ cut_relay_port_b }}"
+        cmd: |
+          case "$RA" in 10.88.*.1) ;; *) echo "no T8 topology (the run plan set no cut_root_addr): refused" >&2; exit 2 ;; esac
+          [ -n "$GA" ] && [ -n "$GB" ] || { echo "no groups (cut_group_a '$GA', cut_group_b '$GB'): refused" >&2; exit 2; }
+          [ -n "$RPA" ] && [ -n "$RPB" ] && [ "$RPA" != "$RPB" ] || { echo "not two relays (A '$RPA', B '$RPB'): refused" >&2; exit 2; }
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 1m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NETNS: "{{ netns_name }}"
+        env.RA: "{{ cut_root_addr }}"
+        env.NA: "{{ cut_ns_addr }}"
+        env.VR: "{{ veth_root }}"
+        env.VN: "{{ veth_ns }}"
+        cmd: bash "$OWN" netns-up "$WORK" "$TOK" "$NETNS" "$RA" "$NA" "$VR" "$VN"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.LISTENERS: "{{ cut_listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}}'
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
+          python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
+      # FM's and C5's HEAD-write causes against the census of the product
+      # built above, before any cut (a net_cut scenario without it is
+      # refused at load).
+      - action: v3_census_check
+        node: host
+        product_src: "{{ product_src }}"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          # On the veth's root end: reachable from host 0's namespace and from the root.
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=$IP -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=$IP -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=$IP:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=$IP -port=$FP -port.grpc=$FG -master=$IP:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://$IP:$FP/l6-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+      - {action: v3_weed_version, node: host, weed: "{{ weed }}", declared: "{{ weed_version }}"}
+
+  - name: master
+    actions:
+      # Host 0 of each cut volume in the namespace, on its address; group A's
+      # holders dial relay A, group B's relay B.
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+        cut_volumes: "{{ cut_volumes }}"
+        cut_netns: "{{ netns_name }}"
+        cut_addr: "{{ cut_ns_addr }}"
+        cut_master: "{{ cut_master_a }}"
+        cut_volumes_b: "{{ cut_group_b }}"
+        cut_master_b: "{{ cut_master_b }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.MP: "{{ master_port }}"
+        env.RPA: "{{ cut_relay_port }}"
+        env.RPB: "{{ cut_relay_port_b }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.CC: "{{ chunk_collection }}"
+        env.CR: "{{ chunk_replication }}"
+        env.RELAY: "{{ runner_src }}/scenarios/v3block/tcp-relay.py"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          # On the root's loopback: an unauthenticated listener stays there.
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer $IP:$FG --chunk-path "$CP" \
+            --chunk-collection "$CC" --chunk-replication "$CR"
+          # Each group's way to it: its own owned relay on the veth's root end (single host only).
+          bash "$OWN" spawn "$WORK" "$TOK" relay-master $RPA -- python3 -I "$RELAY" $IP $RPA 127.0.0.1 $MP
+          bash "$OWN" spawn "$WORK" "$TOK" relay-master-b $RPB -- python3 -I "$RELAY" $IP $RPB 127.0.0.1 $MP
+      # Listening is not serving: blockmaster accepts connections before it
+      # answers (its startup census, the spec's load). Wait, bounded, until
+      # it answers: v3ctl resolve of a volume not created yet answers refused
+      # (NotFound, exit 1) once it serves; a transport failure is unknown
+      # (exit 3) and is retried.
+      - action: exec
+        node: host
+        timeout: 4m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        # The wait's bound, seconds: checked before each call, each call
+        # clamped to the time left (at most 10 s), an answer after it refused.
+        env.BOUND: "180"
+        cmd: |
+          set -u
+          end=$(( $(date +%s) + BOUND ))
+          while :; do
+            left=$(( end - $(date +%s) ))
+            [ "$left" -gt 0 ] || { echo "blockmaster did not answer within $BOUND s: $(tail -c 300 "$WORK/log/serve-wait.json" 2>/dev/null)" >&2; exit 1; }
+            call=$left; [ "$call" -gt 10 ] && call=10
+            "$WORK/bin/v3ctl" resolve --master 127.0.0.1:$MP --volume v001 --timeout "${call}s" > "$WORK/log/serve-wait.json" 2>&1; rc=$?
+            [ "$(date +%s)" -lt "$end" ] || { echo "blockmaster answered (exit $rc) after the $BOUND s bound: refused" >&2; exit 1; }
+            case $rc in 0|1) echo "blockmaster serves (v3ctl resolve exit $rc)"; exit 0 ;; esac
+            left=$(( end - $(date +%s) )); pause=2; [ "$left" -lt "$pause" ] && pause=$left
+            [ "$pause" -gt 0 ] && sleep "$pause"
+          done
+      # The cluster's format level as the master answers it, before any
+      # create (recorded), then the refusal unless it is format_level (1).
+      - {action: v3_op_format_level, node: host}
+      - action: exec
+        node: host
+        timeout: 1m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.WANT: "{{ format_level }}"
+        cmd: |
+          got=$("$WORK/bin/sw-block" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo "the format level could not be read: refused" >&2; exit 2; }
+          [ "$WANT" = 1 ] || { echo "format_level $WANT: R3's barrier arithmetic holds at level 1 only: refused" >&2; exit 2; }
+          [ "$got" = "format level $WANT" ] || { echo "the cluster answers '$got', not format level $WANT (R3's barrier arithmetic holds at level 1 only): refused before the first step" >&2; exit 2; }
+
+  # Every volume created and attached: chunk-backed holders (v3_op_attach).
+  - name: volumes
+    actions:
+      - {action: v3_op_create, node: host, volume: v001}
+      - {action: v3_op_attach, node: host, volume: v001}
+      - {action: v3_op_create, node: host, volume: v002}
+      - {action: v3_op_attach, node: host, volume: v002}
+      - {action: v3_op_create, node: host, volume: v003}
+      - {action: v3_op_attach, node: host, volume: v003}
+      - {action: v3_op_create, node: host, volume: v004}
+      - {action: v3_op_attach, node: host, volume: v004}
+      - {action: v3_op_create, node: host, volume: v005}
+      - {action: v3_op_attach, node: host, volume: v005}
+      - {action: v3_op_create, node: host, volume: v006}
+      - {action: v3_op_attach, node: host, volume: v006}
+      - {action: v3_op_create, node: host, volume: v007}
+      - {action: v3_op_attach, node: host, volume: v007}
+      - {action: v3_op_create, node: host, volume: v008}
+      - {action: v3_op_attach, node: host, volume: v008}
+
+  # The sampler and the probe series, beside every step until series-stop.
+  - name: series-start
+    actions:
+      - action: v3_background
+        node: host
+        mode: start
+        name: sampler
+        run: v3_sample_resources
+        volumes: "{{ pool }}"
+        master: "{{ master }}"
+        weed_master: "{{ cut_root_addr }}:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        store_collection: "{{ chunk_collection }}"
+        store_replication: "{{ chunk_replication }}"
+        interval_seconds: "{{ sample_seconds }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - action: v3_background
+        node: host
+        mode: start
+        name: probes
+        run: v3_probe_series
+        volumes: "{{ pool }}"
+        lbas: "{{ probe_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        every_seconds: "{{ probe_every_seconds }}"
+        probe_client: "{{ probe_client }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - {action: sleep, node: host, duration: "{{ probe_lead }}"}
+
+  - name: step-baseline
+    actions:
+      - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
+      - {action: v3_capacity_load, node: host, step: baseline, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ baseline_duration }}", inflight: "1"}
+      - {action: v3_load_step, node: host, step: baseline, edge: stop}
+  - name: step-baseline-end
+    actions: &step_end
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v001}
+      - {action: v3_op_verify, node: host, volume: v001}
+      - {action: v3_op_read, node: host, volume: v002, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v002}
+      - {action: v3_op_verify, node: host, volume: v002}
+      - {action: v3_op_read, node: host, volume: v003, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v003}
+      - {action: v3_op_verify, node: host, volume: v003}
+      - {action: v3_op_read, node: host, volume: v004, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v004}
+      - {action: v3_op_verify, node: host, volume: v004}
+      - {action: v3_op_read, node: host, volume: v005, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v005}
+      - {action: v3_op_verify, node: host, volume: v005}
+      - {action: v3_op_read, node: host, volume: v006, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v006}
+      - {action: v3_op_verify, node: host, volume: v006}
+      - {action: v3_op_read, node: host, volume: v007, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v007}
+      - {action: v3_op_verify, node: host, volume: v007}
+      - {action: v3_op_read, node: host, volume: v008, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
+      - {action: v3_op_observe, node: host, volume: v008}
+      - {action: v3_op_verify, node: host, volume: v008}
+      - {action: sleep, node: host, duration: "{{ recovery_hold_seconds }}s"}
+
+  # 1x: group A cut, held for H, healed.
+  - name: step-1x
+    actions:
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ pre_seconds }}s", inflight: "1"}
+      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}", grouped: "true", group_volumes: "{{ cut_group_a }}", group_server_ports: "{{ cut_server_ports_a }}", group_host_ports: "{{ cut_host_ports_a }}", group_probe_ports: "{{ cut_probe_port_a }}"}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ hold_seconds }}s", inflight: "1"}
+      - {action: v3_op_fault_restore_net, node: host, grouped: "true", group_probe_ports: "{{ cut_probe_port_a }}"}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_seconds }}s", inflight: "1"}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+  - name: step-1x-end
+    actions: *step_end
+
+  # 2x: groups A and B cut in one table, each relay proven by its own probe.
+  - name: step-2x
+    actions:
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ pre_seconds }}s", inflight: "1"}
+      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}", grouped: "true", group_volumes: "{{ cut_group_a }} {{ cut_group_b }}", group_server_ports: "{{ cut_server_ports_a }},{{ cut_server_ports_b }}", group_host_ports: "{{ cut_host_ports_a }},{{ cut_host_ports_b }}", group_probe_ports: "{{ cut_probe_port_a }},{{ cut_probe_port_b }}"}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ hold_seconds }}s", inflight: "1"}
+      - {action: v3_op_fault_restore_net, node: host, grouped: "true", group_probe_ports: "{{ cut_probe_port_a }},{{ cut_probe_port_b }}"}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_seconds }}s", inflight: "1"}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+  - name: step-2x-end
+    actions: *step_end
+
+  - name: series-stop
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes}
+      - {action: v3_background, node: host, mode: stop, name: sampler}
+
+  # The series first (a run that failed between their start and stop),
+  # then only what this run acquired: its processes, then its namespace and
+  # veth (a cut left behind goes with its fail-safe and the namespace).
+  - name: teardown
+    always: true
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # The run's declared deviation in the history, the history closed, then
+  # judged: the history checkers on the whole run, and the overload judge's
+  # failover cell on baseline, 1x and 2x (each its own verdict file; exit 0
+  # PASS, 1 FAIL, 3 UNKNOWN). The holder logs (WORK/vol, collected below
+  # as volume-logs) feed observations.regrant_writer_busy_log only.
+  - name: judge
+    always: true
+    actions:
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        deviation: "{{ deviation }}"
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        env.NA: "concurrent history: one-at-a-time precondition"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-baseline.json"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-1x.json"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-2x.json"

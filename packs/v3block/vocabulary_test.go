@@ -118,7 +118,7 @@ var vocabulary = map[string][]string{
 	".actions[].io": {"command", "as_root", "runner_deadline_seconds", "within_param", "cite", "ok_stdout", "failure", "result",
 		"result_unanswered", "after_ok", "parts"},
 	".actions[].io.command[]":          word,
-	".actions[].io.parts":              {"resolve", "before", "io", "io_wait", "after"},
+	".actions[].io.parts":              {"resolve", "resolve_scans", "resolve_slowest", "before", "io", "io_wait", "after"},
 	".actions[].io.after_ok":           {"netns", "command", "pick", "volume", "result", "before", "runner_deadline_seconds", "cite"},
 	".actions[].io.after_ok.command[]": word,
 	".actions[].process": {"op", "subject", "name", "cite", "argv", "log", "before", "owned", "ready", "after",

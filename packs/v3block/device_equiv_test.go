@@ -271,13 +271,13 @@ func TestDeclaredReadEquivalent(t *testing.T) {
 		{name: "expected refusal recorded", params: map[string]string{"volume": "v1", "lbas": "7", "expect": "refused"}, rules: ok},
 	})
 	cases = append(cases, devCases(commonErrorCases(one, ok))...)
-	checkDevEquivalent(t, "v3_op_read", v3OpReadFrozen, cases)
+	checkDevEquivalentAs(t, t, "v3_op_read", v3OpReadFrozen, cases, asReadParts)
 
 	blockActions.Deadline = func(time.Duration) time.Duration { return 150 * time.Millisecond }
 	deviceDeadlineFrozen = 150 * time.Millisecond
-	checkDevEquivalent(t, "v3_op_read", v3OpReadFrozen, []devCase{
+	checkDevEquivalentAs(t, t, "v3_op_read", v3OpReadFrozen, []devCase{
 		{eqCase: eqCase{name: "first stuck, survives", params: p, rules: ok}, stuck: "skip=0 ", unkillable: true},
-	})
+	}, asReadParts)
 }
 
 func TestDeclaredFlushEquivalent(t *testing.T) {
@@ -337,13 +337,13 @@ func TestDeviceEquivalenceRedControls(t *testing.T) {
 		},
 	} {
 		rep := &countReports{}
-		checkDevEquivalentTo(t, rep, "v3_op_read", frozen, c)
+		checkDevEquivalentAs(t, rep, "v3_op_read", frozen, c, asReadParts)
 		if rep.n == 0 {
 			t.Errorf("%s: not caught", name)
 		}
 	}
 	rep := &countReports{}
-	checkDevEquivalentTo(t, rep, "v3_op_read", v3OpReadFrozen, c)
+	checkDevEquivalentAs(t, rep, "v3_op_read", v3OpReadFrozen, c, asReadParts)
 	if rep.n != 0 {
 		t.Errorf("green twin: %d reports", rep.n)
 	}

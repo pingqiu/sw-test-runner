@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +67,9 @@ type opEnv struct {
 	// Per step, never per verb: any other refusal still fails the run.
 	expect   string
 	lockDirs bool
+	// expectRow is the generated operation's rule row (expect_row),
+	// recorded in its invocation as it is.
+	expectRow string
 	// The action's runner deadline (actions.json) and the guest's NVMe
 	// connect options.
 	deadline time.Duration
@@ -287,6 +291,7 @@ func opConfig(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv
 	e := opEnv{bin: opParam(act, actx, "bin_dir"), master: opParam(act, actx, "master"), filer: opParam(act, actx, "filer"),
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
+		expectRow: optionalParam(act, declared.ExpectRowParam),
 		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner"),
 		tlsDir: opParam(act, actx, "tls_dir")}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
@@ -320,6 +325,12 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 			args = map[string]any{}
 		}
 		args["expect"] = e.expect
+	}
+	if e.expectRow != "" {
+		if args == nil {
+			args = map[string]any{}
+		}
+		args[declared.ExpectRowParam] = e.expectRow
 	}
 	if err := declared.Check(ctx, e.node, actx.History, false); err != nil {
 		return nil, err
@@ -439,6 +450,9 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
+	if err := groupMaster(vs, strings.Fields(optionalParam(act, "cut_volumes")), strings.Fields(optionalParam(act, "cut_volumes_b")), optionalParam(act, "cut_master_b")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
 	if off, err := cutRelayOff(optionalParam(act, "cut_relay")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	} else if off && optionalParam(act, "cut_volumes") != "" {
@@ -452,7 +466,19 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	// The spec's order: blockvolume:<i> of the process faults is volume i here.
 	actx.Vars[specOrderVar] = strings.Join(names, " ")
-	for _, cmd := range specWriteCmds(path, specText(vs)) {
+	text := specText(vs)
+	// L-3's synthetic holders (synthetic_count, synthetic_addr,
+	// synthetic_base_port), after the real volumes: renewal.go.
+	syn, err := syntheticParams(act)
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	if syn != nil {
+		if text, err = withSynthetic(text, syn); err != nil {
+			return nil, fmt.Errorf("v3_op_spec: %w", err)
+		}
+	}
+	for _, cmd := range specWriteCmds(path, text) {
 		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
 			return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
 		}
@@ -555,6 +581,35 @@ func placeInNetns(vs []*opVolume, cut []string, ns, addr, master string) error {
 	return nil
 }
 
+// groupMaster points group B's holders at their own relay (v3_op_spec
+// cut_volumes_b, cut_master_b: v3_run_plan's cut_group_b and cut_master_b,
+// the failover cell's second group): host 0 of each volume of groupB, every
+// one of them a cut volume already placed in the namespace, dials master in
+// place of cut_master. Neither given: nothing changes; one without the
+// other is refused.
+func groupMaster(vs []*opVolume, cut, groupB []string, master string) error {
+	if len(groupB) == 0 && master == "" {
+		return nil
+	}
+	if len(groupB) == 0 || master == "" {
+		return fmt.Errorf("cut_volumes_b %q and cut_master_b %q: both or neither", strings.Join(groupB, " "), master)
+	}
+	if mh, mp, err := net.SplitHostPort(master); err != nil || mp == "" || net.ParseIP(mh) == nil || net.ParseIP(mh).To4() == nil || net.ParseIP(mh).IsLoopback() {
+		return fmt.Errorf("cut_master_b %q is not an IPv4 host:port outside loopback (group B's relay on the veth's root end)", master)
+	}
+	byName := map[string]*opVolume{}
+	for _, v := range vs {
+		byName[v.Name] = v
+	}
+	for _, n := range groupB {
+		if !slices.Contains(cut, n) || byName[n] == nil {
+			return fmt.Errorf("cut_volumes_b: %q is not one of cut_volumes", n)
+		}
+		byName[n].Hosts[0].Master = master
+	}
+	return nil
+}
+
 // cutRelayOff reads v3_op_spec's cut_relay: "" or "true" (the relay, the
 // default), "false" (none); anything else is refused.
 func cutRelayOff(v string) (bool, error) {
@@ -628,7 +683,7 @@ func portOf(addr string) string { return declared.PortOf(addr) }
 // restart: at it or above), AND the status and NVMe listeners are held by
 // it; a restart connects the kernel host only when no controller of the
 // volume's NQN is left.
-func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool) (string, map[string]any) {
+func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool, dispatched func()) (string, map[string]any) {
 	// A host in a namespace: its listeners, its launch and its status inside
 	// it; the guest (the scan, the connect, the device) stays in the root
 	// namespace and dials the host's NVMe address through the veth.
@@ -654,7 +709,15 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 	logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
 	// Through the unit wrapper (faults.go): the holder keeps its own pid, and
 	// its exit status lands in a per-launch file.
-	stdout, stderr, code, err := node.Run(ctx, holderLaunchCmd(argv, logPath))
+	// dispatched (if given) marks the launch's dispatch: called here, after
+	// the preparation, and again by a runner that holds the command for a
+	// session permit when it lets it go, so its last call is the dispatch.
+	lctx := ctx
+	if dispatched != nil {
+		dispatched()
+		lctx = atDispatch(ctx, dispatched)
+	}
+	stdout, stderr, code, err := node.Run(lctx, holderLaunchCmd(argv, logPath))
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
 		return fail("start: " + firstLine(stderr))

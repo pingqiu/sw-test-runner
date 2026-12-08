@@ -20,9 +20,12 @@ package v3block
 // taken), else the run is refused before any operation.
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,7 +36,7 @@ import (
 )
 
 var genHandlers = map[string]tr.ActionHandlerFunc{
-	"v3_op_create": blockActions.Handler("v3_op_create"), "v3_op_attach": blockActions.Handler("v3_op_attach"), "v3_op_write": blockActions.Handler("v3_op_write"), "v3_op_read": blockActions.Handler("v3_op_read"),
+	"v3_op_create": blockActions.Handler("v3_op_create"), "v3_op_attach": blockActions.Handler("v3_op_attach"), "v3_op_write": probeSerial(blockActions.Handler("v3_op_write")), "v3_op_read": probeSerial(blockActions.Handler("v3_op_read")),
 	"v3_op_snapshot": blockActions.Handler("v3_op_snapshot"), "v3_op_snapshot_delete": blockActions.Handler("v3_op_snapshot_delete"), "v3_op_restore": blockActions.Handler("v3_op_restore"),
 	"v3_op_stop": blockActions.Handler("v3_op_stop"), "v3_op_move": blockActions.Handler("v3_op_move"), "v3_op_delete": blockActions.Handler("v3_op_delete"), "v3_op_observe": blockActions.Handler("v3_op_observe"),
 	"v3_op_kill": blockActions.Handler("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_healthy": v3OpHealthy,
@@ -186,6 +189,7 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
+	g.m.answerCode = func(opno int, verb, volume string) string { return lastAnswerCode(actx.History, opno, verb, volume) }
 	r := genRunner("v3_gen_run", act.Node, g.m)
 	if g.Faulty() {
 		// A fault run plays the holder's unit (faults.go supervise) with the
@@ -255,13 +259,16 @@ func (m *blockModel) AfterStorePause(o GenOp) []GenOp {
 	if len(v.snaps) < MaxSnapshots-1 {
 		out = append(out, op("v3_op_snapshot", o.Volume, "name", fmt.Sprintf("%s-after%d", o.Volume, o.No)))
 	}
-	if m.held(v) && !oldPairs {
+	if !m.held(v) || oldPairs {
+		out = append(out, m.readsOf(v, sortedLBAs(v.dirty), "readback")...)
+		out = append(out, op("v3_op_stop", o.Volume))
+	} else {
 		m.hold.faults++ // the store pause's detach, deflected
-		return out
 	}
-	stop := op("v3_op_stop", o.Volume)
-	out = append(out, m.readsOf(v, sortedLBAs(v.dirty), "readback")...)
-	return append(out, stop)
+	for i := range out {
+		out[i] = withRow(out[i], "fault.after_store_pause")
+	}
+	return out
 }
 
 var (
@@ -285,10 +292,10 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 		}
 		switch action {
 		case "v3_op_write":
-			return op("v3_op_write", n, "lbas", "0", "round", fmt.Sprintf("f%d", m.drawn)), true
+			return withRow(op("v3_op_write", n, "lbas", "0", "round", fmt.Sprintf("f%d", m.drawn)), "fault.inop_write"), true
 		case "v3_op_snapshot":
 			if len(v.snaps) < MaxSnapshots-1 {
-				return op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), true
+				return withRow(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), "fault.inop_write"), true
 			}
 		}
 	}
@@ -296,3 +303,53 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 }
 
 var _ randomrun.Targeter = (*blockModel)(nil)
+
+// lastAnswerCode is the typed code (result.code, the declared decode's
+// error-body code) of operation opno's own answer in h: the completion
+// (Of) of the one invoke of verb on volume after the run's gen_step record
+// of opno (the latest such record: a later run's numbers start again), so a
+// concurrent operation of the same verb on the same volume is never read
+// for it; "" when there is none, when it carries no code, or when the
+// op's window holds more than one such invoke (which one is the op's is
+// not in the record; the snapshot delete declares no rerun, so a correct
+// run has one). Each call reads the whole history once, and the model
+// makes one call per pending-intent snapshot delete answered unknown
+// (busyAnswer).
+func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
+	if h == nil {
+		return ""
+	}
+	f, err := os.Open(h.Path())
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	code, in, inv, invokes := "", false, uint64(0), 0
+	s := bufio.NewScanner(f)
+	s.Buffer(make([]byte, 1<<20), 64<<20)
+	for s.Scan() {
+		var r tr.HistoryRecord
+		if json.Unmarshal(s.Bytes(), &r) != nil {
+			continue
+		}
+		switch {
+		case r.Kind == tr.HistoryObserve && r.Client == "gen" && r.Verb == "gen_step":
+			no, ok := r.Result["opno"].(float64)
+			in = ok && int(no) == opno
+			if in {
+				code, inv, invokes = "", 0, 0
+			}
+		case r.Kind == tr.HistoryInvoke && in && r.Verb == verb && r.Volume == volume:
+			inv = r.Seq
+			invokes++
+		case r.Kind == tr.HistoryComplete && inv != 0 && r.Of == inv:
+			code, _ = r.Result["code"].(string)
+		}
+	}
+	if invokes != 1 {
+		// More than one invoke of the verb on the volume in the op's own
+		// window: which one is the op's is not in the record, so no code.
+		return ""
+	}
+	return code
+}

@@ -29,11 +29,29 @@ import (
 // it could hide a product failure behind a declaration.
 const ScenarioOnlyExpect = "not_ok"
 
+// ProbeSeriesOnlyExpect is the expect value only the probe series declares
+// (packs/v3block/probeseries.go, a cut volume's probes after the heal) and
+// a generated, random, loop or replayed plan never may: expect
+// "recovering" excuses a refusal or no answer in C0 as well.
+const ProbeSeriesOnlyExpect = "recovering"
+
+// refusedExpect is why a generated plan may not declare expect v; "" when
+// it may.
+func refusedExpect(v string) string {
+	switch v {
+	case ScenarioOnlyExpect:
+		return "a written scenario step's only"
+	case ProbeSeriesOnlyExpect:
+		return "the probe series' only"
+	}
+	return ""
+}
+
 // CheckGenerated refuses an operation of a generated or random plan that
-// declares the scenario-only expect.
+// declares the scenario-only or the probe-series-only expect.
 func CheckGenerated(o Op) error {
-	if o.Params["expect"] == ScenarioOnlyExpect {
-		return fmt.Errorf("generated operation %s %s declares expect %q: that declaration is a written scenario step's only, never a generated plan's", o.Action, o.Volume, ScenarioOnlyExpect)
+	if why := refusedExpect(o.Params["expect"]); why != "" {
+		return fmt.Errorf("generated operation %s %s declares expect %q: that declaration is %s, never a generated plan's", o.Action, o.Volume, o.Params["expect"], why)
 	}
 	return nil
 }

@@ -57,8 +57,9 @@ type Subject interface {
 
 // LookupFunc decides a failed answer from the product's outcome table:
 // refused, refused_effect (with the documented effect: part, to, cite) or
-// unknown, for (action, path, code, message).
-type LookupFunc func(action, path, code, message string) (string, map[string]any)
+// unknown, for (action, path, code, message) of a call that ended with
+// exit (a row keyed on an exit matches only that exit).
+type LookupFunc func(action, path, code, message string, exit int) (string, map[string]any)
 
 // File is a product's actions description.
 type File struct {
@@ -1306,11 +1307,11 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	}
 	s := &scope{ctx: ctx, actx: actx, node: node, vals: map[string]string{}, subjects: map[string]Subject{}, params: act.Params, scripts: x.File.scripts}
 	expect := act.Params["expect"]
-	if expect != "" && expect != tr.OutcomeRefused && expect != ExpectNotOK {
-		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q or %q", name, expect, tr.OutcomeRefused, ExpectNotOK)
+	if expect != "" && expect != tr.OutcomeRefused && expect != ExpectNotOK && expect != ExpectRecovering {
+		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q, %q or %q", name, expect, tr.OutcomeRefused, ExpectNotOK, ExpectRecovering)
 	}
-	if expect == ExpectNotOK && a.Kind != "device" {
-		return nil, fmt.Errorf("%s: expect %q is a device step's (an I/O expected not to answer ok)", name, ExpectNotOK)
+	if (expect == ExpectNotOK || expect == ExpectRecovering) && a.Kind != "device" {
+		return nil, fmt.Errorf("%s: expect %q is a device step's (an I/O to a cut or recovering holder)", name, expect)
 	}
 	if a.Retry == nil && act.Params[AttemptParam] != "" {
 		return nil, fmt.Errorf("%s: %s is the driver's, for an action with a declared rerun only", name, AttemptParam)
@@ -1497,6 +1498,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
+		if val.Optional && t == "" {
+			continue // left out when it expands to "" (Value), as a process step's record
+		}
 		if val.Type == "int" {
 			n, err := strconv.Atoi(t)
 			if err != nil {
@@ -1509,6 +1513,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	}
 	if expect != "" {
 		args["expect"] = expect
+	}
+	if row := s.params[ExpectRowParam]; row != "" {
+		args[ExpectRowParam] = row
 	}
 	if err := Check(s.ctx, node, actx.History, false); err != nil {
 		return nil, err
@@ -1931,7 +1938,7 @@ func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
 		return tr.OutcomeUnknown, "", fmt.Sprintf("exit %d without an error body", code), nil
 	}
-	out, effect := lookup(action, path, e.Code, e.Message)
+	out, effect := lookup(action, path, e.Code, e.Message, code)
 	if out != tr.OutcomeRefusedEffect {
 		effect = nil
 	}

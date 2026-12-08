@@ -112,10 +112,16 @@ type IO struct {
 // Only io is required; before needs after_ok's before, after needs after_ok.
 type IOParts struct {
 	Resolve string `json:"resolve,omitempty"`
-	Before  string `json:"before,omitempty"`
-	IO      string `json:"io"`
-	IOWait  string `json:"io_wait,omitempty"`
-	After   string `json:"after,omitempty"`
+	// ResolveScans names the result field of the device lookup's scan
+	// states, run-length (ScanSummary: "absent*12,one"), and ResolveSlowest
+	// the field of its slowest scan, ns: why a lookup waited, an absent or
+	// incomplete device versus a present one found by a slow scan.
+	ResolveScans   string `json:"resolve_scans,omitempty"`
+	ResolveSlowest string `json:"resolve_slowest,omitempty"`
+	Before         string `json:"before,omitempty"`
+	IO             string `json:"io"`
+	IOWait         string `json:"io_wait,omitempty"`
+	After          string `json:"after,omitempty"`
 }
 
 // checkParts refuses parts that time a read the I/O does not make, or whose
@@ -144,7 +150,7 @@ func checkParts(io *IO) error {
 			taken[r.Before], taken[r.Before+"_unread"] = true, true
 		}
 	}
-	for _, n := range []string{p.Resolve, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After} {
+	for _, n := range []string{p.Resolve, p.ResolveScans, p.ResolveSlowest, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After} {
 		if n == "" || n == "_unread" {
 			continue
 		}
@@ -252,12 +258,28 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 // ok (an I/O to a holder that has fenced: it hangs to its runner deadline
 // or fails): recorded as args.expect, judged by C0 (an ok answer is the
 // finding; an unknown or a refusal is the expected outcome, not an
-// unresolved one). Its limits: a written scenario step's param only,
-// declared in the plan before the run, never generated (randomrun refuses
-// it at its execution boundary); a device action's only, and only where
+// unresolved one). Its limits: a written scenario step's param, declared
+// in the plan before the run, or the probe series' past a proven cut's
+// serving bound (packs/v3block/probeseries.go), never generated (randomrun
+// refuses it at its execution boundary); a device action's only, and only where
 // the action's not_ok_when holds (the step's host is the cut one); C0
 // accepts it only inside a proven cut of that host.
 const ExpectNotOK = "not_ok"
+
+// ExpectRecovering is the declaration of a device step to a cut volume
+// after the heal, before its first ok answer (its holder may still be
+// relaunching): recorded as args.expect, judged by C0 (an ok is the first
+// ok; a refusal or an unknown is accepted only where the history shows the
+// volume still recovering; an unknown write stays C6's and C1's, as it may
+// have been applied). The probe series' only (packs/v3block/probeseries.go),
+// never generated; a device action's only.
+const ExpectRecovering = "recovering"
+
+// ExpectRowParam names the rule row a generated operation's expected outcome
+// class comes from (the pack's expectation table). It is carried into the
+// operation's invoke args as it is, next to expect, so the verdict reads the
+// expectation from the history; the typed action never judges by it.
+const ExpectRowParam = "expect_row"
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
 func Pause(ctx context.Context, d time.Duration) bool {
@@ -527,8 +549,14 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		pn = *io.Parts
 	}
 	t0 := time.Now()
-	dev, why := x.DeviceOf(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	dev, why, scans := x.DeviceOfTrace(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
 	timed(pn.Resolve, t0)
+	if pn.ResolveScans != "" {
+		parts[pn.ResolveScans] = ScanSummary(scans)
+	}
+	if pn.ResolveSlowest != "" {
+		parts[pn.ResolveSlowest] = SlowestScan(scans)
+	}
 	if why != "" {
 		return tr.OutcomeUnknown, map[string]any{"detail": why}
 	}

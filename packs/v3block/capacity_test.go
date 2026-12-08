@@ -255,7 +255,7 @@ func TestSampleResourcesRecordsTheStoreCapacity(t *testing.T) {
 	node.storeStatus = dirStatus(300, 250, 3, 4)
 	node.storeUsed = "53687091200"
 	node.storeFree = strconv.FormatInt(150*gib, 10)
-	_, recs, err := sampleRun(t, node, map[string]string{"volumes": "v01 v02", "weed_master": "127.0.0.1:21000", "store_dir": "/w/weed/v"}, nil,
+	_, recs, err := sampleRun(t, node, map[string]string{"volumes": "v01 v02", "weed_master": "127.0.0.1:21000", "store_dir": "/w/weed/v", "store_collection": "", "store_replication": "000"}, nil,
 		func(h *tr.History, tick int) { endBoth(h) })
 	if err != nil {
 		t.Fatal(err)

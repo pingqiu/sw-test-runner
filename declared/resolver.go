@@ -276,32 +276,80 @@ func (x *Executor) DeviceScan(ctx context.Context, node Runner, name, subsystem 
 // DeviceOf waits up to bound until the subsystem has exactly one device and
 // returns it, or why not: an unreadable scan ends the wait at once.
 func (x *Executor) DeviceOf(ctx context.Context, node Runner, name, subsystem string, bound time.Duration) (string, string) {
+	dev, why, _ := x.DeviceOfTrace(ctx, node, name, subsystem, bound)
+	return dev, why
+}
+
+// ScanStep is one scan of a lookup: its state and how long the scan
+// command took (a present device found by a slow scan is a slow lookup, not
+// an absent device).
+type ScanStep struct {
+	State string
+	Ns    int64
+}
+
+// DeviceOfTrace is DeviceOf with every scan in order, its state (DeviceOne,
+// DeviceAbsent, DeviceIncomplete, DeviceUnreadable) and its duration: why
+// the lookup waited, for the record of the operation that used it.
+func (x *Executor) DeviceOfTrace(ctx context.Context, node Runner, name, subsystem string, bound time.Duration) (string, string, []ScanStep) {
 	r, err := x.resolver(name)
 	if err != nil {
-		return "", err.Error()
+		return "", err.Error(), nil
 	}
 	s := resolverScope(ctx, node, map[string]string{"subsystem": subsystem})
 	end := time.Now().Add(bound)
+	var scans []ScanStep
 	for {
+		t0 := time.Now()
 		state, dev, why := x.DeviceScan(ctx, node, name, subsystem)
+		scans = append(scans, ScanStep{State: state, Ns: time.Since(t0).Nanoseconds()})
 		if state == DeviceOne {
-			return dev, ""
+			return dev, "", scans
 		}
 		if state == DeviceUnreadable {
-			return "", why
+			return "", why, scans
 		}
 		if time.Now().After(end) {
 			if state == DeviceAbsent {
 				msg, _ := s.expand(r.Scan.NoDevice)
-				return "", msg
+				return "", msg, scans
 			}
-			return "", why
+			return "", why, scans
 		}
 		if !Pause(ctx, time.Duration(r.Scan.EveryMs)*time.Millisecond) {
 			msg, _ := s.expand(r.Scan.NoDeviceByDeadline)
-			return "", msg
+			return "", msg, scans
 		}
 	}
+}
+
+// ScanSummary is a lookup's scan states run-length: "absent*2,incomplete,one".
+func ScanSummary(scans []ScanStep) string {
+	var out []string
+	for i := 0; i < len(scans); {
+		j := i
+		for j < len(scans) && scans[j].State == scans[i].State {
+			j++
+		}
+		if j-i > 1 {
+			out = append(out, scans[i].State+"*"+strconv.Itoa(j-i))
+		} else {
+			out = append(out, scans[i].State)
+		}
+		i = j
+	}
+	return strings.Join(out, ",")
+}
+
+// SlowestScan is the longest scan of a lookup, ns (0 with no scan).
+func SlowestScan(scans []ScanStep) int64 {
+	var m int64
+	for _, s := range scans {
+		if s.Ns > m {
+			m = s.Ns
+		}
+	}
+	return m
 }
 
 // DeviceConnect connects the subsystem at address with options: "" or why

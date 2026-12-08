@@ -49,14 +49,18 @@
 #                                             (the longest cut the schedule draws) + BARRIER (the
 #                                             re-grant bound). Proven by the table listed AND a probe
 #                                             from the namespace to ROOT_ADDR:PROBE_PORT answering
-#                                             timeout. One JSON line {outcome, table, at_ns,
+#                                             timeout; PROBE_PORT may be a comma separated list (one
+#                                             relay per group of host 0's holders): each port probed,
+#                                             every one answering timeout, the probe field then
+#                                             PORT:answer for each. One JSON line {outcome, table, at_ns,
 #                                             failsafe_pid, failsafe_seconds, probe, error}: ok (exit
 #                                             0); refused (exit 2) when nothing was added (the table
 #                                             already exists, or the fail-safe could not be armed);
 #                                             unknown (exit 1) otherwise
 #   m0-own.sh uncut WORK TOKEN NETNS TABLE ROOT_ADDR PROBE_PORT
 #                                             delete that table; proven by the table absent AND the
-#                                             probe answering (open or refused, not timeout). Only a
+#                                             probe answering (open or refused, not timeout; each port
+#                                             of a PROBE_PORT list, as cut's). Only a
 #                                             PROVEN uncut stops the fail-safe (by its recorded
 #                                             identity); an unproven one leaves it armed, so the
 #                                             table still goes at its bound. JSON as cut's: ok (exit
@@ -200,6 +204,27 @@ probe() {
   elif printf '%s' "$out" | grep -q 'Connection refused'; then echo refused
   elif [ $rc = 124 ]; then echo timeout
   else echo "other:$rc"; fi
+}
+
+# probe_ports NETNS ADDR PORTS: probe's answer for one port; for a comma
+# separated list, PORT:answer for each port, comma separated (each relay's
+# cut proven by its own probe).
+probe_ports() {
+  case "$3" in *,*) ;; *) probe "$1" "$2" "$3"; return ;; esac
+  local p out=""
+  for p in $(printf '%s' "$3" | tr ',' ' '); do out="$out${out:+,}$p:$(probe "$1" "$2" "$p")"; done
+  echo "$out"
+}
+
+# all_answered ANSWERS WANT...: every answer of probe_ports' ANSWERS (the
+# bare one, or each PORT:answer) is one of WANT.
+all_answered() {
+  local s=$1 a; shift
+  [ -n "$s" ] || return 1
+  for a in $(printf '%s' "$s" | tr ',' ' '); do
+    case "$s" in *,*) a=${a#*:} ;; esac
+    case " $* " in *" $a "*) ;; *) return 1 ;; esac
+  done
 }
 
 # cut_json OUTCOME ERROR: the cut's or uncut's one JSON line.
@@ -534,7 +559,8 @@ cut)
   our_netns "$w" "$ns" || { cut_json refused "$ns is not a namespace of this run (WORK/netns): nothing cut"; exit 2; }
   case "$table" in [a-z]*) ;; *) cut_json refused "table $table"; exit 2 ;; esac
   mkdir -p "$w/log"
-  for n in "$fsec" "$maxcut" "$barrier" "$pport" "$@"; do case "$n" in ''|*[!0-9]*) cut_json refused "not a number: $n"; exit 2 ;; esac; done
+  for n in "$fsec" "$maxcut" "$barrier" "${pport//,/}" "$@"; do case "$n" in ''|*[!0-9]*) cut_json refused "not a number: $n"; exit 2 ;; esac; done
+  case "$pport" in ,*|*,|*,,*) cut_json refused "probe ports $pport: a comma separated list of numbers"; exit 2 ;; esac
   [ $# -gt 0 ] || { cut_json refused "no port to cut"; exit 2; }
   for port in "$@"; do [ "$port" != 22 ] || { cut_json refused "port 22 is never cut"; exit 2; }; done
   [ "$fsec" -gt $((maxcut + barrier)) ] || { cut_json refused "fail-safe ${fsec}s does not exceed the longest cut ${maxcut}s plus the barrier ${barrier}s"; exit 2; }
@@ -600,8 +626,8 @@ subprocess.run(["nsenter", "--net=/proc/self/fd/%d" % fd, "nft", "delete", "tabl
     cut_json unknown "nft add failed: $(head -1 "$w/log/cut.err"); the fail-safe deletes whatever was added"; exit 1
   fi
   listed=$(table_state "$ns" "$table")
-  pstate=$(probe "$ns" "$ra" "$pport")
-  if [ "$listed" = yes ] && [ "$pstate" = timeout ]; then cut_json ok ""; exit 0; fi
+  pstate=$(probe_ports "$ns" "$ra" "$pport")
+  if [ "$listed" = yes ] && all_answered "$pstate" timeout; then cut_json ok ""; exit 0; fi
   cut_json unknown "not proven: table listed $listed, probe to $ra:$pport answered $pstate"; exit 1 ;;
 uncut)
   w=$2 tok=$3 ns=$4 table=$5 ra=$6 pport=$7
@@ -620,11 +646,13 @@ uncut)
     ip netns exec "$ns" nft delete table inet "$table" 2> "$w/log/uncut.err"
   fi
   listed=$(table_state "$ns" "$table")
-  pstate=$(probe "$ns" "$ra" "$pport")
+  pstate=$(probe_ports "$ns" "$ra" "$pport")
   set -- $(ledger_proc "$w" cut-failsafe)
   fpid=${1:-0}
-  case "$listed:$pstate" in
-    no:open|no:refused)
+  proven=no
+  [ "$listed" = no ] && all_answered "$pstate" open refused && proven=yes
+  case "$proven" in
+    yes)
       # Proven: the fail-safe has nothing left to do, stopped by its
       # recorded identity.
       if [ -n "${1:-}" ] && [ "$(proc_state "$1" "$2")" = running ]; then kill "$1" 2> /dev/null; fi
