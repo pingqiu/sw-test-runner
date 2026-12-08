@@ -308,7 +308,8 @@ class KnownIssue(unittest.TestCase):
 class TypedBusy(unittest.TestCase):
     def run_busy(self, answer, fixed):
         build = base.run_seed(edit=lambda seed: seed.observe(0, 'run_header', {
-            'product_sha': 'build-of-record', 'typed_busy_build': fixed,
+            'product_sha': 'a' * 40, 'typed_busy_build': fixed,
+            'product_contains': ['7ee43b691f7d887c4e34d1adecdfd2cefd85689e'],
         }))
         renewals = Renewer(4).schedule(
             answer=lambda v, k, t: answer(v, k, t) if (v, k) == ('s0001', 0) else None,

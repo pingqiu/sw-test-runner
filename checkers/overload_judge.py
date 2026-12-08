@@ -643,7 +643,8 @@ def p1_in(recs):
 def typed_busy_build(recs):
     """The run header reports both signals from the master build commit."""
     header = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None)
-    return bool(header and (header.get('result') or {}).get('typed_busy_build') is True)
+    facts = (header.get('result') or {}) if header else {}
+    return bool(facts.get('product_sha') and facts.get('typed_busy_build') is True)
 
 
 def served_since(recs, vol, launch_ns, before):

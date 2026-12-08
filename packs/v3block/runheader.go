@@ -109,6 +109,9 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	if v := act.Params["typed_busy_build"]; v != "" {
+		if _, ok := res["product_sha"]; !ok {
+			return nil, fmt.Errorf("v3_run_header: typed_busy_build requires product_sha")
+		}
 		if v != "true" && v != "false" {
 			return nil, fmt.Errorf("v3_run_header: typed_busy_build %q is not true or false", v)
 		}

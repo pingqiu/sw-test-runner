@@ -227,7 +227,7 @@ phases:
           printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
           python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
           git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
-          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -buildvcs=true -o "$WORK/bin/$b" ./cmd/$b); done
           d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
           (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
           cat "$WORK/product.sha"
@@ -244,7 +244,8 @@ phases:
         env.SRC: "{{ product_src }}"
         env.SHA: "{{ master_product_sha }}"
         env.CHECK: "{{ runner_src }}/scenarios/v3block/typed-busy-build.sh"
-        cmd: bash "$CHECK" "$SRC" "$SHA"
+        env.WORK: "{{ work }}"
+        cmd: bash "$CHECK" "$SRC" "$SHA" "$WORK/bin/blockmaster"
       - action: v3_run_header
         node: host
         product_loop_interval: ""

@@ -106,7 +106,7 @@ func TestRunHeaderRecordsTheBuilds(t *testing.T) {
 		}
 	}
 	for _, bad := range []map[string]string{
-		{"typed_busy_build": "maybe"}, {"product_sha": "{{ product_sha }}"}, {"runner_sha": "ok"}, {"product_sha": "abc12"},
+		{"typed_busy_build": "true"}, {"product_sha": prod, "typed_busy_build": "maybe"}, {"product_sha": "{{ product_sha }}"}, {"runner_sha": "ok"}, {"product_sha": "abc12"},
 		{"runner_sha": "0123456789ABCDEF0123456789abcdef01234567"}, {"product_sha": prod + " dirty"},
 	} {
 		if recs, err := run(bad); err == nil || len(recs) != 0 {
