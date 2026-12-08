@@ -133,6 +133,9 @@ MORE_CUTS = 4                       # the cuts asked after the store filled (the
 BLOCK = 4096
 S = 10**9
 SAMPLE_VERBS = ('resource_sample', 'resource_sampling_start', 'resource_sampling_end', 'step_skipped')
+# The runner's own tally of the answers (declared/tally.go), written when the
+# run ends, after the cell's last sampler stopped: not a step of the cell.
+RUN_END_VERBS = ('answer_counts',)
 
 FAIL_RULES = ('untyped_cut', 'ok_cut_unreadable', 'read_failed', 'verify_findings', 'other_exit', 'restart_loop', 'cut_handles_bound')
 # The product's manual cut handles: at most four per volume, each held until
@@ -390,7 +393,7 @@ def judge(recs, mode, volume='v001', checks=None, codes=None):
         _record4(out, recs, volume, kill[0], first)
 
     # Coverage: the samples and the window after the first full answer.
-    cell = [r for r in recs if r['kind'] in ('invoke', 'complete', 'observe') and r.get('verb') not in SAMPLE_VERBS]
+    cell = [r for r in recs if r['kind'] in ('invoke', 'complete', 'observe') and r.get('verb') not in SAMPLE_VERBS + RUN_END_VERBS]
     begin = fills[0][0]['mono_ns'] if fills else t0
     end = max(r['mono_ns'] for r in cell) if cell else t0
     _gaps(out, recs, samples, begin, end)
