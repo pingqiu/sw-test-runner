@@ -185,13 +185,16 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	untilComplete := strings.Fields(get("until_complete"))
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
 		client: get("client"), slots: newSlotMap(), cur: names, master: get("master"), masterName: get("master_name"), authorityDirs: strings.Fields(get("authority_dirs")),
-		weedMaster: get("weed_master"), storeDir: get("store_dir"),
+		weedMaster: get("weed_master"), storeDir: get("store_dir"), work: work,
 		storeLayout: storeLayout{Collection: get("store_collection"), Replication: get("store_replication")}}
 	if s.weedMaster != "" && s.storeLayout.Replication == "" {
 		return nil, fmt.Errorf("v3_sample_resources: weed_master %s needs store_replication (and store_collection, empty for the default): the layout the product's chunk assign asks for", s.weedMaster)
 	}
 	if s.masterName == "" {
 		s.masterName = "blockmaster"
+	}
+	if get("holder_unit") != "" {
+		s.unitOwner = get("owner")
 	}
 	if len(s.authorityDirs) == 0 {
 		s.authorityDirs = []string{work + "/master/authority", work + "/master/lifecycle"}
@@ -388,6 +391,9 @@ type sampler struct {
 	// ownership ledger, and its durable stores' directories.
 	master, masterName string
 	authorityDirs      []string
+	// work and owner name a holder's unit (holderUnitName) when the
+	// holders are units (holder_unit); "": they are not.
+	work, unitOwner string
 }
 
 // slotMap is the generator's pool slots as its gen_slot records state them:
@@ -932,6 +938,9 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 	if p.Proc.PID == nil || p.Proc.Start == nil || p.Proc.Why != "" || p.Proc.State != "owned" {
 		if p.Proc.State == "absent" {
 			res["state"] = "stopped"
+			if u := s.unitSnapshot(ctx, node, h.name); u != nil {
+				res["unit"] = u
+			}
 		}
 		miss("identity: "+p.Proc.Why, sampleFields...)
 		return res
@@ -1155,4 +1164,66 @@ func (b sampleBounded) Run(ctx context.Context, cmd string) (string, string, int
 
 func (b sampleBounded) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
 	return b.s.run(ctx, b.inner, cmd)
+}
+
+// unitSnapshot is a stopped unit holder's unit as one command shows it: one
+// systemctl show (ActiveState, SubState, NRestarts, InvocationID: one
+// snapshot), the ledger's last pid of the holder (WORK/owned) and that
+// pid's exit record (WORK/log/NAME.PID.exit: "STATUS NS"). The judge tells
+// a unit's restart gap from a stopped holder by it. nil: the holders are
+// not units, or the command or its answer failed (the sample stays as it
+// is: stopped, unread).
+func (s *sampler) unitSnapshot(ctx context.Context, node runner, name string) map[string]any {
+	if s.unitOwner == "" {
+		return nil
+	}
+	unit := holderUnitName(s.unitOwner, name)
+	out, _, code, err := node.Run(ctx, fmt.Sprintf(`u=%s; n=%s; w=%s
+systemctl show -p ActiveState -p SubState -p NRestarts -p InvocationID "$u" || exit 3
+p=$(awk -v n="$n" '$3 == n { p = $1 } END { print p }' "$w/owned") || exit 3
+echo "ledger_pid=$p"
+if [ -n "$p" ] && [ -f "$w/log/$n.$p.exit" ]; then echo "exit=$(cat "$w/log/$n.$p.exit")" || exit 3; fi
+exit 0`, shellQuote(unit), shellQuote(name), shellQuote(s.work)))
+	if err != nil || code != 0 {
+		return nil
+	}
+	u := map[string]any{"name": unit, "exit_status": nil}
+	for _, l := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ActiveState":
+			u["active_state"] = v
+		case "SubState":
+			u["sub_state"] = v
+		case "InvocationID":
+			u["invocation_id"] = v
+		case "NRestarts":
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return nil
+			}
+			u["n_restarts"] = n
+		case "ledger_pid":
+			if !digits.MatchString(v) {
+				return nil
+			}
+			u["ledger_pid"] = v
+		case "exit":
+			f := strings.Fields(v)
+			if len(f) != 2 || !digits.MatchString(f[0]) || !digits.MatchString(f[1]) {
+				return nil
+			}
+			n, _ := strconv.Atoi(f[0])
+			u["exit_status"] = n
+		}
+	}
+	for _, k := range []string{"active_state", "sub_state", "invocation_id", "n_restarts", "ledger_pid"} {
+		if _, ok := u[k]; !ok {
+			return nil
+		}
+	}
+	return u
 }

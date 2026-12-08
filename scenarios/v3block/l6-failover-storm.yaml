@@ -254,7 +254,7 @@ phases:
         env.WORK: "{{ work }}"
         env.SLOTS: "{{ slots }}"
         env.EXCLUSIVE: "{{ exclusive }}"
-        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+        cmd: rm -f "$WORK/teardown.certified" "$WORK/judgeable" && bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
       - action: exec
         node: host
         timeout: 2m
@@ -516,7 +516,7 @@ phases:
       - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ hold_seconds }}s", inflight: "1"}
       - {action: v3_op_fault_restore_net, node: host, grouped: "true", group_probe_ports: "{{ cut_probe_port_a }}"}
       - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_seconds }}s", inflight: "1"}
-      - {action: v3_unit_restarts, node: host}
+      - {action: v3_unit_restarts, node: host, read: 1x}
       - {action: v3_load_step, node: host, step: 1x, edge: stop}
   - name: step-1x-end
     actions: *step_end
@@ -530,7 +530,7 @@ phases:
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ hold_seconds }}s", inflight: "1"}
       - {action: v3_op_fault_restore_net, node: host, grouped: "true", group_probe_ports: "{{ cut_probe_port_a }},{{ cut_probe_port_b }}"}
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_seconds }}s", inflight: "1"}
-      - {action: v3_unit_restarts, node: host}
+      - {action: v3_unit_restarts, node: host, read: 2x}
       - {action: v3_load_step, node: host, step: 2x, edge: stop}
   - name: step-2x-end
     actions: *step_end
@@ -555,22 +555,23 @@ phases:
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
-        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN" && touch "$WORK/teardown.certified"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
 
   # The run's declared deviation in the history, the history closed, then
   # judged: the history checkers on the whole run, and the overload judge's
   # failover cell on baseline, 1x and 2x (each its own verdict file; exit 0
   # PASS, 1 FAIL, 3 UNKNOWN). The holder logs (WORK/vol, collected below
   # as volume-logs) feed observations.regrant_writer_busy_log only.
-  # First the gate: a run with a failed unit read or an uncertified
-  # teardown is not judged (v3_judgeable writes WORK/judgeable only when
-  # neither happened, else records not_judgeable); every checker and judge
-  # below then exits 3 (UNKNOWN) with no verdict file, while the history
-  # end and the collection still run.
+  # First the gate: a run is judged only when both unit reads (1x, 2x)
+  # completed, none failed, and the teardown certified itself with this
+  # run's token (m0-own.sh; the claim step clears a stale one). Otherwise
+  # v3_judgeable records not_judgeable and writes no WORK/judgeable; every
+  # checker and judge below then exits 3 (UNKNOWN) with no verdict file,
+  # while the history end and the collection still run.
   - name: judge
     always: true
     actions:
-      - {action: v3_judgeable, node: host}
+      - {action: v3_judgeable, node: host, unit_reads: "1x 2x"}
       - action: v3_run_header
         node: host
         product_loop_interval: ""

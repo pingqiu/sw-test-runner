@@ -222,7 +222,7 @@ type unitRead struct {
 	v          *opVolume
 	unit, name string
 	uv         unitView
-	hist       int64
+	hist, u    int64
 	cur        int
 }
 
@@ -259,7 +259,13 @@ func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runne
 		r.unit = holderUnitName(e.owner, r.name)
 		settle := time.Now().Add(unitReadSettle)
 		for {
+			// The read's clock sample (now=) is taken inside the command:
+			// History.Now before and after it bracket that sample, so a
+			// wall time maps to the bracket's middle within u (exit_ts_u).
+			before := actx.History.Now()
 			r.uv, err = readUnitView(ctx, node, e.work, r.unit, r.name)
+			after := actx.History.Now()
+			r.hist, r.u = before+(after-before)/2, after-before
 			if err == nil {
 				err = checkUnitView(r.uv, r.unit, r.name)
 			}
@@ -273,7 +279,6 @@ func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runne
 		if err != nil {
 			return 0, fmt.Errorf("%s: %w", name, err)
 		}
-		r.hist = actx.History.Now()
 		r.cur = slices.IndexFunc(r.uv.starts, func(s unitStart) bool { return s.pid == v.PID && s.start == v.PIDStart })
 		if r.cur < 0 {
 			return 0, fmt.Errorf("%s: its recorded holder (pid %s, start %s) is not in the ledger as %s", name, v.PID, v.PIDStart, r.name)
@@ -288,7 +293,7 @@ func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runne
 			rec := map[string]any{"volume": name, "unit": unit, "source": "systemd", "restart_sec": pol.RestartSec,
 				"old_pid": old.pid, "old_start": old.start, "new_pid": nw.pid, "new_start": nw.start,
 				"n_restarts": uv.nRestarts, "starts_in_ledger": len(uv.starts),
-				"exit_status": old.status, "exit_ts": at(old.exitNs), "due_ts": at(old.exitNs) + pol.restartSec().Nanoseconds()}
+				"exit_status": old.status, "exit_ts": at(old.exitNs), "exit_ts_u": r.u, "due_ts": at(old.exitNs) + pol.restartSec().Nanoseconds()}
 			if nw.startNs > 0 {
 				rec["launch_ts"] = at(nw.startNs)
 			}
@@ -306,7 +311,7 @@ func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runne
 		last := uv.starts[len(uv.starts)-1]
 		if last.status >= 0 && (uv.active == "inactive" || uv.active == "failed") && v.Extra["unit_exit_seen"] != last.pid {
 			rec := map[string]any{"volume": name, "unit": unit, "source": "systemd", "pid": last.pid, "start": last.start,
-				"exit_status": last.status, "exit_ts": at(last.exitNs), "active_state": uv.active, "n_restarts": uv.nRestarts}
+				"exit_status": last.status, "exit_ts": at(last.exitNs), "exit_ts_u": r.u, "active_state": uv.active, "n_restarts": uv.nRestarts}
 			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "holder_exit", Volume: name, Result: rec}); err != nil {
 				return n, err
 			}
@@ -325,13 +330,27 @@ func v3UnitRestarts(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	if err != nil {
 		return nil, err
 	}
-	if opParam(act, actx, "holder_unit") == "" {
+	return e.unitRestarts(ctx, actx, node, optionalParam(act, "read"))
+}
+
+// unitReadVar is the run variable a completed read of that name leaves.
+func unitReadVar(read string) string { return "unit_read_complete." + read }
+
+// unitRestarts is v3_unit_restarts on a node: the read named read (its
+// param), which leaves its completion record (unitReadVar) only when the
+// whole read is recorded; v3_judgeable requires one per declared read.
+func (e opEnv) unitRestarts(ctx context.Context, actx *tr.ActionContext, node runner, read string) (map[string]string, error) {
+	if read == "" {
+		return nil, fmt.Errorf("v3_unit_restarts: no read name (param read): a read the judge phase cannot require")
+	}
+	if opParamVars(actx, "holder_unit") == "" {
 		return nil, fmt.Errorf("v3_unit_restarts: no holder_unit: the holders are not units")
 	}
 	n, err := e.readUnits(ctx, actx, node)
 	if err != nil {
 		return nil, fmt.Errorf("v3_unit_restarts: %w", err)
 	}
+	actx.Vars[unitReadVar(read)] = strconv.Itoa(n)
 	return map[string]string{"value": tr.OutcomeOK, "restarts": strconv.Itoa(n)}, nil
 }
 
@@ -340,23 +359,34 @@ func v3UnitRestarts(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 const unitEvidenceVar = "unit_evidence_incomplete"
 
 // judgeable is the judge phase's gate (v3_judgeable): a run is judged only
-// when no unit read failed and the teardown certified its cleanup (the
-// teardown step writes WORK/teardown.certified only on exit 0). A stale
-// WORK/judgeable is removed first; it is written again only when both hold.
-// Otherwise one observe not_judgeable {reasons} is recorded and the action
-// fails: the judge phase's checkers and judges exit 3 (UNKNOWN) without
+// when every read it requires (reads: v3_judgeable's unit_reads, which a
+// run whose holders are units must declare) left its completion record,
+// no unit read failed, and the teardown certified its cleanup with this
+// run's token (m0-own.sh teardown writes it to WORK/teardown.certified on
+// exit 0; the claim step clears one left before). A stale WORK/judgeable is
+// removed first; it is written again only when all hold. Otherwise one
+// observe not_judgeable {reasons} is recorded and the action fails: the
+// judge phase's checkers and judges exit 3 (UNKNOWN) without
 // WORK/judgeable, while the history end and the collection still run.
-func (e opEnv) judgeable(ctx context.Context, actx *tr.ActionContext, node runner) (map[string]string, error) {
+func (e opEnv) judgeable(ctx context.Context, actx *tr.ActionContext, node runner, reads []string) (map[string]string, error) {
 	w := shellQuote(e.work)
 	var reasons []string
 	out, stderr, code, err := node.Run(ctx, `w=`+w+`; rm -f "$w/judgeable" || exit 3; [ ! -e "$w/judgeable" ] || exit 3
-if [ -f "$w/teardown.certified" ]; then echo teardown=certified; fi
+if [ -e "$w/teardown.certified" ]; then c=$(cat "$w/teardown.certified") || exit 3; echo "teardown=$c"; fi
 exit 0`)
 	switch {
 	case err != nil || code != 0:
 		reasons = append(reasons, fmt.Sprintf("the run's marks cannot be checked (exit %d): %s", code, firstLine(stderr)))
-	case strings.TrimSpace(out) != "teardown=certified":
-		reasons = append(reasons, "the teardown did not certify its cleanup (no WORK/teardown.certified)")
+	case e.owner == "" || strings.TrimSpace(out) != "teardown="+e.owner:
+		reasons = append(reasons, "the teardown did not certify its cleanup with this run's token (WORK/teardown.certified)")
+	}
+	if len(reads) == 0 && opParamVars(actx, "holder_unit") != "" {
+		reasons = append(reasons, "no unit reads declared (unit_reads) in a run whose holders are units")
+	}
+	for _, rd := range reads {
+		if actx.Vars[unitReadVar(rd)] == "" {
+			reasons = append(reasons, "unit read "+rd+" did not complete (it failed before or in its read, or was never reached)")
+		}
 	}
 	if m := actx.Vars[unitEvidenceVar]; m != "" {
 		reasons = append(reasons, "a unit read failed: "+m)
@@ -380,5 +410,5 @@ func v3Judgeable(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err != nil {
 		return nil, err
 	}
-	return e.judgeable(ctx, actx, node)
+	return e.judgeable(ctx, actx, node, strings.Fields(optionalParam(act, "unit_reads")))
 }

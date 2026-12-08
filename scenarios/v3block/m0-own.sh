@@ -1173,6 +1173,14 @@ teardown)
       echo "m0-own: the claim is kept (claim holder pid $1): this run's resources above are not certified gone, so no other run may take its slots; once they are cleared, release it with: m0-own.sh teardown $w $tok $prefix" >&2
     fi
   done
+  # A certified teardown says so itself, with this run's token: the judge
+  # phase (v3_judgeable) judges a run only with WORK/teardown.certified
+  # holding its token. Nothing is written when anything above is not
+  # certified; a certification that cannot be written is not certified.
+  if [ "$rc" = 0 ]; then
+    { printf '%s\n' "$tok" > "$w/teardown.certified.tmp" && mv "$w/teardown.certified.tmp" "$w/teardown.certified"; } ||
+      { echo "m0-own: the certification of $w cannot be written: not certified" >&2; rc=1; }
+  fi
   # The leftover judged above is this run's prefix only; the machine's
   # totals are information, never judged (other runs own the rest).
   nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done
