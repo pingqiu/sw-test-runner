@@ -23,6 +23,9 @@ package v3block
 //     error. A name not started is an error, except with if_started true (a
 //     teardown's stop, after a run that may have failed before the start):
 //     then it answers "not started".
+//   mode check_settled: names (space separated). Checks the history's
+//     private worker entries after stop. An entry remains until its stop
+//     actually joins, so a failed join cannot authorize cleanup.
 //
 // A name is one per history: two runs never share a series.
 
@@ -32,6 +35,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +74,9 @@ var (
 )
 
 func v3Background(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if optionalParam(act, "mode") == "check_settled" {
+		return checkBackgroundSettled(actx.History, strings.Fields(optionalParam(act, "names")))
+	}
 	if actx.History == nil {
 		return nil, errors.New("v3_background: no history (typed operations run only with a run bundle)")
 	}
@@ -148,4 +155,23 @@ func v3Background(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 	default:
 		return nil, fmt.Errorf("v3_background: mode %q: start or stop", mode)
 	}
+}
+
+func checkBackgroundSettled(history *tr.History, names []string) (map[string]string, error) {
+	// Even on failure, replace any initial save_as value with this result.
+	stuck := map[string]string{"value": "stuck"}
+	if history == nil || len(names) == 0 {
+		return stuck, errors.New("v3_background: settlement requires a history and worker names")
+	}
+	bgMu.Lock()
+	defer bgMu.Unlock()
+	for _, name := range names {
+		if !backgroundName.MatchString(name) {
+			return stuck, fmt.Errorf("v3_background: invalid worker name %q", name)
+		}
+		if _, pending := bgRuns[bgKey{history, name}]; pending {
+			return stuck, fmt.Errorf("v3_background: fixture stuck: worker %s did not join, preserving the work directory", name)
+		}
+	}
+	return map[string]string{"value": "settled"}, nil
 }

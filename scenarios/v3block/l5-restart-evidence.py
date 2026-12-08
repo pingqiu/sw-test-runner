@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from history_check import Malformed, read_history  # noqa: E402
 from overload_judge import PROBE_VERBS, gaps, probe_series, probes  # noqa: E402
-from soak_verdict import MASTER_ANSWERING_SLACK_S, S, attribute_restarts, master_windows, read  # noqa: E402
+from soak_verdict import MASTER_ANSWERING_SLACK_S, MASTER_ANSWERING_VERB, S, attribute_restarts, master_windows, read  # noqa: E402
 
 
 def recovery(records, windows, step, seconds, live, by_probe):
@@ -20,7 +20,8 @@ def recovery(records, windows, step, seconds, live, by_probe):
         return dict(verdict="UNKNOWN", reason="missing or repeated step boundary")
     lo, hi = edges["start"][0], edges["stop"][0]
     paired = [w for w in windows if lo <= w[1] < hi]
-    if len(paired) != 1 or paired[0][2] is None:
+    basis = "%s + %d s" % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S)
+    if len(paired) != 1 or paired[0][2] is None or paired[0][3] != basis:
         return dict(verdict="UNKNOWN", reason="no unique answered master fault in this step")
     _, killed, end, _, _ = paired[0]
     anchor = end - MASTER_ANSWERING_SLACK_S * S
@@ -53,6 +54,9 @@ def main():
     _, _, path, out, seconds, live = sys.argv
     seconds = int(seconds)
     history = read(path)
+    # This scenario always uses the instrumented runner. A missing header
+    # and missing probes cannot authorize a legacy completion-based window.
+    history.require_probe_pair = True
     report = {"profile": "two-restart profile", "recovery_deadline_seconds": seconds,
               "history_error": history.parse_error}
     if not history.parse_error:

@@ -183,37 +183,37 @@ func TestL5UnjoinedWorkerPreservesTheFixture(t *testing.T) {
 			actx, history := genRunCtx(t)
 			defer closeRecords(t, actx, history)
 			actx.Vars = scenario.Env
+			actx.Vars["workers_settled"] = "settled"
+			actx.Vars["probes_join"], actx.Vars["sampler_join"] = "123", "123"
 			key := bgKey{actx.History, "probes"}
-			if stuck {
-				bgMu.Lock()
-				bgRuns[key] = &bgRun{action: "probes", cancel: func() {}, done: make(chan struct{})}
-				bgMu.Unlock()
-				t.Cleanup(func() {
-					bgMu.Lock()
-					delete(bgRuns, key)
-					bgMu.Unlock()
-				})
+			run := &bgRun{action: "probes", cancel: func() {}, done: make(chan struct{}), out: map[string]string{"value": "1"}}
+			if !stuck {
+				close(run.done)
 			}
+			bgMu.Lock()
+			bgRuns[key] = run
+			bgMu.Unlock()
+			t.Cleanup(func() {
+				bgMu.Lock()
+				delete(bgRuns, key)
+				bgMu.Unlock()
+			})
 			registry := tr.NewRegistry()
 			var stops, destructive, finalized int
 			registry.RegisterFunc("v3_background", tr.TierBlock, func(ctx context.Context, a *tr.ActionContext, action tr.Action) (map[string]string, error) {
-				stops++
-				if stuck && action.Params["name"] == "probes" {
+				if action.Params["mode"] == "stop" {
+					stops++
+				}
+				if stuck && action.Params["mode"] == "stop" && action.Params["name"] == "probes" {
 					past, cancel := context.WithCancel(ctx)
 					cancel()
 					return v3Background(past, a, action)
 				}
 				return v3Background(ctx, a, action)
 			})
-			registry.RegisterFunc("exec", tr.TierBlock, func(_ context.Context, _ *tr.ActionContext, action tr.Action) (map[string]string, error) {
-				if action.SaveAs != "workers_settled" {
-					destructive++
-					return nil, nil
-				}
-				out, err := runChildErr(t, fixture, "bash", []string{"-c", action.Params["cmd"]}, []string{
-					"PROBES=" + action.Params["env.PROBES"], "SAMPLER=" + action.Params["env.SAMPLER"], "WORK=" + fixture.Dir(),
-				})
-				return map[string]string{"value": strings.TrimSpace(out)}, err
+			registry.RegisterFunc("exec", tr.TierBlock, func(context.Context, *tr.ActionContext, tr.Action) (map[string]string, error) {
+				destructive++
+				return nil, nil
 			})
 			for _, action := range []string{"collect_path", "v3_history_end"} {
 				registry.RegisterFunc(action, tr.TierBlock, func(context.Context, *tr.ActionContext, tr.Action) (map[string]string, error) {
@@ -247,10 +247,12 @@ func TestL5RecoveryRequiresWritesAndCoverage(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, writes, verdict string
+		legacy                bool
 	}{
-		{"both probes recover", "ok", "PASS"},
-		{"healthy with covered write failures", "refused", "FAIL"},
-		{"healthy with no write coverage", "", "UNKNOWN"},
+		{"both probes recover", "ok", "PASS", false},
+		{"healthy with covered write failures", "refused", "FAIL", false},
+		{"healthy with no write coverage", "", "UNKNOWN", false},
+		{"no header or probes for legacy completion", "ok", "UNKNOWN", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := testkit.NewFixture(t)
@@ -271,16 +273,20 @@ func TestL5RecoveryRequiresWritesAndCoverage(t *testing.T) {
 			done := func(at int64, of int, op, verb, volume, outcome string) {
 				add(at, "complete", verb, map[string]any{"of": of, "op": op, "volume": volume, "outcome": outcome})
 			}
-			note(1, "run_header", map[string]any{"master_answering_version": 1})
+			if !tc.legacy {
+				note(1, "run_header", map[string]any{"master_answering_version": 1})
+			}
 			note(2, "probe_series", map[string]any{"every_seconds": 10, "volumes": []string{"v001"}})
 			note(3, "load_step", map[string]any{"step": "1x", "edge": "start"})
 			kill := invoke(4, "Env.Kill", "kill", "", map[string]any{"process": "blockmaster"})
 			done(5, kill, "Env.Kill", "kill", "", "ok")
 			restart := invoke(20, "Env.Restart", "restart", "", map[string]any{"process": "blockmaster"})
-			note(30, "master_answering", map[string]any{"process": "blockmaster", "kill_seq": kill, "restart_seq": restart,
-				"answering_mono_ns": 30 * int64(time.Second)})
-			note(30, "realized_outage", map[string]any{"process": "blockmaster", "kill_seq": kill, "restart_seq": restart,
-				"status": "observed", "answering_mono_ns": 30 * int64(time.Second)})
+			if !tc.legacy {
+				note(30, "master_answering", map[string]any{"process": "blockmaster", "kill_seq": kill, "restart_seq": restart,
+					"answering_mono_ns": 30 * int64(time.Second)})
+				note(30, "realized_outage", map[string]any{"process": "blockmaster", "kill_seq": kill, "restart_seq": restart,
+					"status": "observed", "answering_mono_ns": 30 * int64(time.Second)})
+			}
 			done(31, restart, "Env.Restart", "restart", "", "ok")
 			note(32, "healthy", map[string]any{"healthy": true})
 			for at := int64(35); at <= 215; at += 10 {

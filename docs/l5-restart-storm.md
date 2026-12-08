@@ -136,7 +136,9 @@ probe interval before the step ends.
    after its lease ended. If the incarnation, clock, lease end, or
    success attribution is missing, record UNKNOWN and name the gap.
 5. Record both bounded worker stop results before releasing the work
-   area. If either stop leaves settlement unproven, keep the fixture,
+   area. The final settlement check reads the current run's worker
+   registry. A worker is clear once its stop joins or if it was never
+   started. If either stop leaves settlement unproven, keep the fixture,
    record the teardown failure, and skip scenario history finalization
    and the evidence report. The CLI can still close the file on exit.
    An end record alone does not prove settlement. Preserve the work
