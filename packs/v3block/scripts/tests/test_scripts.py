@@ -476,6 +476,130 @@ class HolderReady(unittest.TestCase):
         self.assertNotEqual(st["error"], "")
 
 
+class FakeChunkStatus:
+    """GET /status/chunk answering (HTTP status, raw body bytes) on a port of
+    this process; any other path is 404. It records the queries."""
+
+    def __init__(self, code, raw, ctype="application/json"):
+        outer = self
+        self.queries = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.queries.append(self.path)
+                c, b = (code, raw) if urllib.parse.urlparse(self.path).path == "/status/chunk" else (404, b"404 page not found\n")
+                self.send_response(c)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class HolderChunkStatus(unittest.TestCase):
+    """holder_chunk_status.py ADDR VOLUME: the holder's chunk store usage
+    from its own GET /status/chunk?volume=VOLUME, one request, as the typed
+    object chunk. metadata_guard is the answer's field as sent, and
+    metadata_guard_present says whether it was sent: the product omits it
+    when the catalog ran no probe, and that absence must stay apart from an
+    empty value and from no answer. Exit 0 with one JSON object always."""
+
+    USAGE = {"snapshots": 1, "dependents": 2, "own_chunks": 3, "foreign_chunks": 4}
+
+    def chunk(self, code, body, ctype="application/json"):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        f = FakeChunkStatus(code, raw, ctype)
+        self.addCleanup(f.close)
+        return f
+
+    def read(self, f, vol="v1"):
+        code, out, err = run("holder_chunk_status.py", f if isinstance(f, str) else f.addr, vol)
+        self.assertEqual(code, 0, err)
+        lines = [l for l in out.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, out)
+        return json.loads(lines[0])["chunk"]
+
+    def test_the_guard_filer_chunk_condition(self):
+        body = dict(self.USAGE, metadata_guard="filer_chunk_condition")
+        f = self.chunk(200, body)
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["http_status"], ch["metadata_guard"], ch["metadata_guard_present"], ch["error"]),
+                         (True, 200, "filer_chunk_condition", True, ""))
+        self.assertEqual(ch["body"], body)
+        self.assertEqual(f.queries, ["/status/chunk?volume=v1"])
+
+    def test_the_guard_page_reread_only(self):
+        f = self.chunk(200, dict(self.USAGE, metadata_guard="page_reread_only"))
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["metadata_guard"], ch["metadata_guard_present"]), (True, "page_reread_only", True))
+
+    def test_red_an_absent_guard_is_not_present_and_not_empty(self):
+        # The catalog ran no probe: the product omits the field. Recorded
+        # as not present with no value, never as the empty string, so a
+        # judge reads UNKNOWN and not a guard.
+        f = self.chunk(200, dict(self.USAGE))
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["metadata_guard_present"]), (True, False))
+        self.assertIsNone(ch["metadata_guard"])
+        self.assertEqual(ch["body"], self.USAGE)
+
+    def test_an_empty_guard_sent_is_present_and_empty(self):
+        # Not what the product sends (it omits an empty one), but if sent it
+        # is recorded as sent: present, value "", apart from absent.
+        f = self.chunk(200, dict(self.USAGE, metadata_guard=""))
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["metadata_guard"], ch["metadata_guard_present"]), (True, "", True))
+
+    def test_red_a_404_for_a_volume_not_served_is_unreadable(self):
+        # The product's refusal of another volume: 404 with its JSON error
+        # body. Not answered, no guard taken from it, its code recorded.
+        f = self.chunk(404, {"code": "volume_not_served", "message": "volume \"v1\" not served by this host (serves \"v2\")", "retryable": False})
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["http_status"], ch["code"], ch["metadata_guard"], ch["metadata_guard_present"]),
+                         (False, 404, "volume_not_served", None, False))
+        self.assertIn("HTTP 404", ch["error"])
+
+    def test_red_a_route_not_there_is_unreadable(self):
+        # A holder without the chunk control endpoint: the mux's plain 404.
+        f = self.chunk(404, b"404 page not found\n", "text/plain")
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["http_status"], ch["code"], ch["metadata_guard"], ch["metadata_guard_present"]),
+                         (False, 404, None, None, False))
+        self.assertIn("HTTP 404", ch["error"])
+
+    def test_red_a_non_json_answer_is_unreadable(self):
+        f = self.chunk(200, b"<html>not json</html>", "text/html")
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["http_status"], ch["metadata_guard"], ch["metadata_guard_present"], ch["body"]),
+                         (False, 200, None, False, None))
+        self.assertNotEqual(ch["error"], "")
+
+    def test_red_a_json_answer_not_an_object_is_unreadable(self):
+        f = self.chunk(200, ["metadata_guard", "filer_chunk_condition"])
+        ch = self.read(f)
+        self.assertEqual((ch["answered"], ch["metadata_guard"], ch["metadata_guard_present"]), (False, None, False))
+        self.assertIn("not a JSON object", ch["error"])
+
+    def test_red_connection_refused_is_unreadable(self):
+        f = FakeChunkStatus(200, b"{}")
+        addr = f.addr
+        f.close()
+        ch = self.read(addr)
+        self.assertEqual((ch["answered"], ch["http_status"], ch["metadata_guard"], ch["metadata_guard_present"], ch["body"]),
+                         (False, None, None, False, None))
+        self.assertNotEqual(ch["error"], "")
+
+
 BS = 4096
 
 

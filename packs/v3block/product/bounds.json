@@ -20,6 +20,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_chunk_usage/steps[0]/runner_deadline_seconds",
+    "value": "330s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_create/variants[0]/runner_deadline_seconds",
     "value": "90s",
     "basis": "unmeasured"
@@ -1187,6 +1192,16 @@
   {
     "id": "heapprofile.go: v3OpHeapProfile string unclassified (28: timeout, 7: no connection)",
     "value": "28,7",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_chunk_usage param timeout_seconds",
+    "value": "300s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "holder_chunk_status.py: unclassified out[\"elapsed_ms\"]=int((time.monotonic()-t0)*1000)",
+    "value": "0,1000",
     "basis": "unmeasured"
   },
   {
