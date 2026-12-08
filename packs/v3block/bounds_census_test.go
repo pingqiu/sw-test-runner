@@ -843,6 +843,11 @@ var checkerConsts = []struct{ file, name string }{
 	// The store-full cell's window after the first full answer: a cell not
 	// finished by then is UNKNOWN (the filer's metadata stall on a full store).
 	{"x5_judge.py", "X5_FULL_WINDOW_S"},
+	// The soak verdict's slack after a master restart's completion within
+	// which a holder's exit 75 is attributed to that master fault (V5).
+	{"soak_verdict.py", "MASTER_EXIT_SLACK_S"},
+	// The same after the master's answering probe (provisional).
+	{"soak_verdict.py", "MASTER_ANSWERING_SLACK_S"},
 }
 
 // checkerBounds lists checkerConsts' values, as "<n>s", by file and name; a

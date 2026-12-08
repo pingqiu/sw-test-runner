@@ -1,0 +1,1735 @@
+"""Red/green controls of the soak verdict (soak_verdict.py): one seeded
+history per class and condition, each judged by the module alone.
+
+python3 -I -m unittest test_soak_verdict   (from checkers/)
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import soak_verdict as sv  # noqa: E402
+
+S = 10 ** 9
+H = 3600
+CHECKERS = 'C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG'  # the soak's deciding set (soak-24h.yaml checkers)
+KINDS = ('holder:holder', 'volume')  # the sampler streams the seeded run declares: one per holder, and the volume series
+
+# A small expectation table (the shape of packs/v3block/product/expectations.json):
+# test.any admits every answer, so the controls of the other conditions
+# keep their own subject.
+TABLE = {'rows': [
+    {'id': 'test.any', 'action': ['write', 'delete', 'snapshot'], 'expect': 'ok|not_ok', 'codes': [], 'env': [], 'facts': []},
+    {'id': 'write.attached', 'action': ['write'], 'expect': 'ok', 'codes': [], 'env': ['remote_full'], 'facts': []},
+    {'id': 'snapdel.free', 'action': ['snapshot_delete'], 'expect': 'ok', 'codes': [], 'env': ['layout_busy', 'queue_full'], 'facts': []},
+    {'id': 'snapshot.under_cap', 'action': ['snapshot'], 'expect': 'ok', 'codes': [], 'env': ['layout_busy', 'cut_stalled'],
+     'facts': []},
+    {'id': 'create.fresh', 'action': ['create'], 'expect': 'ok', 'codes': [], 'env': ['remote_unavailable'], 'facts': []},
+    {'id': 'neg.delete_attached', 'action': ['delete'], 'expect': 'refused', 'codes': ['not_admitted'], 'env': [], 'facts': []},
+    {'id': 'neg.eleventh_snapshot', 'action': ['snapshot'], 'expect': 'refused', 'codes': ['snapshot_limit'], 'env': [],
+     'facts': ['retention']},
+    {'id': 'fault.outage_write', 'action': ['write'], 'expect': 'ok|unknown', 'codes': [], 'env': [], 'facts': ['lease']},
+    {'id': 'neg.fifth_restore', 'action': ['restore'], 'expect': 'refused', 'codes': [], 'env': [], 'facts': [],
+     'proposed': False, 'why': 'not proposed'},
+]}
+
+
+class Run:
+    """A seeded soak: a history on the history's clock (seconds from the
+    window's start), the checkers' JSON and the owned steps' exit files.
+    The clean run covers the window: the sampler every 60 s (one holder and
+    one volume sample a sweep), one generated write a minute, the generator,
+    session and sampler ending at the window's end with their planned
+    stops, the capacity preflight not refused, every check PASS, every
+    owned step exit 0."""
+
+    def __init__(self, window=2 * H, interval=60, end_at=None):
+        self.window = window
+        self.recs = []
+        self.raw = {}  # index in the written file -> a raw line written before it
+        self.seq = 0
+        self.checks = {c: {'verdict': 'PASS', 'findings': [], 'judged': 5, 'kinds': []} for c in CHECKERS.split(',')}
+        self.rcs = {'start-preflight': '0', 'teardown-umount': '0', 'teardown-own': '0'}
+        self.base = 100 * S
+        self.table = TABLE  # None: no --expectations; a str: the file's raw text
+        end_at = window if end_at is None else end_at
+        self.obs('capacity_preflight', -50, {'resources': [{'resource': 'names', 'ok': True}], 'refused': False}, client='runner')
+        self.obs('resource_sampling_start', 0, {'interval_seconds': interval})
+        self.obs('gen_header', 0.01, {'generator': 'm2-gen/test'}, client='gen')
+        t = 0
+        while t <= end_at:
+            self.sweep(t)
+            self.op('write', 'v01', {'lba': 1, 'sha256': 'a' * 64}, 'ok', {}, t + 1)
+            t += interval
+        if end_at >= window:
+            # the real clean record: no live leaf is null on the wire (v3CgroupEnd's nil list)
+            self.obs('cgroup_end', end_at + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': None, 'outcome': 'ok',
+                                                  'subtree': '/sys/fs/cgroup/run'}, client='')
+            self.obs('gen_coverage', end_at + 2, {'ended': 'planned duration'}, client='gen')
+            self.obs('session_end', end_at + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
+            self.obs('resource_sampling_end', end_at + 4, {'stopped_by': 'until', 'samples': 10})
+            self.add({'kind': 'end', 'result': {'open_invocations': 0}}, end_at + 5)
+
+    def add(self, r, at):
+        self.seq += 1
+        r = dict(r, seq=self.seq, mono_ns=self.base + int(at * S))
+        self.recs.append(r)
+        return r
+
+    def obs(self, verb, at, result, client='c1', **kw):
+        return self.add(dict({'kind': 'observe', 'client': client, 'verb': verb, 'result': result}, **kw), at)
+
+    def sweep(self, t, kinds=('holder', 'volume')):
+        for k in kinds:
+            res = {'kind': k, 'state': 'active', 'tick': int(t // 60) + 1}
+            if k == 'holder':
+                res.update(holder='blockvolume-h1', server='h1')
+            self.obs('resource_sample', t, res, volume='v01')
+
+    def op(self, verb, volume, args, outcome, result, at, opname='HolderInterface.Write', row='test.any', dt=0.1,
+           generated=True):
+        if generated:  # the generator's proposal record (randomrun: gen_step before each operation)
+            self.obs('gen_step', at - 0.001, {'opno': self.seq, 'action': 'v3_op_' + verb, 'params': {}}, client='gen',
+                     volume=volume)
+        args = dict(args)
+        if row is not None:
+            args['expect_row'] = row
+        inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': opname, 'verb': verb, 'volume': volume, 'args': args}, at)
+        self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': opname, 'verb': verb, 'volume': volume,
+                  'outcome': outcome, 'result': result}, at + dt)
+        return inv['seq']
+
+    def runner_op(self, opname, verb, args, at, done_at, outcome='ok'):
+        inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': opname, 'verb': verb, 'args': args}, at)
+        if done_at is not None:
+            self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': opname, 'verb': verb, 'outcome': outcome,
+                      'result': {}}, done_at)
+        return inv['seq']
+
+    def master_fault(self, kill_at, restart_at, restarted_at, kill='ok', restart='ok'):
+        """A runner kill of the master and its restart: the master-fault
+        window runs from the kill's invoke to the restart's completion.
+        Returns the restart's seq; the kill's is in self.kill_seq."""
+        self.kill_seq = self.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, kill_at,
+                                       kill_at + 0.01, outcome=kill)
+        return self.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, restart_at, restarted_at, outcome=restart)
+
+    def answering(self, restart_seq, at, recorded_at=None, **res):
+        """The master's answering probe record for the restart restart_seq:
+        the master answered an RPC at answering_mono_ns (at)."""
+        res = dict({'process': 'blockmaster', 'restart_seq': restart_seq, 'kill_seq': self.kill_seq,
+                    'answering_mono_ns': self.base + int(at * S), 'witness': 'v3ctl resolve'}, **res)
+        return self.obs('master_answering', at if recorded_at is None else recorded_at, res, client='runner')
+
+    def outage(self, restart_seq, at, status='observed', **res):
+        """The realized_outage record for the kill and restart_seq."""
+        res = dict({'process': 'blockmaster', 'kill_seq': self.kill_seq, 'restart_seq': restart_seq, 'status': status}, **res)
+        if status != 'observed':
+            res.setdefault('reason', 'master_answering_unconfirmed')
+        return self.obs('realized_outage', at, res, client='runner')
+
+    def drop(self, lo, hi, pred=lambda r: True):
+        """Remove the records in [lo, hi) seconds that pred selects."""
+        self.recs = [r for r in self.recs if not (self.base + lo * S <= r['mono_ns'] < self.base + hi * S and pred(r))]
+
+    def judge(self, untyped_share=0.05, gap=300, checkers=None, kinds=KINDS, session_volume='sv', **kw):
+        d = tempfile.mkdtemp(prefix='soakv-')
+        try:
+            hist = os.path.join(d, 'history.jsonl')
+            recs = sorted(self.recs, key=lambda r: (r['mono_ns'], r['seq']))
+            with open(hist, 'w', encoding='utf-8') as fh:
+                for i, r in enumerate(recs):
+                    if i in self.raw:
+                        fh.write(self.raw[i] + '\n')
+                    fh.write(json.dumps(r) + '\n')
+            checks = os.path.join(d, 'checks.json')
+            with open(checks, 'w', encoding='utf-8') as fh:
+                json.dump(self.checks, fh)
+            files = {}
+            for name, rc in self.rcs.items():
+                p = os.path.join(d, name + '.rc')
+                files[name] = p
+                if rc is not None:
+                    with open(p, 'w', encoding='utf-8') as fh:
+                        fh.write(rc + '\n')
+            start = [files[n] for n in files if n.startswith('start-')]
+            teardown = [files[n] for n in files if n.startswith('teardown-')]
+            if self.table is not None:
+                tp = os.path.join(d, 'expectations.json')
+                with open(tp, 'w', encoding='utf-8') as fh:
+                    fh.write(self.table if isinstance(self.table, str) else json.dumps(self.table))
+            else:
+                tp = None
+            return sv.judge(hist, checks, (CHECKERS if checkers is None else checkers).split(','), window_s=self.window, gap_limit_s=gap,
+                            untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, expectations=tp,
+                            **dict(kw, sampler_streams=kinds, session_volume=session_volume))
+        finally:
+            shutil.rmtree(d)
+
+
+def text(v):
+    return ' | '.join(v['reasons'])
+
+
+class Clean(unittest.TestCase):
+    def test_green_a_clean_run_passes(self):
+        v = Run().judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        for c in ('V1', 'V2', 'V3', 'V4', 'V5'):
+            self.assertEqual(v['conditions'][c]['status'], 'met', (c, v['conditions'][c]))
+
+    def test_green_a_4_min_gap_is_inside_the_limit(self):
+        r = Run()
+        r.drop(1000, 1240)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+
+class V1Window(unittest.TestCase):
+    def test_red_a_6_min_gap_is_unknown(self):
+        r = Run()
+        r.drop(1000, 1360)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('gap', text(v))
+
+    def test_red_a_history_ending_at_20h_of_a_24h_window_is_unknown(self):
+        r = Run(window=24 * H, end_at=20 * H)
+        r.obs('cgroup_end', 20 * H + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': [], 'outcome': 'ok',
+                                           'subtree': '/sys/fs/cgroup/run'}, client='')
+        r.obs('gen_coverage', 20 * H + 2, {'ended': 'planned duration'}, client='gen')
+        r.obs('session_end', 20 * H + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
+        r.obs('resource_sampling_end', 20 * H + 4, {'stopped_by': 'until'})
+        r.add({'kind': 'end', 'result': {}}, 20 * H + 5)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('window', text(v))
+
+    def test_red_a_sampler_series_gap_is_unknown_while_other_records_go_on(self):
+        r = Run()
+        r.drop(1000, 1400, lambda x: x.get('verb') == 'resource_sample' and x['result']['kind'] == 'holder')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('holder', text(v))
+
+    def test_red_an_unread_sample_is_no_observation(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample' and x['result']['kind'] == 'volume' and 1000 * S <= x['mono_ns'] - r.base < 1400 * S:
+                x['result']['state'] = 'unread'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('volume', text(v))
+
+    def test_red_a_declared_sampler_kind_that_never_wrote_is_a_gap(self):
+        v = Run().judge(kinds=('holder', 'volume', 'store'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('store', text(v))
+
+    def test_red_operations_alone_do_not_cover_a_gap_in_observations(self):
+        r = Run()
+        r.drop(1000, 1400, lambda x: x.get('kind') == 'observe')  # the generated writes go on
+        v = r.judge(kinds=())
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('in the history', text(v))  # the history's own gap, not only the sampler series'
+
+    def test_red_a_declared_slot_stream_missing_is_a_gap_while_another_slot_writes(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result']['slot'] = 0
+        v = r.judge(kinds=('holder', 'volume@2'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('volume slot 1', text(v))
+
+    def test_red_no_declared_streams_is_not_met(self):
+        v = Run().judge(kinds=None)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('--sampler-streams', text(v))
+
+    def test_red_a_slot_stream_with_a_gap_is_not_met(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result']['slot'] = 0
+        t = 0
+        while t <= r.window:
+            if not 1000 <= t <= 1500:
+                r.obs('resource_sample', t, {'kind': 'volume', 'state': 'absent', 'tick': 1, 'slot': 1}, volume='v02')
+            t += 60
+        v = r.judge(kinds=('holder', 'volume@2'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('sampler stream volume slot 1: observation gap', text(v))
+
+    def holder2(self, r, lo, hi, state='active', step=60):
+        t = lo
+        while t <= hi:
+            r.obs('resource_sample', t, {'kind': 'holder', 'state': state, 'tick': 1, 'holder': 'blockvolume-h2', 'server': 'h2'},
+                  volume='v02')
+            t += step
+
+    def test_red_one_sampled_holder_does_not_hide_an_unread_one(self):
+        r = Run()
+        self.holder2(r, 0, r.window, state='unread')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('holder blockvolume-h2', text(v))
+
+    def test_red_a_holder_unread_from_some_point_to_its_last_sample_is_a_gap(self):
+        r = Run()
+        self.holder2(r, 0, 3000)
+        self.holder2(r, 3060, r.window, state='unread')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('holder blockvolume-h2', text(v))
+
+    def test_green_a_holder_is_owed_only_while_the_sampler_names_it(self):
+        r = Run()
+        self.holder2(r, 1800, 4200)  # it joins late and leaves early (a spare's holder, a deleted name's)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_green_every_declared_slot_stream_writing_passes(self):
+        r = Run()
+        t = 0
+        while t <= r.window:
+            r.obs('resource_sample', t, {'kind': 'volume', 'state': 'active', 'tick': 1, 'slot': 1}, volume='v02')
+            t += 60
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample' and 'slot' not in x['result']:
+                x['result']['slot'] = 0
+        v = r.judge(kinds=('holder', 'volume@2'))
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_history_that_does_not_parse_is_unknown(self):
+        r = Run()
+        r.raw[5] = '{"seq": broken'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_session_stopped_early_is_unknown(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'session_end':
+                x['mono_ns'] = r.base + 600 * S
+                x['result']['stopped_by'] = 'a step not ok'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('session', text(v))
+
+
+class V3Budget(unittest.TestCase):
+    def test_red_a_store_capacity_stop_is_invalid(self):
+        r = Run()
+        r.obs('gen_stop', 1800, {'after_op': 30, 'why': 'store capacity'}, client='gen')
+        for x in r.recs:
+            if x.get('verb') == 'gen_coverage':
+                x['result']['ended'] = 'store capacity'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not met')
+        self.assertIn('store capacity', text(v))
+
+    def test_red_a_refused_capacity_preflight_is_invalid(self):
+        r = Run()
+        r.recs[0]['result']['refused'] = True
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not met')
+
+    def test_red_no_capacity_preflight_record_is_invalid(self):
+        r = Run()
+        r.recs = r.recs[1:]
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not shown')
+
+    def test_red_a_preflight_whose_refused_is_not_false_is_not_shown(self):
+        for bad in (None, 'false', 0):
+            r = Run()
+            if bad is None:
+                del r.recs[0]['result']['refused']
+            else:
+                r.recs[0]['result']['refused'] = bad
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (bad, text(v)))
+            self.assertEqual(v['conditions']['V3']['status'], 'not shown', bad)
+
+    def test_red_a_preflight_resource_not_ok_true_is_not_shown(self):
+        for res in ([], None, [{'resource': 'names'}], [{'resource': 'names', 'ok': 'yes'}], ['names'],
+                    [{'resource': 'names', 'ok': True}, {'resource': 'fds', 'ok': False}]):
+            r = Run()
+            r.recs[0]['result']['resources'] = res
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (res, text(v)))
+            self.assertIn(v['conditions']['V3']['status'], ('not shown', 'not met'), res)
+
+    def test_red_name_exhaustion_is_invalid(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'gen_coverage':
+                x['result']['ended'] = 'pool exhausted'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+
+
+class V4Teardown(unittest.TestCase):
+    def test_red_a_teardown_failure_is_invalid(self):
+        r = Run()
+        r.rcs['teardown-umount'] = '1'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V4']['status'], 'not met')
+
+    def test_red_a_stale_leftover_at_start_is_invalid(self):
+        r = Run()
+        r.rcs['start-preflight'] = '2'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V4']['status'], 'not met')
+
+    def test_red_a_cgroup_end_not_ok_is_invalid_with_every_rc_0(self):
+        for res in ({'outcome': 'unknown', 'live_leaves': ['/x/leaf'], 'reason': 'leaf still live'},
+                    {'outcome': 'ok', 'live_leaves': ['/x/leaf']},
+                    {'outcome': 'ok', 'live_leaves': [], 'subtree_unknown': 'no D/supervisor'}):
+            r = Run()
+            for x in r.recs:
+                if x.get('verb') == 'cgroup_end':
+                    x['result'] = dict(res)
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (res, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not met', res)
+            self.assertIn('cgroup_end', text(v))
+
+    def test_red_no_cgroup_end_record_is_invalid(self):
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_end']
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V4']['status'], 'not shown')
+
+    def test_red_a_teardown_that_wrote_no_status_is_invalid(self):
+        r = Run()
+        r.rcs['teardown-own'] = None
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V4']['status'], 'not shown')
+
+
+DROP = object()  # restart(..., field=DROP) leaves the field out
+
+
+def restart(r, at, reason=None, status=75, exit_at=None, volume='v01', **extra):
+    """A unit_restart as the producer writes it: with exit_at, a whole
+    launch-timing bundle (exit_ts on the history's clock); with a reason,
+    its last-exit record provenance. extra overrides any result field."""
+    stamp = r.base + int(at * S)
+    res = {'volume': volume, 'exit_status': status, 'exited_ms_before': 5000, 'old_pid': '1', 'old_start': '100',
+           'new_pid': '2', 'reason_state': 'missing', 'reason_unknown': 'no last-exit record'}
+    ex = stamp - 5 * S if exit_at is None else r.base + int(exit_at * S)
+    res.update(exit_ts=ex, due_ts=ex, launch_ts=ex, restart_sec=0, exited_ms_before=max(0, (stamp - ex) // 10 ** 6))
+    # the exit bounded by the last live and the first gone observation
+    res.update(exit_time_bounded=True, exit_ts_lower_ns=ex, exit_ts_upper_ns=ex)
+    if reason is not None:
+        del res['reason_unknown']
+        res.update(reason=reason, reason_source='last_exit_record', reason_state='proven',
+                   last_exit={'code': status, 'reason': reason, 'pid': 1, 'pid_start': '100',
+                              'decided_at': '2026-12-08T00:00:00Z'})
+    res.update(extra)
+    for k in [k for k, v in res.items() if v is DROP]:
+        del res[k]
+    return r.obs('unit_restart', at, res, client='runner')
+
+
+class V5Typed(unittest.TestCase):
+    def test_red_an_untyped_exit_share_above_the_limit_is_unknown(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark')
+        restart(r, 700)
+        v = r.judge(untyped_share=0.25)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+        self.assertEqual(v['conditions']['V5']['untyped'], 1)
+        self.assertEqual(v['conditions']['V5']['terminal'], 2)
+
+    def test_green_an_untyped_share_at_the_limit_passes(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark')
+        r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 700, opname='SnapshotRemoval.Commit')
+        v = r.judge(untyped_share=0.5)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_an_untyped_unit_restart_has_no_tolerance_of_its_own(self):
+        r = Run()
+        for i in range(30):
+            r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 300 + i, opname='MoveAdmission.DelMark')
+        restart(r, 700)
+        v = r.judge(untyped_share=0.5)  # the share 1/31 is far under the limit
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+        self.assertEqual(v['conditions']['V5']['lease_fence_attribution'], 'UNKNOWN')
+        self.assertIn('unit_restart', text(v))
+
+    def test_red_an_untyped_failed_completion_counts(self):
+        r = Run()
+        r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 500, opname='SnapshotRemoval.Commit')
+        v = r.judge(untyped_share=0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_green_a_typed_exit_is_typed(self):
+        r = Run()
+        restart(r, 700, reason='moved', status=78)  # a reason outside the 75 class keeps its rule: typed by it
+        v = r.judge(untyped_share=0)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertNotEqual(v['conditions']['V5']['lease_fence_attribution'], 'UNKNOWN')
+
+
+class ReasonRegistry(unittest.TestCase):
+    # The product's holderExitReasons (seaweed-block/cmd/blockvolume/
+    # last_exit.go) at this seaweedfs/seaweedfs commit; re-copy both when
+    # the product's table changes.
+    SHA = '9ff48ab883f9ab49299c85b0a0a65080038abe9b'
+    TABLE = {
+        'completed': 0, 'released': 0, 'signal': 0, 'configfs_missing': 1, 'frontend_geometry_failed': 1,
+        'host_close_failed': 1, 'host_open_failed': 1, 'iscsi_start_failed': 1, 'master_tls_failed': 1,
+        'nbd_module_missing': 1, 'nvme_rdma_listener_disabled': 1, 'nvme_rdma_transport_unsupported': 1,
+        'nvme_start_failed': 1, 'nvmet_rdma_module_missing': 1, 'peer_hook_failed': 1, 'probe_config_failed': 1,
+        'probe_start_failed': 1, 'process_failed': 1, 'profile_start_failed': 1, 'provider_open_failed': 1,
+        'rdma_bind_address_invalid': 1, 'rdma_bind_address_unassigned': 1, 'rdma_device_missing': 1,
+        'rdma_port_conflict': 1, 'rdma_preflight_failed': 1, 'rdma_subsystem_conflict': 1,
+        'rdma_target_permission_denied': 1, 'rdma_target_start_failed': 1, 'replica_floor_failed': 1,
+        'replica_listener_failed': 1, 'replication_profile_failed': 1, 'replication_store_missing': 1,
+        'status_start_failed': 1, 'storage_open_failed': 1, 'ublk_start_failed': 1, 'invalid_arguments': 2,
+        'invalid_logging': 2, 'durability_unknown': 74, 'assignment_timeout': 75, 'lease_expired': 75,
+        'master_too_old': 75, 'remote_full': 75, 'remote_unavailable': 75, 'revoke_ack_unconfirmed': 75,
+        'startup_probe_timeout': 75, 'store_record_unreadable': 75, 'volume_not_listed': 75,
+        'volume_record_unavailable': 75, 'deleted': 78, 'geometry_refused': 78, 'head_fenced': 78,
+        'head_newer_version': 78, 'layout_identity_mismatch': 78, 'missing_local_root': 78, 'moved': 78,
+        'store_format_newer': 78, 'store_lost': 78, 'superseded': 78, 'revoked': 79,
+    }
+
+    def test_the_registry_is_the_products_table_at_its_pinned_sha(self):
+        self.assertEqual(sv.REASON_REGISTRY_SHA, self.SHA)
+        self.assertEqual(sv.REASON_CODES, self.TABLE)
+
+    def test_the_window_subsets_are_75_class_reasons_of_the_registry(self):
+        for x in sv.MASTER_REASONS + sv.AMBIGUOUS_REASONS:
+            self.assertEqual(sv.REASON_CODES.get(x), 75, x)
+
+    def test_green_a_proven_registered_78_reason_is_typed(self):
+        r = Run()
+        restart(r, 540, exit_at=529, status=78, reason='geometry_refused')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+
+class V5MasterWindow(unittest.TestCase):
+    """A holder exit 75 inside a declared master-fault window (the runner's
+    kill of the blockmaster to its restart's completion + S) is attributed
+    to that fault; anything else untyped has no tolerance."""
+
+    def test_green_an_exit_75_inside_a_master_window_is_attributed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_attributed'], 1)
+        kill_seq = next(x['seq'] for x in r.recs if x.get('op') == 'Env.Kill' and x['kind'] == 'invoke')
+        self.assertIn('master fault seq %d' % kill_seq, text(v))
+
+    def test_red_an_exit_78_inside_a_master_window_is_unknown(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, status=78, exit_at=529)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+
+    def test_red_an_exit_past_the_window_and_its_slack_is_unknown(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 545, exit_at=530 + sv.MASTER_EXIT_SLACK_S + 1)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+
+    def test_green_an_exit_at_the_slacks_edge_is_attributed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 545, exit_at=530 + sv.MASTER_EXIT_SLACK_S - 0.5)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_green_one_window_exiting_many_holders_attributes_all(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        for k in range(20):
+            restart(r, 540 + k, exit_at=531, volume='v%02d' % (k + 1))
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_attributed'], 20)
+
+    def test_red_an_exit_75_with_no_master_fault_is_unknown(self):
+        r = Run()
+        restart(r, 540, exit_at=531)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    # With the master's answering probe in the history (an observe
+    # master_answering after the restart's invoke), the window ends at it +
+    # MASTER_ANSWERING_SLACK_S, not at the restart's completion + its slack.
+    def test_green_with_master_answering_an_exit_within_its_slack_is_attributed(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S)
+        restart(r, 540, exit_at=520 + sv.MASTER_ANSWERING_SLACK_S - 0.5, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_with_master_answering_an_exit_past_its_slack_is_unknown(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S)
+        # inside the completion + slack window, but past answering + its slack
+        restart(r, 540, exit_at=520 + sv.MASTER_ANSWERING_SLACK_S + 1, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('outside every master-fault window', text(v))
+
+    def test_red_a_master_answering_for_another_restart_does_not_end_the_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs + 100, 520, recorded_at=531)  # names a restart this window does not hold
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        # the history has the probe's records: no completion + slack fallback
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('opened none', text(v))
+
+    def test_red_a_master_answering_for_another_kill_does_not_end_the_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531, kill_seq=r.kill_seq + 100)
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_realized_outage_unknown_opens_no_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, status='unknown')
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('realized_outage unknown', text(v))
+
+    def test_green_a_realized_outage_observed_keeps_the_answering_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S, duration_ns=20 * S)
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_with_probe_records_in_the_history_a_window_without_its_answering_has_no_fallback(self):
+        r = Run()
+        rs1 = r.master_fault(300, 310, 330)
+        r.answering(rs1, 320, recorded_at=331)
+        r.master_fault(500, 510, 530)  # no master_answering for this restart
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('no realized_outage observed and master_answering', text(v))
+
+    def test_red_a_master_answering_without_its_mono_ns_does_not_end_the_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        rec = r.answering(rs, 520, recorded_at=531)
+        del rec['result']['answering_mono_ns']
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))  # a probe record is in the history: no fallback
+
+    # A window opens only for a kill and a restart that both answered ok.
+    def test_red_a_refused_kill_and_restart_open_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530, kill='refused', restart='refused')
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('lease_expired outside every master-fault window', text(v))
+
+    def test_red_a_refused_kill_opens_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530, kill='refused')
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_restart_with_an_unknown_answer_opens_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530, restart='unknown')
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_restart_never_answered_opens_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, None)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_green_soak3s_latest_exit_after_a_completion_is_inside_its_slack(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 545, exit_at=530 + 7.141, reason='lease_expired')  # soak 3's latest
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    # One window = one ok kill and the ok restart of that kill; no stamp from
+    # a refused or failed invoke. Each case: the blockmaster ops (verb, at,
+    # done_at, outcome), the holder's exit, the verdict, with and without
+    # the probe's records (with: answering for the last ok kill and the
+    # last ok restart, at the restart's completion).
+    PAIRING = [
+        ('ok kill, ok restart', [('kill', 500, 'ok'), ('restart', 510, 'ok')], 529, 'PASS'),
+        ('ok kill, refused restart', [('kill', 500, 'ok'), ('restart', 510, 'refused')], 529, 'UNKNOWN'),
+        ('refused kill, ok restart', [('kill', 500, 'refused'), ('restart', 510, 'ok')], 529, 'UNKNOWN'),
+        ('refused kill, refused restart', [('kill', 500, 'refused'), ('restart', 510, 'refused')], 529, 'UNKNOWN'),
+        ('refused kill before an ok pair, exit between', [('kill', 400, 'refused'), ('kill', 500, 'ok'), ('restart', 510, 'ok')],
+         450, 'UNKNOWN'),
+        ('refused kill before an ok pair, exit in the pair', [('kill', 400, 'refused'), ('kill', 500, 'ok'), ('restart', 510, 'ok')],
+         529, 'PASS'),
+        ('two kills one restart, exit after the first kill', [('kill', 500, 'ok'), ('kill', 505, 'ok'), ('restart', 510, 'ok')],
+         502, 'UNKNOWN'),
+        ('two kills one restart, exit after the second kill', [('kill', 500, 'ok'), ('kill', 505, 'ok'), ('restart', 510, 'ok')],
+         529, 'PASS'),
+        ('restart with no kill', [('restart', 510, 'ok')], 529, 'UNKNOWN'),
+        ('exit before the ok kill', [('kill', 500, 'ok'), ('restart', 510, 'ok')], 499, 'UNKNOWN'),
+    ]
+
+    def pairing_run(self, ops, exit_at, probe):
+        r = Run()
+        last_kill = last_restart = None
+        for verb, at, outcome in ops:
+            if verb == 'kill':
+                q = r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, at, at + 0.01,
+                                outcome=outcome)
+                if outcome == 'ok':
+                    last_kill = q
+            else:
+                q = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, at, 530, outcome=outcome)
+                if outcome == 'ok':
+                    last_restart = q
+        if probe and last_kill is not None and last_restart is not None:
+            r.kill_seq = last_kill
+            r.answering(last_restart, 530, recorded_at=530)
+            r.outage(last_restart, 530, kill_mono_ns=r.recs[[x['seq'] for x in r.recs].index(last_kill)]['mono_ns'],
+                     answering_mono_ns=r.base + 530 * S)
+        restart(r, 540, exit_at=exit_at, reason='lease_expired')
+        return r.judge(untyped_share=1.0)
+
+    def test_pairing_table_without_probe_records(self):
+        for name, ops, exit_at, want in self.PAIRING:
+            with self.subTest(name):
+                v = self.pairing_run(ops, exit_at, probe=False)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    # With the probe's records, a window needs a realized_outage 'observed'
+    # and a master_answering for the same kill_seq AND restart_seq.
+    def join_run(self, case):
+        r = Run()
+        r.kill_seq = r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, 500, 500.01)
+        kmono = r.base + 500 * S
+        if case == 'an observed outage for another restart':
+            r1 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 505, 506, outcome='refused')
+            r2 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+            r.outage(r1, 506, kill_mono_ns=kmono, answering_mono_ns=r.base + 530 * S)  # labelled the refused restart
+            r.answering(r2, 530, recorded_at=530)
+        elif case == 'an unknown outage of a refused restart, then the ok retry':
+            r1 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 505, 506, outcome='refused')
+            r.outage(r1, 506, status='unknown', kill_mono_ns=kmono)
+            r2 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+            r.answering(r2, 530, recorded_at=530)
+            r.outage(r2, 530, kill_mono_ns=kmono, answering_mono_ns=r.base + 530 * S)
+        elif case == 'an answering with no realized_outage':
+            r2 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+            r.answering(r2, 530, recorded_at=530)
+        restart(r, 540, exit_at=530.5, reason='lease_expired')
+        return r.judge(untyped_share=1.0)
+
+    JOIN = [
+        ('an observed outage for another restart', 'UNKNOWN'),
+        ('an unknown outage of a refused restart, then the ok retry', 'PASS'),
+        ('an answering with no realized_outage', 'UNKNOWN'),
+    ]
+
+    def test_pairing_table_joins_the_probe_records_on_kill_and_restart(self):
+        for case, want in self.JOIN:
+            with self.subTest(case):
+                v = self.join_run(case)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    # One input gate: every record a window reads is canonical, else
+    # UNKNOWN. One row per review group; each starts from a valid ok pair
+    # (kill 500, restart 510 -> 530; with probe: answering at 528.5) and an
+    # exit at 529 that the valid pair types PASS.
+    def gate_run(self, case):
+        r = Run()
+        probe = case.startswith('2')
+        r.kill_seq = r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, 500, 500.01)
+        rs = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+        exit_at, kw = 529, {}
+        if probe:
+            r.answering(rs, 528.5, recorded_at=530)
+            r.outage(rs, 530, kill_mono_ns=r.base + 500 * S, answering_mono_ns=r.base + int(528.5 * S))
+        if case == '1 two completions of the kill (ok, then refused)':
+            r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
+                   'outcome': 'refused', 'result': {}}, 500.02)
+        elif case == '1 the kill completed after the restart completed':
+            kc = [x for x in r.recs if x.get('of') == r.kill_seq][0]
+            kc['mono_ns'] = r.base + 531 * S
+        elif case == '1 a completion before its invoke':
+            kc = [x for x in r.recs if x.get('of') == r.kill_seq][0]
+            kc['mono_ns'] = r.base + 499 * S
+        elif case == '1 a duplicate seq':
+            r.obs('note', 520, {}, seq_override=True)
+            r.recs[-1]['seq'] = rs
+        elif case == '2 kill_mono_ns earlier than the kill, pre-kill exit':
+            r.recs[-1]['result']['kill_mono_ns'] = r.base + 480 * S
+            exit_at = 490
+        elif case == '2 answering_mono_ns after the restart completion, later exit':
+            r.recs[-2]['result']['answering_mono_ns'] = r.base + 538 * S
+            r.recs[-1]['result']['answering_mono_ns'] = r.base + 538 * S
+            exit_at = 538.5
+        elif case == '2 a same-pair unknown added to the valid pair':
+            r.outage(rs, 530.5, status='unknown')
+        elif case == '2 answering stamps that disagree':
+            r.recs[-1]['result']['answering_mono_ns'] = r.base + 526 * S
+        elif case == '3 no exit_ts and no exited_ms_before':
+            exit_at, kw = None, {'exited_ms_before': None}
+        elif case == '3 a negative exited_ms_before':
+            exit_at, kw = None, {'exited_ms_before': -20000}
+        elif case == '3 an exit_ts after its record':
+            kw = {'exit_ts': r.base + 545 * S, 'due_ts': r.base + 545 * S, 'launch_ts': r.base + 545 * S}
+        elif case == '3 no exit status, a bare lease_expired':
+            kw = {'exit_status': None}
+        elif case == '3 exit_time_bounded false':
+            kw = {'exit_time_bounded': False, 'exit_ts_lower_ns': DROP, 'exit_ts_upper_ns': DROP}
+        elif case == '3 no exit bound fields':
+            kw = {'exit_time_bounded': DROP, 'exit_ts_lower_ns': DROP, 'exit_ts_upper_ns': DROP}
+        elif case == '3 an exit bound reaching before the kill':
+            kw = {'exit_ts_lower_ns': r.base + 499 * S}
+        elif case == '3 an exit bound past the window':
+            kw = {'exit_ts_upper_ns': r.base + 545 * S}
+        elif case == '3 an exit bound with lower after upper':
+            kw = {'exit_ts_lower_ns': r.base + 529 * S + 1, 'exit_ts_upper_ns': r.base + 529 * S}
+        elif case == '4 a status 78 reason without its record':
+            restart(r, 540, exit_at=529, status=78, reason='moved', reason_source=DROP, last_exit=DROP)
+            return r.judge(untyped_share=1.0)
+        elif case == '4 reason_state unproven':
+            restart(r, 540, exit_at=529, reason_state='unproven')
+            return r.judge(untyped_share=1.0)
+        elif case == '4 reason_state contradictory':
+            restart(r, 540, exit_at=529, reason_state='contradictory')
+            return r.judge(untyped_share=1.0)
+        elif case == '4 no reason_state':
+            restart(r, 540, exit_at=529, reason_state=DROP)
+            return r.judge(untyped_share=1.0)
+        elif case == '4 proven for another incarnation (pid_start)':
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '99', 'decided_at': '2026-12-08T00:00:00Z'}}
+        elif case == '4 a proven reason state with no reason':
+            restart(r, 540, exit_at=529, reason_state='proven')
+            return r.judge(untyped_share=1.0)
+        elif case == '1 a completion with a float of':
+            r.add({'kind': 'complete', 'of': float(r.kill_seq), 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
+                   'outcome': 'ok', 'result': {}}, 500.02)
+        elif case == '1 a foreign completion naming the kill':
+            r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Volume.Write', 'verb': 'write',
+                   'outcome': 'ok', 'result': {}}, 500.02)
+        elif case == '1 a first completion with no outcome':
+            kc = [x for x in r.recs if x.get('of') == r.kill_seq][0]
+            del kc['outcome']
+            r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
+                   'outcome': 'ok', 'result': {}}, 500.02)
+        elif case == '2 a duplicate probe record seq':
+            r.obs('note', 531, {})
+            r.recs[-1]['seq'] = r.recs[-2]['seq']
+        elif case == '2 a duplicate unit_restart seq':
+            u = restart(r, 540, exit_at=529, reason='lease_expired')
+            r.obs('note', 541, {})
+            r.recs[-1]['seq'] = u['seq']
+            return r.judge(untyped_share=1.0)
+        elif case == '2 a probe pair labelled process=holder':
+            r.recs[-1]['result']['process'] = 'holder'
+            r.recs[-2]['result']['process'] = 'holder'
+        elif case == '2 a master_answering with a non-integer stamp':
+            r.recs[-2]['mono_ns'] = float(r.recs[-2]['mono_ns'])
+        elif case == '2 a realized_outage stamped before its answer':
+            r.recs[-1]['mono_ns'] = r.base + 528 * S
+        elif case == '3 an exit bound after the launch':
+            kw = {'exit_ts_upper_ns': r.base + int(529.2 * S)}
+        elif case == '4 absent pid fields':
+            kw = {'old_pid': DROP, 'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid_start': '100',
+                                                 'decided_at': '2026-12-08T00:00:00Z'}}
+        elif case == '4 a decided_at that is not a time':
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': 'yesterday'}}
+        elif case == '4 an invented reason at exit 78':
+            restart(r, 540, exit_at=529, status=78, reason='invented_reason')
+            return r.judge(untyped_share=1.0)
+        elif case == '4 lease_expired at exit 78':
+            restart(r, 540, exit_at=529, status=78, reason='lease_expired')
+            return r.judge(untyped_share=1.0)
+        elif case == '0 a registered 78 reason':
+            restart(r, 540, exit_at=529, status=78, reason='superseded')
+            return r.judge(untyped_share=1.0)
+        elif case == '0 missing: the no-record row':
+            restart(r, 540, exit_at=529)
+            return r.judge(untyped_share=1.0)
+        elif case == '4 a last-exit record for another pid':
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 99, 'pid_start': '100', 'decided_at': '2026-12-08T00:00:00Z'}}
+        elif case == '4 a last-exit record for another code':
+            kw = {'last_exit': {'code': 1, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': '2026-12-08T00:00:00Z'}}
+        elif case == '4 last-exit fields without a reason':
+            restart(r, 540, exit_at=529, reason_source='last_exit_record',
+                    last_exit={'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': '2026-12-08T00:00:00Z'})
+            return r.judge(untyped_share=1.0)
+        elif case == '5 startup_probe_timeout in a master window':
+            restart(r, 540, exit_at=529, reason='startup_probe_timeout')
+            return r.judge(untyped_share=1.0)
+        elif case == '5 remote_unavailable in a master window':
+            restart(r, 540, exit_at=529, reason='remote_unavailable')
+            return r.judge(untyped_share=1.0)
+        elif case == '5 master_too_old in a master window':
+            restart(r, 540, exit_at=529, reason='master_too_old')
+            return r.judge(untyped_share=1.0)
+        restart(r, 540, exit_at=exit_at, reason='lease_expired', **kw)
+        return r.judge(untyped_share=1.0)
+
+    GATE = [
+        ('0 the valid pair', 'PASS'),
+        ('2 the valid pair with the probe records', 'PASS'),
+        ('1 two completions of the kill (ok, then refused)', 'UNKNOWN'),
+        ('1 the kill completed after the restart completed', 'UNKNOWN'),
+        ('1 a completion before its invoke', 'UNKNOWN'),
+        ('1 a duplicate seq', 'UNKNOWN'),
+        ('2 kill_mono_ns earlier than the kill, pre-kill exit', 'UNKNOWN'),
+        ('2 answering_mono_ns after the restart completion, later exit', 'UNKNOWN'),
+        ('2 a same-pair unknown added to the valid pair', 'UNKNOWN'),
+        ('2 answering stamps that disagree', 'UNKNOWN'),
+        ('3 no exit_ts and no exited_ms_before', 'UNKNOWN'),
+        ('3 a negative exited_ms_before', 'UNKNOWN'),
+        ('3 an exit_ts after its record', 'UNKNOWN'),
+        ('3 no exit status, a bare lease_expired', 'UNKNOWN'),
+        ('3 exit_time_bounded false', 'UNKNOWN'),
+        ('3 no exit bound fields', 'UNKNOWN'),
+        ('3 an exit bound reaching before the kill', 'UNKNOWN'),
+        ('3 an exit bound past the window', 'UNKNOWN'),
+        ('3 an exit bound with lower after upper', 'UNKNOWN'),
+        ('4 a status 78 reason without its record', 'UNKNOWN'),
+        ('4 a last-exit record for another pid', 'UNKNOWN'),
+        ('4 a last-exit record for another code', 'UNKNOWN'),
+        ('4 last-exit fields without a reason', 'UNKNOWN'),
+        ('4 reason_state unproven', 'UNKNOWN'),
+        ('4 reason_state contradictory', 'UNKNOWN'),
+        ('4 no reason_state', 'UNKNOWN'),
+        ('4 proven for another incarnation (pid_start)', 'UNKNOWN'),
+        ('4 a proven reason state with no reason', 'UNKNOWN'),
+        ('0 missing: the no-record row', 'PASS'),
+        ('0 a registered 78 reason', 'PASS'),
+        ('1 a completion with a float of', 'UNKNOWN'),
+        ('1 a foreign completion naming the kill', 'UNKNOWN'),
+        ('1 a first completion with no outcome', 'UNKNOWN'),
+        ('2 a duplicate probe record seq', 'UNKNOWN'),
+        ('2 a duplicate unit_restart seq', 'UNKNOWN'),
+        ('2 a probe pair labelled process=holder', 'UNKNOWN'),
+        ('2 a master_answering with a non-integer stamp', 'UNKNOWN'),
+        ('2 a realized_outage stamped before its answer', 'UNKNOWN'),
+        ('3 an exit bound after the launch', 'UNKNOWN'),
+        ('4 absent pid fields', 'UNKNOWN'),
+        ('4 a decided_at that is not a time', 'UNKNOWN'),
+        ('4 an invented reason at exit 78', 'UNKNOWN'),
+        ('4 lease_expired at exit 78', 'UNKNOWN'),
+        ('5 startup_probe_timeout in a master window', 'UNKNOWN'),
+        ('5 remote_unavailable in a master window', 'UNKNOWN'),
+        ('5 master_too_old in a master window', 'UNKNOWN'),
+    ]
+
+    def test_input_gate_table(self):
+        for case, want in self.GATE:
+            with self.subTest(case):
+                v = self.gate_run(case)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    # The eligible kill <-> restart relation is built whole: a window only
+    # for a one-to-one component, interveners by history order.
+    def relation_run(self, case):
+        r = Run()
+        kill = lambda at, outcome='ok': r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'},
+                                                    at, at + 0.01, outcome=outcome)
+        rst = lambda at, done: r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, at, done)
+
+        def pair(k, rs, ans_at, rec_at):
+            r.kill_seq = k
+            r.answering(rs, ans_at, recorded_at=rec_at)
+            r.outage(rs, rec_at, kill_mono_ns=[x for x in r.recs if x['seq'] == k][0]['mono_ns'],
+                     answering_mono_ns=r.base + int(ans_at * S))
+
+        exit_at = 529
+        if case == 'two kills claim one restart, exit between the kills':
+            k1, k2 = kill(500), kill(505)
+            rs = rst(510, 530)
+            pair(k1, rs, 529.5, 530)
+            pair(k2, rs, 529.5, 530)
+            exit_at = 502
+        elif case == 'one kill with two observed ok restarts':
+            k = kill(500)
+            r1, r2 = rst(510, 520), rst(521, 530)
+            pair(k, r1, 519.5, 520)
+            pair(k, r2, 529.5, 530)
+            exit_at = 520  # inside the first pair's window
+        elif case == 'a refused restart attempt then one observed ok retry':
+            k = kill(500)
+            r1 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 505, 506, outcome='refused')
+            r.kill_seq = k
+            r.outage(r1, 506, status='unknown', kill_mono_ns=r.base + 500 * S)
+            r2 = rst(510, 530)
+            pair(k, r2, 529, 530)
+        elif case == 'a tied-stamp refused kill between the kill and its restart (no probe)':
+            kill(500)
+            kill(500, outcome='refused')  # the same stamp, read after it
+            rst(510, 530)
+        restart(r, 540, exit_at=exit_at, reason='lease_expired')
+        return r.judge(untyped_share=1.0)
+
+    RELATION = [
+        ('two kills claim one restart, exit between the kills', 'UNKNOWN'),
+        ('one kill with two observed ok restarts', 'UNKNOWN'),
+        ('a refused restart attempt then one observed ok retry', 'PASS'),
+        ('a tied-stamp refused kill between the kill and its restart (no probe)', 'UNKNOWN'),
+    ]
+
+    def test_relation_table(self):
+        for case, want in self.RELATION:
+            with self.subTest(case):
+                v = self.relation_run(case)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    def test_pairing_table_with_probe_records(self):
+        for name, ops, exit_at, want in self.PAIRING:
+            with self.subTest(name):
+                v = self.pairing_run(ops, exit_at, probe=True)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    # The slack each attributed window used is printed.
+    def test_green_the_note_prints_the_completion_slack_used(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('restart completion + %d s' % sv.MASTER_EXIT_SLACK_S, text(v))
+
+    def test_green_the_note_prints_the_answering_slack_used(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S)
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('master_answering + %d s' % sv.MASTER_ANSWERING_SLACK_S, text(v))
+
+    # The restart table (one control per row).
+    def test_green_row1_a_master_reason_record_inside_a_window_is_typed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_by_record'], 1)
+        self.assertEqual(v['conditions']['V5']['unit_restarts_window_no_record'], 0)
+
+    def test_red_row2_a_master_reason_record_outside_every_window_is_unknown(self):
+        r = Run()
+        r.master_fault(2000, 2010, 2030)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+        self.assertIn('lease_expired outside every master-fault window', text(v))
+
+    def test_green_row3_no_record_inside_a_window_is_typed_and_named(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_window_no_record'], 1)
+        self.assertIn('window, no record', text(v))
+
+    def test_red_row4_no_record_outside_every_window_is_unknown(self):
+        r = Run()
+        r.master_fault(2000, 2010, 2030)
+        restart(r, 540, exit_at=529)
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_green_row5_a_reason_outside_the_75_class_keeps_its_rule(self):
+        r = Run()
+        restart(r, 540, exit_at=529, reason='superseded', status=78)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_75_reason_the_master_does_not_explain_is_unknown_even_in_a_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529, reason='store_record_unreadable')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('store_record_unreadable', text(v))
+
+
+class Checkers(unittest.TestCase):
+    def test_red_a_checker_violation_is_fail(self):
+        r = Run()
+        r.checks['C1'] = {'verdict': 'FAIL', 'findings': ['lost write v01 lba 1'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('C1', text(v))
+
+    def test_red_a_coverage_only_fail_is_unknown(self):
+        r = Run()
+        r.checks['C1'] = {'verdict': 'FAIL', 'findings': ['C1 not exercised'], 'judged': 0, 'kinds': ['coverage'], 'fail_kind': 'coverage'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_checker_unknown_is_unknown(self):
+        r = Run()
+        r.checks['RG'] = {'verdict': 'UNKNOWN', 'findings': ['capped'], 'judged': 3, 'kinds': ['coverage']}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_named_checker_missing_is_unknown(self):
+        r = Run()
+        del r.checks['C0']
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+
+class CheckerSet(unittest.TestCase):
+    def test_the_required_set_is_the_soaks_and_the_safety_set_minus_vf(self):
+        self.assertEqual(set(sv.SOAK_CHECKERS), set(CHECKERS.split(',')))
+        self.assertEqual(set(sv.SAFETY_CHECKERS) - set(sv.SOAK_CHECKERS), set(sv.NOT_REQUIRED))
+        self.assertIn('VF', sv.NOT_REQUIRED)
+        self.assertTrue(sv.NOT_REQUIRED['VF'])
+
+    def test_red_a_shrunk_checker_list_is_invalid(self):
+        for shrunk in ('', 'C0', 'C0,C1,C2,C3,C5,C6,C7,MO,RG', 'C0,C2,C3,C5,C6,C7,DUR,MO,RG'):
+            v = Run().judge(checkers=shrunk)
+            self.assertEqual(v['verdict'], 'INVALID', (shrunk, text(v)))
+            self.assertIn('deciding set', text(v))
+
+    def test_green_a_longer_list_is_judged(self):
+        r = Run()
+        r.checks['VF'] = {'verdict': 'PASS', 'findings': [], 'judged': 1, 'kinds': []}
+        v = r.judge(checkers=CHECKERS + ',VF')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_checker_known_issue_is_unknown(self):
+        r = Run()
+        r.checks['C0'] = {'verdict': 'KNOWN_ISSUE', 'findings': ['busy'], 'judged': 5, 'kinds': []}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+
+class V2Rows(unittest.TestCase):
+    def strip(self, r):
+        for x in r.recs:
+            if x.get('kind') == 'invoke':
+                x['args'].pop('expect_row', None)
+
+    def test_red_a_fail_without_an_expectation_table_is_qualified(self):
+        r = Run()
+        r.table = None
+        r.checks['C0'] = {'verdict': 'FAIL', 'findings': ['refusal not expected: delete v02'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('expectation source unverified', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+
+    def test_red_no_expectation_rows_is_never_pass(self):
+        r = Run()
+        self.strip(r)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+
+    def test_red_rows_missing_with_a_table_outrank_an_answer_class_fail(self):
+        r = Run()
+        self.strip(r)
+        r.checks['C0'] = dict(C0_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('generator', text(v))
+        self.assertTrue(any('outcome unknown' in f for f in v['product_findings']), v['product_findings'])
+
+
+def header(r, at=0.02, **res):
+    r.obs('run_header', at, res, client='runner')
+
+
+class V2Table(unittest.TestCase):
+    """V2 judges the row: the table, the row named, the answer inside it."""
+
+    def test_red_no_expectation_table_is_invalid(self):
+        r = Run()
+        r.table = None
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('no expectation table', text(v))
+
+    def test_red_an_unreadable_expectation_table_is_invalid(self):
+        r = Run()
+        r.table = '{"rows": [broken'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('no expectation table', text(v))
+
+    def test_red_a_row_id_not_in_the_table_is_invalid(self):
+        r = Run()
+        seq = r.op('delete', 'v02', {}, 'ok', {}, 500, opname='MoveAdmission.DelMark', row='delete.nowhere')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('delete.nowhere', text(v))
+        self.assertIn('seq %d' % seq, text(v))
+
+    def test_red_a_not_proposed_row_is_invalid(self):
+        r = Run()
+        r.op('restore', 'v03', {}, 'refused', {'code': 'x'}, 500, opname='RestoreTarget.CreateHead', row='neg.fifth_restore')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('neg.fifth_restore', text(v))
+        self.assertIn('not proposed', text(v))
+
+    def test_green_an_answer_inside_its_row_passes(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark',
+             row='neg.delete_attached')
+        r.op('write', 'v01', {'lba': 2}, 'ok', {}, 510, row='write.attached')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        rows = v['conditions']['V2']['rows']
+        self.assertEqual(rows['fail'], 0, rows)
+        self.assertGreaterEqual(rows['inside'], 2, rows)
+
+    def test_red_a_refusal_with_a_code_not_in_its_row_is_fail(self):
+        r = Run()
+        seq = r.op('delete', 'v02', {}, 'refused', {'code': 'target_live', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark',
+                   row='neg.delete_attached')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        t = text(v)
+        for want in ('V2', 'seq %d' % (seq + 1), 'neg.delete_attached', 'not_admitted', 'target_live'):
+            self.assertIn(want, t)
+        self.assertTrue(any('neg.delete_attached' in f for f in v['product_findings']), v['product_findings'])
+
+    def test_red_an_ok_where_its_row_expects_a_refusal_is_fail(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'ok', {}, 500, opname='MoveAdmission.DelMark', row='neg.delete_attached')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_green_an_unknown_with_no_code_stays_in_v5(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'unknown', {'detail': 'timeout'}, 500, opname='MoveAdmission.DelMark', row='neg.delete_attached')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+        self.assertEqual(v['conditions']['V5']['completions_untyped'], 1)
+
+
+def busy(r, n, at, step=30, volume='v02', code='layout_busy'):
+    for k in range(n):
+        r.op('snapshot_delete', volume, {}, 'refused', {'code': code, 'detail': 'layout: another transaction is open'},
+             at + step * k, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+
+
+REAL_TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'packs', 'v3block', 'product', 'expectations.json')
+
+
+class V2Composed(unittest.TestCase):
+    """The composed soak on the real expectation table (#302): the session's
+    setup and checkpoint calls (on the session volume, no generator proposal)
+    beside the generator's operations (each after its gen_step)."""
+
+    def run_(self):
+        r = Run()
+        with open(REAL_TABLE, encoding='utf-8') as fh:
+            r.table = fh.read()
+        for x in r.recs:  # the clean run's generated writes take the real row
+            if x.get('kind') == 'invoke' and x.get('args', {}).get('expect_row') == 'test.any':
+                x['args']['expect_row'] = 'write.attached'
+        r.op('create', 'sv', {'size_bytes': 4096}, 'ok', {}, -40, opname='VolumeCreate.Create', row=None, generated=False)
+        r.op('attach', 'sv', {}, 'ok', {}, -30, opname='HolderInterface.Attach', row=None, generated=False)
+        for k in range(5):
+            r.op('snapshot', 'sv', {'name': 'cp%d' % k}, 'ok', {}, 400 + 300 * k, opname='SnapshotRemoval.Commit', row=None,
+                 generated=False)
+        r.op('create', 'v05', {'size_bytes': 4096}, 'ok', {}, 200, opname='VolumeCreate.Create', row='create.fresh')
+        return r
+
+    def test_green_session_and_setup_calls_beside_generated_ones_pass(self):
+        v = self.run_().judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['not_generated'], 7, v['conditions']['V2'])
+
+    def test_red_a_generated_call_missing_its_row_is_invalid(self):
+        r = self.run_()
+        r.op('write', 'v05', {'lba': 1}, 'ok', {}, 900, row=None)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_red_a_rowless_call_on_a_volume_the_generator_never_named_is_invalid(self):
+        r = self.run_()
+        r.op('write', 'v99', {'lba': 1}, 'ok', {}, 900, row=None, generated=False)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_red_a_rowless_call_before_the_generator_starts_is_invalid(self):
+        r = self.run_()
+        r.op('create', 'v07', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_red_rowless_session_calls_need_the_session_volume_declared(self):
+        v = self.run_().judge(session_volume=None)
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def snapdel(self, r, at, name, outcome='refused', result=None, n=1, step=30):
+        for k in range(n):
+            r.op('snapshot_delete', 'v05', {'name': name}, outcome,
+                 {'code': 'layout_busy', 'detail': 'busy'} if result is None else result, at + step * k,
+                 opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+
+    def test_green_three_busy_answers_settled_by_an_ok_for_the_same_delete(self):
+        r = self.run_()
+        self.snapdel(r, 500, 'snap-a', n=3)
+        self.snapdel(r, 600, 'snap-a', outcome='ok', result={})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_an_unknown_for_the_same_delete_does_not_settle_three_busy_answers(self):
+        r = self.run_()
+        self.snapdel(r, 500, 'snap-a', n=3)
+        self.snapdel(r, 600, 'snap-a', outcome='unknown', result={'detail': 'timeout after 90s'})
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+        self.assertGreaterEqual(v['conditions']['V2']['rows']['unknown'], 3, v['conditions']['V2']['rows'])
+
+    def test_red_an_ok_for_another_snapshot_does_not_settle_three_busy_answers(self):
+        r = self.run_()
+        self.snapdel(r, 500, 'snap-a', n=3)
+        self.snapdel(r, 600, 'snap-b', outcome='ok', result={})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_an_ok_for_another_request_does_not_settle_busy_answers(self):
+        r = self.run_()
+        for k in range(2):
+            r.op('snapshot_delete', 'v05', {'name': 'snap-a', 'request_id': 'q1'}, 'refused', {'code': 'layout_busy'},
+                 500 + 30 * k, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        r.op('snapshot_delete', 'v05', {'name': 'snap-a', 'request_id': 'q2'}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap',
+             row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_a_row_for_another_action_is_invalid(self):
+        for verb, rid in (('write', 'observe.volume'), ('write', 'snapdel.free'), ('delete', 'create.fresh')):
+            r = self.run_()
+            r.op(verb, 'v05', {'lba': 1}, 'ok', {}, 900, row=rid)
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (verb, rid, text(v)))
+            self.assertIn('another action', text(v))
+
+
+class V2EnvBounds(unittest.TestCase):
+    def test_green_layout_busy_within_its_bound_is_inside(self):
+        r = Run()
+        busy(r, 3, 500)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['inside'] >= 4, True, v['conditions']['V2']['rows'])
+
+    def test_red_layout_busy_past_3_answers_is_a_stuck_intent_unknown(self):
+        r = Run()
+        busy(r, 4, 500)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('L2', text(v))
+        self.assertIn('stuck', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+
+    def test_red_three_busy_answers_never_cleared_are_a_stuck_intent_unknown(self):
+        # the runner re-issues a busy delete at most three times: three busy
+        # answers exhaust it, and with no clearing answer after them the
+        # sequence is not credited as inside for want of a fourth
+        r = Run()
+        busy(r, 3, 500)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_busy_answers_cleared_past_600_s_are_a_stuck_intent_unknown(self):
+        r = Run()
+        busy(r, 3, 500)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 1200, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('settled 700 s after', text(v))
+
+    def test_red_queue_full_past_600_s_is_a_stuck_intent_unknown(self):
+        r = Run()
+        busy(r, 2, 500, step=601, code='queue_full')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_green_a_clear_between_busy_answers_restarts_the_count(self):
+        r = Run()
+        busy(r, 3, 500)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        busy(r, 3, 700)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 800, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_reads_between_busy_answers_do_not_reset_the_count(self):
+        # a stuck intent answers busy to every snapshot delete; the volume's
+        # I/O in between must not restart the bound
+        r = Run()
+        for k in range(5):
+            busy(r, 1, 500 + 150 * k)
+            r.op('write', 'v02', {}, 'ok', {}, 560 + 150 * k)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_a_busy_snapshot_does_not_clear_a_busy_snapshot_delete(self):
+        r = Run()
+        for k in range(4):
+            busy(r, 1, 500 + 100 * k)
+            r.op('snapshot', 'v02', {}, 'ok', {}, 540 + 100 * k, opname='SnapshotRemoval.Commit')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_remote_unavailable_outside_a_master_fault_window_is_fail(self):
+        r = Run()
+        r.master_fault(2000, 2010, 2030)
+        seq = r.op('create', 'v05', {}, 'unknown', {'code': 'remote_unavailable', 'detail': 'connection refused'}, 500,
+                   opname='VolumeCreate.MarkReady', row='create.fresh')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('create.fresh', text(v))
+        self.assertIn('seq %d' % (seq + 1), text(v))
+        self.assertIn('master-fault window', text(v))
+
+    def test_green_remote_unavailable_inside_a_master_fault_window_is_inside(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        r.op('create', 'v05', {}, 'unknown', {'code': 'remote_unavailable', 'detail': 'connection refused'}, 505,
+             opname='VolumeCreate.MarkReady', row='create.fresh')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_remote_full_past_the_tolerance_is_outside(self):
+        r = Run()
+        r.op('write', 'v01', {'lba': 2}, 'refused', {'code': 'remote_full'}, 500, row='write.attached')
+        r.op('write', 'v01', {'lba': 3}, 'refused', {'code': 'remote_full'}, 500 + 700, row='write.attached')
+        v = r.judge()
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 1, v['conditions']['V2'])
+
+
+def snap(r, at, outcome, result, request='rq-1', volume='v02'):
+    return r.op('snapshot', volume, {'request': request}, outcome, result, at, opname='SnapshotRemoval.Commit',
+                row='snapshot.under_cap')
+
+
+class V2CutStalled(unittest.TestCase):
+    """cut_stalled is env only when the same request id settles it (R4);
+    an env class with no stated bound is refused by the table check."""
+
+    def test_green_cut_stalled_settled_by_the_same_request_is_inside(self):
+        r = Run()
+        snap(r, 500, 'unknown', {'code': 'cut_stalled'})
+        snap(r, 530, 'ok', {})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_cut_stalled_never_settled_is_unknown_naming_it(self):
+        r = Run()
+        snap(r, 500, 'unknown', {'code': 'cut_stalled'})
+        snap(r, 530, 'ok', {}, request='rq-2')         # another request id does not settle it
+        snap(r, 560, 'ok', {}, volume='v03')           # nor the same id on another volume
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('cut_stalled not settled by its request id', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+
+    def test_red_an_ok_before_the_stall_does_not_settle_it(self):
+        r = Run()
+        snap(r, 470, 'ok', {})
+        snap(r, 500, 'unknown', {'code': 'cut_stalled'})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_row_with_an_unbounded_env_class_is_invalid(self):
+        r = Run()
+        r.table = {'rows': TABLE['rows'] + [{'id': 'odd.env', 'action': ['read'], 'expect': 'ok', 'codes': [],
+                                              'env': ['disk_slow'], 'facts': []}]}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('env class disk_slow has no bound', text(v))
+
+
+class V2Facts(unittest.TestCase):
+    def snap11(self, r):
+        r.op('snapshot', 'v02', {}, 'refused', {'code': 'snapshot_limit'}, 500, opname='SnapshotRemoval.Commit',
+             row='neg.eleventh_snapshot')
+
+    def test_red_a_row_with_fact_retention_and_none_recorded_is_unknown_naming_the_fact(self):
+        r = Run()
+        self.snap11(r)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('row neg.eleventh_snapshot: fact retention not recorded', text(v))
+        self.assertEqual(v['conditions']['V2']['facts_missing'], {'retention': 1})
+
+    def test_green_a_row_with_fact_retention_recorded_is_judged(self):
+        r = Run()
+        header(r, retention={'v02': 'off'})
+        self.snap11(r)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def outage(self, r, done_after, lease=True):
+        if lease:
+            header(r, workspace_ttl_ns=30 * S, workspace_max_clock_skew_ns=20 * S)
+        r.master_fault(1000, 1060, 1090)
+        return r.op('write', 'v01', {'lba': 7}, 'ok', {}, 1001, row='fault.outage_write', dt=done_after - 1001)
+
+    def test_red_an_outage_write_ok_past_its_lease_is_fail(self):
+        r = Run()
+        seq = self.outage(r, 1000 + 20 + 2 + 1)   # H = min(30, 30 - 20/2) = 20 s, slack 2 s
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('fault.outage_write', text(v))
+        self.assertIn('seq %d' % (seq + 1), text(v))
+        self.assertIn('lease', text(v))
+
+    def test_green_an_outage_write_ok_inside_its_lease_passes(self):
+        r = Run()
+        self.outage(r, 1000 + 20 + 1)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_an_outage_write_with_no_lease_recorded_is_unknown(self):
+        r = Run()
+        self.outage(r, 1000 + 25, lease=False)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('row fault.outage_write: fact lease not recorded', text(v))
+
+
+class V2Precedence(unittest.TestCase):
+    def bad_answer(self, r):
+        r.op('delete', 'v02', {}, 'refused', {'code': 'target_live'}, 500, opname='MoveAdmission.DelMark', row='neg.delete_attached')
+
+    def test_invalid_outranks_a_v2_row_fail_and_keeps_its_finding(self):
+        r = Run()
+        self.bad_answer(r)
+        r.rcs['teardown-umount'] = '1'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertTrue(any(f.startswith('V2') for f in v['product_findings']), v['product_findings'])
+
+    def test_a_safety_fail_outranks_a_rows_defect(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'ok', {}, 500, opname='MoveAdmission.DelMark', row='delete.nowhere')
+        r.checks['DUR'] = dict(DUR_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('V2', text(v))
+
+    def test_a_v2_row_fail_outranks_unknown(self):
+        r = Run()
+        self.bad_answer(r)
+        r.drop(1000, 1360)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+
+class Precedence(unittest.TestCase):
+    def test_invalid_outranks_an_answer_class_fail_and_keeps_the_findings(self):
+        r = Run()
+        r.rcs['teardown-umount'] = '1'
+        r.checks['C0'] = dict(C0_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertTrue(any('outcome unknown' in f for f in v['product_findings']), v['product_findings'])
+
+    def test_fail_outranks_unknown(self):
+        r = Run()
+        r.drop(1000, 1360)
+        r.checks['C1'] = {'verdict': 'FAIL', 'findings': ['lost write v01 lba 1'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+
+
+def store_stop(r, at):
+    """The generator's store-capacity stop at `at` seconds (gen_stop and its
+    coverage's end)."""
+    r.obs('gen_stop', at, {'after_op': int(at // 60), 'why': 'store capacity'}, client='gen')
+    for x in r.recs:
+        if x.get('verb') == 'gen_coverage':
+            x['result']['ended'] = 'store capacity'
+
+
+def full(r, at):
+    """A product answer remote_full (the chunk store has no space) at `at`."""
+    r.op('snapshot', 'v02', {}, 'refused', {'code': 'remote_full', 'detail': 'remote_full: the chunk store has no space'}, at,
+         opname='SnapshotRemoval.Commit')
+
+
+DUR_FAIL = {'verdict': 'FAIL', 'findings': ['acknowledged write lost: v01 lba 1'], 'judged': 5, 'kinds': ['violation'],
+            'fail_kind': 'violation'}
+C0_FAIL = {'verdict': 'FAIL', 'findings': ['outcome unknown: snapshot v02'], 'judged': 5, 'kinds': ['violation'],
+           'fail_kind': 'violation'}
+
+
+class SafetyOutranksInvalid(unittest.TestCase):
+    def test_the_safety_set_is_named(self):
+        self.assertEqual(set(sv.SAFETY_CHECKERS), {'DUR', 'VF', 'C1'})
+
+    def test_red_a_budget_stop_does_not_excuse_a_lost_acknowledged_write(self):
+        r = Run()
+        store_stop(r, 1800)
+        r.checks['DUR'] = dict(DUR_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not met')
+        self.assertIn('DUR', text(v))
+        self.assertIn('store capacity', text(v))
+        self.assertTrue(any(x.startswith('FAIL') and 'V3' in x for x in v['reasons']), v['reasons'])
+
+    def test_red_a_leftover_does_not_excuse_a_safety_violation(self):
+        r = Run()
+        r.rcs['start-preflight'] = '2'
+        r.checks['C1'] = {'verdict': 'FAIL', 'findings': ['lost write v01 lba 1'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('V4', text(v))
+
+    def test_green_a_budget_stop_still_outranks_an_answer_class_violation(self):
+        r = Run()
+        store_stop(r, 1800)
+        r.checks['C0'] = dict(C0_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertTrue(any('outcome unknown' in f for f in v['product_findings']), v['product_findings'])
+
+
+class FullTolerance(unittest.TestCase):
+    def test_the_tolerance_is_named(self):
+        self.assertEqual(sv.FULL_TOLERANCE_S, 600)
+
+    def test_green_a_store_stop_within_10_min_of_remote_full_meets_the_tolerance(self):
+        r = Run()
+        full(r, 1000)
+        store_stop(r, 1000 + 540)
+        r.drop(1000 + 541, 2 * H, lambda x: x.get('kind') in ('invoke', 'complete'))
+        v = r.judge()
+        ft = v['conditions']['V3']['full_tolerance']
+        self.assertEqual(ft['status'], 'met', ft)
+        self.assertNotIn('longer than the filer can tolerate', text(v))
+        self.assertEqual(v['conditions']['V5']['excluded_after_full'], 0)
+
+    def test_red_remote_full_and_15_min_more_without_a_stop_is_invalid(self):
+        r = Run()
+        full(r, 1000)
+        for k in range(5):  # timeouts 11..15 min after the first remote_full
+            r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 1000 + 660 + 60 * k + 5,
+                 opname='SnapshotRemoval.Commit')
+        r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 1000 + 300, opname='SnapshotRemoval.Commit')
+        v = r.judge(untyped_share=0.5)
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not met')
+        self.assertIn('store full longer than the filer can tolerate', text(v))
+        v5 = v['conditions']['V5']
+        self.assertEqual(v5['excluded_after_full'], 5, v5)
+        self.assertEqual(v5['terminal'], 2, v5)   # the remote_full answer and the timeout at +5 min
+        self.assertEqual(v5['untyped'], 1, v5)
+        self.assertEqual(v5['status'], 'met', v5)
+
+    def test_green_no_remote_full_is_unchanged(self):
+        v = Run().judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V3']['full_tolerance']['status'], 'not exercised')
+        self.assertEqual(v['conditions']['V5']['excluded_after_full'], 0)
+
+
+class CLI(unittest.TestCase):
+    def test_exit_status_is_0_only_on_pass(self):
+        r = Run()
+        r.rcs['teardown-umount'] = '1'
+        d = tempfile.mkdtemp(prefix='soakv-cli-')
+        try:
+            hist = os.path.join(d, 'h.jsonl')
+            with open(hist, 'w', encoding='utf-8') as fh:
+                for x in r.recs:
+                    fh.write(json.dumps(x) + '\n')
+            checks = os.path.join(d, 'c.json')
+            with open(checks, 'w', encoding='utf-8') as fh:
+                json.dump(r.checks, fh)
+            rc1 = os.path.join(d, 'u.rc')
+            with open(rc1, 'w', encoding='utf-8') as fh:
+                fh.write('1\n')
+            out = os.path.join(d, 'v.json')
+            code = sv.main([hist, '--checks', checks, '--checkers', CHECKERS, '--window', str(r.window), '--gap-limit', '300',
+                            '--untyped-share', '0.05', '--teardown-rc', rc1, '--sampler-streams', ' '.join(KINDS),
+                            '--session-volume', 'sv', '--json', out])
+            self.assertEqual(code, 1)
+            with open(out, encoding='utf-8') as fh:
+                self.assertEqual(json.load(fh)['verdict'], 'INVALID')
+        finally:
+            shutil.rmtree(d)
+
+
+if __name__ == '__main__':
+    unittest.main()

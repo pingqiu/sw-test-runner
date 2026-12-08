@@ -166,12 +166,12 @@
         "cite": "the runner's client of the master's CreateVolume (core/host/master/services.go:58): packs/v3block/v3ctl/main.go:120-124 (flags), :139-152 (the call), :166-181 (the answer and its exit: ok 0, refused 1, unknown 3); its --timeout is 60s (:124)",
         "decode": {
           "kind": "self_reported",
-          "fields": {"outcome": "string", "volume": "string", "layout_id": "string", "store_ready": "bool", "call_ns": "int", "error": "string"},
+          "fields": {"outcome": "string", "volume": "string", "layout_id": "string", "store_ready": "bool", "call_ns": "int", "error": "string", "code": "string"},
           "outcome_field": "outcome",
           "exits": {"ok": 0, "refused": 1, "unknown": 3},
           "match": {"volume": "{{volume.name}}"},
           "ok_length": {"layout_id": 32},
-          "result": {"call_ns": "call_ns"},
+          "result": {"call_ns": "call_ns", "code": "code"},
           "result_ok": {"layout_id": "layout_id"},
           "detail": "{{answer.error}} {{stderr}}"
         }

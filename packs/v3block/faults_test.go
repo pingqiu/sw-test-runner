@@ -2117,3 +2117,76 @@ func TestCutLookAsksTheHostsTheCutLeavesOfACutOffVolume(t *testing.T) {
 		t.Fatalf("a not-held volume on the cut host: %+v %q", recs, calls)
 	}
 }
+
+// The unit's relaunch record carries the holder's last-exit reason, read
+// from the product's record file under its durable root, only when the
+// record names the pid that exited, with the exit status as its code and a
+// registered reason; else no reason, and why. A holder with no durable root
+// has no record file: nothing is read.
+func TestSuperviseRecordsTheLastExitReason(t *testing.T) {
+	argv := append(slices.Clone(holderArgv), "--durable-root", "/r/root/a-v1")
+	file := lastExitFile(argv)
+	if want := "/r/root/a-v1/.last-exit-"; !strings.HasPrefix(file, want) || len(file) != len(want)+32+len(".json") {
+		t.Fatalf("lastExitFile %q, want %s<32 hex>.json (the product's sha256(volume id)[:16])", file, want)
+	}
+	rec := func(pid, code int, reason string) fakeAnswer {
+		return ok(fmt.Sprintf(`{"version":1,"code":%d,"reason":%q,"detail":"cure","facts":{"pid":%d,"workspace_lease":true},"decided_at":"2026-12-08T03:00:00Z"}`, code, reason, pid))
+	}
+	for _, c := range []struct {
+		name   string
+		answer fakeAnswer
+		reason string
+		why    string
+	}{
+		{"the exit's own record", rec(4242, 75, "lease_expired"), "lease_expired", ""},
+		{"an earlier exit's record", rec(1111, 75, "lease_expired"), "", "names pid 1111"},
+		{"another code", rec(4242, 78, "moved"), "", "code 78"},
+		{"an unregistered reason", rec(4242, 75, "unregistered"), "", "not a registered reason"},
+		{"no record", ok("none\n"), "", "none"},
+		{"a record that does not parse", ok("{\"version\":1,"), "", "does not parse"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			actx, p, e := faultSetup(t)
+			v := vol1(t, actx)
+			b, _ := json.Marshal(argv)
+			v.Extra["launch_argv"], v.Extra["exit_file"] = string(b), oldExit
+			saveVolume(actx, v)
+			f := unitNode(exitAnswer(75, 10*time.Second)).on(file, c.answer)
+			if err := e.supervise(context.Background(), actx, f); err != nil {
+				t.Fatal(err)
+			}
+			if readsTheLog(f) {
+				t.Error("the holder's log was read")
+			}
+			us := unitRecords(closeRecords(t, actx, p))
+			if len(us) != 1 {
+				t.Fatalf("unit records %+v", us)
+			}
+			r := us[0].Result
+			if c.reason != "" {
+				le, _ := r["last_exit"].(map[string]any)
+				if r["reason"] != c.reason || r["reason_source"] != "last_exit_record" || le["pid"] != float64(4242) || le["code"] != float64(75) {
+					t.Fatalf("unit_restart %+v, want reason %s from the record", r, c.reason)
+				}
+				return
+			}
+			if _, has := r["reason"]; has || !strings.Contains(fmt.Sprint(r["reason_unknown"]), c.why) {
+				t.Fatalf("unit_restart %+v, want no reason and reason_unknown naming %q", r, c.why)
+			}
+		})
+	}
+	// No durable root: the product writes no record file, and none is read.
+	actx, p, e := faultSetup(t)
+	exited(t, actx)
+	f := unitNode(exitAnswer(75, 10*time.Second))
+	if err := e.supervise(context.Background(), actx, f); err != nil {
+		t.Fatal(err)
+	}
+	if f.issued(".last-exit-") {
+		t.Error("a record file was read for a holder with no durable root")
+	}
+	us := unitRecords(closeRecords(t, actx, p))
+	if len(us) != 1 || us[0].Result["reason"] != nil || !strings.Contains(fmt.Sprint(us[0].Result["reason_unknown"]), "durable root") {
+		t.Fatalf("unit records %+v", us)
+	}
+}

@@ -1,11 +1,17 @@
 package v3block
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 const soak24hScenario = "../../scenarios/v3block/soak-24h.yaml"
@@ -87,5 +93,183 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	}
 	if !judged {
 		t.Error("no judge step passing --checkers from the env")
+	}
+}
+
+// The soak verdict is the judge's last step: it reads the checkers' output
+// the step before writes, the window, gap limit and untyped share from the
+// env (24 h, 5 min), and the exit status file of every owned start and
+// teardown step, each written by that step whatever it answers.
+func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{"soak_window_seconds": "86400", "soak_gap_limit_seconds": "300"} {
+		if s.Env[k] != want {
+			t.Errorf("env %s = %q, want %q", k, s.Env[k], want)
+		}
+	}
+	if s.Env["soak_untyped_share"] == "" {
+		t.Error("env soak_untyped_share is not declared")
+	}
+	last := s.Phases[len(s.Phases)-1]
+	if last.Name != "judge" || !last.Always {
+		t.Fatalf("the last phase is %q (always %v), want judge, always", last.Name, last.Always)
+	}
+	v := last.Actions[len(last.Actions)-1]
+	cmd := v.Params["cmd"]
+	if !strings.HasSuffix(v.Params["env.VERDICT"], "/checkers/soak_verdict.py") || v.Params["env.CHECKS"] != "{{ artifacts_dir }}/checks.json" ||
+		v.Params["env.OUT"] != "{{ artifacts_dir }}/soak-verdict.json" {
+		t.Fatalf("the judge's last step is not the soak verdict on the checks: %v", v.Params)
+	}
+	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
+		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`, `--session-volume "{{ session_volume }}"`} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
+		}
+	}
+	// V2 judges each answer against the rule row its op names: the table is the runner's.
+	if v.Params["env.EXPECT"] != "{{ runner_src }}/packs/v3block/product/expectations.json" {
+		t.Errorf("the soak verdict does not read the expectation table: env.EXPECT = %q", v.Params["env.EXPECT"])
+	}
+	owned := map[string]string{"start-preflight.rc": "--start-rc", "teardown-umount.rc": "--teardown-rc", "teardown-own.rc": "--teardown-rc"}
+	for file, flag := range owned {
+		if !strings.Contains(cmd, flag+` "$OWNED/`+file+`"`) || v.Params["env.OWNED"] != "{{ artifacts_dir }}/owned" {
+			t.Errorf("the soak verdict does not read %s %s", flag, file)
+		}
+		writers := 0
+		for _, ph := range s.Phases {
+			for _, a := range ph.Actions {
+				if a.Params["env.RC"] == "{{ artifacts_dir }}/owned/"+file && strings.Contains(a.Params["cmd"], `|| rc=$?`) &&
+					strings.Contains(a.Params["cmd"], `echo "$rc" > "$RC"`) && strings.Contains(a.Params["cmd"], "exit $rc") {
+					writers++
+				}
+			}
+		}
+		if writers != 1 {
+			t.Errorf("%s: %d steps write it whatever they answer, want 1", file, writers)
+		}
+	}
+}
+
+// The soak verdict's V1 requires the sampler streams the scenario declares:
+// one volume stream per pool slot (the generator announces slot k for the
+// k-th pool name, 0-based, and the sampler names it in each sample of the
+// slot's occupant), so volume@N with N the pool's size, and the holder,
+// host, master and store series the sampler step records (its weed_master
+// and store_dir set: the store series).
+func TestSoak24hDeclaresTheSamplerStreams(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Fields(s.Env["soak_sampler_streams"])
+	want := map[string]bool{"volume@" + strconv.Itoa(len(strings.Fields(s.Env["gen_pool"]))): true, "holder:holder": true, "host": true, "master": true, "store": true}
+	if len(got) != len(want) {
+		t.Fatalf("soak_sampler_streams %q, want %v", s.Env["soak_sampler_streams"], want)
+	}
+	for _, g := range got {
+		if !want[g] {
+			t.Errorf("soak_sampler_streams names %q, want only %v", g, want)
+		}
+	}
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "v3_sample_resources" && (a.Params["weed_master"] == "" || a.Params["store_dir"] == "") {
+				t.Errorf("the sampler step records no store series (weed_master %q, store_dir %q), yet the verdict requires it",
+					a.Params["weed_master"], a.Params["store_dir"])
+			}
+		}
+	}
+}
+
+// The always path through the real engine, its durations scaled down
+// (alwaysScale): the scenario's always phases alone, every step a
+// recording handler that sleeps its declared bound (a step with none: a
+// minute) and the checkers' step failing (a checker not PASS). The verdict
+// still runs, after every earlier always step, with at least its own bound
+// left on the one context the always phases share: always_timeout covers
+// the whole path, never only the verdict's 30m.
+func TestSoak24hAlwaysPathLeavesTheVerdictItsBound(t *testing.T) {
+	const alwaysScale = 3600 // 1h of the scenario is 1s here
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var always []tr.Phase
+	for _, ph := range s.Phases {
+		if ph.Always {
+			always = append(always, ph)
+		}
+	}
+	s.Phases = always
+	s.Timeout.Duration = time.Hour
+	scaled := s.AlwaysTimeout.Duration / alwaysScale
+	s.AlwaysTimeout.Duration = scaled
+	for k, v := range map[string]string{"product_src": "/src", "runner_src": "/runner", "weed": "/weed", "bundle_dir": "/bundle",
+		"artifacts_dir": "/bundle/artifacts", "work": "/work", "owner": "tok", "nqn_prefix": "nqn"} {
+		s.Env[k] = v
+	}
+	var mu sync.Mutex
+	var order []string
+	verdictLeft, verdictBound := time.Duration(-1), time.Duration(0)
+	handler := func(ctx context.Context, _ *tr.ActionContext, a tr.Action) (map[string]string, error) {
+		name := a.Action
+		switch {
+		case a.Params["env.CHECK"] != "":
+			name = "checkers"
+		case a.Params["env.VERDICT"] != "":
+			name = "verdict"
+		}
+		mu.Lock()
+		order = append(order, name)
+		mu.Unlock()
+		if name == "verdict" {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return nil, errors.New("the verdict step has no deadline")
+			}
+			verdictLeft = time.Until(dl)
+			verdictBound, _ = time.ParseDuration(a.Timeout)
+			return map[string]string{"value": "ok"}, nil
+		}
+		bound := time.Minute
+		if d, err := time.ParseDuration(a.Timeout); err == nil && d > 0 {
+			bound = d
+		}
+		// The step runs to its scaled bound on the engine's context (a
+		// step the shared bound ends earlier answers its context's error).
+		begun := time.Now()
+		if err := testkit.Poll(ctx, time.Millisecond, func(context.Context) (bool, error) {
+			return time.Since(begun) >= bound/alwaysScale, nil
+		}); err != nil {
+			return nil, err
+		}
+		if name == "checkers" {
+			return nil, fmt.Errorf("history_check: a checker FAIL (exit 1)")
+		}
+		return map[string]string{"value": "ok"}, nil
+	}
+	r := tr.NewRegistry()
+	for _, ph := range always {
+		for _, a := range ph.Actions {
+			r.RegisterFunc(a.Action, tr.TierCore, handler)
+		}
+	}
+	actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	res := tr.NewEngine(r, nil).Run(context.Background(), s, actx)
+	if res.Status == tr.StatusPass {
+		t.Fatalf("the run passed with the checkers' step failing")
+	}
+	if len(order) == 0 || order[len(order)-1] != "verdict" {
+		t.Fatalf("always steps %v: the verdict did not run last after a failed checkers step", order)
+	}
+	if verdictBound <= 0 {
+		t.Fatal("the verdict step declares no timeout")
+	}
+	if want := verdictBound / alwaysScale; verdictLeft < want {
+		t.Fatalf("the verdict started with %v of the always bound left (always_timeout %v scaled), want at least its own bound %v scaled (%v): steps %v",
+			verdictLeft, scaled*alwaysScale, verdictBound, want, order)
 	}
 }

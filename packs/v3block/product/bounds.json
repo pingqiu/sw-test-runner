@@ -2861,7 +2861,7 @@
   },
   {
     "id": "soak-24h.yaml: always_timeout",
-    "value": "15m",
+    "value": "60m",
     "basis": "unmeasured"
   },
   {
@@ -2887,6 +2887,16 @@
   {
     "id": "soak-24h.yaml: build[4] exec timeout",
     "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env soak_gap_limit_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env soak_window_seconds",
+    "value": "86400s",
     "basis": "unmeasured"
   },
   {
@@ -2957,6 +2967,11 @@
   {
     "id": "soak-24h.yaml: judge[3] exec timeout",
     "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: judge[4] exec timeout",
+    "value": "30m",
     "basis": "unmeasured"
   },
   {
@@ -4397,6 +4412,16 @@
   {
     "id": "history_check.py: UNIT_LAUNCH_ALLOWANCE_S",
     "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak_verdict.py: MASTER_EXIT_SLACK_S",
+    "value": "8s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak_verdict.py: MASTER_ANSWERING_SLACK_S",
+    "value": "1s",
     "basis": "unmeasured"
   },
   {

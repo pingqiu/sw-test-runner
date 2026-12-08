@@ -305,7 +305,64 @@ func TestDeclaredCreateEquivalent(t *testing.T) {
 		{name: "volume from vars", vars: map[string]string{"volume": "tgt"}, rules: tgt(`,"layout_id":"`+eqLayout+`"`, "ok", 0)},
 	}
 	cases = append(cases, commonErrorCases(p, tgt(`,"layout_id":"`+eqLayout+`"`, "ok", 0))...)
-	checkEquivalent(t, "v3_op_create", v3OpCreateFrozen, cases)
+	checkEquivalentAs(t, "v3_op_create", v3OpCreateFrozen, cases, withCreateCode)
+}
+
+// withCreateCode is the deliberate change since the frozen create: the
+// declared create records the code v3ctl prints in its result whenever
+// v3ctl ran (a self_reported result field is recorded always, "" when the
+// answer has none; TestDeclaredCreateRecordsCode).
+func withCreateCode(c eqCase, r *eqRun) {
+	code, ran := "", false
+	for _, rule := range c.rules {
+		for _, a := range rule.answers {
+			if a.err != nil {
+				continue
+			}
+			ran = true
+			var body map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(a.out)), &body) == nil {
+				for k, v := range body {
+					if s, ok := v.(string); ok && strings.EqualFold(k, "code") {
+						code = s
+					}
+				}
+			}
+		}
+	}
+	for i := range r.records {
+		if r.records[i].Kind == tr.HistoryComplete && ran {
+			r.records[i].Result["code"] = code
+		}
+	}
+}
+
+// TestDeclaredCreateRecordsCode: a create that is not ok records the code
+// v3ctl prints (the gRPC status code, v3ctl/main.go: a.Code) in its result,
+// so a refused create is typed in the history.
+func TestDeclaredCreateRecordsCode(t *testing.T) {
+	h := blockActions.Handler("v3_op_create")
+	for _, c := range []struct {
+		out  string
+		exit int
+		want string
+	}{
+		{`{"outcome":"refused","volume":"tgt","code":"FailedPrecondition","error":"x","call_ns":7}`, 1, "FailedPrecondition"},
+		{`{"outcome":"unknown","volume":"tgt","code":"DeadlineExceeded","error":"x","call_ns":7}`, 3, "DeadlineExceeded"},
+	} {
+		run := runEq(t, h, eqCase{name: c.want, params: map[string]string{"volume": "tgt"},
+			rules: []eqRule{{"v3ctl", []eqAnswer{{out: c.out, code: c.exit}}}}}, true)
+		var got any
+		n := 0
+		for _, r := range run.records {
+			if r.Kind == tr.HistoryComplete {
+				got, n = r.Result["code"], n+1
+			}
+		}
+		if n != 1 || got != c.want {
+			t.Errorf("%s: %d completions, result.code %v; want one with %s", c.want, n, got, c.want)
+		}
+	}
 }
 
 func TestDeclaredSnapshotEquivalent(t *testing.T) {
