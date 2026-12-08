@@ -36,6 +36,8 @@ type Record struct {
 	Cause        string `json:"cause,omitempty"`
 	Declared     bool   `json:"declared,omitempty"` // a fence the renewer's own stop caused
 	Count        int    `json:"count,omitempty"`    // start: the synthetic volumes of this run
+
+	TypedBusyBuild bool `json:"typed_busy_build,omitempty"` // start: product binding declares BUSY
 }
 
 // The product guard's two own-shutdown fence causes (core/host/volume/
@@ -148,7 +150,10 @@ func (r *Recorder) Close() error {
 // Setup counts the holders that never reached their guard (a dial, an
 // assignment or a guard construction failure): any one means the requested
 // load was not run, and the process exits nonzero.
-type Setup struct{ n atomic.Int64 }
+type Setup struct {
+	n              atomic.Int64
+	TypedBusyBuild bool
+}
 
 func (s *Setup) Failed()      { s.n.Add(1) }
 func (s *Setup) Count() int64 { return s.n.Load() }
@@ -188,7 +193,7 @@ var (
 // recorder's close. The error is the first of: a setup failure, the
 // recorder's (an early end is noted in the stop record, not an error).
 func Run(trigger <-chan struct{}, rec *Recorder, count int, now func() int64, setup *Setup, spawn func(ctx context.Context, wg *sync.WaitGroup)) error {
-	rec.Put(Record{Op: "start", StartNs: now(), Code: "ok", Count: count})
+	rec.Put(Record{Op: "start", StartNs: now(), Code: "ok", Count: count, TypedBusyBuild: setup.TypedBusyBuild})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var wg sync.WaitGroup

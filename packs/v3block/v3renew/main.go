@@ -79,12 +79,16 @@ const recordQueue = 1 << 14
 // refusalCodes maps a renewal refusal's typed kind to the code the outcomes
 // table holds for verb renew. OTHER (or no detail at all) is not here: an
 // untyped refusal, recorded with code "".
+// Use the stable wire number so the recorder still builds on older sources.
+const busyKind = control.WorkspaceLeaseRefusal_Kind(6)
+
 var refusalCodes = map[control.WorkspaceLeaseRefusal_Kind]string{
 	control.WorkspaceLeaseRefusal_BARRIER:  "lease_barrier",
 	control.WorkspaceLeaseRefusal_MOVED:    "lease_moved",
 	control.WorkspaceLeaseRefusal_DELETED:  "lease_deleted",
 	control.WorkspaceLeaseRefusal_IDENTITY: "lease_identity",
 	control.WorkspaceLeaseRefusal_FINAL:    "lease_final",
+	busyKind:                               "lease_busy",
 }
 
 // classify is the record of one renewal answer.
@@ -98,6 +102,9 @@ func classify(fact *control.WorkspaceLeaseFact, err error) (code, grpcCode, kind
 		if r, ok := d.(*control.WorkspaceLeaseRefusal); ok {
 			kind, retryAfter = r.GetKind().String(), r.GetRetryAfterNs()
 			code = refusalCodes[r.GetKind()]
+			if r.GetKind() == busyKind {
+				kind = "BUSY"
+			}
 		}
 	}
 	return code, grpcCode, kind, retryAfter, 0, text
@@ -321,7 +328,7 @@ func main() {
 		}
 		close(trigger)
 	}()
-	setup := &Setup{}
+	setup := &Setup{TypedBusyBuild: busyKind.Descriptor().Values().ByNumber(6) != nil}
 	now := func() int64 { return time.Now().UnixNano() }
 	runErr := Run(trigger, rec, len(vs), now, setup, func(ctx context.Context, wg *sync.WaitGroup) {
 		for _, v := range vs {

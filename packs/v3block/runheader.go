@@ -108,6 +108,12 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			res[k] = v
 		}
 	}
+	if v := act.Params["typed_busy_build"]; v != "" {
+		if v != "true" && v != "false" {
+			return nil, fmt.Errorf("v3_run_header: typed_busy_build %q is not true or false", v)
+		}
+		res["typed_busy_build"] = v == "true"
+	}
 	for _, k := range runHeaderGiven {
 		if v, ok := act.Params[k]; ok {
 			res[k] = v

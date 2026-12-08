@@ -305,5 +305,41 @@ class KnownIssue(unittest.TestCase):
             self.assertEqual(code, 4, got)
 
 
+class TypedBusy(unittest.TestCase):
+    busy_commit = '7ee43b691f7d887c4e34d1adecdfd2cefd85689e'
+
+    def run_busy(self, answer, contains):
+        build = base.run_seed(edit=lambda seed: seed.observe(0, 'run_header', {
+            'product_sha': 'build-of-record', 'product_contains': contains,
+        }))
+        renewals = Renewer(4).schedule(
+            answer=lambda v, k, t: answer(v, k, t) if (v, k) == ('s0001', 0) else None,
+        ).stop()
+        return base.judge(build, cell='renewal', renewals=renewals.lines())
+
+    def test_typed_busy_is_a_declared_refusal_on_a_fixed_build(self):
+        out = self.run_busy(lambda v, k, t: dict(
+            busy(v, k, t), code='lease_busy', refusal_kind='BUSY', retry_after_ns=200 * MS,
+        ), [self.busy_commit])
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+        self.assertTrue(any('lease_busy 1' in item for item in out['lines']['L3']['findings']))
+        self.assertNotIn('known_issues', out)
+
+    def test_untyped_busy_fails_on_fixed_build_and_still_waives_legacy(self):
+        fixed = self.run_busy(busy, [self.busy_commit])
+        self.assertEqual(fixed['lines']['L3']['verdict'], 'FAIL', fixed['lines']['L3'])
+        self.assertNotIn('known_issues', fixed)
+        legacy = self.run_busy(busy, [])
+        self.assertEqual(legacy['lines']['L3']['verdict'], 'KNOWN_ISSUE', legacy['lines']['L3'])
+
+
+    def test_renewer_build_marker_disables_waiver_without_commit_metadata(self):
+        ren = Renewer(4).schedule(answer=lambda v, k, t: busy(v, k, t) if k == 0 else None).stop()
+        ren.recs[0]['typed_busy_build'] = True
+        out = judge(ren)
+        self.assertEqual(out['lines']['L3']['verdict'], 'FAIL', out['lines']['L3'])
+        self.assertNotIn('known_issues', out)
+
+
 if __name__ == '__main__':
     unittest.main()

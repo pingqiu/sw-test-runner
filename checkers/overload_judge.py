@@ -16,7 +16,8 @@ Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The
 failover and renewal cells' L3 may also answer KNOWN_ISSUE: it failed only on
 the pre-declared known issue (below), never a PASS. (The renewal cell counts
 it in the renewer's records: an untyped refusal, gRPC FailedPrecondition with
-no WorkspaceLeaseRefusal kind, whose text is exactly REGRANT_BUSY.) The step is FAIL when a line
+no WorkspaceLeaseRefusal kind, whose text is exactly REGRANT_BUSY. The waiver ends when build evidence
+shows typed BUSY is supported.) The step is FAIL when a line
 FAILs, else UNKNOWN when a line is UNKNOWN, else KNOWN_ISSUE when a line is
 (with the summary "L3 failed only on the declared known issue"), else PASS.
 The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
@@ -189,7 +190,7 @@ step).
       at d0504edd4, regrantWorkspaceLease: a TryLock miss;
       INV-WS-RENEW-NONBLOCKING-001; OWNER 144: the v1.1.3 known issue,
       answered typed BUSY by the v1.1.4 typed-BUSY item). It is reported under
-      known_issues.regrant_writer_busy (count and seqs, every step of the
+      known_issues.regrant_writer_busy (count and seqs on legacy builds, every step of the
       cell, the baseline included). With a count above 0 L3 is never PASS:
       KNOWN_ISSUE when nothing else fails it; any other untyped answer
       still FAILs L3, and a FAIL or UNKNOWN wins over KNOWN_ISSUE.
@@ -339,6 +340,12 @@ LEASE_EXPIRED_EXIT = 75
 HOLD_MIN_S = 30 + 20
 # The v1.1.3 known issue L3 counts in the failover cell (exact text only):
 # OWNER 144, untyped in v1.1.3 and a typed BUSY answer from v1.1.4.
+# The product code commit, and the docs-only head of the corresponding draft.
+# Add the upstream merge commit if it is squashed.
+TYPED_BUSY_COMMITS = frozenset((
+    '7ee43b691f7d887c4e34d1adecdfd2cefd85689e',
+    'c3b9f3e7f913600370b5bf80141783076051d6f0',
+))
 REGRANT_BUSY = 'workspace lease: authority writer busy; retry'
 REGRANT_BUSY_RULING = ('OWNER 144: the untyped re-grant busy answer is the v1.1.3 known issue; '
                        'the v1.1.4 typed-BUSY item answers it typed (BUSY)')
@@ -637,6 +644,21 @@ def p1_in(recs):
         return True, 'P1 merge commit %s in the build' % P1_MERGE_COMMIT
     return False, 'the run header does not name P1\'s merge commit %s among the build\'s contents' % P1_MERGE_COMMIT
 
+
+
+def typed_busy_build(recs):
+    """A pinned product build or ancestry recorded in its run header."""
+    header = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None)
+    facts = (header.get('result') or {}) if header else {}
+    if facts.get('typed_busy_build') is True:
+        return True
+    sha = facts.get('product_sha')
+    if isinstance(sha, str) and sha in TYPED_BUSY_COMMITS:
+        return True
+    contains = facts.get('product_contains')
+    return isinstance(contains, list) and any(
+        isinstance(sha, str) and sha in TYPED_BUSY_COMMITS for sha in contains
+    )
 
 def served_since(recs, vol, launch_ns, before):
     """The first record after launch_ns and before `before` that shows vol's
@@ -1161,6 +1183,13 @@ def renewal_answers(rs, rows, stop, known=None):
                 r.get('volume'), r.get('epoch'), r.get('grpc_code') or 'nothing', (r['end_ns'] - r['start_ns']) / 1e6,
                 r.get('refusal_kind') or 'no refusal detail', (r.get('error') or '')[:100]))
             continue
+        if code == 'lease_busy' and not (
+            r.get('grpc_code') == 'FailedPrecondition' and r.get('refusal_kind') == 'BUSY'
+            and type(r.get('retry_after_ns')) is int and r['retry_after_ns'] > 0
+            and not r.get('valid_for_ns')
+        ):
+            fails.append('renew %s: lease_busy lacks a valid typed BUSY refusal' % r.get('volume'))
+            continue
         if not table_row(rows, RENEW_VERB, code):
             fails.append('renew %s: code %s is not in the outcomes table for renew' % (r.get('volume'), code))
             continue
@@ -1634,7 +1663,8 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             out['lines']['L2'] = l2_failover(recs, lo, hi, budgets, interval, cut)
         else:
             out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
-        known = [] if cell == 'failover' else None
+        busy_fixed = typed_busy_build(recs)
+        known = [] if cell == 'failover' and not busy_fixed else None
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'],
                                 fence_skip(recs, cut) if cell == 'failover' and applies else None, known)
         if known is not None:
@@ -1644,7 +1674,8 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
                 raise Unjudged('the renewal cell needs the step\'s renewer records (--renewals)')
             rs = read_renewals(renewals)
             _, stop, _ = renewal_span(rs)
-            known_r = []
+            busy_in_renewer_build = any(r['op'] == 'start' and r.get('typed_busy_build') is True for r in rs)
+            known_r = None if busy_fixed or busy_in_renewer_build else []
             f, n = renewal_answers(rs, rows, stop, known_r)
             out['lines']['L3'] = merge_line(out['lines']['L3'], f, n)
             if known_r and out['lines']['L3']['verdict'] == PASS:
@@ -1652,7 +1683,8 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
                 out['lines']['L3']['verdict'] = KNOWN_ISSUE
             # The renewer's records carry no history seq: the indices of the
             # step's renewal records instead.
-            out['known_issues'] = {'regrant_writer_busy': {'count': len(known_r), 'renewal_records': known_r}}
+            if known_r is not None:
+                out['known_issues'] = {'regrant_writer_busy': {'count': len(known_r), 'renewal_records': known_r}}
             out['lines']['R1'] = r1(rs)
             out['observations']['renewal'] = renewal_observation(rs)
         w = hi
