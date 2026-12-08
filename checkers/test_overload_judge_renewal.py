@@ -309,6 +309,7 @@ class TypedBusy(unittest.TestCase):
     def run_busy(self, answer, fixed):
         build = base.run_seed(edit=lambda seed: seed.observe(0, 'run_header', {
             'product_sha': 'a' * 40, 'typed_busy_build': fixed,
+            'blockmaster_go_env': 'GOFLAGS= GOENV=off GOWORK=off',
             'product_contains': ['7ee43b691f7d887c4e34d1adecdfd2cefd85689e'],
         }))
         renewals = Renewer(4).schedule(

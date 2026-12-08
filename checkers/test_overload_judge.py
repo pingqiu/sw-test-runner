@@ -1324,7 +1324,8 @@ class Failover(unittest.TestCase):
     def busy_answer(self, detail, also=None, fixed=False):
         def edit(s):
             if fixed:
-                s.observe(0, 'run_header', {'product_sha': 'a' * 40, 'typed_busy_build': True})
+                s.observe(0, 'run_header', {'product_sha': 'a' * 40, 'typed_busy_build': True,
+                                            'blockmaster_go_env': 'GOFLAGS= GOENV=off GOWORK=off'})
             s.op(FSTEPS['2x'][0] + 150 * S, 'write', 'v003', 2 * MS, outcome='unknown', result={'detail': detail},
                  args={'lba': 900, 'sha256': 'busy'})
             if also is not None:

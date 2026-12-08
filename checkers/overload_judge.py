@@ -644,7 +644,8 @@ def typed_busy_build(recs):
     """The run header reports both signals from the master build commit."""
     header = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None)
     facts = (header.get('result') or {}) if header else {}
-    return bool(facts.get('product_sha') and facts.get('typed_busy_build') is True)
+    return bool(facts.get('product_sha') and facts.get('typed_busy_build') is True
+                and facts.get('blockmaster_go_env') == 'GOFLAGS= GOENV=off GOWORK=off')
 
 
 def served_since(recs, vol, launch_ns, before):

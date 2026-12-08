@@ -280,6 +280,7 @@ phases:
         timeout: 20m
         env.SRC: "{{ product_src }}"
         env.WORK: "{{ work }}"
+        env.MASTER_BUILD: "{{ runner_src }}/scenarios/v3block/build-blockmaster-clean.sh"
         env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
         env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}}'
         cmd: |
@@ -290,7 +291,8 @@ phases:
           printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
           python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
           git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
-          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -buildvcs=true -o "$WORK/bin/$b" ./cmd/$b); done
+          bash "$MASTER_BUILD" "$SRC" "$WORK/bin/blockmaster" > "$WORK/blockmaster.go-env"
+          for b in blockvolume sw-block; do (cd "$SRC" && go build -buildvcs=true -o "$WORK/bin/$b" ./cmd/$b); done
           d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
           (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
           (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
@@ -300,6 +302,12 @@ phases:
         save_as: master_product_sha
         env.WORK: "{{ work }}"
         cmd: cat "$WORK/product.sha"
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: blockmaster_go_env
+        env.WORK: "{{ work }}"
+        cmd: cat "$WORK/blockmaster.go-env"
       - action: exec
         node: host
         timeout: 10s
@@ -571,6 +579,7 @@ phases:
         product_loop_interval: ""
         product_sha: "{{ master_product_sha }}"
         typed_busy_build: "{{ typed_busy_build }}"
+        blockmaster_go_env: "{{ blockmaster_go_env }}"
         deviation: "{{ deviation }}"
       - action: v3_history_end
         node: host
