@@ -23,8 +23,16 @@ with fault pause_master, pause_holder or none (the twin).
            the bound after it is launched) and the restore's invoke (the
            restore's own SIGCONT); hi, the restore's complete when it
            answered ok (continued by then). A read or a write inside
-           [lo, hi] proves neither "still stopped" nor "continued": it is
-           not counted for a prohibition nor for a recovery.
+           [lo, hi] proves neither "still stopped" nor "continued": one that
+           would break a rule on one side of it (a ready read by any but
+           the pre-pause owner before the deadline, a write acknowledged
+           past the deadline) is UNKNOWN, and no later read or write
+           settles it; none counts for a recovery. A deadline measured
+           from the continue (back_bound, the writer's window) is itself a
+           band [lo + b, hi + b]: a failed write invoked inside it is
+           UNKNOWN. "Not ready again" is judged from readiness reads only:
+           a read past the deadline, with reads from hi on no further apart
+           than slack; no such read, or a gap, is UNKNOWN.
   identity a process is its pid AND start time: the paused incarnation
            (the pause's pid and pid_start), the pre-pause owner (owner_pid,
            owner_start of the last ready read before the pause), a unit
@@ -400,6 +408,21 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
                 out['fail'].append('%s read ready %.3f s after the master pause from pid %s, not its pre-pause holder, before the continue: a holder with no grant served' % (
                     vol, at, oid[0]))
                 break
+        # a ready read inside [lo, hi] may precede the continue or follow
+        # it: unless it is the pre-pause owner's before the deadline (no
+        # rule broken either way), it is UNKNOWN; a later read cannot place it
+        top = lo if hi is None else hi
+        for r in reads:
+            if not (lo <= r['mono_ns'] <= top) or mt.status_of(r).get('ready') is not True:
+                continue
+            oid = owner_id(r)
+            if oid == owner and r['mono_ns'] <= deadline:
+                continue
+            out['unknown'].append('%s: a ready read %.3f s after the master pause, from %s, lies inside the continue\'s window [%.3f, %.3f] s: '
+                                  'before or after the continue is not known' % (
+                                      vol, (r['mono_ns'] - t_pause) / 1e9, 'no owner named' if oid is None else 'pid %s' % oid[0],
+                                      (lo - t_pause) / 1e9, (top - t_pause) / 1e9))
+            break
         # coverage of [t_pause, lo]
         win = [r for r in reads if t_pause <= r['mono_ns'] <= lo]
         gap_bound = int(slack_s * 1e9)
@@ -422,6 +445,9 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
             if c is not None and c.get('outcome') == 'ok' and i['mono_ns'] > deadline and c['mono_ns'] < lo:
                 out['fail'].append('%s: write seq %s invoked after H + slack and acknowledged before the master continued: under an expired lease' % (
                     vol, i['seq']))
+            elif c is not None and c.get('outcome') == 'ok' and i['mono_ns'] > deadline and lo <= c['mono_ns'] <= (lo if hi is None else hi):
+                out['unknown'].append('%s: write seq %s invoked after H + slack and acknowledged inside the continue\'s window: '
+                                      'under an expired lease or not is not known' % (vol, i['seq']))
         if hi is None or not isinstance(back_s, (int, float)):
             continue
         # 4. after the continue (surely by hi): ready again from the unit's
@@ -435,11 +461,23 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
         elif again and again[0]['mono_ns'] <= sure_late:
             out['unknown'].append('%s read ready again %.3f s after the continue\'s earliest time: within back_bound = %s s of the continue or not, its window does not say' % (
                 vol, (again[0]['mono_ns'] - lo) / 1e9, back_s))
-        elif end > sure_late:
-            out['fail'].append('%s not ready again within back_bound = %s s of the continue (from the unit\'s relaunched holder)' % (vol, back_s))
         else:
-            out['unknown'].append('%s: the history ends before it reads ready again after the continue' % vol)
-        bad = [(i, c) for i, c in ws if i['mono_ns'] > sure_late and (c is None or c.get('outcome') != 'ok')]
+            # not ready by sure_late: only readiness reads show it, read past
+            # sure_late and no further apart than the gap bound from hi on
+            past = [r for r in reads if r['mono_ns'] > sure_late]
+            seen = sorted(r['mono_ns'] for r in reads if hi < r['mono_ns'] <= (past[0]['mono_ns'] if past else sure_late))
+            if not past:
+                out['unknown'].append('%s: no readiness read past back_bound after the continue: ready again or not is not shown' % vol)
+            elif max(b - a for a, b in zip([hi] + seen, seen)) > gap_bound:
+                out['unknown'].append('%s: readiness not covered after the continue (reads further apart than %.1f s before %.3f s): '
+                                      'a late recovery is not shown' % (vol, slack_s, (past[0]['mono_ns'] - hi) / 1e9))
+            else:
+                out['fail'].append('%s not ready again within back_bound = %s s of the continue (from the unit\'s relaunched holder)' % (vol, back_s))
+        unsure = [(i, c) for i, c in ws if sure_by < i['mono_ns'] <= sure_late and (c is None or c.get('outcome') != 'ok')]
+        for i, c in unsure[:1]:
+            out['unknown'].append('%s: write seq %s answered %s, invoked between the earliest and the latest back_bound deadline: '
+                                  'past it or not is not known' % (vol, i['seq'], 'nothing' if c is None else c.get('outcome')))
+        bad =[(i, c) for i, c in ws if i['mono_ns'] > sure_late and (c is None or c.get('outcome') != 'ok')]
         for i, c in bad[:2]:
             out['fail'].append('%s: write seq %s invoked %.3f s after the continue answered %s: past back_bound = %s s' % (
                 vol, i['seq'], (i['mono_ns'] - hi) / 1e9, 'nothing' if c is None else c.get('outcome'), back_s))
@@ -560,6 +598,11 @@ def judge_exit(out, recs, step, volume, bound, h_s, slack_s, reattach_s):
     end = hi + int((rsec + reattach_s) * 1e9)
     out['writer_window'] = {'continue_from_ns': lo, 'continue_by_ns': hi, 'bound_s': rsec + reattach_s, 'restart_sec': rsec, 'reattach_s': reattach_s}
     late = [(i, c) for i, c in ws if i['mono_ns'] > end and (c is None or c.get('outcome') != 'ok')]
+    unsure = [(i, c) for i, c in ws if end - (hi - lo) < i['mono_ns'] <= end and (c is None or c.get('outcome') != 'ok')]
+    for i, c in unsure[:1]:
+        out['unknown'].append('%s: write seq %s answered %s, invoked between the earliest and the latest end of the writer\'s error window '
+                              '(the continue in [%.3f, %.3f] s): past it or not is not known' % (
+                                  volume, i['seq'], 'nothing' if c is None else c.get('outcome'), (lo - t_pause) / 1e9, (hi - t_pause) / 1e9))
     for i, c in late[:3]:
         out['fail'].append('%s: write seq %s invoked %.3f s after the continue answered %s: past RestartSec + reattach = %s s' % (
             volume, i['seq'], (i['mono_ns'] - hi) / 1e9, 'nothing' if c is None else c.get('outcome'), rsec + reattach_s))

@@ -142,9 +142,10 @@ FAIL_RULES = ('untyped_cut', 'ok_cut_unreadable', 'read_failed', 'verify_finding
 # its cut's end + the cut's window (timeout_seconds, else 5 min) + 5 s, with
 # no eviction (core/host/volume/manual_cut.go:12-13, 59-61, 75;
 # INV-CUT-HANDLE-LIFETIME-001). A cut refused cut_busy handles_full is
-# judged against them: fewer than four earlier cuts of the same holder
-# incarnation that may still hold a handle is a FAIL (refused inside the
-# bound); four or more is UNKNOWN (the cell paced its cuts wrong).
+# judged against them: fewer than four earlier admitted cuts (any answer
+# but cut_busy) of the same, provably unchanged, holder incarnation that may
+# still hold a handle is a FAIL (refused inside the bound); four or more is
+# UNKNOWN (the cell paced its cuts wrong).
 HANDLES_MAX = 4
 HANDLE_GRACE_S = 5
 HANDLE_WINDOW_DEFAULT_S = 300
@@ -248,18 +249,23 @@ def handles_full(comp):
 
 def live_handles(recs, volume, cuts, inv):
     """The seqs of the earlier cuts of the volume's current holder
-    incarnation (invoked after the last completed kill or restart of it)
-    that may still hold a handle when the cut invoked at inv was decided:
-    answered ok, or unknown, or never answered (each may have been
-    admitted), and its answer + window + grace not before inv."""
+    incarnation that may still hold a handle when the cut invoked at inv
+    was decided. Every admitted cut holds its handle to its end + window +
+    grace whatever its answer (remote_full and the other refusals
+    included); only an admission refusal (cut_busy) holds none, and a cut
+    never answered may hold one still. The incarnation changes only on a
+    proven change: a kill or restart answered ok before inv was invoked. A
+    refused, unknown or unanswered one, or one answered after inv, proves
+    no smaller count."""
     since = max((c['mono_ns'] for i, c in hc.operations(recs)
-                 if c is not None and i.get('verb') in ('kill', 'restart') and i['seq'] < inv['seq']
+                 if c is not None and c.get('outcome') == 'ok' and c['mono_ns'] < inv['mono_ns']
+                 and i.get('verb') in ('kill', 'restart')
                  and (_vol_of(i) == volume or (i.get('args') or {}).get('volume') == volume)), default=-1)
     live = []
     for i, c in cuts:
         if i['seq'] >= inv['seq'] or i['mono_ns'] <= since:
             continue
-        if c is not None and c.get('outcome') not in ('ok', 'unknown'):
+        if c is not None and c.get('outcome') != 'ok' and _res(c).get('code') == 'cut_busy':
             continue
         w = (i.get('args') or {}).get('timeout_seconds')
         w = w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else HANDLE_WINDOW_DEFAULT_S
