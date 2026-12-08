@@ -101,16 +101,17 @@ func (e opEnv) cliEnv() string {
 // opVolume is the runner's own state of one volume between operations: where
 // it may be served and by which process. It is not a judgment of anything.
 type opVolume struct {
-	Name     string            `json:"name"`
-	NQN      string            `json:"nqn"`
-	LayoutID string            `json:"layout_id,omitempty"`
-	Hosts    []vsHost          `json:"hosts"`
-	Cur      int               `json:"cur"`
-	PID      string            `json:"pid,omitempty"`
-	PIDStart string            `json:"pid_start,omitempty"` // with PID, the holder's identity
-	Epoch    uint64            `json:"epoch,omitempty"`
-	Written  map[string]bool   `json:"written,omitempty"` // lbas a write was attempted on
-	Extra    map[string]string `json:"extra,omitempty"`
+	Name        string             `json:"name"`
+	NQN         string             `json:"nqn"`
+	LayoutID    string             `json:"layout_id,omitempty"`
+	Hosts       []vsHost           `json:"hosts"`
+	Cur         int                `json:"cur"`
+	PID         string             `json:"pid,omitempty"`
+	PIDStart    string             `json:"pid_start,omitempty"` // with PID, the holder's identity
+	ExitWitness *holderExitWitness `json:"exit_witness,omitempty"`
+	Epoch       uint64             `json:"epoch,omitempty"`
+	Written     map[string]bool    `json:"written,omitempty"` // lbas a write was attempted on
+	Extra       map[string]string  `json:"extra,omitempty"`
 }
 
 // vsHost is one simulated host of a volume: its server id and endpoints.

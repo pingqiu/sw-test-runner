@@ -2,10 +2,12 @@ package v3block
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -64,6 +66,58 @@ const pinnedGoEnvFile, pinnedGoEnvField = "product_go_env_file", "product_go_env
 // does not hold), no go env file, no workspace.
 const pinnedProductGoEnv = "GOFLAGS= GOENV=off GOWORK=off"
 
+const productBuildHeader = "product_build"
+const productBuildState = "v3.recorded_product_build"
+
+var executableSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type recordedProductBuild struct {
+	Commit string            `json:"commit"`
+	GoEnv  string            `json:"go_env"`
+	SHA256 map[string]string `json:"sha256"`
+}
+
+// A prebuilt directory has a checksum manifest but no pinned-build
+// configuration receipt. It cannot establish the provenance of this run.
+func readRecordedProductBuild(dir string) (*recordedProductBuild, error) {
+	proof, err := os.ReadFile(filepath.Join(dir, "product.go-env"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSuffix(string(proof), "\n") != pinnedProductGoEnv {
+		return nil, fmt.Errorf("product.go-env does not name the pinned Go configuration")
+	}
+	commit, err := os.ReadFile(filepath.Join(dir, "product.sha"))
+	if err != nil {
+		return nil, err
+	}
+	sha := strings.TrimSpace(string(commit))
+	if !sessionCommitID.MatchString(sha) {
+		return nil, fmt.Errorf("product.sha does not name a full commit")
+	}
+	manifest, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
+	if err != nil {
+		return nil, err
+	}
+	digests := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(manifest), "\n"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !executableSHA256.MatchString(fields[0]) || digests[fields[1]] != "" {
+			return nil, fmt.Errorf("invalid binary digest in SHA256SUMS: %q", line)
+		}
+		digests[fields[1]] = fields[0]
+	}
+	for _, name := range []string{"blockmaster", "blockvolume", "sw-block", "v3ctl"} {
+		if digests[name] == "" {
+			return nil, fmt.Errorf("SHA256SUMS has no digest for %s", name)
+		}
+	}
+	return &recordedProductBuild{Commit: sha, GoEnv: pinnedProductGoEnv, SHA256: digests}, nil
+}
+
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
 
@@ -119,7 +173,9 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	if actx.History == nil {
 		return nil, fmt.Errorf("v3_run_header: no history (a run bundle is needed)")
 	}
-	res := map[string]any{}
+	// This runner can emit both master_answering and realized_outage. Record
+	// the capability even in a history containing neither observation.
+	res := map[string]any{"master_answering_version": 1}
 	for _, k := range runHeaderFields {
 		v, ok := act.Params[k]
 		if !ok {
@@ -256,8 +312,24 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		res["retention"] = retention
 		res["retention_basis"] = "declared"
 	}
+	var build *recordedProductBuild
+	if dir := act.Params["product_build_dir"]; dir != "" {
+		var err error
+		build, err = readRecordedProductBuild(dir)
+		if err != nil {
+			return nil, fmt.Errorf("v3_run_header: product build: %w", err)
+		}
+		if build != nil {
+			res[productBuildHeader] = build
+		}
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: res}); err != nil {
 		return nil, err
+	}
+	delete(actx.Vars, productBuildState)
+	if build != nil {
+		encoded, _ := json.Marshal(build)
+		actx.Vars[productBuildState] = string(encoded)
 	}
 	return nil, nil
 }

@@ -955,25 +955,30 @@ func setLaunch(v *opVolume, argv []string, logPath string) {
 // readExit reads a holder's exit file: its wait status and how long ago it
 // exited, by the host's clock. why is set when there is no status (yet).
 func readExit(ctx context.Context, node runner, file string) (status int, ago time.Duration, why string) {
+	status, ago, _, why = readExitStatus(ctx, node, file)
+	return
+}
+
+func readExitStatus(ctx context.Context, node runner, file string) (status int, ago time.Duration, wall int64, why string) {
 	stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf(`if [ -e %[1]s ]; then cat %[1]s || exit 3; else echo none; fi; date +%%s%%N`, shellQuote(file)))
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	if err != nil || code != 0 || len(lines) != 2 {
-		return 0, 0, fmt.Sprintf("exit file unreadable (exit %d): %s", code, firstLine(stderr))
+		return 0, 0, 0, fmt.Sprintf("exit file unreadable (exit %d): %s", code, firstLine(stderr))
 	}
 	if lines[0] == "none" {
-		return 0, 0, "no exit status written"
+		return 0, 0, 0, "no exit status written"
 	}
 	f := strings.Fields(lines[0])
 	now, err1 := strconv.ParseInt(strings.TrimSpace(lines[1]), 10, 64)
 	if len(f) != 2 || err1 != nil {
-		return 0, 0, "exit file malformed: " + firstLine(lines[0])
+		return 0, 0, 0, "exit file malformed: " + firstLine(lines[0])
 	}
 	s, err2 := strconv.Atoi(f[0])
 	at, err3 := strconv.ParseInt(f[1], 10, 64)
-	if err2 != nil || err3 != nil {
-		return 0, 0, "exit file malformed: " + firstLine(lines[0])
+	if err2 != nil || err3 != nil || at <= 0 || now < at {
+		return 0, 0, 0, "exit file malformed: " + firstLine(lines[0])
 	}
-	return s, time.Duration(now - at), ""
+	return s, time.Duration(now - at), at, ""
 }
 
 // A volume's intended state has three values, set by the answer of the last
@@ -1137,13 +1142,14 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 // "unit_restart" carrying, on the history's clock (ns), exit_ts (the exit:
 // the look's time minus the exit's age on the host's clock, an upper-bound
 // estimate from one remote age sample, not an exact event time across the
-// two clocks), due_ts (exit_ts + RestartSec) and launch_ts (when the launch
+// two clocks). A separate exit bound uses the last verified live
+// non-zombie observation and the later gone observation of the same
+// PID/start pair; with no live observation, it is explicitly unbounded.
+// due_ts is exit_ts + RestartSec and launch_ts is when the launch
 // command was dispatched: after its session permit and the launch's
 // preparation, so a delay there is the runner's and shows as launch_ts -
-// due_ts), next to exited_ms_before and restart_sec, and the exit's reason
-// from the holder's last-exit record (lastexit.go: reason, reason_source,
-// last_exit only when the record names the exited pid with the exit status
-// as its code; else reason_unknown, why), read before the relaunch. Every volume of the
+// due_ts. The optional product reason is read from its last-exit file,
+// bound to the old incarnation, before the relaunch. Every volume of the
 // spec is read before any holder is relaunched: a bad volume state stops the
 // step with no launch made, never with a launch left unrecorded. The records
 // are written in spec order once every launch returned. A holder whose
@@ -1154,16 +1160,31 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		return err
 	}
 	lim := newSessionLimit(node, superviseSessions)
+	var build recordedProductBuild
+	var holderSHA string
+	// The unit commit identifies the old holder only for a single-build run.
+	// In an upgrade it identifies the relaunch binary, so its registry cannot
+	// certify the exited holder.
+	if opParamVars(actx, "builds") == "" && json.Unmarshal([]byte(actx.Vars[productBuildState]), &build) == nil &&
+		build.Commit == pol.Commit && build.GoEnv == pinnedProductGoEnv && executableSHA256.MatchString(build.SHA256[unitHolderBinary]) {
+		holderSHA = build.SHA256[unitHolderBinary]
+	}
+	registry := sync.OnceValue(func() map[string]int {
+		return readHolderExitRegistry(ctx, lim, actx.Vars["product_src"], pol.Commit)
+	})
 	type relaunch struct {
 		v                     *opVolume
 		status                int
 		ago                   time.Duration
 		argv                  []string
 		exitTS, dueTS         int64
+		exitWall, goneBy      int64
+		goneBoot              string
+		witness               *holderExitWitness
+		lastExit              map[string]any
 		launchTS              int64
 		oldPID, oldStart, out string
 		res                   map[string]any
-		lastExit              map[string]any // the reason fields from the product's last-exit record (lastexit.go)
 		launched              bool
 	}
 	var vols []*opVolume
@@ -1180,35 +1201,33 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		if !held(v) || v.PID == "" || v.Extra["exit_file"] == "" || v.Extra["killed_pid"] == v.PID {
 			continue
 		}
-		if procState(ctx, lim, v.PID, v.PIDStart) != procGone {
-			continue
-		}
-		status, ago, why := readExit(ctx, lim, v.Extra["exit_file"])
-		// Read after the host's clock was: the exit is never placed earlier
-		// than it was.
-		now := actx.History.Now()
-		if why != "" || !pol.restartable(status) {
-			continue
-		}
 		var argv []string
 		if json.Unmarshal([]byte(v.Extra["launch_argv"]), &argv) != nil || len(argv) == 0 {
 			continue
 		}
-		r := &relaunch{v: v, status: status, ago: ago, argv: argv, exitTS: now - ago.Nanoseconds(), oldPID: v.PID, oldStart: v.PIDStart}
+		state, goneBoot := observeHolderExitIdentity(ctx, lim, v, argv, actx.History.Now)
+		goneBy := actx.History.Now()
+		if state == procRunning {
+			saveVolume(actx, v)
+		}
+		if state != procGone {
+			continue
+		}
+		status, ago, exitWall, why := readExitStatus(ctx, lim, v.Extra["exit_file"])
+		// This estimate comes from the wrapper's post-wait clock sample.
+		// It schedules the relaunch but cannot prove when the holder died.
+		now := actx.History.Now()
+		if why != "" || !pol.restartable(status) {
+			continue
+		}
+		r := &relaunch{v: v, status: status, ago: ago, argv: argv, exitTS: now - ago.Nanoseconds(),
+			exitWall: exitWall, goneBy: goneBy, goneBoot: goneBoot, witness: v.ExitWitness, oldPID: v.PID, oldStart: v.PIDStart}
 		r.dueTS = r.exitTS + pol.restartSec().Nanoseconds()
 		due = append(due, r)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// The exit's reason, read before the relaunch (whose own exit
-			// would replace the record), concurrently with the others.
-			if file := lastExitFile(r.argv); file == "" {
-				r.lastExit = map[string]any{"reason_unknown": "the holder has no durable root or volume id: the product writes no last-exit record"}
-			} else if out, errOut, code, err := lim.Run(ctx, lastExitCmd(file)); err != nil || code != 0 {
-				r.lastExit = map[string]any{"reason_unknown": fmt.Sprintf("last-exit record %s unreadable (exit %d %v): %s", file, code, err, firstLine(errOut))}
-			} else {
-				r.lastExit = parseLastExit(out, r.oldPID, r.status)
-			}
+			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, holderSHA, registry)
 			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
 				select {
 				case <-ctx.Done():
@@ -1236,8 +1255,14 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		if d, ok := x.res["detail"]; ok {
 			r["detail"] = d
 		}
-		for k, val := range x.lastExit {
-			r[k] = val
+		r["exit_time_bounded"] = false
+		if w := x.witness; w != nil && x.goneBoot != "" && w.Boot == x.goneBoot &&
+			w.PID == x.oldPID && w.PIDStart == x.oldStart && w.LiveFrom <= x.goneBy {
+			r["exit_time_bounded"] = true
+			r["exit_ts_lower_ns"], r["exit_ts_upper_ns"] = w.LiveFrom, x.goneBy
+		}
+		for k, value := range x.lastExit {
+			r[k] = value
 		}
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "unit_restart", Result: r}); err != nil {
 			return err

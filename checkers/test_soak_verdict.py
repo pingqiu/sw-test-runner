@@ -654,6 +654,17 @@ class V5MasterWindow(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('no realized_outage observed and master_answering', text(v))
 
+    def test_red_when_header_declares_probes_but_both_records_are_missing(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                r = Run()
+                header(r, master_answering_version=version)
+                r.master_fault(500, 510, 530)
+                restart(r, 540, exit_at=533, reason='lease_expired')
+                v = r.judge(untyped_share=1.0)
+                self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+                self.assertIn('no realized_outage observed and master_answering for kill seq', text(v))
+
     def test_red_a_master_answering_without_its_mono_ns_does_not_end_the_window(self):
         r = Run()
         rs = r.master_fault(500, 510, 530)

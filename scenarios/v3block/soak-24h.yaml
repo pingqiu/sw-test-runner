@@ -389,6 +389,7 @@ phases:
         node: host
         timeout: 40m
         env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.PINNED_PRODUCT_BUILD: "{{ runner_src }}/scenarios/v3block/build-product-clean.sh"
         env.RUNNER: "{{ runner_src }}"
         env.WORK: "{{ work }}"
         env.SRC: "{{ product_src }}"
@@ -487,6 +488,7 @@ phases:
       # The run's settings the checkers read from the history alone.
       - action: v3_run_header
         node: host
+        product_build_dir: "{{ work }}/bin"
         product_loop_interval: ""
         workspace_ttl: "{{ workspace_ttl }}"
         workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
