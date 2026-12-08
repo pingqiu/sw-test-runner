@@ -53,14 +53,20 @@ func TestL7RecordsTheBuildsContents(t *testing.T) {
 				t.Errorf("phase %s action %d (%s) takes product_contains as a param", p.Name, i, a.Action)
 			}
 			switch {
-			case p.Name == "build" && strings.Contains(a.Params["cmd"], `go build -o "$WORK/bin/$b"`):
+			case p.Name == "build" && strings.Contains(a.Params["cmd"], productBuildLine):
 				built = i
+				if a.Params["env.PRODUCT_BUILD"] != "{{ runner_src }}/scenarios/v3block/build-product-clean.sh" {
+					t.Errorf("the product build's env.PRODUCT_BUILD %q, want the pinned build script", a.Params["env.PRODUCT_BUILD"])
+				}
+				if strings.Contains(a.Params["cmd"], "./cmd/$b") {
+					t.Errorf("the product binaries are also built outside the pinned script: %s", a.Params["cmd"])
+				}
 			case p.Name == "build" && a.Params["env.COMMITS"] != "":
 				probed, probe = i, a
 			case p.Name == "judge" && a.Action == "v3_run_header":
 				header, headers = i, headers+1
-				if a.Params["product_contains_file"] != "{{ work }}/product-contains" {
-					t.Errorf("run header product_contains_file %q, want {{ work }}/product-contains", a.Params["product_contains_file"])
+				if a.Params["product_contains_file"] != "{{ work }}/product-contains" || a.Params["product_go_env_file"] != "{{ work }}/product.go-env" {
+					t.Errorf("run header product_contains_file %q product_go_env_file %q, want the probe's and the build's files", a.Params["product_contains_file"], a.Params["product_go_env_file"])
 				}
 			case p.Name == "judge" && a.Action == "v3_history_end":
 				end = i
@@ -76,10 +82,21 @@ func TestL7RecordsTheBuildsContents(t *testing.T) {
 	}
 }
 
+// productBuildLine builds the product binaries the run serves through the
+// pinned script (GOFLAGS= GOENV=off GOWORK=off: no inherited overlay,
+// modfile, go env file or workspace) and keeps the configuration it prints.
+const productBuildLine = `bash "$PRODUCT_BUILD" "$SRC" "$WORK/bin" > "$WORK/product.go-env"`
+
+// pinnedGoEnv is the Go configuration of a build of record, runner #326's
+// string exactly.
+const pinnedGoEnv = "GOFLAGS= GOENV=off GOWORK=off"
+
 // productContainsCmd writes $WORK/product-contains, the commits of $COMMITS
 // that are ancestors of the build's commit: $WORK/product.sha (a full commit
 // id), which each product binary's vcs stamp must equal with vcs.modified
-// false (a dirty tree's build contains no named commit). The checkout must
+// false (a dirty tree's build contains no named commit), built under the
+// pinned Go configuration ($WORK/product.go-env: an inherited -overlay
+// leaves a clean stamp on code the tree does not hold). The checkout must
 // hold full history (a shallow one can answer "not an ancestor" for a
 // truncated path). git merge-base --is-ancestor: 0 in, 1 not in. Anything
 // else refuses the run with exit 2 and no file: the build's contents cannot
@@ -171,5 +188,27 @@ func TestRunHeaderRecordsTheBuildsContents(t *testing.T) {
 	}
 	if recs, err := run(map[string]string{"product_contains": "3fe7854066236441f5c720d9922743585a5a172d"}); err == nil || len(recs) != 0 {
 		t.Errorf("product_contains as a param accepted: %+v", recs)
+	}
+
+	// The build's Go configuration: the pinned string recorded as
+	// product_go_env; no file, the field absent; any other content refused.
+	recs, err = run(map[string]string{"product_go_env_file": file(pinnedGoEnv + "\n")})
+	if err != nil || len(recs) != 1 || recs[0].Result["product_go_env"] != pinnedGoEnv {
+		t.Fatalf("pinned go env: %+v %v", recs, err)
+	}
+	recs, err = run(map[string]string{"product_go_env_file": filepath.Join(t.TempDir(), "absent")})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("%+v %v", recs, err)
+	}
+	if v, ok := recs[0].Result["product_go_env"]; ok {
+		t.Fatalf("no go env file recorded %#v, want the field absent", v)
+	}
+	for _, bad := range []string{file("GOFLAGS=-overlay=/tmp/o.json GOENV=off GOWORK=off\n"), file(""), file(pinnedGoEnv + "\nGOFLAGS=x\n"), t.TempDir()} {
+		if recs, err := run(map[string]string{"product_go_env_file": bad}); err == nil || len(recs) != 0 {
+			t.Errorf("product_go_env_file %q accepted: %+v", bad, recs)
+		}
+	}
+	if recs, err := run(map[string]string{"product_go_env": pinnedGoEnv}); err == nil || len(recs) != 0 {
+		t.Errorf("product_go_env as a param accepted: %+v", recs)
 	}
 }

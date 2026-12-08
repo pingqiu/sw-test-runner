@@ -71,12 +71,16 @@ func exitedTwoOnly(err error) bool {
 }
 
 // The product_contains probe, run under bash against real checkouts and
-// real go-built binaries: it answers for the build's commit
-// ($WORK/product.sha, matched by each binary's clean vcs stamp), not the
-// checkout's HEAD; a full-history blobless clone answers; a dirty build, a
-// stamp that is not product.sha, a shallow clone (the candidate commit
-// present) and a commit the checkout does not know each refuse with exit 2
-// alone and leave no $WORK/product-contains.
+// binaries built by the scenario's pinned build script: it answers for the
+// build's commit ($WORK/product.sha, matched by each binary's clean vcs
+// stamp), not the checkout's HEAD; a full-history blobless clone answers; a
+// dirty build, a stamp that is not product.sha, a shallow clone (the
+// candidate commit present), a commit the checkout does not know, and a
+// build whose Go configuration is missing or not the pinned one each refuse
+// with exit 2 alone and leave no $WORK/product-contains. The pinned script
+// ignores an inherited -overlay (GOFLAGS, a go env file) and workspace: the
+// same overlay, inherited by a plain go build, gives a clean stamp on code
+// the tree does not hold, and that build does not count.
 func TestProductContainsReadsTheBuild(t *testing.T) {
 	bash := serveWaitBash(t)
 	fx := testkit.NewFixture(t)
@@ -88,22 +92,26 @@ func TestProductContainsReadsTheBuild(t *testing.T) {
 	goEnv := []string{"PATH=" + goBin + ":" + os.Getenv("PATH"), "GOCACHE=" + filepath.Join(cache, "go-build"), "GOTOOLCHAIN=local", "GOFLAGS=", "GOPATH=" + filepath.Join(fx.Dir(), "gopath")}
 	repo := filepath.Join(fx.Dir(), "repo")
 	sub := filepath.Join(repo, "sub") // the product module is a subdirectory of the checkout
-	if err := os.MkdirAll(sub, 0o755); err != nil {
-		t.Fatal(err)
+	put := func(path, body string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	g := func(dir string, args ...string) string {
 		return gitIn(t, fx, dir, append([]string{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, args...)...)
 	}
-	write := func(name, body string) {
-		if err := os.WriteFile(filepath.Join(sub, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	put(filepath.Join(repo, ".keep"), "")
 	g(repo, "init", "-q", "-b", "main")
 	g(repo, "config", "uploadpack.allowFilter", "true")
-	write("go.mod", "module example.com/p\n\ngo 1.21\n")
+	put(filepath.Join(sub, "go.mod"), "module example.com/p\n\ngo 1.21\n")
+	for _, b := range []string{"blockmaster", "blockvolume", "sw-block"} {
+		put(filepath.Join(sub, "cmd", b, "main.go"), "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"tree\") }\n")
+	}
 	commit := func(msg string) string {
-		write("main.go", "package main\n\n// "+msg+"\nfunc main() {}\n")
+		put(filepath.Join(sub, "f"), msg)
 		g(repo, "add", "-A")
 		g(repo, "commit", "-q", "-m", msg)
 		return g(repo, "rev-parse", "HEAD")
@@ -114,21 +122,40 @@ func TestProductContainsReadsTheBuild(t *testing.T) {
 	g(repo, "checkout", "-q", "main")
 	built := commit("two")
 
+	// A hostile inherited Go configuration: an overlay replacing the
+	// holder's main (GOFLAGS, and again through a go env file) and a
+	// workspace file that does not exist.
+	overlaid := filepath.Join(fx.Dir(), "overlay-main.go")
+	put(overlaid, "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"overlay\") }\n")
+	overlay := filepath.Join(fx.Dir(), "overlay.json")
+	put(overlay, `{"Replace": {"`+filepath.Join(sub, "cmd", "blockvolume", "main.go")+`": "`+overlaid+`"}}`)
+	goenvFile := filepath.Join(fx.Dir(), "go.env")
+	put(goenvFile, "GOFLAGS=-overlay="+overlay+"\n")
+	hostile := append(append([]string{}, goEnv...), "GOFLAGS=-overlay="+overlay, "GOENV="+goenvFile, "GOWORK="+filepath.Join(fx.Dir(), "missing.go.work"))
+
 	work := filepath.Join(fx.Dir(), "work")
 	if err := os.MkdirAll(filepath.Join(work, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	build := func(names ...string) {
-		for _, b := range names {
-			runChild(t, fx, filepath.Join(goBin, "go"), []string{"-C", sub, "build", "-o", filepath.Join(work, "bin", b), "."}, goEnv)
+	script := filepath.Join("..", "..", "scenarios", "v3block", "build-product-clean.sh")
+	if script, err = filepath.Abs(script); err != nil {
+		t.Fatal(err)
+	}
+	cleanBuild := func() {
+		t.Helper()
+		proof := runChild(t, fx, bash, []string{"-c", productBuildLine}, append([]string{"PRODUCT_BUILD=" + script, "SRC=" + sub, "WORK=" + work}, hostile...))
+		raw, err := os.ReadFile(filepath.Join(work, "product.go-env"))
+		if err != nil || strings.TrimSpace(string(raw)) != pinnedGoEnv {
+			t.Fatalf("the pinned build's proof %q %v (output %q), want %q", raw, err, proof, pinnedGoEnv)
+		}
+		if got := strings.TrimSpace(runChild(t, fx, filepath.Join(work, "bin", "blockvolume"), nil, nil)); got != "tree" {
+			t.Fatalf("the pinned build's holder prints %q: the inherited overlay was applied", got)
 		}
 	}
 	setSHA := func(sha string) {
-		if err := os.WriteFile(filepath.Join(work, "product.sha"), []byte(sha+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		put(filepath.Join(work, "product.sha"), sha+"\n")
 	}
-	build("blockmaster", "blockvolume", "sw-block")
+	cleanBuild()
 	setSHA(built)
 	out := filepath.Join(work, "product-contains")
 	probe := func(src, commits string) (string, error) {
@@ -179,7 +206,25 @@ func TestProductContainsReadsTheBuild(t *testing.T) {
 	refuses("product.sha not a commit id", sub, in, "is not a commit id")
 	setSHA(built)
 
-	write("main.go", "package main\n\n// dirty\nfunc main() {}\n")
-	build("sw-block")
+	// The escape the pin closes: the overlay inherited by a plain build runs
+	// code the tree does not hold under a clean stamp of the build's commit.
+	runChild(t, fx, filepath.Join(goBin, "go"), []string{"-C", sub, "build", "-o", filepath.Join(work, "bin", "blockvolume"), "./cmd/blockvolume"}, hostile[:len(hostile)-2])
+	if got := strings.TrimSpace(runChild(t, fx, filepath.Join(work, "bin", "blockvolume"), nil, nil)); got != "overlay" {
+		t.Fatalf("the inherited overlay was not applied (%q): the control proves nothing", got)
+	}
+	if m := runChild(t, fx, filepath.Join(goBin, "go"), []string{"version", "-m", filepath.Join(work, "bin", "blockvolume")}, goEnv); !strings.Contains(m, "vcs.revision="+built) || !strings.Contains(m, "vcs.modified=false") {
+		t.Fatalf("the overlaid build's stamp is not clean, the control proves nothing: %s", m)
+	}
+	if err := os.Remove(filepath.Join(work, "product.go-env")); err != nil {
+		t.Fatal(err)
+	}
+	refuses("an overlaid build with a clean stamp and no Go configuration proof", sub, in, "no product.go-env")
+	put(filepath.Join(work, "product.go-env"), "GOFLAGS=-overlay="+overlay+" GOENV=off GOWORK=off\n")
+	refuses("a Go configuration that is not the pinned one", sub, in, "is not the pinned one")
+
+	cleanBuild()
+	answers("the pinned rebuild", sub, in, in)
+	put(filepath.Join(sub, "f"), "dirty")
+	cleanBuild()
 	refuses("a dirty build", sub, in, "vcs.modified 'true'")
 }
