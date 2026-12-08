@@ -233,10 +233,8 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		}
 		killSeq, killMonoNs := p.KillSeq, p.KillMonoNs
 		outcome, result := e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, check)
-		if killSeq != 0 {
-			if err := recordMasterOutage(ctx, actx.History, killSeq, killMonoNs, outcome, result); err != nil {
-				return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
-			}
+		if err := recordMasterOutage(ctx, actx.History, killSeq, killMonoNs, outcome, result); err != nil {
+			return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 		}
 		return outcome, result
 	})

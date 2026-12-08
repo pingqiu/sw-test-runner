@@ -43,12 +43,14 @@ func (n masterWireNode) Run(ctx context.Context, command string) (string, string
 
 func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		wait    time.Duration
-		answers bool
+		name     string
+		wait     time.Duration
+		deadline time.Duration
+		answers  bool
 	}{
 		{name: "tcp before reply", wait: 6 * time.Second, answers: true},
 		{name: "never answers", wait: 350 * time.Millisecond},
+		{name: "runner deadline clamps the probe", wait: 30 * time.Second, deadline: 350 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := testkit.NewFixture(t)
@@ -102,6 +104,9 @@ func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 			if out, err := e.kill(ctx, actx, node, "blockmaster", time.Second); err != nil || out["value"] != tr.OutcomeOK {
 				t.Fatalf("kill: %v %v", out, err)
 			}
+			if tc.deadline != 0 {
+				e.deadline = tc.deadline
+			}
 			out, err := e.restartMasterOp(ctx, actx, node, "blockmaster", tc.wait, 0, "")
 			if err != nil {
 				t.Fatal(err)
@@ -139,6 +144,9 @@ func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 				complete.Result["code"] != "master_serving_unconfirmed" || outage.Result["status"] != "unknown" ||
 				outage.Result["duration_ns"] != nil || time.Since(start) > 2*time.Second {
 				t.Fatalf("unanswered restart was not bounded/typed: %+v", recs)
+			}
+			if tc.deadline != 0 && !strings.Contains(complete.Result["detail"].(string), "timeout after") {
+				t.Fatalf("expected the runner deadline, got %+v", complete.Result)
 			}
 		})
 	}
