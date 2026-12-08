@@ -1921,7 +1921,8 @@ class RgShortRow(unittest.TestCase):
         r.window = H
         r.checks['RG'] = rg_1h()
         v = r.judge(rg_short=True)
-        self.assertEqual(v['rg_short']['recorded_span_seconds'], 3 * H - 60)
+        self.assertLess(v['rg_short']['recorded_extent_seconds'], 3 * H)
+        self.assertGreaterEqual(v['rg_short']['recorded_extent_seconds'], 3 * H - 60)
 
     def test_cli_refuses_a_long_recorded_run_with_a_short_window(self):
         r = with_values(Run(window=3 * H))

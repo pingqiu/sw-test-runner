@@ -1655,13 +1655,17 @@ def rg_run_series(history, product=None):
     product reader's RESOURCE_SAMPLE_VERB records and RESOURCE_SERIES, each
     series one (name, owner) with history_check's _rg_owner, a numeric value
     making a point. Returns (series names in the reader's order, the set of
-    (name, owner) the run's samples hold, the samples' recorded span in
-    seconds: first to last sample on the history's clock)."""
+    (name, owner) the run's samples hold, the run's recorded extent in
+    seconds: the largest of the history's first to last record, each sampler
+    window (the reader's RESOURCE_START_VERB to RESOURCE_END_VERB, or to the
+    history's last record when it never ended) and the first to last
+    sample, on the history's clock)."""
     if hc.PRODUCT is None:
         hc.load_product(product or hc.DEFAULT_PRODUCT)
     prod = hc.PRODUCT
     names = tuple(sp[2] for sp in prod.RESOURCE_SERIES)
-    series, lo, hi = set(), None, None
+    sverb, everb = getattr(prod, 'RESOURCE_START_VERB', None), getattr(prod, 'RESOURCE_END_VERB', None)
+    series, lo, hi, first, last, starts, ends = set(), None, None, None, None, [], []
     with open_history(history) as fh:
         for line in fh:
             if not line.strip():
@@ -1670,10 +1674,23 @@ def rg_run_series(history, product=None):
                 r = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(r, dict) or r.get('kind') != 'observe' or r.get('verb') != prod.RESOURCE_SAMPLE_VERB:
+            if not isinstance(r, dict):
                 continue
             t = r.get('mono_ns')
-            if isinstance(t, int):
+            if not isinstance(t, int) or isinstance(t, bool):
+                t = None
+            if t is not None:
+                first = t if first is None else min(first, t)
+                last = t if last is None else max(last, t)
+            if r.get('kind') != 'observe':
+                continue
+            if t is not None and sverb and r.get('verb') == sverb:
+                starts.append(t)
+            if t is not None and everb and r.get('verb') == everb:
+                ends.append(t)
+            if r.get('verb') != prod.RESOURCE_SAMPLE_VERB:
+                continue
+            if t is not None:
                 lo = t if lo is None else min(lo, t)
                 hi = t if hi is None else max(hi, t)
             res = r.get('result') or {}
@@ -1681,8 +1698,15 @@ def rg_run_series(history, product=None):
                 v = res.get(field)
                 if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
                     series.add((name, str(hc._rg_owner(res, owner_f))))
-    span = 0.0 if lo is None else (hi - lo) / 1e9
-    return names, series, span
+    spans = [0.0]
+    if lo is not None:
+        spans.append((hi - lo) / 1e9)
+    if first is not None:
+        spans.append((last - first) / 1e9)
+    for st in starts:
+        after = [e for e in ends if e >= st]
+        spans.append(((min(after) if after else last) - st) / 1e9)
+    return names, series, max(spans)
 
 
 def judge_rg_short(checks, names, series):
@@ -1729,6 +1753,8 @@ def judge_rg_short(checks, names, series):
             continue
         if c.get('judged'):
             why.append('RG judged %d %s series' % (c['judged'], n))
+        if not owed.get(n):
+            why.append('the run holds no %s series: missing coverage, not a short span' % n)
         if c.get('not_judged') != owed.get(n, 0):
             why.append('RG counts %s %s series not judged, the run holds %d' % (c.get('not_judged'), n, owed.get(n, 0)))
         if n not in named:
@@ -1801,7 +1827,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
     if rg_short:
         ok, why = judge_rg_short(checks, rg_names, rg_series)
         rg_row = {'line': RG_SHORT_LINE, 'accepted': ok, 'why': why, 'growth_evidence': False,
-                  'max_window_seconds': RG_SHORT_MAX_WINDOW_S, 'recorded_span_seconds': rg_span,
+                  'max_window_seconds': RG_SHORT_MAX_WINDOW_S, 'recorded_extent_seconds': rg_span,
                   'series': sorted('%s %s' % k for k in rg_series)}
         if ok:
             table['RG'] = 'NOT_JUDGEABLE_1H'
