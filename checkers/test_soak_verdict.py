@@ -15,7 +15,8 @@ import soak_verdict as sv  # noqa: E402
 
 S = 10 ** 9
 H = 3600
-CHECKERS = 'C0,C1,DUR,RG'
+CHECKERS = 'C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG'  # the soak's deciding set (soak-24h.yaml checkers)
+KINDS = ('holder', 'volume')  # the sampler kinds the seeded run declares
 
 # A small expectation table (the shape of packs/v3block/product/expectations.json):
 # test.any admits every answer, so the controls of the other conditions
@@ -64,6 +65,8 @@ class Run:
             self.op('write', 'v01', {'lba': 1, 'sha256': 'a' * 64}, 'ok', {}, t + 1)
             t += interval
         if end_at >= window:
+            self.obs('cgroup_end', end_at + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': [], 'outcome': 'ok',
+                                                  'subtree': '/sys/fs/cgroup/run'}, client='')
             self.obs('gen_coverage', end_at + 2, {'ended': 'planned duration'}, client='gen')
             self.obs('session_end', end_at + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
             self.obs('resource_sampling_end', end_at + 4, {'stopped_by': 'until', 'samples': 10})
@@ -82,7 +85,11 @@ class Run:
         for k in kinds:
             self.obs('resource_sample', t, {'kind': k, 'state': 'active', 'tick': int(t // 60) + 1}, volume='v01')
 
-    def op(self, verb, volume, args, outcome, result, at, opname='HolderInterface.Write', row='test.any', dt=0.1):
+    def op(self, verb, volume, args, outcome, result, at, opname='HolderInterface.Write', row='test.any', dt=0.1,
+           generated=True):
+        if generated:  # the generator's proposal record (randomrun: gen_step before each operation)
+            self.obs('gen_step', at - 0.001, {'opno': self.seq, 'action': 'v3_op_' + verb, 'params': {}}, client='gen',
+                     volume=volume)
         args = dict(args)
         if row is not None:
             args['expect_row'] = row
@@ -106,7 +113,7 @@ class Run:
         """Remove the records in [lo, hi) seconds that pred selects."""
         self.recs = [r for r in self.recs if not (self.base + lo * S <= r['mono_ns'] < self.base + hi * S and pred(r))]
 
-    def judge(self, untyped_share=0.05, gap=300, **kw):
+    def judge(self, untyped_share=0.05, gap=300, checkers=None, kinds=KINDS, **kw):
         d = tempfile.mkdtemp(prefix='soakv-')
         try:
             hist = os.path.join(d, 'history.jsonl')
@@ -134,8 +141,9 @@ class Run:
                     fh.write(self.table if isinstance(self.table, str) else json.dumps(self.table))
             else:
                 tp = None
-            return sv.judge(hist, checks, CHECKERS.split(','), window_s=self.window, gap_limit_s=gap,
-                            untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, expectations=tp, **kw)
+            return sv.judge(hist, checks, (checkers or CHECKERS).split(','), window_s=self.window, gap_limit_s=gap,
+                            untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, expectations=tp,
+                            **dict(kw, sampler_streams=kinds))
         finally:
             shutil.rmtree(d)
 
@@ -194,6 +202,41 @@ class V1Window(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('volume', text(v))
 
+    def test_red_a_declared_sampler_kind_that_never_wrote_is_a_gap(self):
+        v = Run().judge(kinds=('holder', 'volume', 'store'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('store', text(v))
+
+    def test_red_operations_alone_do_not_cover_a_gap_in_observations(self):
+        r = Run()
+        r.drop(1000, 1400, lambda x: x.get('kind') == 'observe')  # the generated writes go on
+        v = r.judge(kinds=())
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('in the history', text(v))  # the history's own gap, not only the sampler series'
+
+    def test_red_a_declared_slot_stream_missing_is_a_gap_while_another_slot_writes(self):
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result']['slot'] = 0
+        v = r.judge(kinds=('holder', 'volume@2'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('volume slot 1', text(v))
+
+    def test_green_every_declared_slot_stream_writing_passes(self):
+        r = Run()
+        t = 0
+        while t <= r.window:
+            r.obs('resource_sample', t, {'kind': 'volume', 'state': 'active', 'tick': 1, 'slot': 1}, volume='v02')
+            t += 60
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample' and 'slot' not in x['result']:
+                x['result']['slot'] = 0
+        v = r.judge(kinds=('holder', 'volume@2'))
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
     def test_red_a_history_that_does_not_parse_is_unknown(self):
         r = Run()
         r.raw[5] = '{"seq": broken'
@@ -237,6 +280,26 @@ class V3Budget(unittest.TestCase):
         self.assertEqual(v['verdict'], 'INVALID', text(v))
         self.assertEqual(v['conditions']['V3']['status'], 'not shown')
 
+    def test_red_a_preflight_whose_refused_is_not_false_is_not_shown(self):
+        for bad in (None, 'false', 0):
+            r = Run()
+            if bad is None:
+                del r.recs[0]['result']['refused']
+            else:
+                r.recs[0]['result']['refused'] = bad
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (bad, text(v)))
+            self.assertEqual(v['conditions']['V3']['status'], 'not shown', bad)
+
+    def test_red_a_preflight_resource_not_ok_true_is_not_shown(self):
+        for res in ([], None, [{'resource': 'names'}], [{'resource': 'names', 'ok': 'yes'}], ['names'],
+                    [{'resource': 'names', 'ok': True}, {'resource': 'fds', 'ok': False}]):
+            r = Run()
+            r.recs[0]['result']['resources'] = res
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (res, text(v)))
+            self.assertIn(v['conditions']['V3']['status'], ('not shown', 'not met'), res)
+
     def test_red_name_exhaustion_is_invalid(self):
         r = Run()
         for x in r.recs:
@@ -260,6 +323,26 @@ class V4Teardown(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'INVALID', text(v))
         self.assertEqual(v['conditions']['V4']['status'], 'not met')
+
+    def test_red_a_cgroup_end_not_ok_is_invalid_with_every_rc_0(self):
+        for res in ({'outcome': 'unknown', 'live_leaves': ['/x/leaf'], 'reason': 'leaf still live'},
+                    {'outcome': 'ok', 'live_leaves': ['/x/leaf']},
+                    {'outcome': 'ok', 'live_leaves': [], 'subtree_unknown': 'no D/supervisor'}):
+            r = Run()
+            for x in r.recs:
+                if x.get('verb') == 'cgroup_end':
+                    x['result'] = dict(res)
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (res, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not met', res)
+            self.assertIn('cgroup_end', text(v))
+
+    def test_red_no_cgroup_end_record_is_invalid(self):
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_end']
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V4']['status'], 'not shown')
 
     def test_red_a_teardown_that_wrote_no_status_is_invalid(self):
         r = Run()
@@ -290,10 +373,20 @@ class V5Typed(unittest.TestCase):
     def test_green_an_untyped_share_at_the_limit_passes(self):
         r = Run()
         r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark')
-        restart(r, 700)
+        r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 700, opname='SnapshotRemoval.Commit')
         v = r.judge(untyped_share=0.5)
         self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_an_untyped_unit_restart_has_no_tolerance_of_its_own(self):
+        r = Run()
+        for i in range(30):
+            r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 300 + i, opname='MoveAdmission.DelMark')
+        restart(r, 700)
+        v = r.judge(untyped_share=0.5)  # the share 1/31 is far under the limit
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
         self.assertEqual(v['conditions']['V5']['lease_fence_attribution'], 'UNKNOWN')
+        self.assertIn('unit_restart', text(v))
 
     def test_red_an_untyped_failed_completion_counts(self):
         r = Run()
@@ -332,6 +425,32 @@ class Checkers(unittest.TestCase):
     def test_red_a_named_checker_missing_is_unknown(self):
         r = Run()
         del r.checks['C0']
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+
+class CheckerSet(unittest.TestCase):
+    def test_the_required_set_is_the_soaks_and_the_safety_set_minus_vf(self):
+        self.assertEqual(set(sv.SOAK_CHECKERS), set(CHECKERS.split(',')))
+        self.assertEqual(set(sv.SAFETY_CHECKERS) - set(sv.SOAK_CHECKERS), set(sv.NOT_REQUIRED))
+        self.assertIn('VF', sv.NOT_REQUIRED)
+        self.assertTrue(sv.NOT_REQUIRED['VF'])
+
+    def test_red_a_shrunk_checker_list_is_invalid(self):
+        for shrunk in ('', 'C0', 'C0,C1,C2,C3,C5,C6,C7,MO,RG', 'C0,C2,C3,C5,C6,C7,DUR,MO,RG'):
+            v = Run().judge(checkers=shrunk)
+            self.assertEqual(v['verdict'], 'INVALID', (shrunk, text(v)))
+            self.assertIn('deciding set', text(v))
+
+    def test_green_a_longer_list_is_judged(self):
+        r = Run()
+        r.checks['VF'] = {'verdict': 'PASS', 'findings': [], 'judged': 1, 'kinds': []}
+        v = r.judge(checkers=CHECKERS + ',VF')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_checker_known_issue_is_unknown(self):
+        r = Run()
+        r.checks['C0'] = {'verdict': 'KNOWN_ISSUE', 'findings': ['busy'], 'judged': 5, 'kinds': []}
         v = r.judge()
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
 
@@ -450,6 +569,50 @@ def busy(r, n, at, step=30, volume='v02', code='layout_busy'):
              at + step * k, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
 
 
+REAL_TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'packs', 'v3block', 'product', 'expectations.json')
+
+
+class V2Composed(unittest.TestCase):
+    """The composed soak on the real expectation table (#302): the session's
+    setup and checkpoint calls (on the session volume, no generator proposal)
+    beside the generator's operations (each after its gen_step)."""
+
+    def run_(self):
+        r = Run()
+        with open(REAL_TABLE, encoding='utf-8') as fh:
+            r.table = fh.read()
+        for x in r.recs:  # the clean run's generated writes take the real row
+            if x.get('kind') == 'invoke' and x.get('args', {}).get('expect_row') == 'test.any':
+                x['args']['expect_row'] = 'write.attached'
+        r.op('create', 'sv', {'size_bytes': 4096}, 'ok', {}, -40, opname='VolumeCreate.Create', row=None, generated=False)
+        r.op('attach', 'sv', {}, 'ok', {}, -30, opname='HolderInterface.Attach', row=None, generated=False)
+        for k in range(5):
+            r.op('snapshot', 'sv', {'name': 'cp%d' % k}, 'ok', {}, 400 + 300 * k, opname='SnapshotRemoval.Commit', row=None,
+                 generated=False)
+        r.op('create', 'v05', {'size_bytes': 4096}, 'ok', {}, 200, opname='VolumeCreate.Create', row='create.fresh')
+        return r
+
+    def test_green_session_and_setup_calls_beside_generated_ones_pass(self):
+        v = self.run_().judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['not_generated'], 7, v['conditions']['V2'])
+
+    def test_red_a_generated_call_missing_its_row_is_invalid(self):
+        r = self.run_()
+        r.op('write', 'v05', {'lba': 1}, 'ok', {}, 900, row=None)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_red_a_row_for_another_action_is_invalid(self):
+        for verb, rid in (('write', 'observe.volume'), ('write', 'snapdel.free'), ('delete', 'create.fresh')):
+            r = self.run_()
+            r.op(verb, 'v05', {'lba': 1}, 'ok', {}, 900, row=rid)
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (verb, rid, text(v)))
+            self.assertIn('another action', text(v))
+
+
 class V2EnvBounds(unittest.TestCase):
     def test_green_layout_busy_within_its_bound_is_inside(self):
         r = Run()
@@ -467,6 +630,16 @@ class V2EnvBounds(unittest.TestCase):
         self.assertIn('L2', text(v))
         self.assertIn('stuck', text(v))
         self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+
+    def test_red_three_busy_answers_never_cleared_are_a_stuck_intent_unknown(self):
+        # the runner re-issues a busy delete at most three times: three busy
+        # answers exhaust it, and with no clearing answer after them the
+        # sequence is not credited as inside for want of a fourth
+        r = Run()
+        busy(r, 3, 500)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
 
     def test_red_queue_full_past_600_s_is_a_stuck_intent_unknown(self):
         r = Run()
