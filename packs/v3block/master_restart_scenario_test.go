@@ -118,7 +118,14 @@ func TestMasterRestartScaleLoadsWithOneParallelRestartPhase(t *testing.T) {
 		}
 	}
 	readies := map[string]tr.Action{}
-	for _, a := range before.Actions {
+	for i, a := range before.Actions {
+		// X3's pauses look at every holder first (healthy: DUR's holder
+		// restart is a pid change between two healthy looks), then the
+		// readiness reads the awaits start from.
+		if i == 0 && a.Action == "v3_op_healthy" && a.When != nil && a.When.Var == "fault" &&
+			slices.Equal(a.When.In, []string{"pause_holder", "pause_master"}) {
+			continue
+		}
 		if a.Action != "v3_op_ready" {
 			t.Errorf("before runs %s", a.Action)
 		}

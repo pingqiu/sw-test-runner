@@ -404,12 +404,12 @@
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "continue", "{{config.work}}", "{{config.owner}}", "{{store}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:137-145 (continue: the same ledger process, SIGCONT; one the helper already resumed is continued again, harmlessly, and a later SIGCONT from the helper checks the start time first), randomrun/inop.go:467-496 (the driver continues it right after the operation's last attempt)",
-        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "process": "string", "pid": "int", "continued_ns": "int", "error": "string"},
+        "cite": "scenarios/v3block/m0-own.sh:98-118, 430-467 (continue: the process the last pause stopped, by its pause record, SIGCONT; gone, ok only as an exit by itself after the pause helper's continue: one ledger line of that pid and start time, its exit record, and the helper's continue record saying it ran after the continue, else unknown; one the helper already resumed is continued again, harmlessly, and a later SIGCONT from the helper checks the start time first), randomrun/inop.go:467-496 (the driver continues it right after the operation's last attempt)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "process": "string", "pid": "int", "continued_ns": "int", "exited": "bool", "exit_status": "int", "exit_ns": "int", "reason": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1}, "match": {"process": "{{store}}"},
-          "result": {"pid": "pid", "continued_ns": "continued_ns"}, "detail": "store continue: {{answer.error}}"}
+          "result": {"pid": "pid", "continued_ns": "continued_ns", "exited": "exited", "exit_status": "exit_status", "exit_ns": "exit_ns", "reason": "reason"}, "detail": "store continue: {{answer.error}}"}
       }],
-      "note": "the fault_restore of v3_op_fault_apply_store: the time it continued is in the record"
+      "note": "the fault_restore of v3_op_fault_apply_store: the time it continued is in the record. A paused process that exited by itself after the pause's continue (exited true) is restored: ok with its exit status as read (exit_status, never judged here) and its exit record's wall time (exit_ns, after continued_ns: the pause helper read it running after its continue); exit_status and exit_ns are 0 when exited is false"
     },
     {
       "action": "v3_op_fault_apply_net", "verb": "fault_apply", "op": "Env.NetCut", "runs_on": "step_node",
