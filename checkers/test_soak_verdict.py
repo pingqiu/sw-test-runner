@@ -111,17 +111,25 @@ class Run:
 
     def master_fault(self, kill_at, restart_at, restarted_at, kill='ok', restart='ok'):
         """A runner kill of the master and its restart: the master-fault
-        window runs from the kill's invoke to the restart's completion."""
-        self.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, kill_at, kill_at + 0.01,
-                       outcome=kill)
+        window runs from the kill's invoke to the restart's completion.
+        Returns the restart's seq; the kill's is in self.kill_seq."""
+        self.kill_seq = self.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, kill_at,
+                                       kill_at + 0.01, outcome=kill)
         return self.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, restart_at, restarted_at, outcome=restart)
 
     def answering(self, restart_seq, at, recorded_at=None, **res):
         """The master's answering probe record for the restart restart_seq:
         the master answered an RPC at answering_mono_ns (at)."""
-        res = dict({'process': 'blockmaster', 'restart_seq': restart_seq, 'answering_mono_ns': self.base + int(at * S),
-                    'witness': 'rpc'}, **res)
+        res = dict({'process': 'blockmaster', 'restart_seq': restart_seq, 'kill_seq': self.kill_seq,
+                    'answering_mono_ns': self.base + int(at * S), 'witness': 'v3ctl resolve'}, **res)
         return self.obs('master_answering', at if recorded_at is None else recorded_at, res, client='runner')
+
+    def outage(self, restart_seq, at, status='observed', **res):
+        """The realized_outage record for the kill and restart_seq."""
+        res = dict({'process': 'blockmaster', 'kill_seq': self.kill_seq, 'restart_seq': restart_seq, 'status': status}, **res)
+        if status != 'observed':
+            res.setdefault('reason', 'master_answering_unconfirmed')
+        return self.obs('realized_outage', at, res, client='runner')
 
     def drop(self, lo, hi, pred=lambda r: True):
         """Remove the records in [lo, hi) seconds that pred selects."""
@@ -547,8 +555,47 @@ class V5MasterWindow(unittest.TestCase):
         rs = r.master_fault(500, 510, 530)
         r.answering(rs + 100, 520, recorded_at=531)  # names a restart this window does not hold
         restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        # the history has the probe's records: no completion + slack fallback
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('no master_answering', text(v))
+
+    def test_red_a_master_answering_for_another_kill_does_not_end_the_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531, kill_seq=r.kill_seq + 100)
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_realized_outage_unknown_opens_no_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, status='unknown')
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('realized_outage unknown', text(v))
+
+    def test_green_a_realized_outage_observed_keeps_the_answering_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S, duration_ns=20 * S)
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
         v = r.judge()
-        self.assertEqual(v['verdict'], 'PASS', text(v))  # the completion + slack window holds
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_with_probe_records_in_the_history_a_window_without_its_answering_has_no_fallback(self):
+        r = Run()
+        rs1 = r.master_fault(300, 310, 330)
+        r.answering(rs1, 320, recorded_at=331)
+        r.master_fault(500, 510, 530)  # no master_answering for this restart
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('no master_answering', text(v))
 
     def test_red_a_master_answering_without_its_mono_ns_does_not_end_the_window(self):
         r = Run()
@@ -556,8 +603,8 @@ class V5MasterWindow(unittest.TestCase):
         rec = r.answering(rs, 520, recorded_at=531)
         del rec['result']['answering_mono_ns']
         restart(r, 540, exit_at=533, reason='lease_expired')
-        v = r.judge()
-        self.assertEqual(v['verdict'], 'PASS', text(v))  # the completion + slack window holds
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))  # a probe record is in the history: no fallback
 
     # A window opens only for a kill and a restart that both answered ok.
     def test_red_a_refused_kill_and_restart_open_no_window(self):
