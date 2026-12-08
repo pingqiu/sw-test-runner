@@ -34,6 +34,7 @@ def step_l4(records, step, lo, hi):
     if len(prefixes) == len(starts) == 1 and prefixes[0] and starts[0]["result"].get("name_prefix") == prefixes[0]:
         start = starts[0]
     keep = set()
+    stuck = []
     if start is not None:
         for inv, comp in oj.product_ops(records):
             if (inv["verb"] == "snapshot_delete" and start["seq"] < inv["seq"] and inv["mono_ns"] <= until
@@ -42,10 +43,17 @@ def step_l4(records, step, lo, hi):
                 keep.add(inv["seq"])
                 if comp is not None and comp["mono_ns"] <= until:
                     keep.add(comp["seq"])
+                    code = oj.code_of(comp)
+                    if code in oj.STUCK_CODES:
+                        stuck.append(f'intent of {inv["volume"]}: delete seq {comp["seq"]} answered {code}')
     # Give the existing L4 probe and busy/stuck checks only the current drain's
     # delete evidence. A late reply is left open inside this recovery window.
     scoped = [r for r in records if r.get("verb") != "snapshot_delete" or r["mono_ns"] <= hi or r["seq"] in keep]
-    return oj.l4(scoped, lo, hi, None, oj.probe_series(records, hi), cell="snapshot")[0]
+    line, _ = oj.l4(scoped, lo, hi, None, oj.probe_series(records, hi), cell="snapshot")
+    # The shared judge stops at the first settled name per volume. A typed
+    # stuck reply on any other name in this drain still violates L4.
+    additional = [finding for finding in stuck if finding not in line["findings"]]
+    return oj.merge_line(line, additional, [])
 
 
 def require_latency(line, records, lo, hi, baseline):

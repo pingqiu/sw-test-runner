@@ -51,6 +51,25 @@ class CoverageTest(unittest.TestCase):
                 result = self.judge("baseline", lambda seed: add_drains(seed, delay=delay, stuck=stuck))
                 self.assertEqual(result["lines"]["L4"]["verdict"], expected)
 
+    def test_success_cannot_mask_a_stuck_second_name(self):
+        cases = (
+            ("success only", None, 0, oj.PASS),
+            ("same drain", "snap-baseline-second", 10, oj.FAIL),
+            ("foreign name", "other-drain-second", 10, oj.PASS),
+            ("outside window", "snap-baseline-second", 65, oj.PASS),
+        )
+        for label, name, delay, expected in cases:
+            with self.subTest(label=label):
+                def edit(seed):
+                    add_drains(seed)
+                    if name is not None:
+                        seed.op(BASE[1] + delay * S, "snapshot_delete", "v001", MS,
+                                "refused", {"code": "delete_intent_stuck"},
+                                args={"name": name}, op="SnapshotRemoval.DeleteSnap")
+                result = self.judge("baseline", edit)
+                self.assertEqual(result["lines"]["L4"]["verdict"], expected)
+                self.assertEqual(result["verdict"], expected)
+
     def test_required_cut_needs_both_latency_series(self):
         for base, rated, expected in ((100, 0, oj.UNKNOWN), (99, 1, oj.UNKNOWN), (100, 1, oj.PASS)):
             with self.subTest(base=base, rated=rated):
