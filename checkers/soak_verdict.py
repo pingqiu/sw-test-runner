@@ -1504,6 +1504,8 @@ def attribute_restarts(rd):
     rd.restarts_untyped_list = untyped
     rd.renewal_signals = renewal
     rd.fault_slack = slack
+    # each bounded exit's bracket width, an input to the window bounds
+    rd.exit_brackets = {str(seq): ex[1] - ex[0] for ex, _, seq, _, _ in rd.unit_restarts if ex is not None}
     return by_fault
 
 
@@ -1529,7 +1531,9 @@ def judge_v5(rd, share, reasons):
                renewal_signals=len(rd.renewal_signals),
                master_exit_slack_seconds=MASTER_EXIT_SLACK_S,
                master_answering_slack_seconds=MASTER_ANSWERING_SLACK_S,
-               window_slack_used={str(k): v for k, v in rd.fault_slack.items()})
+               window_slack_used={str(k): v for k, v in rd.fault_slack.items()},
+               exit_bracket_width_ns=rd.exit_brackets,
+               exit_bracket_width_max_ns=max(rd.exit_brackets.values()) if rd.exit_brackets else None)
     if by_fault:
         # Attributed, not acceptable in itself: the fault's seq is named so
         # the exits stay traceable to it, and how each was typed.
