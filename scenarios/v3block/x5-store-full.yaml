@@ -93,6 +93,13 @@ env:
   twin_cut: ""
   restarted: ""
   chunk_path: "/x5"
+  # The store layout the store sampler counts (v3_sample_resources
+  # store_collection / store_replication): the product passes no
+  # --chunk-collection or --chunk-replication here, so its chunk assign gets
+  # the filer's default, the weed master's -defaultReplication=000 and the
+  # default collection.
+  store_collection: ""
+  store_replication: "000"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
@@ -275,95 +282,95 @@ phases:
   - name: fill-r1
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill}
       - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r1, when: {var: fault, equals: fill}}
       - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks_twin }}", round: r1, when: {var: fault, equals: none}}
   - name: cut-r1
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fault, equals: fill}}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: twin_cut, when: {var: fault, equals: none}}
   - name: fill-r2
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
       - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r2, when: {var: fill_cut, equals: ok}}
   - name: cut-r2
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fill_cut, equals: ok}}
   - name: fill-r3
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
       - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r3, when: {var: fill_cut, equals: ok}}
   - name: cut-r3
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fill_cut, equals: ok}}
   - name: fill-r4
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
       - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r4, when: {var: fill_cut, equals: ok}}
   - name: cut-r4
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fill_cut, equals: ok}}
 
   # Record 1: four more cuts, each a typed answer or ok.
   - name: cut-1
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
   - name: cut-2
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
   - name: cut-3
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
   - name: cut-4
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
 
   # Record 2: device reads of acknowledged blocks, and the verify of v001.
   - name: read
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: read}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: read}
       - {action: v3_op_read, node: host, volume: v001, lbas: "{{ read_lbas }}"}
   - name: verify-1
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: verify}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: verify}
       - {action: v3_op_verify, node: host, volume: v001}
 
   # Record 3: the holder killed and started again under the full store.
   - name: kill
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: kill}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: kill}
       - {action: v3_op_kill, node: host, process: "blockvolume:0"}
   - name: restart
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: restart}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: restart}
       - {action: v3_op_restart, node: host, process: "blockvolume:0", ready_seconds: "{{ restart_ready_seconds }}", save_as: restarted}
   - name: exit
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: holder_exit}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: holder_exit}
       - {action: v3_op_holder_exit, node: host, volume: v001, wait_seconds: "{{ holder_exit_wait_seconds }}"}
   # Record 4: the shipped unit's relaunches, watched for its 600 s
   # StartLimitIntervalSec from the start right after the kill
@@ -371,18 +378,18 @@ phases:
   - name: supervise
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: healthy}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: healthy}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ supervise_seconds }}"}
   # A start that served: its first chunk write, judged as record 1.
   - name: cut-after-start
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: restarted, equals: ok}}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: restarted, equals: ok}}
       - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", when: {var: restarted, equals: ok}}
   - name: verify-2
     parallel: true
     actions:
-      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: verify}
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_collection: "{{ store_collection }}", store_replication: "{{ store_replication }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: verify}
       - {action: v3_op_verify, node: host, volume: v001}
 
   - name: teardown

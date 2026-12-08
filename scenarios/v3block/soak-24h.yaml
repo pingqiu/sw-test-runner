@@ -631,6 +631,11 @@ phases:
         volumes: "{{ gen_pool }} {{ session_volume }}"
         master: "{{ master }}"
         weed_master: "127.0.0.1:{{ weed_master_port }}"
+        # The layout the product's chunk assign asks for: it passes no
+        # --chunk-collection or --chunk-replication, so the filer's default
+        # (the weed master's -defaultReplication=000, the default collection).
+        store_collection: ""
+        store_replication: "000"
         store_dir: "{{ work }}/weed/v"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
