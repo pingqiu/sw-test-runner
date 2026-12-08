@@ -1940,6 +1940,47 @@ class RgShortRow(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
+    def test_red_a_3h_sampler_window_with_normal_edge_gaps_is_refused(self):
+        # The sampler starts at 0 and ends after 3 h; its first read at 1 min
+        # and its last at 2 h 59 min (first..last under 3 h): a recorded 3 h
+        # run, refused whatever --window says.
+        r = with_values(Run(window=3 * H))
+        r.drop(0, 1, lambda x: x.get('verb') == 'resource_sample')
+        r.drop(3 * H, 3 * H + 1, lambda x: x.get('verb') == 'resource_sample')
+        r.window = H
+        r.checks['RG'] = rg_1h()
+        with self.assertRaises(ValueError):
+            r.judge(rg_short=True)
+
+    def test_mutant_a_sampler_window_under_3h_is_judged(self):
+        r = with_values(Run(window=3 * H - 120))
+        r.window = H
+        r.checks['RG'] = rg_1h()
+        v = r.judge(rg_short=True)
+        self.assertLess(v['rg_short']['recorded_extent_seconds'], 3 * H)
+
+    def test_red_a_required_metric_with_no_series_in_the_run_fails_the_row(self):
+        # No sample carries objects; RG gives its usual no-series finding,
+        # not_judged 0 and no note: missing coverage, never a short span.
+        r = with_values(Run(window=H))
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result'].pop('objects', None)
+        r.checks['RG'] = rg_1h(series=RUN_SERIES[:5])
+        v = r.judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('objects', text(v))
+
+    def test_mutant_one_holder_metric_with_no_series_fails_the_row(self):
+        r = with_values(Run(window=H))
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result'].pop('wal_retained_lsns', None)
+        r.checks['RG'] = rg_1h(series=tuple(k for k in RUN_SERIES if k[0] != 'wal'))
+        v = r.judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('wal', text(v))
+
     def test_red_the_flag_is_refused_on_a_window_rg_can_judge(self):
         with self.assertRaises(ValueError):
             Run(window=3 * H).judge(rg_short=True)
