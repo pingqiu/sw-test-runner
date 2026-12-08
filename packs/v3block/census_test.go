@@ -59,7 +59,8 @@ func TestNetCutCausesMatchTheCensus(t *testing.T) {
 		t.Fatalf("net_cut.causes_read_at %q is not \"seaweed-block <40-hex commit>\" or \"seaweedfs <40-hex commit>\"", nc.ReadAt)
 	}
 	show := func(path string) []byte {
-		b, err := exec.Command("git", "-C", src, "show", pin+":"+prefix+path).Output()
+		path = prefix + path
+		b, err := exec.Command("git", "-C", src, "show", pin+":"+path).Output()
 		if err != nil {
 			t.Fatalf("%s at %s (PRODUCT_SRC %s): %v", path, pin[:12], src, err)
 		}
