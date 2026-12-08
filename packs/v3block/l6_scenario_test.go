@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -77,6 +78,20 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 	}
 	if !s.Phases[idx["teardown"]].Always || !s.Phases[idx["judge"]].Always {
 		t.Fatal("teardown and judge must always run")
+	}
+	// The holders run as units of the product's unit file, written by the
+	// build at the commit built.
+	raw, err := os.ReadFile(l6Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Env["holder_unit"] != "{{ work }}/sw-blockvolume.service" || !strings.Contains(string(raw), `show "$(cat "$WORK/product.sha"):./deploy/systemd/sw-blockvolume.service" > "$WORK/sw-blockvolume.service"`) {
+		t.Fatalf("holder_unit %q: want the product unit file written by the build", s.Env["holder_unit"])
+	}
+	// Under systemd the product refuses the test-only lock directory
+	// (INVOCATION_ID set): the holders take the host's, as shipped.
+	if s.Env["lock_dirs_test_only"] == "true" {
+		t.Fatal("lock_dirs_test_only true with holders run as units: the product refuses --volume-lock-dir-test-only under systemd")
 	}
 	// N, K and the split: host 0's holders are half the pool, K = N/4 each.
 	pool, cut := strings.Fields(s.Env["pool"]), strings.Fields(s.Env["cut_volumes"])
@@ -156,8 +171,11 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 			load(step, mid[0], "{{ baseline_duration }}")
 			continue
 		}
-		if len(mid) != 5 {
-			t.Fatalf("step %s window: %d actions, want load, cut, load (the hold), heal, load", step, len(mid))
+		if len(mid) != 6 {
+			t.Fatalf("step %s window: %d actions, want load, cut, load (the hold), heal, load, unit read", step, len(mid))
+		}
+		if mid[5].Action != "v3_unit_restarts" {
+			t.Errorf("step %s: %s before the stop, want v3_unit_restarts (the cut holders' unit restarts inside the step's window)", step, mid[5].Action)
 		}
 		load(step, mid[0], "{{ pre_seconds }}s")
 		load(step, mid[2], "{{ hold_seconds }}s")
@@ -215,8 +233,8 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 		t.Errorf("cut_every %q, want the load's maximum %d (a write load)", s.Env["cut_every"], capacityMaxCount)
 	}
 	jacts := s.Phases[idx["judge"]].Actions
-	if jacts[0].Action != "v3_run_header" || jacts[0].Params["deviation"] != "{{ deviation }}" || jacts[1].Action != "v3_history_end" {
-		t.Fatal("the judge phase must record the deviation, then close the history")
+	if jacts[0].Action != "v3_judgeable" || jacts[1].Action != "v3_run_header" || jacts[1].Params["deviation"] != "{{ deviation }}" || jacts[2].Action != "v3_history_end" {
+		t.Fatal("the judge phase must gate the run (v3_judgeable), record the deviation, then close the history")
 	}
 	judged := map[string]bool{}
 	for _, a := range jacts {
@@ -235,6 +253,80 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 	}
 	if !judged["baseline"] || !judged["1x"] || !judged["2x"] {
 		t.Fatalf("the overload judge runs for %v, want baseline, 1x and 2x", judged)
+	}
+}
+
+// A run with incomplete unit evidence or an uncertified teardown is not
+// judged, while its teardown, history end and collection still run: the
+// teardown marks WORK/teardown.certified only on exit 0; the judge phase
+// first runs v3_judgeable (WORK/judgeable only when judgeable), and every
+// checker or judge there exits 3 (UNKNOWN), writing no verdict, without it.
+func TestL6JudgesOnlyAJudgeableRun(t *testing.T) {
+	s, idx := l6Parse(t)
+	own := filepath.Join(t.TempDir(), "own.sh")
+	// The certification is m0-own.sh's own (its token, on exit 0), never
+	// the step's; the claim step clears one left in WORK first, whether or
+	// not the claim then succeeds.
+	if td := l6Step(t, s, idx, "teardown", "teardown"); strings.Contains(td.Params["cmd"], "teardown.certified") {
+		t.Errorf("the teardown step writes the certification itself: %s", td.Params["cmd"])
+	}
+	cl := l6Step(t, s, idx, "build", `claim "$WORK"`)
+	for _, rc := range []int{0, 1} {
+		work := t.TempDir()
+		for _, f := range []string{"teardown.certified", "judgeable"} {
+			if err := os.WriteFile(filepath.Join(work, f), []byte("stale\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(own, []byte(fmt.Sprintf("exit %d\n", rc)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out := l6Guard(t, cl, map[string]string{"OWN": own, "WORK": work})
+		for _, f := range []string{"teardown.certified", "judgeable"} {
+			if _, err := os.Stat(filepath.Join(work, f)); code != rc || err == nil {
+				t.Errorf("claim exit %d: step exit %d, a stale %s left (%s)", rc, code, f, out)
+			}
+		}
+	}
+	// Every unit read is named, and the gate requires exactly those.
+	var reads []string
+	for _, step := range []string{"step-1x", "step-2x"} {
+		for _, a := range s.Phases[idx[step]].Actions {
+			if a.Action == "v3_unit_restarts" {
+				reads = append(reads, a.Params["read"])
+			}
+		}
+	}
+	if strings.Join(reads, " ") != "1x 2x" {
+		t.Errorf("unit reads named %q, want 1x and 2x", reads)
+	}
+	jacts := s.Phases[idx["judge"]].Actions
+	if jacts[0].Action != "v3_judgeable" || jacts[0].Node != "host" {
+		t.Fatalf("the judge phase's first action is %s, want v3_judgeable on the host", jacts[0].Action)
+	}
+	if jacts[0].Params["unit_reads"] != strings.Join(reads, " ") {
+		t.Errorf("v3_judgeable requires unit reads %q, want the scenario's %q", jacts[0].Params["unit_reads"], reads)
+	}
+	kinds := map[string]bool{}
+	gated := 0
+	for _, a := range jacts[1:] {
+		kinds[a.Action] = true
+		if a.Action != "exec" || !strings.Contains(a.Params["cmd"], "python3") {
+			continue
+		}
+		work, outDir := t.TempDir(), t.TempDir()
+		code, out := l6Guard(t, a, map[string]string{"WORK": work, "OUT": outDir, "HIST": filepath.Join(work, "none.jsonl")})
+		left, _ := os.ReadDir(outDir)
+		if code != 3 || !strings.Contains(out, "not judgeable") || len(left) != 0 {
+			t.Errorf("without WORK/judgeable: exit %d, %d files written (%s), want exit 3 and none: %s", code, len(left), out, a.Params["cmd"])
+		}
+		gated++
+	}
+	if gated != 4 {
+		t.Errorf("%d checkers or judges gated, want 4 (history checks, baseline, 1x, 2x)", gated)
+	}
+	if !kinds["v3_history_end"] || !kinds["collect_path"] || !kinds["v3_run_header"] {
+		t.Errorf("the judge phase must still close the history and collect: %v", kinds)
 	}
 }
 

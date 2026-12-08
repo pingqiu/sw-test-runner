@@ -128,6 +128,7 @@ var vocabulary = map[string][]string{
 	".actions[].process.launcher":                 {"when", "netns", "command", "exit_file", "cite"},
 	".actions[].process.launcher.when":            {"field", "equals", "not_equals"},
 	".actions[].process.launcher.command[]":       word,
+	".actions[].process.launcher.command[].when":  when,
 	".actions[].process.argv[]":                   word,
 	".actions[].process.argv[].when":              when,
 	".actions[].process.before[]":                 probe,

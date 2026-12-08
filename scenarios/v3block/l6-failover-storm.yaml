@@ -25,7 +25,11 @@
 # Chunk-backed holders only: every volume is created and attached by
 # v3_op_create / v3_op_attach, whose holder runs --durable-impl
 # walstore-chunk with --chunk-filer (packs/v3block/product/actions.json,
-# v3_op_attach argv). That is why a cut holder relaunches once per cut
+# v3_op_attach argv). Each holder runs as a transient systemd unit with the
+# product unit's restart properties (holder_unit, m0-own.sh spawn --unit):
+# systemd starts a cut holder again, and v3_unit_restarts, before each
+# step's stop, records each start as unit_restart (the teardown stops the
+# units first). That is why a cut holder relaunches once per cut
 # (R3a): the restarted chunk holder has no start-wait deadline until
 # blockmaster's first reply (seaweed-block core/host/volume/master_wait.go:
 # 245-248 at d0504edd4, wired as the chunk start path), so it waits while
@@ -173,7 +177,10 @@ env:
   chunk_path: "/l6"
   chunk_collection: ""
   chunk_replication: "000"
-  lock_dirs_test_only: "true"
+  # The holders run under systemd (holder_unit), where the product refuses
+  # --volume-lock-dir-test-only (INVOCATION_ID set): they take the host's
+  # lock directory, as shipped (/run/sw-block/locks; the host is exclusive).
+  lock_dirs_test_only: "false"
   bin_dir: "{{ work }}/bin"
   # blockmaster on the root's loopback (host 0's groups dial their relays:
   # v3_op_spec cut_master, cut_master_b); weed and the filer on the veth's
@@ -184,6 +191,10 @@ env:
   root: "{{ work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  # The holders run as transient systemd units with this unit file's
+  # restart properties (the product's, at the commit built; m0-own.sh spawn
+  # --unit): systemd starts a cut holder again, v3_unit_restarts reads it.
+  holder_unit: "{{ work }}/sw-blockvolume.service"
 
 topology:
   nodes:
@@ -243,7 +254,7 @@ phases:
         env.WORK: "{{ work }}"
         env.SLOTS: "{{ slots }}"
         env.EXCLUSIVE: "{{ exclusive }}"
-        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+        cmd: rm -f "$WORK/teardown.certified" "$WORK/judgeable" && bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
       - action: exec
         node: host
         timeout: 2m
@@ -290,6 +301,7 @@ phases:
           printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
           python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
           git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          git -C "$SRC" show "$(cat "$WORK/product.sha"):./deploy/systemd/sw-blockvolume.service" > "$WORK/sw-blockvolume.service"
           for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
           d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
           (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
@@ -504,6 +516,7 @@ phases:
       - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ hold_seconds }}s", inflight: "1"}
       - {action: v3_op_fault_restore_net, node: host, grouped: "true", group_probe_ports: "{{ cut_probe_port_a }}"}
       - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_seconds }}s", inflight: "1"}
+      - {action: v3_unit_restarts, node: host, read: 1x}
       - {action: v3_load_step, node: host, step: 1x, edge: stop}
   - name: step-1x-end
     actions: *step_end
@@ -517,6 +530,7 @@ phases:
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ hold_seconds }}s", inflight: "1"}
       - {action: v3_op_fault_restore_net, node: host, grouped: "true", group_probe_ports: "{{ cut_probe_port_a }},{{ cut_probe_port_b }}"}
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_seconds }}s", inflight: "1"}
+      - {action: v3_unit_restarts, node: host, read: 2x}
       - {action: v3_load_step, node: host, step: 2x, edge: stop}
   - name: step-2x-end
     actions: *step_end
@@ -548,9 +562,16 @@ phases:
   # failover cell on baseline, 1x and 2x (each its own verdict file; exit 0
   # PASS, 1 FAIL, 3 UNKNOWN). The holder logs (WORK/vol, collected below
   # as volume-logs) feed observations.regrant_writer_busy_log only.
+  # First the gate: a run is judged only when both unit reads (1x, 2x)
+  # completed, none failed, and the teardown certified itself with this
+  # run's token (m0-own.sh; the claim step clears a stale one). Otherwise
+  # v3_judgeable records not_judgeable and writes no WORK/judgeable; every
+  # checker and judge below then exits 3 (UNKNOWN) with no verdict file,
+  # while the history end and the collection still run.
   - name: judge
     always: true
     actions:
+      - {action: v3_judgeable, node: host, unit_reads: "1x 2x"}
       - action: v3_run_header
         node: host
         product_loop_interval: ""
@@ -572,7 +593,8 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         env.NA: "concurrent history: one-at-a-time precondition"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
+        env.WORK: "{{ work }}"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -581,7 +603,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-baseline.json"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-baseline.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -590,7 +612,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-1x.json"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-1x.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -599,4 +621,4 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-2x.json"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-2x.json"

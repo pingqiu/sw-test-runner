@@ -1460,11 +1460,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: judge[4] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "unmeasured"
-  },
-  {
     "id": "l6-failover-storm.yaml: judge[5] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "unmeasured"
@@ -1476,6 +1471,11 @@
   },
   {
     "id": "l6-failover-storm.yaml: judge[7] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[8] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "unmeasured"
   },
@@ -1805,6 +1805,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "m0-own.sh: poll for i in $(seq 1 200); do",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "m0-own.sh: poll for i in $(seq 1 200); do [ -s \"$pidf\" ] || [ -s \"$pidf.fail\" ] \u0026\u0026 break; sleep 0.05; done",
     "value": "10s",
     "basis": "unmeasured"
@@ -1852,6 +1857,11 @@
   {
     "id": "m0-own.sh: unclassified sleep \"${OWN_ACK_DELAY:-0}\"",
     "value": "0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified sleep 0.05",
+    "value": "0.05",
     "basis": "unmeasured"
   },
   {
@@ -3837,6 +3847,16 @@
   {
     "id": "unit.go: (unitPolicy).restartSec p.RestartSec * float64(time.Second)",
     "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "units.go: unitReadSettle 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "units.go: unitReadSettle 5 * time.Second",
+    "value": "5s",
     "basis": "unmeasured"
   },
   {

@@ -1155,6 +1155,11 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 // are written in spec order once every launch returned. A holder whose
 // status is not written yet is looked at again at the next step.
 func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runner) error {
+	if opParamVars(actx, "holder_unit") != "" {
+		// The holders are units: systemd starts them again; the runner reads it (units.go).
+		_, err := e.readUnits(ctx, actx, node)
+		return err
+	}
 	pol, err := loadUnitPolicy(ctx, actx, node, e)
 	if err != nil {
 		return err

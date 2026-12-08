@@ -243,8 +243,14 @@ Records the judge reads (observe records unless named):
                    an invoke and complete of verb write or read whose
                    invoke args carry "probe": true, of its volume
                    (v3_probe_series)
-  unit_restart     {volume, exit_status, ...}: the unit relaunched a holder
-                   that exited by itself (an exit and a relaunch)
+  unit_restart     {volume, exit_status, exit_ts, exit_ts_u, ...}: the unit
+                   relaunched a holder that exited by itself (an exit and a
+                   relaunch); a cut volume's is the cut's when exit_ts (the
+                   exit, on the history's clock, within exit_ts_u) falls
+                   after the cut's invocation and by the heal (failover
+                   L2); no usable exit_ts or exit_ts_u, an exit window
+                   [exit_ts - u, exit_ts + u] holding the invocation or the
+                   heal, or an exit later than its observation is UNKNOWN
   holder_exit      {volume, exit_status, ...}: a holder's exit (an exit)
   kill (invoke)    a declared kill; its reach is the product's kill_scope
   attach / restart (invoke, completed ok): a launch of the volume's holder
@@ -759,9 +765,11 @@ def samples_in(recs, lo, hi):
             and (r.get('result') or {}).get('kind') in ('holder', 'host')]
 
 
-def resources(recs, lo, hi, b, interval):
+def resources(recs, lo, hi, b, interval, restarting=None):
     """storm_check's RSS, RSS-GROWTH and HOST-MEM on the step's samples, and
-    the descriptor line."""
+    the descriptor line. restarting (the failover cell's) names a stopped
+    holder sample that is a unit's restart gap: a note, not an unread
+    sample."""
     fails, unknowns, notes = [], [], []
     ticks = {}
     fds, unread = [], []
@@ -771,6 +779,10 @@ def resources(recs, lo, hi, b, interval):
         t['t'] = min(t['t'], r['mono_ns'])
         if res['kind'] == 'host':
             t['host'] = {'mem_total': res.get('mem_total'), 'mem_available': res.get('mem_available')}
+            continue
+        why = restarting(r) if restarting else None
+        if why:
+            notes.append('holder %s seq %d restarting: %s' % (res.get('holder'), r['seq'], why))
             continue
         if res.get('state') != 'active' or set(res.get('unread') or ()) & {'rss_bytes', 'fds'}:
             unread.append('%s seq %d (%s)' % (res.get('holder'), r['seq'], res.get('state')))
@@ -1579,6 +1591,8 @@ def l2_failover(recs, lo, hi, budgets, interval, cut):
     fails, unknowns, notes = [], [], []
     vols = set(cut['volumes']) if cut else set()
     start = cut['inv']['mono_ns'] if cut else None
+    heal = (cut['heal_comp'] or cut['heal_inv']) if cut else None
+    end = heal['mono_ns'] if heal is not None else hi
     relaunched = {}
     for r in [r for r in recs if r['kind'] == 'observe' and r.get('verb') in EXIT_VERBS and lo <= r['mono_ns'] <= hi]:
         vol = exit_volume(r)
@@ -1587,7 +1601,28 @@ def l2_failover(recs, lo, hi, budgets, interval, cut):
         if last is not None and last[0] == 'kill':
             notes.append('exit of %s at seq %d after the declared kill seq %d' % (vol or '(no volume)', r['seq'], last[1]['seq']))
             continue
-        if vol in vols and r['verb'] == RELAUNCH_VERB and r['mono_ns'] > start:
+        # A relaunch is attributed by its exit's time (result.exit_ts, the
+        # history's clock), never by when it was observed: units are read
+        # in a batch just before the step's stop.
+        # exit_ts is an estimate within exit_ts_u (the read's duration): an
+        # exit whose window [exit_ts - u, exit_ts + u] holds the cut's
+        # invocation or the heal, or that is later than its observation,
+        # cannot be placed.
+        ets = (r.get('result') or {}).get('exit_ts')
+        u = (r.get('result') or {}).get('exit_ts_u')
+        if vol in vols and r['verb'] == RELAUNCH_VERB and (not isinstance(ets, int) or isinstance(ets, bool) or not lo <= ets <= hi):
+            unknowns.append('relaunch of cut volume %s at seq %d: exit_ts %r is not a time in the step, so the exit cannot be '
+                            'placed against the cut' % (vol, r['seq'], ets))
+            continue
+        if vol in vols and r['verb'] == RELAUNCH_VERB and (not isinstance(u, int) or isinstance(u, bool) or u < 0):
+            unknowns.append('relaunch of cut volume %s at seq %d: exit_ts_u %r is not a duration, so the exit cannot be '
+                            'placed against the cut' % (vol, r['seq'], u))
+            continue
+        if vol in vols and r['verb'] == RELAUNCH_VERB and (ets > r['mono_ns'] or ets - u <= start <= ets + u or ets - u <= end <= ets + u):
+            unknowns.append('relaunch of cut volume %s at seq %d: its exit (exit_ts %d, exit_ts_u %d, observed at %d) cannot be '
+                            'placed against the cut (invoked %d, healed %d)' % (vol, r['seq'], ets, u, r['mono_ns'], start, end))
+            continue
+        if vol in vols and r['verb'] == RELAUNCH_VERB and start < ets <= end:
             if status != LEASE_EXPIRED_EXIT:
                 fails.append('cut volume %s relaunched at seq %d after exit status %r, not the lease-expired exit %d'
                              % (vol, r['seq'], status, LEASE_EXPIRED_EXIT))
@@ -1602,8 +1637,71 @@ def l2_failover(recs, lo, hi, budgets, interval, cut):
         fails.append('process exit without a declared kill: %s %s %s seq %d, exit status %r' % (r['verb'], who, vol or '(no volume)', r['seq'], status))
     for vol in sorted(vols - set(relaunched)):
         notes.append('cut volume %s: no relaunch recorded in the step' % vol)
-    f, u, n = resources(recs, lo, hi, budgets, interval)
+    f, u, n = resources(recs, lo, hi, budgets, interval, restarting=restart_gap(recs, cut, interval))
     return combine(fails + f, unknowns + u, notes + n)
+
+
+def restart_gap(recs, cut, interval):
+    """The failover cell's tolerance of a cut holder's unit restart gap: a
+    holder sample read as stopped is restarting (not unread) only when (1)
+    its own unit snapshot (one systemctl show with NRestarts and
+    InvocationID) is activating/auto-restart, (2) the unit's exit record
+    for its ledger pid is 75 and that pid is the one the holder's samples
+    last saw running, (3) a unit_restart of that unit
+    from that pid, to a new pid, has its exit (exit_ts +/- exit_ts_u) after
+    the cut's invocation and by the heal, on a cut volume, and (4) the
+    sample is no later than that exit + RestartSec + one sample interval.
+    At most one gap per cut volume per cut. Returns a predicate giving the
+    reason, or None."""
+    if not cut or interval is None:
+        return None
+    vols = set(cut['volumes'])
+    start = cut['inv']['mono_ns']
+    heal = cut['heal_comp'] or cut['heal_inv']
+    end = heal['mono_ns'] if heal is not None else None
+    restarts = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == RELAUNCH_VERB]
+    gap = {}
+
+    def num(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    def last_seen(r):
+        # The pid the holder's samples last saw running before r.
+        res = r['result']
+        seen = [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'resource_sample' and x['seq'] < r['seq']
+                and (x.get('result') or {}).get('kind') == 'holder' and x['result'].get('holder') == res.get('holder')
+                and x['result'].get('state') == 'active']
+        return str(seen[-1]['result'].get('pid')) if seen else None
+
+    def pred(r):
+        res = r['result']
+        u = res.get('unit')
+        vol = res.get('volume')
+        if res.get('state') != 'stopped' or vol not in vols or not isinstance(u, dict) or end is None:
+            return None
+        if u.get('active_state') != 'activating' or u.get('sub_state') != 'auto-restart':
+            return None
+        pid = u.get('ledger_pid')
+        if not pid or u.get('exit_status') != LEASE_EXPIRED_EXIT or last_seen(r) != pid:
+            return None
+        for x in restarts:
+            y = x.get('result') or {}
+            ets, eu, rs = y.get('exit_ts'), y.get('exit_ts_u'), y.get('restart_sec')
+            if exit_volume(x) != vol or y.get('unit') != u.get('name') or y.get('old_pid') != pid or not y.get('new_pid'):
+                continue
+            if y.get('exit_status') != LEASE_EXPIRED_EXIT or not (num(ets) and num(eu) and num(rs)) or eu < 0:
+                continue
+            if not (start < ets - eu and ets + eu <= end):
+                continue
+            if not ets - eu <= r['mono_ns'] <= ets + eu + rs * 10**9 + interval:
+                continue
+            # One gap per cut volume per cut: one exit, one unit invocation
+            # and restart count (samples within one gap share them).
+            if gap.setdefault(vol, (pid, u.get('n_restarts'), u.get('invocation_id'))) != (pid, u.get('n_restarts'), u.get('invocation_id')):
+                return None
+            return 'unit %s auto-restart after exit 75 of pid %s (unit_restart seq %d)' % (u.get('name'), pid, x['seq'])
+        return None
+    return pred
 
 
 # --- the judge ---------------------------------------------------------------
