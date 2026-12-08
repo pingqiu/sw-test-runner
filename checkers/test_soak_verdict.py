@@ -452,7 +452,7 @@ class V5Typed(unittest.TestCase):
 
     def test_green_a_typed_exit_is_typed(self):
         r = Run()
-        restart(r, 700, reason='lease_fenced')
+        restart(r, 700, reason='moved', status=78)  # a reason outside the 75 class keeps its rule: typed by it
         v = r.judge(untyped_share=0)
         self.assertEqual(v['verdict'], 'PASS', text(v))
         self.assertNotEqual(v['conditions']['V5']['lease_fence_attribution'], 'UNKNOWN')
@@ -510,6 +510,55 @@ class V5MasterWindow(unittest.TestCase):
         restart(r, 540, exit_at=531)
         v = r.judge()
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    # The restart table (one control per row).
+    def test_green_row1_a_master_reason_record_inside_a_window_is_typed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_by_record'], 1)
+        self.assertEqual(v['conditions']['V5']['unit_restarts_window_no_record'], 0)
+
+    def test_red_row2_a_master_reason_record_outside_every_window_is_unknown(self):
+        r = Run()
+        r.master_fault(2000, 2010, 2030)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+        self.assertIn('lease_expired outside every master-fault window', text(v))
+
+    def test_green_row3_no_record_inside_a_window_is_typed_and_named(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_window_no_record'], 1)
+        self.assertIn('window, no record', text(v))
+
+    def test_red_row4_no_record_outside_every_window_is_unknown(self):
+        r = Run()
+        r.master_fault(2000, 2010, 2030)
+        restart(r, 540, exit_at=529)
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_green_row5_a_reason_outside_the_75_class_keeps_its_rule(self):
+        r = Run()
+        restart(r, 540, exit_at=529, reason='superseded', status=78)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_75_reason_the_master_does_not_explain_is_unknown_even_in_a_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529, reason='store_record_unreadable')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('store_record_unreadable', text(v))
 
 
 class Checkers(unittest.TestCase):
