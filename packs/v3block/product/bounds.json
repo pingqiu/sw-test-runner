@@ -4410,6 +4410,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak_verdict.py: MASTER_ACCEPTING_SLACK_S",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "x5_judge.py: X5_FULL_WINDOW_S",
     "value": "900s",
     "basis": "unmeasured"

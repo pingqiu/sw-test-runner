@@ -147,8 +147,10 @@ Validity conditions (the soak model's text, then how it is read here):
       typed by the restart table (attribute_restarts): its reason is the
       holder's last-exit record (the unit reads it, unit_restart.reason);
       a master-fault window runs from the runner's kill of the blockmaster
-      to its restart's completion + MASTER_EXIT_SLACK_S (5 s, measured on
-      soak 3), many to one. A reason outside the 75 class: typed by it. A
+      to its master_accepting record (the master's accepting probe, after
+      the restart's invoke) + MASTER_ACCEPTING_SLACK_S (1 s, provisional),
+      or with no such record to its restart's completion +
+      MASTER_EXIT_SLACK_S (5 s, measured on soak 3), many to one. A reason outside the 75 class: typed by it. A
       master-explained reason (MASTER_REASONS) with exit 75 inside a
       window: typed. The same outside every window: UNKNOWN, named (the
       renewal signal). Another 75-class reason: UNKNOWN. No reason, exit
@@ -257,6 +259,12 @@ UNIT_RESTART_VERB = 'unit_restart'
 # doubled for margin.
 MASTER_EXIT_SLACK_S = 5
 MASTER_EXIT_STATUS = 75
+# With the master's accepting probe in the history (an observe
+# master_accepting after the master restart's invoke), a window ends at it +
+# this slack instead of the restart's completion + MASTER_EXIT_SLACK_S.
+# Provisional, to be measured on the first run with the probe.
+MASTER_ACCEPTING_SLACK_S = 1
+MASTER_ACCEPTING_VERB = 'master_accepting'
 # The holder's 75-class last-exit reasons a master fault explains (the
 # product's registry, cmd/blockvolume/last_exit.go): inside a master-fault
 # window they are typed by it; outside every window (lease_expired with the
@@ -357,7 +365,7 @@ class Reading:
         self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
         self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
-        self.master_faults = []       # [start mono_ns, end mono_ns or None, the kill's seq] of each master-fault window
+        self.master_faults = []       # [start ns, end ns or None, the kill's seq, master_accepting ns or None, restart invoked]
         self.unit_restarts = []       # (exit mono_ns, exit_status, seq, volume, reason) of each unit_restart
         self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
         self.header = {}              # the run_header fields (the later record wins)
@@ -448,9 +456,13 @@ class Reading:
         if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS and isinstance(t, int) \
                 and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
             if not self.master_faults or self.master_faults[-1][1] is not None:
-                self.master_faults.append([t, None, r.get('seq')])
+                self.master_faults.append([t, None, r.get('seq'), None, False])
             if verb == 'restart':
                 self._master_restarts.add(r.get('seq'))
+                self.master_faults[-1][4] = True
+        if kind == 'observe' and verb == MASTER_ACCEPTING_VERB and isinstance(t, int) and self.master_faults \
+                and self.master_faults[-1][4] and self.master_faults[-1][3] is None:
+            self.master_faults[-1][3] = t
         if kind == 'complete' and r.get('of') in self._master_restarts and isinstance(t, int):
             self._master_restarts.discard(r.get('of'))
             if self.master_faults and self.master_faults[-1][1] is None:
@@ -675,14 +687,14 @@ def fact_recorded(rd, fact, volume):
 
 def window_of(rd, t):
     """The master-fault window holding mono_ns t, or None."""
-    for a, b, _ in rd.master_faults:
+    for a, b, *_ in rd.master_faults:
         if t is not None and a <= t and (b is None or t <= b):
             return a, b
     return None
 
 
 def overlaps_fault(rd, lo, hi):
-    for a, b, _ in rd.master_faults:
+    for a, b, *_ in rd.master_faults:
         if lo is None or hi is None:
             continue
         if lo <= (b if b is not None else hi) and a <= hi:
@@ -1058,8 +1070,10 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
 
 def attribute_restarts(rd):
     """Types each unit_restart by the restart table. A master-fault window
-    runs from the runner's kill of the blockmaster to its restart's
-    completion + MASTER_EXIT_SLACK_S (open with no completion), many to one.
+    runs from the runner's kill of the blockmaster to its master_accepting
+    record (after the restart's invoke) + MASTER_ACCEPTING_SLACK_S, or with
+    none to its restart's completion + MASTER_EXIT_SLACK_S (open with no
+    completion), many to one.
       - a reason (the holder's last-exit record) outside the 75 class:
         typed by it;
       - a MASTER_REASONS reason, exit status 75, inside a window: typed
@@ -1076,8 +1090,10 @@ def attribute_restarts(rd):
     for ex, status, seq, vol, why in rd.unit_restarts:
         hit = None
         if status == MASTER_EXIT_STATUS and isinstance(ex, int):
-            for a, b, kseq in rd.master_faults:
-                if a <= ex and (b is None or ex <= b + MASTER_EXIT_SLACK_S * S):
+            for a, b, kseq, acc, _ in rd.master_faults:
+                end = acc + MASTER_ACCEPTING_SLACK_S * S if acc is not None else (
+                    b + MASTER_EXIT_SLACK_S * S if b is not None else None)
+                if a <= ex and (end is None or ex <= end):
                     hit = kseq
                     break
         if why and status != MASTER_EXIT_STATUS:
