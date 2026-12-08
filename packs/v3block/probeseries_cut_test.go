@@ -662,19 +662,23 @@ func TestProbeSeriesStopsWithACutThatNeverCompletes(t *testing.T) {
 	for _, how := range []string{"cancel", "duration"} {
 		t.Run(how, func(t *testing.T) {
 			f := &probeFake{hosts: map[string]string{"v1": "host0", "tgt": "host1"}}
-			actx, path := probeCtx(t, f)
+			actx, path, fx := probeFixtureCtx(t, f)
 			h := actx.History
 			bandFrom := int64((probeFence.boundSeconds - probeFence.bandSeconds) * float64(probeSecond))
 			params := map[string]string{"every_seconds": "1"}
 			if how == "duration" {
 				params["duration_seconds"] = "40" // 0.8 s on the test's second: past the band's start
 			}
+			// The series is the fixture's worker before it starts: on any
+			// early exit (a fatal wait included) the fixture cancels and
+			// joins it before the history closes and the hooks reset.
 			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
+			done := make(chan struct{})
+			var serr error // set before done closes
+			fx.OwnWorker(cancel, done, cutRunGrace)
 			go func() {
-				_, err := v3ProbeSeries(ctx, actx, tr.Action{Params: probeParams(params)})
-				done <- err
+				defer close(done)
+				_, serr = v3ProbeSeries(ctx, actx, tr.Action{Params: probeParams(params)})
 			}()
 			waitFor(t, "probes before the cut", func() bool { return f.minWrites("v1", "tgt") >= 2 })
 			inv := cutInvoke(t, h, "fault_apply", map[string]any{"fault_key": "net_cut:host0", "cut_set": "v1"})
@@ -688,13 +692,13 @@ func TestProbeSeriesStopsWithACutThatNeverCompletes(t *testing.T) {
 			if how == "cancel" {
 				cancel()
 			}
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("the series did not end at its stop: a wait for the cut ignores it")
+			jctx, jcancel := testkit.Deadline(t, context.Background(), 3*time.Second)
+			defer jcancel()
+			if err := fx.Join(jctx, done); err != nil {
+				t.Fatalf("the series did not end at its stop: a wait for the cut ignores it (%v)", err)
+			}
+			if serr != nil {
+				t.Fatal(serr)
 			}
 			_ = h.Close()
 			recs := historyRecords(t, path)
@@ -779,11 +783,14 @@ func TestCutRunSettlesItsWorkersOnAnEarlyTimeout(t *testing.T) {
 }
 
 // Review (P2): the producer and the judge on the same bounds. A probe of v1
-// planned just before the band's start and stalled until inside it (the
-// fake holds it between the plan and the invoke), whose fenced unknown
-// answer comes in the band, is "in band, undeclared" under checks.json on
-// the test's second, not a finding; under the pack's unscaled bounds (the
-// band seconds later) the same history is C0's finding.
+// planned before the band's start and stalled until inside it, whose fenced
+// unknown answer comes in the band, is "in band, undeclared" under
+// checks.json on the test's second, not a finding; under the pack's unscaled
+// bounds (the band seconds later) the same history is C0's finding. The stall
+// is a rendezvous, not a timing window: once armed, the fake holds the next
+// probe of v1 between its plan and its invoke, invokes and proves the cut
+// there (so the plan precedes the cut), and releases the probe only when the
+// history's clock is half a series second past the band's start.
 func TestProbeSeriesStalledPreBandPlanIsInBand(t *testing.T) {
 	f := &probeFake{hosts: map[string]string{"v1": "host0", "tgt": "host1"}}
 	actx, path, fx := probeFixtureCtx(t, f)
@@ -791,17 +798,37 @@ func TestProbeSeriesStalledPreBandPlanIsInBand(t *testing.T) {
 	sec := func(x float64) int64 { return int64(x * float64(probeSecond)) }
 	bound, band := sec(probeFence.boundSeconds), sec(probeFence.bandSeconds)
 	var mu sync.Mutex
-	bandStart, healedAt, held, heldDone := int64(-1), int64(-1), false, false
+	armed, held, heldDone, healArmed := false, false, false, false
+	proven, bandStart, healedAt := int64(-1), int64(-1), int64(-1)
 	f.before = func(_ *tr.ActionContext, _ string, params map[string]string) {
-		planned, _ := strconv.ParseInt(params["planned_mono_ns"], 10, 64)
 		mu.Lock()
-		hold := params["volume"] == "v1" && !held && bandStart >= 0 && planned >= bandStart-sec(1.5) && planned < bandStart
+		hold := params["volume"] == "v1" && armed && !held
 		held = held || hold
-		until := bandStart + sec(0.5)
 		mu.Unlock()
 		if !hold {
 			return
 		}
+		planned, err := strconv.ParseInt(params["planned_mono_ns"], 10, 64)
+		if err != nil {
+			t.Errorf("the held probe's planned_mono_ns %q: %v", params["planned_mono_ns"], err)
+		}
+		cut := cutInvoke(t, h, "fault_apply", map[string]any{"fault_key": "net_cut:host0", "cut_set": "v1", "probe_ports": "20004"})
+		var inv int64 = -1
+		for _, r := range historyRecords(t, path) {
+			if r.Kind == tr.HistoryInvoke && r.Seq == cut {
+				inv = r.MonoNs
+			}
+		}
+		if inv < 0 || planned > inv { // equal on a coarse clock: still planned with no cut in the history
+			t.Errorf("the held probe planned at %d, the cut invoked at %d: want the plan first", planned, inv)
+		}
+		if err := h.Complete(cut, tr.OutcomeOK, map[string]any{"probe": "timeout"}); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		proven, bandStart = h.Now(), inv+bound-band
+		until := bandStart + sec(0.5)
+		mu.Unlock()
 		ctx, cancel := testkit.Deadline(t, context.Background(), 5*time.Second)
 		defer cancel()
 		if err := testkit.Poll(ctx, time.Millisecond, func(context.Context) (bool, error) { return h.Now() >= until, nil }); err != nil {
@@ -824,28 +851,32 @@ func TestProbeSeriesStalledPreBandPlanIsInBand(t *testing.T) {
 		}
 		return tr.OutcomeOK
 	}
+	// The heal, like the cut, at a rendezvous: after a probe of v1 completes
+	// and before the series plans its next one, so no probe planned not_ok
+	// is invoked after the heal's completion.
+	f.after = func(_ *tr.ActionContext, _ string, params map[string]string) {
+		mu.Lock()
+		heal := params["volume"] == "v1" && healArmed && healedAt < 0
+		mu.Unlock()
+		if !heal {
+			return
+		}
+		cutOp(t, h, "fault_restore", tr.OutcomeOK, map[string]any{"fault_key": "net_cut:host0", "probe_ports": "20004"})
+		mu.Lock()
+		healedAt = h.Now()
+		mu.Unlock()
+	}
 	run := startCutRun(fx, actx, map[string]string{"every_seconds": "1", "lbas": "1000"})
 	waitSeriesOr(t, t.Fatalf, "probes before the cut", 250, func() bool { return f.minWrites("v1", "tgt") >= 2 })
-	cut := cutInvoke(t, h, "fault_apply", map[string]any{"fault_key": "net_cut:host0", "cut_set": "v1", "probe_ports": "20004"})
-	var cutInv int64
-	for _, r := range historyRecords(t, path) {
-		if r.Seq == cut {
-			cutInv = r.MonoNs
-		}
-	}
 	mu.Lock()
-	bandStart = cutInv + bound - band
+	armed = true
 	mu.Unlock()
-	if err := h.Complete(cut, tr.OutcomeOK, map[string]any{"probe": "timeout"}); err != nil {
-		t.Fatal(err)
-	}
-	proven := h.Now()
 	waitSeriesOr(t, t.Fatalf, "the stalled probe", 50, func() bool { mu.Lock(); defer mu.Unlock(); return heldDone })
 	waitSeriesOr(t, t.Fatalf, "the band's end", 50, func() bool { return h.Now() > proven+bound+sec(2) })
-	cutOp(t, h, "fault_restore", tr.OutcomeOK, map[string]any{"fault_key": "net_cut:host0", "probe_ports": "20004"})
 	mu.Lock()
-	healedAt = h.Now()
+	healArmed = true
 	mu.Unlock()
+	waitSeriesOr(t, t.Fatalf, "the heal", 50, func() bool { mu.Lock(); defer mu.Unlock(); return healedAt >= 0 })
 	at := f.minWrites("v1")
 	waitSeriesOr(t, t.Fatalf, "v1 serving after the heal", 50, func() bool { return f.minWrites("v1") >= at+3 })
 	if err := run.stop(t, fx); err != nil {
