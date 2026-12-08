@@ -458,6 +458,14 @@ class Red(unittest.TestCase):
                 r['result']['free_volumes'] = 0
         self.assertUnknown(judge(recs), 'the store did not fill')
 
+    def test_the_runners_answer_counts_at_teardown_is_not_the_cell(self):
+        # the runner writes its answer tally (answer_counts) when the run
+        # ends, after the cell's last sampler stopped: no cell step, so no
+        # sample gap to it
+        def extra(s):
+            s.observe(880 * S, 'answer_counts', {'cut': {'attempted': 6, 'codes': {}}})
+        self.assertEqual(judge(fill_run(extra=extra))['verdict'], 'PASS')
+
     def test_red_a_sample_gap_above_twice_every_is_unknown(self):
         recs = fill_run(skip=lambda t: 60 * S < t < 90 * S)   # 30 s without a sample, every 10 s
         self.assertUnknown(judge(recs), 'sample gap')
