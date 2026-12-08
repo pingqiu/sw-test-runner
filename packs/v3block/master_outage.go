@@ -59,7 +59,7 @@ func recordMasterOutage(ctx context.Context, history *tr.History, killSeq uint64
 	if outcome == tr.OutcomeOK {
 		serving := map[string]any{
 			"process": "blockmaster", "restart_seq": op.Seq,
-			"serving_mono_ns": stamp, "witness": "v3ctl resolve",
+			"answering_mono_ns": stamp, "witness": "v3ctl resolve",
 			"pid": restart["pid"], "pid_start": restart["pid_start"],
 		}
 		if killSeq != 0 {
@@ -81,13 +81,13 @@ func recordMasterOutage(ctx context.Context, history *tr.History, killSeq uint64
 		result["max_seconds"] = genOutage.maxSeconds
 	}
 	if outcome == tr.OutcomeOK {
-		result["status"], result["serving_mono_ns"], result["duration_ns"] = "observed", stamp, elapsed
+		result["status"], result["answering_mono_ns"], result["duration_ns"] = "observed", stamp, elapsed
 		if genOutageOK {
 			result["exceeds_max_seconds"] = elapsed > int64(time.Duration(genOutage.maxSeconds)*time.Second)
 		}
 	} else {
 		result["status"], result["elapsed_without_witness_ns"] = "unknown", elapsed
-		result["reason"] = "master_serving_unconfirmed"
+		result["reason"] = "master_answering_unconfirmed"
 	}
 	return history.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "realized_outage", Result: result})
 }

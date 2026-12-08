@@ -134,14 +134,15 @@ func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 				if out["value"] != tr.OutcomeOK || serving.Seq == 0 || time.Since(start) < 4*time.Second {
 					t.Fatalf("restart did not wait for the reply: out=%v serving=%+v", out, serving)
 				}
-				stamp, ok := serving.Result["serving_mono_ns"].(float64)
+				stamp, ok := serving.Result["answering_mono_ns"].(float64)
 				if !ok || stamp < float64(3*time.Second) ||
-					outage.Result["duration_ns"] != stamp-float64(kill.MonoNs) ||
+					outage.Result["answering_mono_ns"] != stamp || outage.Result["duration_ns"] != stamp-float64(kill.MonoNs) ||
 					outage.Result["exceeds_max_seconds"] != false {
 					t.Fatalf("outage measured from wrong anchor: %+v %+v", serving, outage)
 				}
 			} else if out["value"] != tr.OutcomeUnknown || serving.Seq != 0 ||
-				complete.Result["code"] != "master_serving_unconfirmed" || outage.Result["status"] != "unknown" ||
+				complete.Result["code"] != "master_answering_unconfirmed" || outage.Result["status"] != "unknown" ||
+				outage.Result["reason"] != "master_answering_unconfirmed" || outage.Result["answering_mono_ns"] != nil ||
 				outage.Result["duration_ns"] != nil || time.Since(start) > 2*time.Second {
 				t.Fatalf("unanswered restart was not bounded/typed: %+v", recs)
 			}

@@ -361,7 +361,7 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	}
 	vol := firstOf(strings.Fields(actx.Vars[specOrderVar]))
 	if why := waitMasterServing(ctx, node, e, p, vol, bound); why != "" {
-		res["detail"], res["code"] = why, "master_serving_unconfirmed"
+		res["detail"], res["code"] = why, "master_answering_unconfirmed"
 		return tr.OutcomeUnknown, res
 	}
 	return tr.OutcomeOK, res
