@@ -1,6 +1,6 @@
 # L-1 hot volume
 
-SOAK-CHAOS Part C L-1 exercises one RF1 volume. Each plateau runs bounded client writes and cuts alongside snapshot create/delete churn. An independent read/write probe uses LBA 1000, outside the load's LBAs 0–7. CAP C11, C4 and C7 identify the WAL ring, snapshot count and pending list slot under pressure. The shared overload judge applies L1–L4, including typed refusals from the product answer table, 1× latency against the rated run's baseline, and recovery after the stop edge. Each window declares no fault. The post-stop drain is real snapshot work, so a stuck delete counts against recovery. Report other capacity observations without adding product bounds.
+SOAK-CHAOS Part C L-1 exercises one RF1 volume. Each plateau runs bounded client writes and cuts alongside snapshot create/delete churn. An independent read/write probe uses LBA 1000, outside the load's LBAs 0–7. CAP C11, C4 and C7 identify the WAL ring, snapshot count and pending list slot under pressure. The shared overload judge applies L1–L4, including typed refusals from the product answer table, 2× p99 latency against the rated run's baseline, and recovery after the stop edge. Each window declares no fault. The post-stop drain is real snapshot work, so a stuck delete counts against recovery. Report other capacity observations without adding product bounds.
 
 ## Box and time
 
