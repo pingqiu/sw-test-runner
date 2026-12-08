@@ -67,13 +67,15 @@ var digits = regexp.MustCompile(`^[0-9]+$`)
 
 // faultProc is one daemon the runner may fault.
 type faultProc struct {
-	Name      string   `json:"name"`
-	PID       string   `json:"pid,omitempty"`
-	Start     string   `json:"start,omitempty"`
-	KilledPID string   `json:"killed_pid,omitempty"` // the pid the runner killed, while it is still the recorded one
-	Argv      []string `json:"argv,omitempty"`       // that process's command line, read before the kill
-	Build     string   `json:"build,omitempty"`      // the build it runs: product.sha of the build directory its executable matched
-	vol       *opVolume
+	Name       string   `json:"name"`
+	PID        string   `json:"pid,omitempty"`
+	Start      string   `json:"start,omitempty"`
+	KilledPID  string   `json:"killed_pid,omitempty"` // the pid the runner killed, while it is still the recorded one
+	Argv       []string `json:"argv,omitempty"`       // that process's command line, read before the kill
+	KillSeq    uint64   `json:"kill_seq,omitempty"`
+	KillMonoNs int64    `json:"kill_mono_ns,omitempty"`
+	Build      string   `json:"build,omitempty"` // the build it runs: product.sha of the build directory its executable matched
+	vol        *opVolume
 }
 
 // ledgerEntry is one line of the ownership script's ledger.
@@ -212,7 +214,16 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		check = checkDir[0]
 		args["check_bin_dir"] = check
 	}
-	out, err := recordBounded(ctx, actx, e, "restart", "", args, func(ctx context.Context) (string, map[string]any) {
+	out, err := recordBounded(ctx, actx, e, "restart", "", args, func(ctx context.Context) (outcome string, result map[string]any) {
+		var witness masterAnswer
+		if p != nil {
+			killSeq, killMonoNs := p.KillSeq, p.KillMonoNs
+			defer func() {
+				if err := recordMasterOutage(ctx, actx.History, killSeq, killMonoNs, witness, outcome, result); err != nil {
+					outcome, result = tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
+				}
+			}()
+		}
 		switch {
 		case why != "":
 			return tr.OutcomeRefused, map[string]any{"detail": why}
@@ -229,7 +240,9 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		case procUnreadable:
 			return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 		}
-		return e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, check)
+		return e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, func(answer masterAnswer) {
+			witness = answer
+		}, check)
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)
@@ -250,7 +263,7 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 // carries every goroutine's stack (the log stays in the run's bundle). A
 // stall file makes the restart unknown, the stall named and recorded as an
 // observation (verb stall), whatever spawn answered.
-func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, checkDir ...string) (string, map[string]any) {
+func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, onAnswer func(masterAnswer), checkDir ...string) (string, map[string]any) {
 	if e.ownScript == "" || e.work == "" || e.owner == "" {
 		return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
 	}
@@ -296,6 +309,7 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	started, found := latest(after, func(s string) bool { return s == name })
 	if found {
 		p.PID, p.Start, p.KilledPID, p.Argv = started.pid, started.start, "", nil
+		p.KillSeq, p.KillMonoNs = 0, 0
 		p.save(actx)
 		res["pid"], res["pid_start"] = started.pid, started.start
 	}
@@ -352,24 +366,15 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 		p.save(actx)
 	}
 	vol := firstOf(strings.Fields(actx.Vars[specOrderVar]))
-	end := time.Now().Add(bound)
-	for {
-		if !alive(ctx, node, p.PID, p.Start) {
-			res["detail"] = "the restarted blockmaster is not running"
-			return tr.OutcomeUnknown, res
-		}
-		if masterAnswers(ctx, node, e, vol) {
-			return tr.OutcomeOK, res
-		}
-		if time.Now().After(end) {
-			res["detail"] = fmt.Sprintf("the master does not answer within %s", bound)
-			return tr.OutcomeUnknown, res
-		}
-		if !pause(ctx, 500*time.Millisecond) {
-			res["detail"] = "the master does not answer by the runner deadline"
-			return tr.OutcomeUnknown, res
-		}
+	answer, why := waitMasterServing(ctx, node, e, p, vol, bound, actx.History.Now)
+	if why != "" {
+		res["detail"], res["code"] = why, "master_answering_unconfirmed"
+		return tr.OutcomeUnknown, res
 	}
+	if onAnswer != nil {
+		onAnswer(answer)
+	}
+	return tr.OutcomeOK, res
 }
 
 // stallSeen reads WORK/log/NAME.PID.stall, the stall spawn's watch wrote:
@@ -490,10 +495,18 @@ func firstOf(s []string) string {
 // makes) with an answer naming vol, ok or refused. No answer, or one that
 // does not confirm the request, is not an answer.
 func masterAnswers(ctx context.Context, node runner, e opEnv, vol string) bool {
+	return masterResolveAnswers(ctx, node, e, vol, 0)
+}
+
+func masterResolveAnswers(ctx context.Context, node runner, e opEnv, vol string, timeout time.Duration) bool {
 	if vol == "" {
 		return false
 	}
-	stdout, _, code, err := node.Run(ctx, e.cliEnv()+fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(e.v3ctl()), shellQuote(e.master), shellQuote(vol)))
+	command := e.cliEnv() + fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(e.v3ctl()), shellQuote(e.master), shellQuote(vol))
+	if timeout > 0 {
+		command += " --timeout " + shellQuote(timeout.String())
+	}
+	stdout, _, code, err := node.Run(ctx, command)
 	if err != nil {
 		return false
 	}
@@ -1396,6 +1409,7 @@ func stopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map
 			return tr.OutcomeUnknown, res
 		}
 		p.KilledPID, p.Argv = p.PID, argv
+		p.markMasterKill(ctx)
 		p.save(actx)
 		if why := waitGone(ctx, node, p.PID, p.Start, bound); why != "" {
 			res["detail"] = why

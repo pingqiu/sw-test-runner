@@ -323,6 +323,11 @@ func init() {
 	}
 	// A process param: the runner's record of the process (faults.go). A
 	// name it does not know is a refusal the history records.
+	blockActions.ProcessKilled = func(ctx context.Context, subject declared.Subject) {
+		if s, ok := subject.(*processSubject); ok {
+			s.p.markMasterKill(ctx)
+		}
+	}
 	blockActions.Process = func(ctx context.Context, actx *tr.ActionContext, act tr.Action, node declared.Runner, name string) (declared.Subject, string) {
 		p, why := resolveProc(ctx, actx, node, opEnv{work: opParam(act, actx, "work")}, name)
 		if why != "" {
