@@ -141,13 +141,39 @@ func runEq(t *testing.T, h tr.ActionHandlerFunc, c eqCase, detached bool) eqRun 
 		if err := actx.History.Close(); err != nil {
 			t.Fatal(err)
 		}
-		for _, rec := range records(t, p) {
+		history := records(t, p)
+		normalizeMasterKillClock(t, vars, history)
+		for _, rec := range history {
 			rec.MonoNs, rec.FromNs, rec.FromWallNs = 0, 0, 0 // the clock; the declared observation also stamps its start
 			r.records = append(r.records, rec)
 		}
 	}
 	r.calls, r.vars = node.calls, vars
 	return r
+}
+
+// Compare kill receipts on the same basis as history clocks. Verify each
+// saved timestamp against its own invocation before zeroing it.
+func normalizeMasterKillClock(t *testing.T, vars map[string]string, history []tr.HistoryRecord) {
+	t.Helper()
+	raw := vars[masterVar]
+	if raw == "" {
+		return
+	}
+	var p faultProc
+	if err := json.Unmarshal([]byte(raw), &p); err != nil || p.KillSeq == 0 {
+		return
+	}
+	for _, rec := range history {
+		if rec.Seq == p.KillSeq && rec.Kind == tr.HistoryInvoke && rec.Verb == "kill" &&
+			rec.Args["process"] == "blockmaster" && rec.MonoNs == p.KillMonoNs {
+			p.KillMonoNs = 0
+			b, _ := json.Marshal(p)
+			vars[masterVar] = string(b)
+			return
+		}
+	}
+	t.Fatalf("master kill receipt does not name its invocation and timestamp: %+v", p)
 }
 
 // checkEquivalent runs every case through the frozen handler and the

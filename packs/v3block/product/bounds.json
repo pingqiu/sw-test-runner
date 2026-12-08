@@ -875,11 +875,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "faults.go: (opEnv).restartMaster 500 * time.Millisecond",
-    "value": "500ms",
-    "basis": "unmeasured"
-  },
-  {
     "id": "faults.go: recoveryTerms r.Seconds * float64(time.Second)",
     "value": "derived",
     "basis": "unmeasured"
@@ -1212,6 +1207,21 @@
   {
     "id": "holder_serving.py: timeout= b=json.load(urllib.request.urlopen(\"http://\"+addr+\"/status?\"+urllib.parse.urlencode({\"volume\":vol}),timeout=3))",
     "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master_outage.go: recordMasterOutage time.Duration(genOutage.maxSeconds) * time.Second",
+    "value": "derived",
+    "basis": "param: master_outage.max_seconds"
+  },
+  {
+    "id": "master_outage.go: waitMasterServing 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master_outage.go: waitMasterServing 500 * time.Millisecond",
+    "value": "500ms",
     "basis": "unmeasured"
   },
   {

@@ -310,6 +310,7 @@ func (e opEnv) killFrozen(ctx context.Context, actx *tr.ActionContext, node runn
 		}
 		argv, aerr := decodeArgvFrozen(strings.TrimSpace(strings.TrimPrefix(out, "sent")))
 		p.KilledPID, p.Argv = p.PID, argv
+		p.markMasterKill(ctx)
 		if aerr != nil {
 			p.Argv = nil
 			res["argv_error"] = aerr.Error()
