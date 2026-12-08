@@ -257,8 +257,12 @@ func TestL7ScenarioWiresTheCapacityStorm(t *testing.T) {
 		t.Error("the scenario does not say it is lab only")
 	}
 	jacts := s.Phases[idx["judge"]].Actions
-	if jacts[0].Action != "v3_history_end" {
-		t.Fatal("the judge phase must close the history first")
+	first := 0
+	for first < len(jacts) && jacts[first].Action == "v3_run_header" {
+		first++ // the build's contents, recorded before the history closes
+	}
+	if first >= len(jacts) || jacts[first].Action != "v3_history_end" {
+		t.Fatal("the judge phase must close the history first (after the run header)")
 	}
 	judged := map[string]bool{}
 	for _, a := range jacts {

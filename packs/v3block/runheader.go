@@ -2,7 +2,10 @@ package v3block
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -36,6 +39,30 @@ var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_finger
 // "" declares a run with no back cell (gate row 2), so UP reads the back
 // cell's items as not applicable rather than unexercised.
 var runHeaderGiven = []string{"upgrade_back"}
+
+// runHeaderCommitFiles are commit lists read from a file a step names:
+// product_contains_file, the probe's output ($WORK/product-contains), the
+// commits a judge names (P1's merge commit) that the build's own commit
+// contains, written on the box from that checkout (git merge-base
+// --is-ancestor against product.sha, the binaries' clean vcs stamp), never
+// declared by hand. Recorded as product_contains, a list (an empty file: an
+// empty list, verified none in); no file: the field absent, the build's
+// contents not probed. A word that is not a commit id, or a file that
+// cannot be read, refuses the step. product_contains itself is no param.
+var runHeaderCommitFiles = map[string]string{"product_contains_file": "product_contains"}
+
+// pinnedGoEnvFile names the file the pinned product build prints its Go
+// configuration to ($WORK/product.go-env); the header records its content
+// as product_go_env only when it is the pinned configuration
+// (pinnedProductGoEnv, the serving master's build pin, exactly); no file:
+// the field absent; other content refuses the step. product_go_env itself
+// is no param.
+const pinnedGoEnvFile, pinnedGoEnvField = "product_go_env_file", "product_go_env"
+
+// pinnedProductGoEnv is the Go configuration of a build of record: no
+// inherited GOFLAGS (an -overlay leaves a clean vcs stamp on code the tree
+// does not hold), no go env file, no workspace.
+const pinnedProductGoEnv = "GOFLAGS= GOENV=off GOWORK=off"
 
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
@@ -106,6 +133,45 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 				return nil, fmt.Errorf("v3_run_header: %s %q is not a commit id (7 to 64 lowercase hex digits)", k, v)
 			}
 			res[k] = v
+		}
+	}
+	for param, field := range runHeaderCommitFiles {
+		if _, ok := act.Params[field]; ok {
+			return nil, fmt.Errorf("v3_run_header: %s is not a param: it is read from %s, the probe's output", field, param)
+		}
+		path, ok := act.Params[param]
+		if !ok {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // not probed: the field absent, never an empty list
+		}
+		if err != nil {
+			return nil, fmt.Errorf("v3_run_header: %s %s: %v", param, path, err)
+		}
+		ids := []string{}
+		for _, c := range strings.Fields(string(raw)) {
+			if !commitID.MatchString(c) {
+				return nil, fmt.Errorf("v3_run_header: %s names %q, not a commit id (7 to 64 lowercase hex digits)", path, c)
+			}
+			ids = append(ids, c)
+		}
+		res[field] = ids
+	}
+	if _, ok := act.Params[pinnedGoEnvField]; ok {
+		return nil, fmt.Errorf("v3_run_header: %s is not a param: it is read from %s, the pinned build's output", pinnedGoEnvField, pinnedGoEnvFile)
+	}
+	if path, ok := act.Params[pinnedGoEnvFile]; ok {
+		raw, err := os.ReadFile(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return nil, fmt.Errorf("v3_run_header: %s %s: %v", pinnedGoEnvFile, path, err)
+		case strings.TrimSuffix(string(raw), "\n") != pinnedProductGoEnv:
+			return nil, fmt.Errorf("v3_run_header: %s %s is %q, not the pinned Go configuration %q", pinnedGoEnvFile, path, string(raw), pinnedProductGoEnv)
+		default:
+			res[pinnedGoEnvField] = pinnedProductGoEnv
 		}
 	}
 	for _, k := range runHeaderGiven {

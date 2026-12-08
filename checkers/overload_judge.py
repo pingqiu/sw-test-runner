@@ -255,8 +255,12 @@ Records the judge reads (observe records unless named):
   snapshot_delete (invoke and complete): the intent check, by result.code
   healthy          {healthy: bool, ...}: a look at every holder (capacity L2)
   run_header       {product_contains: [commit ids]}: the merge commits the
-                   build of record is known to contain (capacity L2; the
-                   field is an EXPECTED SHAPE: no producer writes it yet)
+                   build of record contains (capacity L2), written by the
+                   L-7 scenario's build probe (git merge-base --is-ancestor
+                   against the build's commit, its binaries' clean vcs
+                   stamp); [] verified none in, the field absent not probed.
+                   Exactly one run header carries it, with product_go_env
+                   PRODUCT_GO_ENV (the pinned Go configuration) beside it.
   weed_version     {declared, version, output}: the store's version
                    (capacity VERSION)
   fault_apply / fault_restore (invoke and complete) of fault_key CUT_KEY:
@@ -295,9 +299,15 @@ RECONNECT_S = 2.4   # #13497 para 1: the link reconnects up to about 2.4 s after
 X7_FLOOR_S = 4.6    # GATE-PLAN r3 amendment r3.2: the slow-renewal floor (renewals at the 2 s timeout)
 U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
 FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writable volume
-# The holder start fix P1 (product PR 13542, open): its merge commit, once
-# it merges. Until then no build contains it.
-P1_MERGE_COMMIT = None
+# The holder start fix P1: product PR 13542's merge commit (seaweedfs/
+# seaweedfs). A build contains it when the run header's product_contains
+# names it (written on the box from the built checkout).
+P1_MERGE_COMMIT = '3fe7854066236441f5c720d9922743585a5a172d'
+# The Go configuration of a build of record (the serving master's build pin):
+# no inherited GOFLAGS (an -overlay leaves a clean vcs stamp on code the tree
+# does not hold), no go env file, no workspace. P1 is read in only from a
+# header recording it beside product_contains.
+PRODUCT_GO_ENV = 'GOFLAGS= GOENV=off GOWORK=off'
 BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
 LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind
@@ -628,14 +638,26 @@ def process_events(recs, vol, before):
 
 
 def p1_in(recs):
-    """Whether the build of record contains the holder start fix P1."""
+    """Whether the build of record contains the holder start fix P1: read
+    from the one run header carrying product_contains (absent: the build's
+    contents not probed; []: probed, none in)."""
     if not P1_MERGE_COMMIT:
         return False, 'P1 (the holder start fix, product PR 13542) has no merge commit yet: no build contains it'
-    head = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None)
-    got = (head.get('result') or {}).get('product_contains') if head else None
+    heads = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'
+             and 'product_contains' in (r.get('result') or {})]
+    if not heads:
+        return False, 'the build\'s contents were not probed (no run header carries product_contains): P1 not known in'
+    if len(heads) > 1:
+        return False, '%d run headers carry product_contains: the build\'s contents are ambiguous, P1 not known in' % len(heads)
+    if heads[0]['result'].get('product_go_env') != PRODUCT_GO_ENV:
+        return False, "the build's Go environment is not the pinned %r (product_go_env %r): P1 not known in" % (
+            PRODUCT_GO_ENV, heads[0]['result'].get('product_go_env'))
+    got = heads[0]['result']['product_contains']
     if isinstance(got, list) and P1_MERGE_COMMIT in got:
         return True, 'P1 merge commit %s in the build' % P1_MERGE_COMMIT
-    return False, 'the run header does not name P1\'s merge commit %s among the build\'s contents' % P1_MERGE_COMMIT
+    if isinstance(got, list):
+        return False, 'the build does not contain P1\'s merge commit %s (probed: %s)' % (P1_MERGE_COMMIT, ' '.join(got) or 'none in')
+    return False, 'the run header\'s product_contains is not a list: P1 not known in'
 
 
 def served_since(recs, vol, launch_ns, before):

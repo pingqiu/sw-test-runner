@@ -1565,6 +1565,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l7-capacity-storm.yaml: build[11] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "l7-capacity-storm.yaml: env after_duration unclassified 300s",
     "value": "300",
     "basis": "param: after_duration"
@@ -1625,11 +1630,6 @@
     "basis": "param: series_cap_seconds"
   },
   {
-    "id": "l7-capacity-storm.yaml: judge[2] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "param: judge_timeout"
-  },
-  {
     "id": "l7-capacity-storm.yaml: judge[3] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "param: judge_timeout"
@@ -1641,6 +1641,11 @@
   },
   {
     "id": "l7-capacity-storm.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[6] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "param: judge_timeout"
   },
