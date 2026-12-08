@@ -492,6 +492,45 @@ class V5Typed(unittest.TestCase):
         self.assertNotEqual(v['conditions']['V5']['lease_fence_attribution'], 'UNKNOWN')
 
 
+class ReasonRegistry(unittest.TestCase):
+    # The product's holderExitReasons (seaweed-block/cmd/blockvolume/
+    # last_exit.go) at this seaweedfs/seaweedfs commit; re-copy both when
+    # the product's table changes.
+    SHA = '9ff48ab883f9ab49299c85b0a0a65080038abe9b'
+    TABLE = {
+        'completed': 0, 'released': 0, 'signal': 0, 'configfs_missing': 1, 'frontend_geometry_failed': 1,
+        'host_close_failed': 1, 'host_open_failed': 1, 'iscsi_start_failed': 1, 'master_tls_failed': 1,
+        'nbd_module_missing': 1, 'nvme_rdma_listener_disabled': 1, 'nvme_rdma_transport_unsupported': 1,
+        'nvme_start_failed': 1, 'nvmet_rdma_module_missing': 1, 'peer_hook_failed': 1, 'probe_config_failed': 1,
+        'probe_start_failed': 1, 'process_failed': 1, 'profile_start_failed': 1, 'provider_open_failed': 1,
+        'rdma_bind_address_invalid': 1, 'rdma_bind_address_unassigned': 1, 'rdma_device_missing': 1,
+        'rdma_port_conflict': 1, 'rdma_preflight_failed': 1, 'rdma_subsystem_conflict': 1,
+        'rdma_target_permission_denied': 1, 'rdma_target_start_failed': 1, 'replica_floor_failed': 1,
+        'replica_listener_failed': 1, 'replication_profile_failed': 1, 'replication_store_missing': 1,
+        'status_start_failed': 1, 'storage_open_failed': 1, 'ublk_start_failed': 1, 'invalid_arguments': 2,
+        'invalid_logging': 2, 'durability_unknown': 74, 'assignment_timeout': 75, 'lease_expired': 75,
+        'master_too_old': 75, 'remote_full': 75, 'remote_unavailable': 75, 'revoke_ack_unconfirmed': 75,
+        'startup_probe_timeout': 75, 'store_record_unreadable': 75, 'volume_not_listed': 75,
+        'volume_record_unavailable': 75, 'deleted': 78, 'geometry_refused': 78, 'head_fenced': 78,
+        'head_newer_version': 78, 'layout_identity_mismatch': 78, 'missing_local_root': 78, 'moved': 78,
+        'store_format_newer': 78, 'store_lost': 78, 'superseded': 78, 'revoked': 79,
+    }
+
+    def test_the_registry_is_the_products_table_at_its_pinned_sha(self):
+        self.assertEqual(sv.REASON_REGISTRY_SHA, self.SHA)
+        self.assertEqual(sv.REASON_CODES, self.TABLE)
+
+    def test_the_window_subsets_are_75_class_reasons_of_the_registry(self):
+        for x in sv.MASTER_REASONS + sv.AMBIGUOUS_REASONS:
+            self.assertEqual(sv.REASON_CODES.get(x), 75, x)
+
+    def test_green_a_proven_registered_78_reason_is_typed(self):
+        r = Run()
+        restart(r, 540, exit_at=529, status=78, reason='geometry_refused')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+
 class V5MasterWindow(unittest.TestCase):
     """A holder exit 75 inside a declared master-fault window (the runner's
     kill of the blockmaster to its restart's completion + S) is attributed
@@ -934,6 +973,60 @@ class V5MasterWindow(unittest.TestCase):
         for case, want in self.GATE:
             with self.subTest(case):
                 v = self.gate_run(case)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    # The eligible kill <-> restart relation is built whole: a window only
+    # for a one-to-one component, interveners by history order.
+    def relation_run(self, case):
+        r = Run()
+        kill = lambda at, outcome='ok': r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'},
+                                                    at, at + 0.01, outcome=outcome)
+        rst = lambda at, done: r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, at, done)
+
+        def pair(k, rs, ans_at, rec_at):
+            r.kill_seq = k
+            r.answering(rs, ans_at, recorded_at=rec_at)
+            r.outage(rs, rec_at, kill_mono_ns=[x for x in r.recs if x['seq'] == k][0]['mono_ns'],
+                     answering_mono_ns=r.base + int(ans_at * S))
+
+        exit_at = 529
+        if case == 'two kills claim one restart, exit between the kills':
+            k1, k2 = kill(500), kill(505)
+            rs = rst(510, 530)
+            pair(k1, rs, 529.5, 530)
+            pair(k2, rs, 529.5, 530)
+            exit_at = 502
+        elif case == 'one kill with two observed ok restarts':
+            k = kill(500)
+            r1, r2 = rst(510, 520), rst(521, 530)
+            pair(k, r1, 519.5, 520)
+            pair(k, r2, 529.5, 530)
+            exit_at = 520  # inside the first pair's window
+        elif case == 'a refused restart attempt then one observed ok retry':
+            k = kill(500)
+            r1 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 505, 506, outcome='refused')
+            r.kill_seq = k
+            r.outage(r1, 506, status='unknown', kill_mono_ns=r.base + 500 * S)
+            r2 = rst(510, 530)
+            pair(k, r2, 529, 530)
+        elif case == 'a tied-stamp refused kill between the kill and its restart (no probe)':
+            kill(500)
+            kill(500, outcome='refused')  # the same stamp, read after it
+            rst(510, 530)
+        restart(r, 540, exit_at=exit_at, reason='lease_expired')
+        return r.judge(untyped_share=1.0)
+
+    RELATION = [
+        ('two kills claim one restart, exit between the kills', 'UNKNOWN'),
+        ('one kill with two observed ok restarts', 'UNKNOWN'),
+        ('a refused restart attempt then one observed ok retry', 'PASS'),
+        ('a tied-stamp refused kill between the kill and its restart (no probe)', 'UNKNOWN'),
+    ]
+
+    def test_relation_table(self):
+        for case, want in self.RELATION:
+            with self.subTest(case):
+                v = self.relation_run(case)
                 self.assertEqual(v['verdict'], want, text(v))
 
     def test_pairing_table_with_probe_records(self):

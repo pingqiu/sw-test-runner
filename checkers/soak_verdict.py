@@ -296,16 +296,41 @@ MASTER_REASONS = ('lease_expired', 'revoke_ack_unconfirmed', 'assignment_timeout
 # inside a master window too, unless a declared fault of their kind explains
 # them (none is declared yet).
 AMBIGUOUS_REASONS = ('startup_probe_timeout', 'remote_unavailable', 'master_too_old')
-# The product's exit reasons and the exit code of each (its registry: exit
-# 75 retry, 78 superseded or permanent, 79 revoked; cmd/blockvolume). A
-# proven reason types an exit only when it is listed here with the exit's
-# own status: an unlisted reason, or one paired with another code, is
-# UNKNOWN (fail-closed; a reason the product adds is listed here first).
-REASON_CODES = dict(
-    [(x, 75) for x in MASTER_REASONS + AMBIGUOUS_REASONS]
-    + [(x, 78) for x in ('superseded', 'head_fenced', 'layout_identity_mismatch', 'head_newer_version',
-                         'store_format_newer', 'store_lost', 'moved', 'deleted')]
-    + [('revoked', 79)])
+# The product's exit-reason registry, whole, with the status class of each
+# reason: holderExitReasons in seaweed-block/cmd/blockvolume/last_exit.go of
+# seaweedfs/seaweedfs at REASON_REGISTRY_SHA, copied verbatim (a test pins
+# the copy). A proven reason types an exit only with its own class; an
+# unlisted reason, or one with another code, is UNKNOWN. MASTER_REASONS and
+# AMBIGUOUS_REASONS are the window subsets of its 75 class.
+REASON_REGISTRY_SHA = '9ff48ab883f9ab49299c85b0a0a65080038abe9b'
+REASON_CODES = {
+    # exit 0
+    'completed': 0, 'signal': 0, 'released': 0,
+    # exit 1
+    'profile_start_failed': 1, 'master_tls_failed': 1, 'host_open_failed': 1, 'status_start_failed': 1,
+    'provider_open_failed': 1, 'replica_floor_failed': 1, 'storage_open_failed': 1, 'replication_store_missing': 1,
+    'replication_profile_failed': 1, 'peer_hook_failed': 1, 'probe_config_failed': 1, 'probe_start_failed': 1,
+    'replica_listener_failed': 1, 'frontend_geometry_failed': 1, 'iscsi_start_failed': 1,
+    'rdma_preflight_failed': 1, 'nvme_start_failed': 1, 'ublk_start_failed': 1, 'rdma_port_conflict': 1,
+    'rdma_subsystem_conflict': 1, 'rdma_bind_address_unassigned': 1, 'rdma_target_permission_denied': 1,
+    'rdma_target_start_failed': 1, 'nvmet_rdma_module_missing': 1, 'nbd_module_missing': 1,
+    'rdma_device_missing': 1, 'rdma_bind_address_invalid': 1, 'configfs_missing': 1,
+    'nvme_rdma_transport_unsupported': 1, 'nvme_rdma_listener_disabled': 1, 'host_close_failed': 1,
+    'process_failed': 1,
+    # exit 2
+    'invalid_arguments': 2, 'invalid_logging': 2,
+    # exit 74
+    'durability_unknown': 74,
+    # exit 75
+    'master_too_old': 75, 'store_record_unreadable': 75, 'volume_not_listed': 75, 'revoke_ack_unconfirmed': 75,
+    'lease_expired': 75, 'assignment_timeout': 75, 'volume_record_unavailable': 75, 'remote_full': 75,
+    'startup_probe_timeout': 75, 'remote_unavailable': 75,
+    # exit 78
+    'store_format_newer': 78, 'store_lost': 78, 'superseded': 78, 'head_fenced': 78, 'layout_identity_mismatch': 78,
+    'head_newer_version': 78, 'moved': 78, 'deleted': 78, 'geometry_refused': 78, 'missing_local_root': 78,
+    # exit 79
+    'revoked': 79,
+}
 # The answer outcomes a completion may carry.
 OUTCOMES = ('ok', 'refused', 'refused_effect', 'unknown')
 EXIT_REASON_FIELD = 'reason'
@@ -1316,74 +1341,102 @@ def master_windows(rd, ev=None):
         where given), and the answer lies inside the restart (invoke to
         completion). The window ends at answering_mono_ns +
         MASTER_ANSWERING_SLACK_S. A record of another restart of the same
-        kill neither opens nor vetoes it.
-      - Without them: the first ok restart after the ok kill, no other kill
-        invoked between; the window ends at that restart's completion +
-        MASTER_EXIT_SLACK_S.
+        kill neither opens nor vetoes it. The eligible kill <-> restart
+        relation is built whole first: a window only for a one-to-one
+        component; a kill with two eligible restarts, or a restart two kills
+        claim, opens none.
+      - Without them: the first ok restart after the ok kill in history
+        order, no other kill read between them (a tied stamp included); the
+        window ends at that restart's completion + MASTER_EXIT_SLACK_S.
     A parse failure that names no kill closes every window. Returns
     [(kill seq, start, end, slack used, None)] for open windows and
     [(kill seq, start, end or None, None, why none)] otherwise."""
     inv, bad, closed_all, answering, outages, _ = ev or ingest_evidence(rd)
-    kills = sorted((e['t'], k) for k, e in inv.items() if e['verb'] == 'kill')
-    restarts = sorted((e['t'], k) for k, e in inv.items() if e['verb'] == 'restart')
     if closed_all:
         return [(None, min([e['t'] for e in inv.values()] or [0]), None, None,
                  'blockmaster evidence not canonical: %s' % closed_all[0])]
+    kills = sorted((e['i'], e['t'], k) for k, e in inv.items() if e['verb'] == 'kill')  # history order
+    restarts = sorted((e['i'], e['t'], k) for k, e in inv.items() if e['verb'] == 'restart')
+
+    def usable(kseq, rseq):
+        kent, rent = inv[kseq], inv.get(rseq)
+        return rent is not None and rent['verb'] == 'restart' and rseq not in bad and rent['outcome'] == 'ok' \
+            and rent['i'] > kent['i'] and rent['t'] > kent['t'] and kent['done'] is not None \
+            and kent['done'] <= rent['t'] and rent['done'] is not None
+
+    def probe_pair(kseq, rseq):
+        """(answering ns, None) when the probe's records make (kseq, rseq) an
+        eligible pair, else (None, why)."""
+        kt = inv[kseq]['t']
+        outs = [o for o in outages if o[0] == kseq and o[1] == rseq]
+        ans = [a for a in answering if a[0] == kseq and a[1] == rseq]
+        if not usable(kseq, rseq):
+            return None, 'restart seq %s is not an ok restart after the settled kill' % rseq
+        rent = inv[rseq]
+        stamps = {a[2] for a in ans} | {o[5] for o in outs if o[5] is not None}
+        at = next(iter(stamps)) if len(stamps) == 1 else None
+        if not outs or not ans:
+            return None, 'restart seq %s has no %s' % (rseq, 'realized_outage' if not outs else 'master_answering')
+        if any(o[2] != 'observed' for o in outs):
+            return None, 'realized_outage %s for restart seq %s' % ('/'.join(sorted({str(o[2]) for o in outs})), rseq)
+        if at is None:
+            return None, 'answering_mono_ns %s for restart seq %s: not one' % (sorted(stamps), rseq)
+        if any(o[4] is not None and o[4] != kt for o in outs):
+            return None, 'kill_mono_ns %s is not the kill invoke stamp %s' % ([o[4] for o in outs], kt)
+        if not rent['t'] <= at <= rent['done'] or any(at > x[-1] for x in outs + ans):
+            return None, 'answering_mono_ns %s outside restart seq %s (%s to %s) or after a record of the pair' % (
+                at, rseq, rent['t'], rent['done'])
+        return at, None
+
+    # The whole eligible kill <-> restart relation first: a window only for
+    # a one-to-one component; a kill or a restart in more than one eligible
+    # pair is ambiguous, and every kill it touches opens none.
+    elig, kwhy, claims = {}, {}, {}
+    if rd.probe_records:
+        for _, _, kseq in kills:
+            if kseq in bad or inv[kseq]['outcome'] != 'ok':
+                continue
+            elig[kseq] = []
+            for rseq in sorted({o[1] for o in outages if o[0] == kseq} | {a[1] for a in answering if a[0] == kseq}):
+                at, why = probe_pair(kseq, rseq)
+                if at is None:
+                    kwhy.setdefault(kseq, why)
+                else:
+                    elig[kseq].append((rseq, at))
+                    claims.setdefault(rseq, []).append(kseq)
     out = []
-    for kt, kseq in kills:
+    for ki, kt, kseq in kills:
         kent = inv[kseq]
         if kseq in bad:
             out.append((kseq, kt, None, None, bad[kseq]))
             continue
         if kent['outcome'] != 'ok':
             continue  # a refused, failed or unanswered kill opens nothing and lends no stamp
-        kdone = kent['done']
-
-        def usable(rseq):
-            rent = inv.get(rseq)
-            return rent is not None and rent['verb'] == 'restart' and rseq not in bad and rent['outcome'] == 'ok' \
-                and rent['t'] > kt and kdone is not None and kdone <= rent['t'] and rent['done'] is not None
-
         if rd.probe_records:
-            pair, why = None, None
-            for rseq in sorted({o[1] for o in outages if o[0] == kseq} | {a[1] for a in answering if a[0] == kseq}):
-                outs = [o for o in outages if o[0] == kseq and o[1] == rseq]
-                ans = [a for a in answering if a[0] == kseq and a[1] == rseq]
-                if not usable(rseq):
-                    why = why or 'restart seq %s is not an ok restart after the settled kill' % rseq
-                    continue
-                rent = inv[rseq]
-                stamps = {a[2] for a in ans} | {o[5] for o in outs if o[5] is not None}
-                at = next(iter(stamps)) if len(stamps) == 1 else None
-                if not outs or not ans:
-                    why = why or 'restart seq %s has no %s' % (rseq, 'realized_outage' if not outs else 'master_answering')
-                elif any(o[2] != 'observed' for o in outs):
-                    why = 'realized_outage %s for restart seq %s' % ('/'.join(sorted({str(o[2]) for o in outs})), rseq)
-                elif at is None:
-                    why = 'answering_mono_ns %s for restart seq %s: not one' % (sorted(stamps), rseq)
-                elif any(o[4] is not None and o[4] != kt for o in outs):
-                    why = 'kill_mono_ns %s is not the kill invoke stamp %s' % ([o[4] for o in outs], kt)
-                elif not rent['t'] <= at <= rent['done'] or any(at > x[-1] for x in outs + ans):
-                    why = 'answering_mono_ns %s outside restart seq %s (%s to %s) or after a record of the pair' % (
-                        at, rseq, rent['t'], rent['done'])
-                else:
-                    pair = at
-                    break
-            if pair is None:
-                out.append((kseq, kt, None, None, why or 'no realized_outage observed and master_answering for kill seq %s'
-                            % kseq))
-            else:
-                out.append((kseq, kt, pair + MASTER_ANSWERING_SLACK_S * S,
+            e = elig.get(kseq, [])
+            if len(e) > 1:
+                out.append((kseq, kt, None, None, 'kill seq %s has %d eligible ok restarts (seq %s): ambiguous'
+                            % (kseq, len(e), ', '.join(str(x[0]) for x in e))))
+            elif e and len(claims[e[0][0]]) > 1:
+                out.append((kseq, kt, None, None, 'restart seq %s is claimed by kills seq %s: ambiguous'
+                            % (e[0][0], ', '.join(map(str, claims[e[0][0]])))))
+            elif e:
+                out.append((kseq, kt, e[0][1] + MASTER_ANSWERING_SLACK_S * S,
                             '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S), None))
+            else:
+                out.append((kseq, kt, None, None, kwhy.get(kseq) or
+                            'no realized_outage observed and master_answering for kill seq %s' % kseq))
             continue
-        nxt = [(rt, rseq) for rt, rseq in restarts if rt > kt and inv[rseq]['outcome'] == 'ok']
+        # without the probe's records: the first ok restart after the kill in
+        # history order, no other kill read between them (a tied stamp too)
+        nxt = [(ri, rseq) for ri, _, rseq in restarts if ri > ki and inv[rseq]['outcome'] == 'ok']
         if not nxt:
             out.append((kseq, kt, None, None, 'no ok restart after it'))
             continue
-        rt, rseq = nxt[0]
-        if any(kt < t2 < rt for t2, k2 in kills if k2 != kseq):
-            out.append((kseq, kt, None, None, 'another kill before its restart seq %s' % rseq))
-        elif not usable(rseq):
+        ri, rseq = nxt[0]
+        if any(ki < k2i < ri for k2i, _, k2 in kills if k2 != kseq):
+            out.append((kseq, kt, None, None, 'another kill read before its restart seq %s' % rseq))
+        elif not usable(kseq, rseq):
             out.append((kseq, kt, None, None, bad.get(rseq) or 'restart seq %s is not an ok restart after the settled kill'
                         % rseq))
         else:
