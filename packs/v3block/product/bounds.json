@@ -4430,6 +4430,146 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l1-hot-volume.yaml: always_timeout",
+    "value": "48m",
+    "basis": "progress: two joins, teardown, seal, log collection and four bounded judges"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[4] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env cut_timeout_seconds",
+    "value": "50s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env join_wait_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env series_cap_seconds",
+    "value": "16200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env step_duration unclassified 75m",
+    "value": "75",
+    "basis": "progress: L-1 rated plateau"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[0] v3_history_end timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[1] collect_path timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[2] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" \u003e \"$WORK/log/serve-wait.json\" 2\u003e\u00261; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "progress: filer multipart probe"
+  },
+  {
+    "id": "l1-hot-volume.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: timeout",
+    "value": "4h25m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "l3-renewal-load.yaml: always_timeout",
     "value": "20m",
     "basis": "unmeasured"

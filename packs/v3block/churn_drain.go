@@ -4,7 +4,9 @@ package v3block
 // overload_judge.py) needs each volume's next snapshot delete after the
 // step's stop record. Run right after that record, with step and volumes
 // (no load param), it reads the history: the step's churn is the last
-// load_summary of that step (its name_prefix), and a volume's leftovers
+// load_summary of that step (its name_prefix). With source snapshot, the
+// load tags its summary and the drain requires one matching tagged summary
+// and records a drain_start marker. A volume's leftovers
 // are the snapshots of that prefix created ok on it and not deleted ok, in
 // creation order, and a name is settled once a delete of it answered ok
 // or not_found. Two kinds of leftover: known (the create answered ok) and
@@ -51,8 +53,9 @@ import (
 )
 
 // churnLastSummary is the name_prefix of the last load_summary of step in
-// the history ("" when there is none).
-func churnLastSummary(path, step string) (string, error) {
+// the history ("" when there is none). Snapshot-only drains select a single
+// snapshot churn summary and reject ambiguity.
+func churnLastSummary(path, step string, snapshotOnly bool) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -70,9 +73,19 @@ func churnLastSummary(path, step string) (string, error) {
 		if err := json.Unmarshal(line, &r); err != nil {
 			return "", err
 		}
-		if r.Kind == tr.HistoryObserve && r.Result["step"] == step {
-			prefix, _ = r.Result["name_prefix"].(string)
+		if r.Kind != tr.HistoryObserve || r.Verb != "load_summary" || r.Result["step"] != step {
+			continue
 		}
+		name, _ := r.Result["name_prefix"].(string)
+		if snapshotOnly {
+			if r.Result["load"] != "snapshot" || name == "" {
+				continue
+			}
+			if prefix != "" {
+				return "", fmt.Errorf("multiple snapshot churn summaries for step %s", step)
+			}
+		}
+		prefix = name
 	}
 	return prefix, sc.Err()
 }
@@ -106,7 +119,7 @@ type drainVol struct {
 
 func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg churnConfig, create, del tr.ActionHandlerFunc) (map[string]string, error) {
 	path := actx.History.Path()
-	prefix, err := churnLastSummary(path, cfg.step)
+	prefix, err := churnLastSummary(path, cfg.step, cfg.snapshotOnly)
 	if err != nil {
 		return nil, fmt.Errorf("v3_snapshot_churn: drain: history read: %w", err)
 	}
@@ -138,6 +151,12 @@ func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg ch
 	live, err := newChurnLog(path, prefix)
 	if err != nil {
 		return nil, fmt.Errorf("v3_snapshot_churn: drain: %w", err)
+	}
+	if cfg.snapshotOnly {
+		res := map[string]any{"step": cfg.step, "name_prefix": prefix, "volumes": cfg.vols}
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "drain_start", Result: res}); err != nil {
+			return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
+		}
 	}
 	octx := context.WithoutCancel(ctx) // an operation runs to its own runner deadline
 	per := make([]*drainVol, len(cfg.vols))

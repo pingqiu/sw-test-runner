@@ -541,3 +541,46 @@ func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 		}
 	}
 }
+
+func TestL1DrainSelectsSnapshotLeftoverInEitherSummaryOrder(t *testing.T) {
+	for _, capacityLast := range []bool{false, true} {
+		name := "capacity first"
+		if capacityLast {
+			name = "capacity last"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := &churnFake{}
+			actx, path := churnCtx(t, f)
+			defer actx.History.Close()
+			const snapshot = "real-churn-v1"
+			seq, err := actx.History.Invoke(tr.HistoryRecord{Client: "c1", Op: "SnapshotCreation.CreateSnap", Verb: "snapshot", Volume: "v1", Args: map[string]any{"name": snapshot}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := actx.History.Complete(seq, tr.OutcomeOK, nil); err != nil {
+				t.Fatal(err)
+			}
+			churn := map[string]any{"step": "baseline", "name_prefix": "real-churn", "load": "snapshot"}
+			cap := map[string]any{"step": "baseline", "name_prefix": "capacity", "load": "capacity"}
+			summaries := []map[string]any{cap, churn}
+			if capacityLast {
+				summaries = []map[string]any{churn, cap}
+			}
+			for _, row := range summaries {
+				if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "load_summary", Result: row}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "baseline", "volumes": "v1", "source": "snapshot"}); err != nil {
+				t.Fatal(err)
+			}
+			_ = actx.History.Close()
+			for _, op := range churnOps(t, path) {
+				if op.inv.Verb == "snapshot_delete" && nameOf(op.inv) == snapshot && op.comp != nil && op.comp.Outcome == tr.OutcomeOK {
+					return
+				}
+			}
+			t.Fatalf("drain did not delete the existing snapshot %q", snapshot)
+		})
+	}
+}

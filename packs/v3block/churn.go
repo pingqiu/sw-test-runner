@@ -101,16 +101,17 @@ var (
 )
 
 type churnConfig struct {
-	drain       bool
-	step        string
-	vols        []string
-	duration    time.Duration
-	inflight    int     // closed loop; 0 in the open loop
-	rate        float64 // open loop: the base rate used
-	source      string  // open loop: recorded (rate) or this_run (measured_rate)
-	factor      float64
-	maxInflight int
-	retry       time.Duration // drain: the wait before a busy delete's re-issue
+	drain        bool
+	snapshotOnly bool
+	step         string
+	vols         []string
+	duration     time.Duration
+	inflight     int     // closed loop; 0 in the open loop
+	rate         float64 // open loop: the base rate used
+	source       string  // open loop: recorded (rate) or this_run (measured_rate)
+	factor       float64
+	maxInflight  int
+	retry        time.Duration // drain: the wait before a busy delete's re-issue
 }
 
 func (c churnConfig) target() float64 { return c.rate * c.factor }
@@ -150,6 +151,13 @@ func churnParse(act tr.Action) (churnConfig, error) {
 	var err error
 	if c.step, c.vols, err = loadStepVolumes(get); err != nil {
 		return c, err
+	}
+	switch source := get("source"); source {
+	case "":
+	case "snapshot":
+		c.snapshotOnly = true
+	default:
+		return c, fmt.Errorf("source %q: snapshot or empty", source)
 	}
 	if c.drain {
 		for _, k := range churnLoadParams {
@@ -284,6 +292,9 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 
 	ops, lerr := log.ops()
 	res := churnSummary(cfg, prefix, ops)
+	if cfg.snapshotOnly {
+		res["load"] = "snapshot"
+	}
 	res["shed"] = c.shed.Load()
 	res["delete_budget_spent"] = c.spent.Load()
 	if len(c.errs) > 0 || lerr != nil {

@@ -8,13 +8,64 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "checkers"))
 
 import overload_judge as oj
-from test_overload_judge import BUDGETS, S, MS, run_seed, safety_pass
+from test_overload_judge import BASE, STEP2X, VOLS, BUDGETS, S, MS, run_seed, safety_pass
 from l1_judge import judge_l1
+
+
+def add_drains(seed, missing=None, delay=4 * S, stuck=False):
+    old_deletes = {e[3] for e in seed.ev if e[2]["kind"] == "invoke" and e[2]["verb"] == "snapshot_delete"}
+    seed.ev = [e for e in seed.ev if e[3] not in old_deletes and e[4] not in old_deletes]
+    for step, (lo, hi) in (("baseline", BASE), ("2x", STEP2X)):
+        prefix = "snap-" + step
+        seed.observe(hi - S, "load_summary", {"step": step, "name_prefix": prefix, "load": "snapshot"})
+        if step == missing:
+            continue
+        seed.observe(hi + S, "drain_start", {"step": step, "name_prefix": prefix, "volumes": list(VOLS)})
+        for i, vol in enumerate(VOLS):
+            outcome = "refused" if stuck and step == "baseline" else "ok"
+            code = {"code": sorted(oj.STUCK_CODES)[0]} if outcome == "refused" else {}
+            seed.op(hi + delay + i * MS, "snapshot_delete", vol, MS, outcome, code,
+                    args={"name": prefix + "-" + vol}, op="SnapshotRemoval.DeleteSnap")
+
+
+def add_latency(seed, verbs=("cut", "snapshot"), baseline_count=100, rated_count=1):
+    for step, count in ((BASE, baseline_count), (STEP2X, rated_count)):
+        for verb in verbs:
+            for i in range(count):
+                seed.op(step[0] + S + i * MS * 2, verb, "v001", MS)
+
+
+class CoverageTest(unittest.TestCase):
+    def judge(self, step, edit):
+        return judge_l1([json.dumps(r) for r in run_seed(edit=edit)], step, BUDGETS, safety=safety_pass)
+
+    def test_later_drain_does_not_settle_baseline(self):
+        result = self.judge("baseline", lambda seed: add_drains(seed, missing="baseline"))
+        self.assertEqual(result["lines"]["L4"]["verdict"], oj.UNKNOWN)
+        self.assertEqual(result["raw_l4"]["verdict"], oj.PASS)
+
+    def test_matching_drain_must_finish_in_window(self):
+        for delay, stuck, expected in ((4 * S, False, oj.PASS), (65 * S, False, oj.UNKNOWN),
+                                        (4 * S, True, oj.FAIL)):
+            with self.subTest(delay=delay, stuck=stuck):
+                result = self.judge("baseline", lambda seed: add_drains(seed, delay=delay, stuck=stuck))
+                self.assertEqual(result["lines"]["L4"]["verdict"], expected)
+
+    def test_required_cut_needs_both_latency_series(self):
+        for base, rated, expected in ((100, 0, oj.UNKNOWN), (99, 1, oj.UNKNOWN), (100, 1, oj.PASS)):
+            with self.subTest(base=base, rated=rated):
+                def edit(seed):
+                    add_latency(seed, verbs=("snapshot",))
+                    add_latency(seed, verbs=("cut",), baseline_count=base, rated_count=rated)
+                result = self.judge("2x", edit)
+                self.assertEqual(result["lines"]["L3"]["verdict"], expected)
 
 
 class BusyVerdictTest(unittest.TestCase):
     def run_with(self, *details, latency=15 * MS, missing_reply=False):
         def edit(seed):
+            add_drains(seed)
+            add_latency(seed)
             for i, detail in enumerate(details):
                 seed.op((440 + i) * S, "write", "v001", MS, "refused", {"detail": detail}, args={"lba": 3})
             if missing_reply:

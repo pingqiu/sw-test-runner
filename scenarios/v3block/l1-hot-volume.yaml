@@ -7,7 +7,7 @@
 
 name: v3block-l1-hot-volume
 timeout: 4h25m
-always_timeout: 20m
+always_timeout: 48m
 
 env:
   product_src: ""
@@ -20,6 +20,8 @@ env:
   work_prefix: "/root/l1-run-"
   step_duration: "75m"
   steps: "all"
+  series_join: "pending"
+  join_wait_seconds: "60"
   write_rate: ""
   snapshot_rate: ""
   load_lbas: "0 1 2 3 4 5 6 7"
@@ -257,12 +259,12 @@ phases:
     parallel: true
     actions:
       - {action: v3_capacity_load, node: host, step: baseline, volumes: v001, duration: "{{ step_duration }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", inflight: "1"}
-      - {action: v3_snapshot_churn, node: host, step: baseline, volumes: v001, duration: "{{ step_duration }}", inflight: "1"}
+      - {action: v3_snapshot_churn, node: host, source: snapshot, step: baseline, volumes: v001, duration: "{{ step_duration }}", inflight: "1"}
 
   - name: step-baseline-recovery
     actions:
       - {action: v3_load_step, node: host, step: baseline, edge: stop}
-      - {action: v3_snapshot_churn, node: host, mode: drain, step: baseline, volumes: v001}
+      - {action: v3_snapshot_churn, node: host, mode: drain, source: snapshot, step: baseline, volumes: v001}
       - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}"}
       - {action: v3_op_observe, node: host, volume: v001}
       - {action: v3_op_verify, node: host, volume: v001}
@@ -276,12 +278,12 @@ phases:
     parallel: true
     actions:
       - {action: v3_capacity_load, node: host, step: 1x, volumes: v001, duration: "{{ step_duration }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", rate: "{{ write_rate }}", rate_factor: "1", max_inflight: "{{ write_max_inflight }}", when: {var: steps, equals: all}}
-      - {action: v3_snapshot_churn, node: host, step: 1x, volumes: v001, duration: "{{ step_duration }}", rate: "{{ snapshot_rate }}", rate_factor: "1", max_inflight: "{{ snapshot_max_inflight }}", when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, source: snapshot, step: 1x, volumes: v001, duration: "{{ step_duration }}", rate: "{{ snapshot_rate }}", rate_factor: "1", max_inflight: "{{ snapshot_max_inflight }}", when: {var: steps, equals: all}}
 
   - name: step-1x-recovery
     actions:
       - {action: v3_load_step, node: host, step: 1x, edge: stop, when: {var: steps, equals: all}}
-      - {action: v3_snapshot_churn, node: host, mode: drain, step: 1x, volumes: v001, when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, mode: drain, source: snapshot, step: 1x, volumes: v001, when: {var: steps, equals: all}}
       - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: steps, equals: all}}
       - {action: v3_op_observe, node: host, volume: v001, when: {var: steps, equals: all}}
       - {action: v3_op_verify, node: host, volume: v001, when: {var: steps, equals: all}}
@@ -295,29 +297,23 @@ phases:
     parallel: true
     actions:
       - {action: v3_capacity_load, node: host, step: 2x, volumes: v001, duration: "{{ step_duration }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", rate: "{{ write_rate }}", rate_factor: "2", max_inflight: "{{ write_max_inflight }}", when: {var: steps, equals: all}}
-      - {action: v3_snapshot_churn, node: host, step: 2x, volumes: v001, duration: "{{ step_duration }}", rate: "{{ snapshot_rate }}", rate_factor: "2", max_inflight: "{{ snapshot_max_inflight }}", when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, source: snapshot, step: 2x, volumes: v001, duration: "{{ step_duration }}", rate: "{{ snapshot_rate }}", rate_factor: "2", max_inflight: "{{ snapshot_max_inflight }}", when: {var: steps, equals: all}}
 
   - name: step-2x-recovery
     actions:
       - {action: v3_load_step, node: host, step: 2x, edge: stop, when: {var: steps, equals: all}}
-      - {action: v3_snapshot_churn, node: host, mode: drain, step: 2x, volumes: v001, when: {var: steps, equals: all}}
+      - {action: v3_snapshot_churn, node: host, mode: drain, source: snapshot, step: 2x, volumes: v001, when: {var: steps, equals: all}}
       - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: steps, equals: all}}
       - {action: v3_op_observe, node: host, volume: v001, when: {var: steps, equals: all}}
       - {action: v3_op_verify, node: host, volume: v001, when: {var: steps, equals: all}}
       - {action: sleep, node: host, duration: "{{ recovery_hold }}", when: {var: steps, equals: all}}
 
-  - name: series-stop
-    actions:
-      - {action: v3_background, node: host, mode: stop, name: probes}
-      - {action: v3_background, node: host, mode: stop, name: sampler}
-
-  # The series first (a run that failed between their start and stop),
-  # then only what this run acquired.
+  # A bounded positive join is required before touching the fixture or sealing
+  # its history. Always phases continue after errors, so gate each action.
   - name: teardown
     always: true
     actions:
-      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
-      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - {action: v3_background, node: host, mode: join, names: "probes sampler", wait_seconds: "{{ join_wait_seconds }}", save_as: series_join}
       - action: exec
         node: host
         timeout: 3m
@@ -325,6 +321,7 @@ phases:
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
+        when: {var: series_join, equals: joined}
         cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
 
   # The history closed, then judged: the history checkers on the whole run,
@@ -335,10 +332,14 @@ phases:
     actions:
       - action: v3_history_end
         node: host
+        timeout: 30s
+        when: {var: series_join, equals: joined}
       - action: collect_path
         node: host
         path: "{{ work }}/log"
         name: "daemon-logs"
+        timeout: 30s
+        when: {var: series_join, equals: joined}
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -346,6 +347,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         env.NA: "concurrent history: one-at-a-time precondition"
+        when: {var: series_join, equals: joined}
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
       - action: exec
         node: host
@@ -355,6 +357,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/scenarios/v3block/l1_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        when: {var: series_join, equals: joined}
         cmd: python3 -I "$JUDGE" "$HIST" --step baseline --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
       - action: exec
         node: host
@@ -364,8 +367,11 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/scenarios/v3block/l1_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        when: {var: steps, equals: all}
-        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
+        when: {var: series_join, equals: joined}
+        env.STEPS: "{{ steps }}"
+        cmd: |
+          [ "$STEPS" = all ] || exit 0
+          python3 -I "$JUDGE" "$HIST" --step 1x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -374,5 +380,8 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/scenarios/v3block/l1_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        when: {var: steps, equals: all}
-        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"
+        when: {var: series_join, equals: joined}
+        env.STEPS: "{{ steps }}"
+        cmd: |
+          [ "$STEPS" = all ] || exit 0
+          python3 -I "$JUDGE" "$HIST" --step 2x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"
