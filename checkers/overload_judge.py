@@ -295,9 +295,10 @@ RECONNECT_S = 2.4   # #13497 para 1: the link reconnects up to about 2.4 s after
 X7_FLOOR_S = 4.6    # GATE-PLAN r3 amendment r3.2: the slow-renewal floor (renewals at the 2 s timeout)
 U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
 FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writable volume
-# The holder start fix P1 (product PR 13542, open): its merge commit, once
-# it merges. Until then no build contains it.
-P1_MERGE_COMMIT = None
+# The holder start fix P1: product PR 13542's merge commit (seaweedfs/
+# seaweedfs). A build contains it when the run header's product_contains
+# names it (written on the box from the built checkout).
+P1_MERGE_COMMIT = '3fe7854066236441f5c720d9922743585a5a172d'
 BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
 LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind

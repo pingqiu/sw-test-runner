@@ -47,7 +47,7 @@ func TestL7RecordsTheBuildsContents(t *testing.T) {
 			switch {
 			case p.Name == "build" && strings.Contains(a.Params["cmd"], `go build -o "$WORK/bin/$b"`):
 				built = i
-			case p.Name == "build" && a.Params["save_as"] == "product_contains":
+			case p.Name == "build" && a.SaveAs == "product_contains":
 				saved, contains = i, a
 			case p.Name == "judge" && a.Action == "v3_run_header":
 				header = i

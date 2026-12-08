@@ -37,6 +37,14 @@ var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_finger
 // cell's items as not applicable rather than unexercised.
 var runHeaderGiven = []string{"upgrade_back"}
 
+// runHeaderCommitLists are recorded whenever a step gives the param, as a
+// list of commit ids (space separated; empty: an empty list): product_contains,
+// the commits a judge names (P1's merge commit) that the built checkout
+// contains, written on the box from that checkout (git merge-base
+// --is-ancestor), never declared by hand. A word that is not a commit id
+// refuses the step.
+var runHeaderCommitLists = []string{"product_contains"}
+
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
 
@@ -107,6 +115,20 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			}
 			res[k] = v
 		}
+	}
+	for _, k := range runHeaderCommitLists {
+		v, ok := act.Params[k]
+		if !ok {
+			continue
+		}
+		ids := []string{}
+		for _, c := range strings.Fields(v) {
+			if !commitID.MatchString(c) {
+				return nil, fmt.Errorf("v3_run_header: %s names %q, not a commit id (7 to 64 lowercase hex digits)", k, c)
+			}
+			ids = append(ids, c)
+		}
+		res[k] = ids
 	}
 	for _, k := range runHeaderGiven {
 		if v, ok := act.Params[k]; ok {
