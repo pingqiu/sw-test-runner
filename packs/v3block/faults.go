@@ -1127,7 +1127,10 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 // two clocks), due_ts (exit_ts + RestartSec) and launch_ts (when the launch
 // command was dispatched: after its session permit and the launch's
 // preparation, so a delay there is the runner's and shows as launch_ts -
-// due_ts), next to exited_ms_before and restart_sec. Every volume of the
+// due_ts), next to exited_ms_before and restart_sec, and the exit's reason
+// from the holder's last-exit record (lastexit.go: reason, reason_source,
+// last_exit only when the record names the exited pid with the exit status
+// as its code; else reason_unknown, why), read before the relaunch. Every volume of the
 // spec is read before any holder is relaunched: a bad volume state stops the
 // step with no launch made, never with a launch left unrecorded. The records
 // are written in spec order once every launch returned. A holder whose
@@ -1147,6 +1150,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		launchTS              int64
 		oldPID, oldStart, out string
 		res                   map[string]any
+		lastExit              map[string]any // the reason fields from the product's last-exit record (lastexit.go)
 		launched              bool
 	}
 	var vols []*opVolume
@@ -1183,6 +1187,15 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// The exit's reason, read before the relaunch (whose own exit
+			// would replace the record), concurrently with the others.
+			if file := lastExitFile(r.argv); file == "" {
+				r.lastExit = map[string]any{"reason_unknown": "the holder has no durable root or volume id: the product writes no last-exit record"}
+			} else if out, errOut, code, err := lim.Run(ctx, lastExitCmd(file)); err != nil || code != 0 {
+				r.lastExit = map[string]any{"reason_unknown": fmt.Sprintf("last-exit record %s unreadable (exit %d %v): %s", file, code, err, firstLine(errOut))}
+			} else {
+				r.lastExit = parseLastExit(out, r.oldPID, r.status)
+			}
 			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
 				select {
 				case <-ctx.Done():
@@ -1209,6 +1222,9 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		}
 		if d, ok := x.res["detail"]; ok {
 			r["detail"] = d
+		}
+		for k, val := range x.lastExit {
+			r[k] = val
 		}
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "unit_restart", Result: r}); err != nil {
 			return err

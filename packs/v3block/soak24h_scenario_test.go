@@ -124,7 +124,7 @@ func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 		t.Fatalf("the judge's last step is not the soak verdict on the checks: %v", v.Params)
 	}
 	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
-		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`} {
+		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`, `--session-volume "{{ session_volume }}"`} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
 		}
@@ -165,7 +165,7 @@ func TestSoak24hDeclaresTheSamplerStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.Fields(s.Env["soak_sampler_streams"])
-	want := map[string]bool{"volume@" + strconv.Itoa(len(strings.Fields(s.Env["gen_pool"]))): true, "holder": true, "host": true, "master": true, "store": true}
+	want := map[string]bool{"volume@" + strconv.Itoa(len(strings.Fields(s.Env["gen_pool"]))): true, "holder:holder": true, "host": true, "master": true, "store": true}
 	if len(got) != len(want) {
 		t.Fatalf("soak_sampler_streams %q, want %v", s.Env["soak_sampler_streams"], want)
 	}

@@ -249,9 +249,10 @@ env:
   soak_untyped_share: "0.05"
   # The sampler streams the verdict requires (V1): the volume of each of
   # the generator's 32 pool slots (a sample of a slot's occupant names its
-  # slot, 0..31: volume@32 is the pool's size), and the holder, host,
-  # master and store series. A declared stream that never wrote is a gap.
-  soak_sampler_streams: "volume@32 holder host master store"
+  # slot, 0..31: volume@32 is the pool's size), each holder the sampler
+  # names (holder:holder, owed while it is sampled), and the host, master
+  # and store series. A declared stream that never wrote is a gap.
+  soak_sampler_streams: "volume@32 holder:holder host master store"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -717,4 +718,4 @@ phases:
         env.VERDICT: "{{ runner_src }}/checkers/soak_verdict.py"
         env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"

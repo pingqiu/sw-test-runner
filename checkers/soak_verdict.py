@@ -6,6 +6,7 @@ start and teardown steps.
 python3 -I soak_verdict.py HISTORY.jsonl[.gz] --checks CHECKS.json
     --checkers C0,C1,... --window SECONDS --gap-limit SECONDS
     --untyped-share FRACTION --expectations TABLE.json --sampler-streams "STREAMS"
+    --session-volume NAME
     [--start-rc FILE]... [--teardown-rc FILE]... [--json OUT]
 
 The exit code is 0 only for PASS. Nothing here re-judges a product rule:
@@ -31,10 +32,15 @@ Validity conditions (the soak model's text, then how it is read here):
       start and end counting as its bounds: a gap above the limit, or a
       last observation more than the limit before the window's end, is
       not met. The scenario declares its sampler streams
-      (--sampler-streams, required): "kind" (every sample of that kind) or
-      "kind@N" (slots 0..N-1, each its own stream by the sample's slot); a
-      declared stream with no readable sample in the window is not met,
-      named ("volume slot 1"), and so is a slot stream's gap above the
+      (--sampler-streams, required): "kind" (every sample of that kind),
+      "kind@N" (slots 0..N-1, each its own stream by the sample's slot) or
+      "kind:field" (one stream per value of the sample's field, IDENT_FIELDS:
+      holder:holder is one stream per holder, owed from its first sample
+      to its last, readable or not, since the sampler names every holder it
+      expects each sweep and records it unread when it cannot read it: one
+      read holder never covers another); a declared stream with no readable
+      sample in the window is not met, named ("volume slot 1", "holder
+      blockvolume-h2"), and so is a slot's or an identity's gap above the
       limit. Each of the soak's activities (ACTIVITIES: the generator,
       the session, the sampler) must write its end record no earlier than
       the limit before the window's end; an end record missing, or one
@@ -48,12 +54,10 @@ Validity conditions (the soak model's text, then how it is read here):
       env, facts, proposed, ...}). The table absent or unreadable: not met
       ("no expectation table"; the expectation source is unverified). A
       product invoke (an op whose module is not the runner's,
-      RUNNER_MODULES) is generated when the producer says so: inside the
-      generator's run (its first gen_step to its gen_coverage) on a volume
-      the generator named before it (a gen_step's volume or params, a
-      gen_slot's name). The others (the session's setup and checkpoints, on
-      its own volume) are counted, not_generated, and carry no row of their
-      own. Every generated invoke must carry args.expect_row
+      RUNNER_MODULES) is exempt from a row only positively: on the session's
+      declared volume (--session-volume; its setup and checkpoints, counted
+      not_generated). Every other product invoke, anywhere in the history,
+      is the generator's and must carry args.expect_row
       (EXPECT_ROW_FIELD), and every invoke that carries one must name a row
       of the table, not marked proposed false, whose action lists the
       invoke's verb: a row missing, unknown, not proposed or for another
@@ -66,15 +70,17 @@ Validity conditions (the soak model's text, then how it is read here):
           result.code is one of the row's codes;
         - or when its code is one of the row's env classes (env, and any
           code named in expect) within its bound (ENV bounds):
-          layout_busy / queue_full only once they clear (BUSY_CODES: a
-          busy answer is inside only when a later answer of the same volume
-          and operation kind that is not busy clears it, the sequence at
-          most BUSY_MAX_ANSWERS answers and the clear within BUSY_MAX_S of
-          its first busy answer; more answers, a later clear, or no clear
-          at all (the runner re-issues a busy answer at most three times:
-          an exhausted sequence is never credited for want of a fourth) is
-          not env: an L2 stuck-intent finding, FAIL if the row says so
-          (stuck_fail), else UNKNOWN); remote_full until the first remote_full +
+          layout_busy / queue_full only once the same operation settles
+          them (BUSY_CODES: a busy answer is inside only when a later ok
+          answers the same operation, the same volume, verb and target
+          (args.name, the snapshot) and request id when one is given, the
+          sequence at most BUSY_MAX_ANSWERS answers and the ok within
+          BUSY_MAX_S of its first busy answer; an unknown or a refusal for
+          it, an ok for another target or request, a late ok, more answers,
+          or no answer at all (the runner re-issues a busy answer at most
+          three times: an exhausted sequence is never credited for want of
+          a fourth) is not env: an L2 stuck-intent finding, FAIL if the row
+          says so (stuck_fail), else UNKNOWN); remote_full until the first remote_full +
           FULL_TOLERANCE_S; remote_unavailable while the op overlaps a
           master-fault window (a runner kill or restart of the master,
           MASTER_PROCESS: from the fault's invoke to its restart's
@@ -131,20 +137,27 @@ Validity conditions (the soak model's text, then how it is read here):
   V5  Typed observation. Every terminal state the run observes is typed;
       untyped terminal states above the declared share (--untyped-share)
       make the run UNKNOWN. The terminal states counted: every unit_restart
-      (a holder that exited by itself, relaunched by the unit), typed only
-      when it carries a non-empty reason (EXIT_REASON_FIELD: the product's
-      last-exit record), and every product operation completed not ok
+      (a holder that exited by itself, relaunched by the unit), typed by
+      the restart table below, and every product operation completed not ok
       (refused, refused_effect, unknown), typed when its result carries a
       code. An ok completion is typed by its outcome and is not counted.
       A completion not ok later than the first remote_full + FULL_TOLERANCE_S
       is the environment's (V3) and is not counted (excluded_after_full).
-      The share is untyped / counted (0 when none). An untyped
-      unit_restart has no tolerance of its own: any is not met, whatever
-      the share (until a producer fills the reason, every relaunch makes
-      the run UNKNOWN). Until the last-exit
-      records exist, lease-fence attribution is UNKNOWN by rule: reported
-      (lease_fence_attribution) whenever a unit_restart carries no reason;
-      it decides nothing by itself, the share does.
+      The share is untyped / counted (0 when none). A unit_restart is
+      typed by the restart table (attribute_restarts): its reason is the
+      holder's last-exit record (the unit reads it, unit_restart.reason);
+      a master-fault window runs from the runner's kill of the blockmaster
+      to its restart's completion + MASTER_EXIT_SLACK_S (5 s, measured on
+      soak 3), many to one. A reason outside the 75 class: typed by it. A
+      master-explained reason (MASTER_REASONS) with exit 75 inside a
+      window: typed. The same outside every window: UNKNOWN, named (the
+      renewal signal). Another 75-class reason: UNKNOWN. No reason, exit
+      75, inside a window: typed, "window, no record", counted and named.
+      No reason otherwise: UNKNOWN. Every attributed exit names its fault's
+      seq in the reasons. An untyped unit_restart has no tolerance of its
+      own: not met, whatever the share. Lease-fence attribution is
+      reported (lease_fence_attribution): UNKNOWN by rule whenever a
+      unit_restart is untyped by the table.
 
 The checkers (--checkers, the scenario's deciding set, judged from --checks)
 must hold every REQUIRED_CHECKERS checker (the soak's set, SOAK_CHECKERS,
@@ -236,6 +249,22 @@ ACTIVITIES = (
 GEN_STOP_VERB, GEN_STOP_FIELD = 'gen_stop', 'why'
 PREFLIGHT_VERB = 'capacity_preflight'
 UNIT_RESTART_VERB = 'unit_restart'
+# A holder's exit after a runner restart of the blockmaster: status 75 (the
+# holder's exit when its master connection is lost), within the master-fault
+# window or this many seconds after the master restart completed. Measured:
+# soak 3 (24 h, 323 master restarts), 968 of 1002 relaunched exits within 5 s
+# of a restart completion. A wider slack types more exits: it is never
+# doubled for margin.
+MASTER_EXIT_SLACK_S = 5
+MASTER_EXIT_STATUS = 75
+# The holder's 75-class last-exit reasons a master fault explains (the
+# product's registry, cmd/blockvolume/last_exit.go): inside a master-fault
+# window they are typed by it; outside every window (lease_expired with the
+# master up, say) they are UNKNOWN, named: the renewal signal a soak must
+# surface. The other 75-class reasons (the store's) are not explained by a
+# master fault and are UNKNOWN.
+MASTER_REASONS = ('lease_expired', 'revoke_ack_unconfirmed', 'assignment_timeout', 'remote_unavailable',
+                  'startup_probe_timeout', 'master_too_old', 'volume_record_unavailable')
 EXIT_REASON_FIELD = 'reason'
 EXPECT_ROW_FIELD = 'expect_row'
 RUNNER_MODULES = ('Env', 'Runner')
@@ -278,7 +307,8 @@ NOT_REQUIRED = {'VF': 'the soak generator issues no store verify (its weights dr
                       'what a read returns is judged by DUR (acknowledged writes read back) and C1'}
 REQUIRED_CHECKERS = tuple(sorted(set(SOAK_CHECKERS) | (set(SAFETY_CHECKERS) - set(NOT_REQUIRED))))
 GEN_CLIENT = 'gen'
-GEN_STEP_VERB, GEN_SLOT_VERB, GEN_END_VERB = 'gen_step', 'gen_slot', 'gen_coverage'
+# The sample fields a "kind:field" sampler stream keys its identities by.
+IDENT_FIELDS = ('holder', 'server', 'volume', 'name')
 CGROUP_END_VERB = 'cgroup_end'
 # The product's answer that the chunk store has no space (result.code), and
 # how long after the first one the run may go on: the filer's metadata path
@@ -310,15 +340,13 @@ class Reading:
         self.series = {}              # sample kind -> the seconds of its readable samples
         self.slot_series = {}         # (sample kind, slot) -> the seconds of its readable samples
         self.cgroup_ends = []         # cgroup_end records (the owned cgroup proof)
-        self.gen_on = False           # inside the generator's run: its first gen_step to its gen_coverage
-        self.gen_volumes = set()      # the volumes the generator names (gen_step volume and params, gen_slot name)
-        self.not_generated = 0        # product invokes outside the generator's run or on a volume it never named
+        self.ident_all = {}           # (sample kind, field, value) -> the seconds of every sample naming it (IDENT_FIELDS)
+        self.ident_read = {}          # (sample kind, field, value) -> the seconds of its readable samples
+        self.v2_targets = {}          # seq -> the target a product invoke names (args.name: the snapshot, for a delete)
         self.ends = {}                # end verb -> (second, record)
         self.gen_stops = []           # gen_stop records
         self.preflight = None
         self.invokes = 0
-        self.invokes_without_row = 0
-        self.without_row_example = None
         self.restarts = 0
         self.restarts_untyped = 0
         self.not_ok = []              # (mono_ns, typed, seq, verb, outcome) of product completions not ok
@@ -329,7 +357,8 @@ class Reading:
         self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
         self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
-        self.master_faults = []       # [start mono_ns, end mono_ns or None] of each master-fault window
+        self.master_faults = []       # [start mono_ns, end mono_ns or None, the kill's seq] of each master-fault window
+        self.unit_restarts = []       # (exit mono_ns, exit_status, seq, volume, reason) of each unit_restart
         self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
         self.header = {}              # the run_header fields (the later record wins)
         self.guard_seen = False       # a chunk usage observation recorded chunk.metadata_guard
@@ -367,17 +396,6 @@ class Reading:
                 self.seconds.add(sec)
         if kind == 'end':
             self.ended = True
-        if kind == 'observe' and r.get('client') == GEN_CLIENT:
-            if verb == GEN_STEP_VERB:
-                self.gen_on = True
-                if isinstance(r.get('volume'), str) and r['volume']:
-                    self.gen_volumes.add(r['volume'])
-                params = res.get('params') if isinstance(res.get('params'), dict) else {}
-                self.gen_volumes.update(v for v in params.values() if isinstance(v, str) and v)
-            elif verb == GEN_SLOT_VERB and isinstance(res.get('name'), str):
-                self.gen_volumes.add(res['name'])
-            elif verb == GEN_END_VERB:
-                self.gen_on = False
         if kind == 'observe':
             if verb in START_VERBS and sec is not None and (self.start is None or sec < self.start):
                 self.start = sec
@@ -386,7 +404,14 @@ class Reading:
             if verb == SAMPLE_VERB and sec is not None:
                 k = res.get('kind')
                 s = self.series.setdefault(k, set())
-                if k not in NOT_AN_OBSERVATION_KINDS and res.get('state') != UNREAD_STATE:
+                ok_read = k not in NOT_AN_OBSERVATION_KINDS and res.get('state') != UNREAD_STATE
+                for fld in IDENT_FIELDS:
+                    val = res.get(fld)
+                    if isinstance(val, str) and val:
+                        self.ident_all.setdefault((k, fld, val), set()).add(sec)
+                        if ok_read:
+                            self.ident_read.setdefault((k, fld, val), set()).add(sec)
+                if ok_read:
                     s.add(sec)
                     slot = res.get('slot')
                     if isinstance(slot, int) and not isinstance(slot, bool):
@@ -409,8 +434,12 @@ class Reading:
             if verb == UNIT_RESTART_VERB:
                 self.restarts += 1
                 why = res.get(EXIT_REASON_FIELD)
-                if not (isinstance(why, str) and why):
-                    self.restarts_untyped += 1
+                ex = res.get('exit_ts')
+                if not (isinstance(ex, int) and not isinstance(ex, bool)):
+                    ago = res.get('exited_ms_before')
+                    ex = t - int(ago * 10 ** 6) if isinstance(t, int) and isinstance(ago, (int, float)) else t
+                self.unit_restarts.append((ex, res.get('exit_status'), r.get('seq'), res.get('volume'),
+                                           why if isinstance(why, str) and why else None))
         if kind in ('invoke', 'complete') and verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) \
                 and res['chunk'].get('metadata_guard'):
             self.guard_seen = True
@@ -419,7 +448,7 @@ class Reading:
         if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS and isinstance(t, int) \
                 and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
             if not self.master_faults or self.master_faults[-1][1] is not None:
-                self.master_faults.append([t, None])
+                self.master_faults.append([t, None, r.get('seq')])
             if verb == 'restart':
                 self._master_restarts.add(r.get('seq'))
         if kind == 'complete' and r.get('of') in self._master_restarts and isinstance(t, int):
@@ -434,18 +463,10 @@ class Reading:
             req = next((args[k] for k in REQUEST_ARGS if isinstance(args.get(k), str) and args.get(k)), None)
             if req is not None:
                 self.v2_requests[r.get('seq')] = req
-            # Generated: inside the generator's run, on a volume the
-            # generator named before it (producer evidence). The session's
-            # setup and checkpoints, on its own volume, are not.
-            generated = self.gen_on and r.get('volume', '') in self.gen_volumes
-            if not generated:
-                self.not_generated += 1
+            if isinstance(args.get('name'), str) and args['name']:
+                self.v2_targets[r.get('seq')] = args['name']
             self.v2_invokes[r.get('seq')] = (t if isinstance(t, int) else None, verb, r.get('volume', ''),
-                                             row if isinstance(row, str) and row else None, generated)
-            if generated and not (isinstance(row, str) and row):
-                self.invokes_without_row += 1
-                if self.without_row_example is None:
-                    self.without_row_example = '%s %s seq %s' % (verb, r.get('volume', ''), r.get('seq'))
+                                             row if isinstance(row, str) and row else None, None)
         if kind == 'complete' and r.get('op') and module not in RUNNER_MODULES:
             code = res.get('code')
             if code == FULL_CODE and isinstance(t, int) and (self.first_full is None or t < self.first_full[0]):
@@ -535,9 +556,39 @@ def judge_v1(rd, window, limit, reasons, sampler_streams=None):
     if sampler_streams is None:
         f.append('the sampler streams are not declared (--sampler-streams): a stream that never wrote cannot be told')
     for decl in (sampler_streams or ()):
+        if ':' in decl:
+            # One stream per identity (the sample's field value), owed from
+            # its first sample to its last, readable or not: the sampler
+            # names every holder it expects each sweep (unread when it
+            # cannot read it), so one read holder never covers another.
+            k, _, fld = decl.partition(':')
+            if not k or fld not in IDENT_FIELDS:
+                f.append('sampler stream %r is not "kind:field" with a field of %s' % (decl, ', '.join(IDENT_FIELDS)))
+                continue
+            vals = sorted(v for (kk, ff, v) in rd.ident_all if kk == k and ff == fld)
+            named = 0
+            for val in vals:
+                every = [p for p in rd.ident_all[(k, fld, val)] if start <= p <= end]
+                if not every:
+                    continue
+                named += 1
+                name = '%s %s' % (k, val)
+                pts = rd.ident_read.get((k, fld, val), set())
+                lo, hi = min(every), max(every)
+                o, bg = gaps(pts, lo, hi, limit)
+                streams[name] = {'from': rel(lo), 'to': rel(hi), 'max_gap_seconds': bg[1] - bg[0]}
+                if not any(lo <= p <= hi for p in pts):
+                    f.append('sampler stream %s: sampled from %s to %s, never read' % (name, rel(lo), rel(hi)))
+                    continue
+                for a, b in o[:MAX_NAMED]:
+                    f.append('sampler stream %s: observation gap of %d s (above the %d s limit) from %s to %s'
+                             % (name, b - a, limit, rel(a), rel(b)))
+            if not named:
+                f.append('declared sampler stream %s: no %s sample in the window names a %s' % (decl, k, fld))
+            continue
         k, _, n = decl.partition('@')
         if not k or (n and not (n.isdigit() and int(n) > 0)):
-            f.append('sampler stream %r is not "kind" or "kind@N"' % decl)
+            f.append('sampler stream %r is not "kind", "kind@N" or "kind:field"' % decl)
             continue
         keys = [(k, None)] if not n else [(k, i) for i in range(int(n))]
         for kk, slot in keys:
@@ -624,14 +675,14 @@ def fact_recorded(rd, fact, volume):
 
 def window_of(rd, t):
     """The master-fault window holding mono_ns t, or None."""
-    for a, b in rd.master_faults:
+    for a, b, _ in rd.master_faults:
         if t is not None and a <= t and (b is None or t <= b):
             return a, b
     return None
 
 
 def overlaps_fault(rd, lo, hi):
-    for a, b in rd.master_faults:
+    for a, b, _ in rd.master_faults:
         if lo is None or hi is None:
             continue
         if lo <= (b if b is not None else hi) and a <= hi:
@@ -707,9 +758,16 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
     return 'fail', ''
 
 
-def judge_v2(rd, expectations, reasons):
-    out = cond('met', product_invokes=rd.invokes, without_expect_row=rd.invokes_without_row, field=EXPECT_ROW_FIELD,
-               table=expectations, not_generated=rd.not_generated)
+def judge_v2(rd, expectations, reasons, session_volume=None):
+    # Exempt positively: only the session's declared volume (its setup and
+    # checkpoints) runs without rows. Every other product invoke is the
+    # generator's and must name a valid row.
+    for seq, x in list(rd.v2_invokes.items()):
+        rd.v2_invokes[seq] = x[:4] + (not (session_volume and x[2] == session_volume),)
+    not_generated = sum(1 for x in rd.v2_invokes.values() if not x[4])
+    without = sum(1 for x in rd.v2_invokes.values() if x[4] and x[3] is None)
+    out = cond('met', product_invokes=rd.invokes, without_expect_row=without, field=EXPECT_ROW_FIELD,
+               table=expectations, not_generated=not_generated, session_volume=session_volume)
     rows, err = load_table(expectations)
     if rows is None:
         out.update(status='not met', source='no table')
@@ -717,11 +775,10 @@ def judge_v2(rd, expectations, reasons):
                            'cannot be told a product FAIL or an INVALID generator' % err]
         reasons.append('V2: ' + out['findings'][0])
         return out
-    # Every generated invoke must name a row; every invoke that names one
-    # (generated or not) must name a row of the table, proposed, whose
-    # action lists the invoke's verb. A call the generator did not make
-    # (the session's setup and checkpoints) carries no row of its own and is
-    # counted (not_generated), not judged against one.
+    # Every invoke but the session volume's must name a row; every invoke
+    # that names one must name a row of the table, proposed, whose action
+    # lists the invoke's verb. The session volume's calls carry no row of
+    # their own and are counted (not_generated), not judged against one.
     defects = {'missing': [], 'unknown': [], 'not proposed': [], 'another action': []}
     bad_row = set()
     for seq, (_, verb, vol, rid, generated) in rd.v2_invokes.items():
@@ -763,7 +820,7 @@ def judge_v2(rd, expectations, reasons):
     counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
     fails, stuck, missing = [], [], {}
     busy = {}
-    pending = {}  # (volume, verb) -> the busy answers inside their bound, credited only when a later answer clears them
+    pending = {}  # (volume, verb, target) -> [(line, request)] busy answers inside their bound, credited only when settled
     settles = {}
     for t, of, cseq, outcome, code in rd.v2_completions:
         req = rd.v2_requests.get(of)
@@ -778,7 +835,8 @@ def judge_v2(rd, expectations, reasons):
         # snapshot_delete answers reflect the list slot, and only a non-busy
         # answer of the same kind clears it (I/O between busy answers on the
         # same volume does not restart the bound).
-        key = (vol, verb)
+        key = (vol, verb, rd.v2_targets.get(of))
+        req = rd.v2_requests.get(of)
         if code in BUSY_CODES:
             st = busy.get(key)
             if st is None:
@@ -788,16 +846,25 @@ def judge_v2(rd, expectations, reasons):
         else:
             st = busy.pop(key, None)
             state = (0, 0)
-            # A busy sequence is env only when it clears: a later answer
-            # that is not busy, within BUSY_MAX_S of its first busy answer.
-            for line in pending.pop(key, ()):
-                if st is not None and st[0] <= BUSY_MAX_ANSWERS and t is not None and t - st[1] <= BUSY_MAX_S * S:
+            # A busy sequence is env only when the same operation settles
+            # it: an ok for the same volume, verb and target (and request
+            # id, when given), within BUSY_MAX_ANSWERS answers and BUSY_MAX_S
+            # of its first busy answer. Any other answer to it (an unknown,
+            # a refusal), or a late ok, leaves a stuck intent.
+            for line, breq in pending.pop(key, ()):
+                late = st is None or st[0] > BUSY_MAX_ANSWERS or t is None or t - st[1] > BUSY_MAX_S * S
+                if outcome == 'ok' and breq == req and not late:
                     counts['inside'] += 1
+                    continue
+                counts['unknown'] += 1
+                if outcome != 'ok':
+                    why = 'answered %s%s after it, not an ok for the same operation' % (outcome, (' code %s' % code) if code else '')
+                elif breq != req:
+                    why = 'the ok after it is for request %s, not %s' % (req, breq)
                 else:
-                    counts['unknown'] += 1
-                    stuck.append(line + ': L2 stuck intent: cleared %.0f s after the first busy answer (env only while it '
-                                 'clears: at most %d answers or %d s)' % (((t - st[1]) / S) if st and t is not None else 0,
-                                                                           BUSY_MAX_ANSWERS, BUSY_MAX_S))
+                    why = 'settled %.0f s after the first busy answer' % (((t - st[1]) / S) if st and t is not None else 0)
+                stuck.append(line + ': L2 stuck intent: %s (env only until the same operation answers ok: at most %d '
+                             'answers and %d s)' % (why, BUSY_MAX_ANSWERS, BUSY_MAX_S))
         row = rows.get(rid) if rid else None
         if row is None or row.get('proposed', True) is False or of in bad_row:
             continue
@@ -819,14 +886,14 @@ def judge_v2(rd, expectations, reasons):
                    (' (env %s)' % '|'.join(row.get('env') or [])) if row.get('env') else '',
                    outcome, (' code %s' % code) if code else '', (': ' + why) if why else ''))
         if got == 'inside' and code in BUSY_CODES:
-            pending.setdefault(key, []).append(line)
+            pending.setdefault(key, []).append((line, req))
             continue
         counts[got] += 1
         if got == 'inside':
             continue
         (fails if got == 'fail' else stuck).append(line)
-    for key in sorted(pending):
-        for line in pending[key]:
+    for key in sorted(pending, key=str):
+        for line, _ in pending[key]:
             counts['unknown'] += 1
             stuck.append(line + ': L2 stuck intent: never cleared (the runner re-issues a busy answer at most %d times; '
                          'an exhausted sequence with no clearing answer is not credited as inside)' % BUSY_MAX_ANSWERS)
@@ -989,7 +1056,50 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
     return cond(status, findings=f, steps=steps)
 
 
+def attribute_restarts(rd):
+    """Types each unit_restart by the restart table. A master-fault window
+    runs from the runner's kill of the blockmaster to its restart's
+    completion + MASTER_EXIT_SLACK_S (open with no completion), many to one.
+      - a reason (the holder's last-exit record) outside the 75 class:
+        typed by it;
+      - a MASTER_REASONS reason, exit status 75, inside a window: typed
+        (by record);
+      - a MASTER_REASONS reason outside every window: UNKNOWN, named (the
+        renewal signal);
+      - another 75-class reason: UNKNOWN;
+      - no reason, exit status 75, inside a window: typed, "window, no
+        record", counted and named;
+      - no reason otherwise: UNKNOWN.
+    Sets rd.restarts_untyped (its list, and the renewal signals); returns
+    {fault seq: [(restart seq, 'record' | 'window, no record')]}."""
+    by_fault, untyped, renewal = {}, [], []
+    for ex, status, seq, vol, why in rd.unit_restarts:
+        hit = None
+        if status == MASTER_EXIT_STATUS and isinstance(ex, int):
+            for a, b, kseq in rd.master_faults:
+                if a <= ex and (b is None or ex <= b + MASTER_EXIT_SLACK_S * S):
+                    hit = kseq
+                    break
+        if why and status != MASTER_EXIT_STATUS:
+            continue
+        if why and why not in MASTER_REASONS:
+            untyped.append((seq, vol, status, '%s, a 75-class reason no master fault explains' % why))
+        elif why and hit is None:
+            untyped.append((seq, vol, status, '%s outside every master-fault window' % why))
+            renewal.append('%s seq %s (%s)' % (vol, seq, why))
+        elif hit is None:
+            untyped.append((seq, vol, status, 'no last-exit reason, outside every master-fault window' if status == MASTER_EXIT_STATUS
+                            else 'no last-exit reason'))
+        else:
+            by_fault.setdefault(hit, []).append((seq, 'record' if why else 'window, no record'))
+    rd.restarts_untyped = len(untyped)
+    rd.restarts_untyped_list = untyped
+    rd.renewal_signals = renewal
+    return by_fault
+
+
 def judge_v5(rd, share, reasons):
+    by_fault = attribute_restarts(rd)
     terminal = rd.restarts + rd.completions_not_ok
     untyped = rd.restarts_untyped + len(rd.completions_untyped)
     got = untyped / terminal if terminal else 0.0
@@ -1003,14 +1113,33 @@ def judge_v5(rd, share, reasons):
                unit_restarts=rd.restarts, unit_restarts_untyped=rd.restarts_untyped,
                completions_not_ok=rd.completions_not_ok, completions_untyped=len(rd.completions_untyped),
                excluded_after_full=len(rd.not_ok) - len(rd.counted),
-               lease_fence_attribution=lfa)
+               lease_fence_attribution=lfa,
+               unit_restarts_attributed=sum(len(v) for v in by_fault.values()),
+               unit_restarts_by_record=sum(1 for v in by_fault.values() for _, how in v if how == 'record'),
+               unit_restarts_window_no_record=sum(1 for v in by_fault.values() for _, how in v if how != 'record'),
+               renewal_signals=len(rd.renewal_signals),
+               master_exit_slack_seconds=MASTER_EXIT_SLACK_S)
+    if by_fault:
+        # Attributed, not acceptable in itself: the fault's seq is named so
+        # the exits stay traceable to it, and how each was typed.
+        reasons.append('V5 note: %d unit_restart(s) with exit %d attributed to master faults (inside the kill-to-restart '
+                       'window + %d s; %d by record, %d window, no record): %s'
+                       % (out['unit_restarts_attributed'], MASTER_EXIT_STATUS, MASTER_EXIT_SLACK_S,
+                          out['unit_restarts_by_record'], out['unit_restarts_window_no_record'],
+                          '; '.join('master fault seq %s: %d (unit_restart seq %s)'
+                                    % (k, len(v), ', '.join('%s %s' % x for x in v[:MAX_NAMED]) + (', ...' if len(v) > MAX_NAMED else ''))
+                                    for k, v in sorted(by_fault.items(), key=lambda kv: str(kv[0]))[:MAX_LISTED])))
     f = []
     if rd.restarts_untyped:
         # An untyped holder exit has no tolerance of its own: the share is
         # for answers, not for a relaunch nobody can attribute.
         out['status'] = 'not met'
-        f.append('%d of %d unit_restart records carry no %s (the holder\'s last-exit record): an untyped relaunch is never '
-                 'inside the share' % (rd.restarts_untyped, rd.restarts, EXIT_REASON_FIELD))
+        f.append('%d of %d unit_restart records are not typed by the restart table (the first: %s): an untyped relaunch '
+                 'is never inside the share' % (rd.restarts_untyped, rd.restarts,
+                                                '; '.join('seq %s %s exit %s: %s' % x for x in rd.restarts_untyped_list[:MAX_NAMED])))
+        if rd.renewal_signals:
+            f.append('%d holder exit(s) with a master-explained reason while no master fault was open (the renewal signal): %s'
+                     % (len(rd.renewal_signals), ', '.join(rd.renewal_signals[:MAX_NAMED])))
     if got > share:
         out['status'] = 'not met'
         ex = ', '.join('%s %s seq %s' % (v, o, s) for s, v, o in rd.completions_untyped[:5])
@@ -1084,7 +1213,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
     else:
-        conds['V2'] = judge_v2(rd, expectations, reasons)
+        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
     conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd)
@@ -1145,7 +1274,8 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
             'inputs': {'history': history, 'checks': checks, 'checkers': list(checkers), 'window_seconds': window_s,
                        'gap_limit_seconds': gap_limit_s, 'untyped_share': untyped_share,
                        'start_rcs': list(start_rcs), 'teardown_rcs': list(teardown_rcs), 'expectations': expectations,
-                       'sampler_streams': None if sampler_streams is None else list(sampler_streams)}}
+                       'sampler_streams': None if sampler_streams is None else list(sampler_streams),
+                       'session_volume': session_volume}}
 
 
 def main(argv):
@@ -1161,10 +1291,12 @@ def main(argv):
     p.add_argument('--expectations', help='the expectation table (packs/v3block/product/expectations.json); absent: V2 not met')
     p.add_argument('--sampler-streams', required=True,
                    help='the sampler streams the scenario declares, space separated: kind, or kind@N for slots 0..N-1')
+    p.add_argument('--session-volume', required=True,
+                   help='the session\'s declared volume: the one volume whose product calls carry no expectation row')
     p.add_argument('--json')
     a = p.parse_args(argv)
     v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
-              a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split())
+              a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume)
     text = json.dumps(v, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:

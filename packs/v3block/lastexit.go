@@ -72,8 +72,10 @@ func parseLastExit(out, pid string, status int) map[string]any {
 		return no(fmt.Sprintf("version %d", r.Version))
 	case r.Facts.PID != want:
 		return no(fmt.Sprintf("names pid %d, not the exited %d (an earlier exit's)", r.Facts.PID, want))
-	case r.Code == nil || *r.Code != status:
-		return no(fmt.Sprintf("code %v, not the exit status %d", r.Code, status))
+	case r.Code == nil:
+		return no("no code")
+	case *r.Code != status:
+		return no(fmt.Sprintf("code %d, not the exit status %d", *r.Code, status))
 	case r.Reason == "" || r.Reason == "unregistered":
 		return no(fmt.Sprintf("reason %q is not a registered reason", r.Reason))
 	}
