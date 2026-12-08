@@ -1184,7 +1184,6 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		lastExit              map[string]any
 		launchTS              int64
 		oldPID, oldStart, out string
-		exitReason            string
 		res                   map[string]any
 		launched              bool
 	}
@@ -1224,9 +1223,6 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		r := &relaunch{v: v, status: status, ago: ago, argv: argv, exitTS: now - ago.Nanoseconds(),
 			exitWall: exitWall, goneBy: goneBy, goneBoot: goneBoot, witness: v.ExitWitness, oldPID: v.PID, oldStart: v.PIDStart}
 		r.dueTS = r.exitTS + pol.restartSec().Nanoseconds()
-		if actx.Vars["record_holder_exit"] == "true" && status == 75 {
-			r.exitReason = readHolderLastExit(ctx, lim, v.Extra["exit_file"], v.Name, r.oldPID, status)
-		}
 		due = append(due, r)
 		wg.Add(1)
 		go func() {
@@ -1255,9 +1251,6 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 			"old_pid": x.oldPID, "old_start": x.oldStart, "launch": x.out, "exit_ts": x.exitTS, "due_ts": x.dueTS, "launch_ts": x.launchTS}
 		if v.PID != x.oldPID {
 			r["new_pid"], r["new_start"] = v.PID, v.PIDStart
-		}
-		if x.exitReason != "" {
-			r["last_exit_reason"] = x.exitReason
 		}
 		if d, ok := x.res["detail"]; ok {
 			r["detail"] = d

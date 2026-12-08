@@ -29,25 +29,15 @@ holder fan-out. It does not reproduce the 65-holder peak or qualify a
 multi-host deployment. Run only on a dedicated Linux test host with NVMe/TCP
 and the existing master-restart fixture prerequisites.
 
-## Reading the result
+## Evidence and pending judgment
 
-The overload judge writes a separate JSON verdict for baseline, 1x and 2x.
-It retains its safety, resource, response and coverage checks. L4 times
-each volume's probe recovery from the master reply. The reported outage
-duration runs from the kill invocation to that reply.
+The post-step probes read back the probe blocks, observe each holder, and
+verify every live volume. The teardown stops both background workers and
+the run's owned processes. The collection phase closes the typed history
+and saves the daemon logs.
 
-The runner reads the terminal JSON printed by the exiting holder from that
-launch's own log before relaunch. It accepts the reason only when the
-record's version, PID, volume and status match the exited holder. The judge
-pairs a status-75 exit with the declared master fault window, from kill
-invocation through five seconds after the restart reply. A master-related
-reason inside the window is attributed to the fault. An absent reason inside
-the window is counted as `window, no record`. An exit outside the window or
-an incompatible reason yields UNKNOWN. The five-second tail comes from the
-soak's measured attribution window. No whole-run latency or lease-end
-contract follows from this diagnostic tail.
-
-The post-step probes settle writes by reading their blocks, and the scenario
-observes and verifies each live volume. The scenario does not deliberately
-kill a holder or create a snapshot-delete intent. These operations have
-their own fault cells. The Draft has synthetic and fixture coverage only.
+The Draft collects evidence only. The overload verdict will use the shared
+[soak verdict helpers](https://github.com/pingqiu/sw-test-runner/pull/301)
+after they land. They will bind last-exit records to holder PIDs and
+attribute exits to declared master-fault windows. L-5 will use the recorded
+gRPC reply as the recovery anchor. This scenario has no lab result.

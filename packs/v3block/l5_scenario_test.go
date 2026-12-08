@@ -2,7 +2,6 @@ package v3block
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -31,9 +30,8 @@ func l5Scenario(t *testing.T) (*tr.Scenario, map[string]tr.Phase) {
 
 func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	scenario, phases := l5Scenario(t)
-	if scenario.Env["hold_1x"] != "15s" || scenario.Env["hold_2x"] != "30s" ||
-		scenario.Env["record_holder_exit"] != "true" {
-		t.Fatal("missing measured outage sizes or exit evidence")
+	if scenario.Env["hold_1x"] != "15s" || scenario.Env["hold_2x"] != "30s" {
+		t.Fatal("missing measured outage sizes")
 	}
 	for _, step := range []string{"baseline", "1x", "2x"} {
 		phase := phases["step-"+step]
@@ -62,13 +60,21 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 			t.Fatalf("%s fault actions: %v", step, faultActions)
 		}
 	}
-	if !phases["teardown"].Always || !phases["judge"].Always {
-		t.Fatal("teardown and judgment must run on failure")
-	}
-	for _, a := range phases["judge"].Actions {
-		if a.Action == "exec" && strings.Contains(a.Params["cmd"], "--cell restart") {
-			return
+	starts := map[string]string{}
+	for _, action := range phases["series-start"].Actions {
+		if action.Action == "v3_background" && action.Params["mode"] == "start" &&
+			action.Params["volumes"] == "{{ live_volumes }}" {
+			starts[action.Params["name"]] = action.Params["run"]
 		}
 	}
-	t.Fatal("missing overload restart judge")
+	if !reflect.DeepEqual(starts, map[string]string{"sampler": "v3_sample_resources", "probes": "v3_probe_series"}) {
+		t.Fatalf("sampler and probe producers: %v", starts)
+	}
+	if !phases["teardown"].Always || !phases["collect"].Always {
+		t.Fatal("teardown and collection must run on failure")
+	}
+	collect := phases["collect"].Actions
+	if len(collect) == 0 || collect[0].Action != "v3_history_end" {
+		t.Fatal("the bundle must close its typed history before collecting artifacts")
+	}
 }
