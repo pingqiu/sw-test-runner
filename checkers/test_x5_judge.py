@@ -534,6 +534,58 @@ class Red(unittest.TestCase):
         out = judge(twin_run(cuts=[dict(outcome='ok')] * 3, extra=extra), mode='none')
         self.assertUnknown(out, 'paced its cuts wrong')
 
+    def handles_twin(self, extra2, cuts=None):
+        busy = dict(code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})
+
+        def extra(s):
+            extra2(s)
+            s.cut(80 * S, **busy)  # the first cut's handle is held to 85 s
+        return judge(twin_run(cuts=cuts or [dict(outcome='ok')] * 3, extra=extra), mode='none')
+
+    def test_a_refused_restart_does_not_reset_the_handles(self):
+        # the holder kept running: its four handles are still held at 80 s
+        out = self.handles_twin(lambda s: s.restart(72 * S, outcome='refused', lat=S, result={'detail': 'refused'}))
+        self.assertNotIn('cut_handles_bound', rules(out), out)
+        self.assertUnknown(out, 'paced its cuts wrong')
+
+    def test_a_restart_completing_after_the_cut_does_not_reset_the_handles(self):
+        # invoked at 72 s, answered ok at 92 s: the cut at 80 s may have met the old incarnation
+        out = self.handles_twin(lambda s: s.restart(72 * S, outcome='ok', lat=20 * S))
+        self.assertNotIn('cut_handles_bound', rules(out), out)
+        self.assertUnknown(out, 'paced its cuts wrong')
+
+    def test_an_unknown_kill_does_not_reset_the_handles(self):
+        # (the judge's record 1 ends at that kill; the handle count is pinned directly)
+        busy = dict(code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})
+
+        def extra(s):
+            s.op(72 * S, 'kill', 'Env.Kill', S, outcome='unknown', result={},
+                 args={'process': PROCESS, 'volume': VOL, 'signal': 'KILL'}, volume='')
+            s.cut(80 * S, **busy)
+        recs = twin_run(cuts=[dict(outcome='ok')] * 3, extra=extra)
+        cuts = x5._ops(recs, 'cut', VOL)
+        at80 = next(i for i, c in cuts if i['mono_ns'] == 80 * S)
+        self.assertEqual(len(x5.live_handles(recs, VOL, cuts, at80)), 4)
+
+    def test_a_restart_completed_before_the_cut_resets_the_handles(self):
+        # the twin: an ok restart answered at 75 s, before the cut at 80 s: no live handle
+        out = self.handles_twin(lambda s: s.restart(72 * S, outcome='ok', lat=3 * S))
+        self.assertIn('cut_handles_bound', rules(out), out)
+
+    def test_refused_remote_full_cuts_hold_their_handles(self):
+        # an admitted cut holds its handle whatever its answer: four refused
+        # remote_full cuts in their lifetime, then handles_full: not judged
+        rf = dict(outcome='refused', code='remote_full')
+        out = self.handles_twin(lambda s: None, cuts=[rf] * 3)
+        self.assertNotIn('cut_handles_bound', rules(out), out)
+        self.assertIn('paced its cuts wrong', ' '.join(out['unknown']))
+
+    def test_an_earlier_cut_busy_refusal_holds_no_handle(self):
+        # cut-2 refused cut_busy (not admitted): three live handles at 80 s
+        cb = dict(outcome='refused', code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: in progress'})
+        out = self.handles_twin(lambda s: None, cuts=[dict(outcome='ok'), cb, dict(outcome='ok')])
+        self.assertIn('cut_handles_bound', rules(out), out)
+
     def test_a_cut_of_the_last_incarnation_holds_no_handle(self):
         busy = dict(code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})
         out = judge(twin_run(next_cut=busy), mode='none')

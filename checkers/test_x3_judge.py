@@ -113,7 +113,8 @@ class PauseMaster(unittest.TestCase):
                        launch_ts=T0 + (exit_s + 5) * S, at=T0 + 200 * S)
             self.series(h, v, exit_s + 1, exit_s + 5, False, '0', answered=False)
             self.series(h, v, exit_s + 5, 60, False, '2%02d' % i, 'master_wait')
-            self.series(h, v, 60, 80, True, '2%02d' % i)
+            self.series(h, v, 60, 62, False, '2%02d' % i, 'master_wait')  # inside the continue's window [59.99, 61.1]
+            self.series(h, v, 62, 80, True, '2%02d' % i)
             h.write(v, T0 + S, outcome='unknown', took=120 * S)
             for k in range(125, 128):
                 h.write(v, T0 + k * S)
@@ -202,9 +203,11 @@ class PauseMaster(unittest.TestCase):
         prompt = self.judged(self.hist(), back_s=10)
         self.assertEqual(prompt['verdict'], 'PASS', prompt)
         h = self.hist(restore_took=34 * S)
+        self.series(h, 'v001', 80, 120, False, '200', 'master_wait')  # observed not ready past 95.1 + 10 s
+        self.series(h, 'v001', 120, 125, True, '200')                  # the later recovery is kept
         j = self.judged(h, back_s=10)
         self.assertEqual(j['verdict'], 'FAIL', j)
-        self.assertIn('not ready again within back_bound = 10 s', ' '.join(j['fail']))
+        self.assertIn('v001 not ready again within back_bound = 10 s', ' '.join(j['fail']))
 
     def test_a_write_acknowledged_inside_the_continue_window_is_not_recovery(self):
         h = self.hist(restore_took=34 * S)
@@ -212,6 +215,65 @@ class PauseMaster(unittest.TestCase):
         h.write('v002', T0 + 70 * S)
         j = self.judged(h)
         self.assertIn('v002: no ok write after the continue', ' '.join(j['unknown']))
+
+    def with_late_recovery(self, h, at=96, to=110):
+        # the later successful recovery the twin keeps: every relaunch ready again after the continue
+        for i, v in enumerate(self.VOLS):
+            self.series(h, v, at, to, True, '2%02d' % i)
+        return h
+
+    def test_red_a_ready_read_inside_the_continue_window_is_unknown_with_the_recovery_kept(self):
+        # the restore answers at 95 s: the relaunch's ready reads at 62-80 s
+        # may precede the continue (a holder serving with no grant) or not;
+        # the later recovery at 96 s cannot settle them
+        h = self.with_late_recovery(self.hist(restore_took=34 * S))
+        j = self.judged(h)
+        self.assertEqual((j['verdict'], j['fail']), ('UNKNOWN', []), j)
+        self.assertIn('v001: a ready read 62.000 s after the master pause, from pid 200, lies inside the continue\'s window', ' '.join(j['unknown']))
+        # its twin, the continue witnessed at 61.1 s: the same reads pass
+        j = self.judged(self.with_late_recovery(self.hist()))
+        self.assertEqual(j['verdict'], 'PASS', j)
+
+    def test_red_a_write_acknowledged_inside_the_continue_window_past_the_deadline_is_unknown(self):
+        h = self.hist()
+        h.write('v001', T0 + 30 * S, took=30 * S + S // 2)  # invoked past H + slack, acknowledged at 60.5 s
+        j = self.judged(h)
+        self.assertEqual((j['verdict'], j['fail']), ('UNKNOWN', []), j)
+        self.assertIn('v001: write seq', ' '.join(j['unknown']))
+        self.assertIn('acknowledged inside the continue\'s window', ' '.join(j['unknown']))
+
+    def test_red_a_write_failing_between_the_earliest_and_latest_recovery_deadline_is_unknown(self):
+        h = self.hist()
+        h.write('v001', T0 + 90 * S + S // 2, outcome='unknown')  # back 30 s: deadline in [89.99, 91.1] s
+        j = self.judged(h, back_s=30)
+        self.assertEqual((j['verdict'], j['fail']), ('UNKNOWN', []), j)
+        self.assertIn('between the earliest and the latest back_bound deadline', ' '.join(j['unknown']))
+
+    def test_red_no_readiness_read_past_back_bound_is_unknown_not_a_fail(self):
+        # v002 is never read after 60 s; the history goes on (writes, unit records)
+        h = self.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v002' and r['mono_ns'] >= T0 + 60 * S)]
+        j = self.judged(h, back_s=30)
+        self.assertEqual((j['verdict'], j['fail']), ('UNKNOWN', []), j)
+        self.assertIn('v002: no readiness read past back_bound', ' '.join(j['unknown']))
+
+    def test_red_a_readiness_gap_before_a_late_recovery_is_unknown(self):
+        h = self.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v002' and r['mono_ns'] >= T0 + 60 * S)]
+        self.series(h, 'v002', 60, 70, False, '201', 'master_wait')
+        self.series(h, 'v002', 100, 105, True, '201')
+        j = self.judged(h, back_s=30)
+        self.assertEqual((j['verdict'], j['fail']), ('UNKNOWN', []), j)
+        self.assertIn('v002: readiness not covered after the continue', ' '.join(j['unknown']))
+
+    def test_red_a_covered_late_recovery_fails(self):
+        h = self.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v002' and r['mono_ns'] >= T0 + 60 * S)]
+        self.series(h, 'v002', 60, 100, False, '201', 'master_wait')
+        self.series(h, 'v002', 100, 105, True, '201')
+        j = self.judged(h, back_s=30)
+        self.assertEqual(j['verdict'], 'FAIL', j)
+        self.assertIn('v002 not ready again within back_bound = 30 s', ' '.join(j['fail']))
 
     def test_no_owner_start_time_before_the_pause_is_unknown(self):
         h = self.hist()
@@ -270,7 +332,7 @@ class PauseMaster(unittest.TestCase):
     def test_red_not_ready_again_within_back_bound_fails(self):
         h = self.hist()
         h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v002' and r['mono_ns'] >= T0 + 60 * S)]
-        h.ready('v002', T0 + 100 * S, False, 'master_wait', pid='201')
+        self.series(h, 'v002', 60, 101, False, '201', 'master_wait')
         j = self.judged(h, back_s=30)
         self.assertEqual(j['verdict'], 'FAIL', j)
         self.assertIn('v002 not ready again within back_bound', ' '.join(j['fail']))
@@ -406,6 +468,14 @@ class PauseHolder(unittest.TestCase):
         h = self.relaunched(self.base())
         h.write('v001', T0 + 90 * S, outcome='unknown')
         self.assertEqual(xj.judge(h.recs, 'pause_holder', checks=GREEN_CHECKS, reattach_s=30)['verdict'], 'PASS')
+
+    def test_red_a_write_failing_between_the_earliest_and_latest_window_end_is_unknown(self):
+        # the window ends in [59.99 + 35, 61.1 + 35] = [94.99, 96.1] s; later ok writes do not settle it
+        h = self.relaunched(self.base())
+        h.write('v001', T0 + 95 * S + S // 2, outcome='unknown')
+        j = xj.judge(h.recs, 'pause_holder', checks=GREEN_CHECKS, reattach_s=30)
+        self.assertEqual((j['verdict'], j['fail']), ('UNKNOWN', []), j)
+        self.assertIn('between the earliest and the latest end of the writer\'s error window', ' '.join(j['unknown']))
 
     def test_red_a_write_acknowledged_under_the_expired_lease_fails(self):
         h = self.relaunched(self.base())
@@ -725,8 +795,33 @@ class EveryFinding(unittest.TestCase):
         h.ready('v001', T0 + 100 * S, True, pid='200')
         self.has(self.master(h, back_s=20), 'unknown', 'v001 read ready again')
 
-    def test_the_history_ending_before_ready_again(self):
-        self.has(self.master(self.M.hist(restore_took=34 * S)), 'unknown', 'the history ends before it reads ready again')
+    def test_no_readiness_read_past_back_bound(self):
+        self.has(self.master(self.M.hist(restore_took=34 * S)), 'unknown', 'no readiness read past back_bound')
+
+    def test_a_ready_read_inside_the_continue_window(self):
+        self.has(self.master(self.M.hist(restore_took=34 * S)), 'unknown', 'lies inside the continue\'s window')
+
+    def test_a_write_acknowledged_inside_the_continue_window(self):
+        h = self.M.hist()
+        h.write('v001', T0 + 30 * S, took=30 * S + S // 2)
+        self.has(self.master(h), 'unknown', 'acknowledged inside the continue\'s window')
+
+    def test_a_write_failing_inside_the_recovery_deadline_window(self):
+        h = self.M.hist()
+        h.write('v001', T0 + 90 * S + S // 2, outcome='unknown')
+        self.has(self.master(h, back_s=30), 'unknown', 'between the earliest and the latest back_bound deadline')
+
+    def test_a_readiness_gap_after_the_continue(self):
+        h = self.M.hist()
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'ready' and r.get('volume') == 'v002' and r['mono_ns'] >= T0 + 60 * S)]
+        self.M.series(h, 'v002', 100, 105, True, '201')
+        self.has(self.master(h, back_s=30), 'unknown', 'v002: readiness not covered after the continue')
+
+    def test_a_holder_write_failing_inside_the_writer_deadline_window(self):
+        h = self.PH.relaunched(self.PH.base())
+        h.write('v001', T0 + 95 * S + S // 2, outcome='unknown')
+        self.has(xj.judge(h.recs, 'pause_holder', checks=GREEN_CHECKS, reattach_s=30), 'unknown',
+                 'between the earliest and the latest end of the writer\'s error window')
 
     def test_no_live_holder_await(self):
         h = Hist()
