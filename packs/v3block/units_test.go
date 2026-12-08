@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -162,8 +163,57 @@ func TestUnitReadFailsClosed(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: error %v, want one naming %q", name, err, c.want)
 		}
+		if actx.Vars[unitEvidenceVar] == "" {
+			t.Errorf("%s: the failed read left no %s mark for the judge phase", name, unitEvidenceVar)
+		}
 		if got := unitReads(t, actx, p, ""); len(got) != 0 {
 			t.Errorf("%s: records %+v written before the error", name, got)
+		}
+	}
+}
+
+// The judge phase's gate (v3_judgeable): the run is judged only when every
+// unit read succeeded and the teardown certified its cleanup. Then, and
+// only then, WORK/judgeable is written; otherwise one observe not_judgeable
+// names why and the action fails. A stale WORK/judgeable is removed first.
+func TestJudgeableOnlyWithCompleteUnitEvidenceAndACertifiedTeardown(t *testing.T) {
+	shortUnitSettle(t)
+	for name, c := range map[string]struct {
+		failedRead bool
+		check      fakeAnswer
+		want       string
+	}{
+		"complete":                      {false, ok("teardown=certified\n"), ""},
+		"a unit read failed":            {true, ok("teardown=certified\n"), "unit read failed"},
+		"teardown not certified":        {false, ok(""), "teardown"},
+		"the markers cannot be checked": {false, fakeAnswer{code: 3, errOut: "rm: cannot remove"}, "cannot be checked"},
+	} {
+		actx, p, e := faultSetup(t)
+		if c.failedRead {
+			if _, err := e.readUnits(context.Background(), actx, (&fakeNode{}).on("systemctl show", ok(unitShow(1, "active", "4300", "i4300", "exit=4242 75 1990000000000")))); err == nil {
+				t.Fatalf("%s: the read did not fail", name)
+			}
+		}
+		f := (&fakeNode{}).on("teardown.certified", c.check).on(": >", ok(""))
+		_, err := e.judgeable(context.Background(), actx, f)
+		if len(f.calls) == 0 || !strings.Contains(f.calls[0], `rm -f "$w/judgeable"`) {
+			t.Errorf("%s: calls %q: the stale mark is not removed first", name, f.calls)
+		}
+		recs := unitReads(t, actx, p, "not_judgeable")
+		if c.want == "" {
+			if err != nil || !f.issued(": >") || len(recs) != 0 {
+				t.Errorf("%s: error %v, marked %v, records %+v: want judgeable", name, err, f.issued(": >"), recs)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %v, want one naming %q", name, err, c.want)
+		}
+		if f.issued(": >") {
+			t.Errorf("%s: WORK/judgeable written", name)
+		}
+		if len(recs) != 1 || !strings.Contains(fmt.Sprint(recs[0].Result), c.want) {
+			t.Errorf("%s: records %+v, want one not_judgeable naming %q", name, recs, c.want)
 		}
 	}
 }

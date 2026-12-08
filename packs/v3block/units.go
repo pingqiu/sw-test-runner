@@ -328,3 +328,11 @@ func v3UnitRestarts(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 	return map[string]string{"value": tr.OutcomeOK, "restarts": strconv.Itoa(n)}, nil
 }
+
+// unitEvidenceVar marks a run with a failed unit read (red stub).
+const unitEvidenceVar = "unit_evidence_incomplete"
+
+// judgeable is the judge phase's gate (red stub).
+func (e opEnv) judgeable(ctx context.Context, actx *tr.ActionContext, node runner) (map[string]string, error) {
+	return nil, errors.New("v3_judgeable: not implemented")
+}

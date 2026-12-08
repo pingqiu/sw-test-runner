@@ -1167,7 +1167,7 @@ def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, he
         s.op(ci, 'fault_apply', '', CUT_LAT, result=res, args=args, op='Env.NetCut')
         s.op(hinv, 'fault_restore', '', S, result=hres, args=hargs, op='Env.NetUncut')
         for v in vols:
-            s.observe(cc + 26 * S, 'unit_restart', {'volume': v, 'exit_status': 75, 'restart_sec': 5})
+            s.observe(cc + 26 * S, 'unit_restart', {'volume': v, 'exit_status': 75, 'restart_sec': 5, 'exit_ts': cc + 20 * S})
         windows.append((set(vols), cc + FENCE_S * S, hinv + S + recover))
 
     def answer(v, t):
@@ -1319,7 +1319,8 @@ class Failover(unittest.TestCase):
     # control 6
     def test_red_a_second_relaunch_of_a_cut_volume_during_the_cut_fails_l2(self):
         def edit(s):
-            s.observe(cut_proven('2x') + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5})
+            s.observe(cut_proven('2x') + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5,
+                                                                   'exit_ts': cut_proven('2x') + 44 * S})
         out = fjudge(run_failover(edit=edit))
         self.assertOnly(out, 'L2', 'FAIL')
         self.assertTrue(any('second relaunch of cut volume v001' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
@@ -1334,8 +1335,43 @@ class Failover(unittest.TestCase):
 
     def test_a_cut_volume_exit_before_the_cut_is_undeclared(self):
         def edit(s):
-            s.observe(FSTEPS['2x'][0] + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5})
+            s.observe(FSTEPS['2x'][0] + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5,
+                                                                  'exit_ts': FSTEPS['2x'][0] + 44 * S})
         self.assertOnly(fjudge(run_failover(edit=edit)), 'L2', 'FAIL')
+
+    # Units are read in a batch just before the step's stop, so a unit
+    # restart is observed after the cut whenever its exit happened: it is
+    # attributed by its exit_ts. Twins observed at the same boundary: an
+    # exit before the cut is an undeclared exit, one inside the cut is the
+    # cut's relaunch; an exit time missing or not a time in the step is
+    # UNKNOWN.
+    def unit_read_at_the_stop(self, exit_ts, drop_key=False):
+        def edit(s):
+            for r in list(s.ev):
+                if r[2].get('verb') == 'unit_restart' and r[2]['result']['volume'] == 'v001' and r[0] > FSTEPS['2x'][0]:
+                    s.ev.remove(r)
+            res = {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5, 'exit_ts': exit_ts}
+            if drop_key:
+                del res['exit_ts']
+            s.observe(FSTEPS['2x'][1] - S, 'unit_restart', res)
+        return fjudge(run_failover(edit=edit))
+
+    def test_red_a_pre_cut_exit_read_after_the_cut_is_not_the_cut_relaunch(self):
+        out = self.unit_read_at_the_stop(FSTEPS['2x'][0] + 50 * S)
+        self.assertOnly(out, 'L2', 'FAIL')
+        self.assertTrue(any('without a declared kill' in f and 'v001' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_a_cut_exit_read_at_the_same_boundary_is_the_cut_relaunch(self):
+        out = self.unit_read_at_the_stop(cut_proven('2x') + 20 * S)
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        self.assertTrue(any('v001' in n and 'one declared relaunch' in n for n in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_red_a_unit_restart_without_a_usable_exit_ts_is_unknown(self):
+        for name, ts, drop in (('missing', None, True), ('not a number', 'soon', False), ('a bool', True, False),
+                               ('outside the step', FSTEPS['2x'][1] + 10 * S, False)):
+            out = self.unit_read_at_the_stop(ts, drop_key=drop)
+            self.assertEqual(out['lines']['L2']['verdict'], 'UNKNOWN', '%s: %s' % (name, out['lines']['L2']))
+            self.assertTrue(any('exit_ts' in u for u in out['lines']['L2']['findings']), '%s: %s' % (name, out['lines']['L2']))
 
     # control 8: both relays proven at 2x
     def test_red_2x_with_relay_b_proof_missing_from_the_probe_is_unknown(self):

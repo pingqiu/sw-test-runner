@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -232,8 +233,8 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 		t.Errorf("cut_every %q, want the load's maximum %d (a write load)", s.Env["cut_every"], capacityMaxCount)
 	}
 	jacts := s.Phases[idx["judge"]].Actions
-	if jacts[0].Action != "v3_run_header" || jacts[0].Params["deviation"] != "{{ deviation }}" || jacts[1].Action != "v3_history_end" {
-		t.Fatal("the judge phase must record the deviation, then close the history")
+	if jacts[0].Action != "v3_judgeable" || jacts[1].Action != "v3_run_header" || jacts[1].Params["deviation"] != "{{ deviation }}" || jacts[2].Action != "v3_history_end" {
+		t.Fatal("the judge phase must gate the run (v3_judgeable), record the deviation, then close the history")
 	}
 	judged := map[string]bool{}
 	for _, a := range jacts {
@@ -252,6 +253,53 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 	}
 	if !judged["baseline"] || !judged["1x"] || !judged["2x"] {
 		t.Fatalf("the overload judge runs for %v, want baseline, 1x and 2x", judged)
+	}
+}
+
+// A run with incomplete unit evidence or an uncertified teardown is not
+// judged, while its teardown, history end and collection still run: the
+// teardown marks WORK/teardown.certified only on exit 0; the judge phase
+// first runs v3_judgeable (WORK/judgeable only when judgeable), and every
+// checker or judge there exits 3 (UNKNOWN), writing no verdict, without it.
+func TestL6JudgesOnlyAJudgeableRun(t *testing.T) {
+	s, idx := l6Parse(t)
+	own := filepath.Join(t.TempDir(), "own.sh")
+	td := l6Step(t, s, idx, "teardown", "teardown")
+	for _, rc := range []int{0, 1} {
+		work := t.TempDir()
+		if err := os.WriteFile(own, []byte(fmt.Sprintf("exit %d\n", rc)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out := l6Guard(t, td, map[string]string{"OWN": own, "WORK": work})
+		_, err := os.Stat(filepath.Join(work, "teardown.certified"))
+		if code != rc || (rc == 0) != (err == nil) {
+			t.Errorf("teardown exit %d: step exit %d, teardown.certified present %v (%s): want it only after exit 0", rc, code, err == nil, out)
+		}
+	}
+	jacts := s.Phases[idx["judge"]].Actions
+	if jacts[0].Action != "v3_judgeable" || jacts[0].Node != "host" {
+		t.Fatalf("the judge phase's first action is %s, want v3_judgeable on the host", jacts[0].Action)
+	}
+	kinds := map[string]bool{}
+	gated := 0
+	for _, a := range jacts[1:] {
+		kinds[a.Action] = true
+		if a.Action != "exec" || !strings.Contains(a.Params["cmd"], "python3") {
+			continue
+		}
+		work, outDir := t.TempDir(), t.TempDir()
+		code, out := l6Guard(t, a, map[string]string{"WORK": work, "OUT": outDir, "HIST": filepath.Join(work, "none.jsonl")})
+		left, _ := os.ReadDir(outDir)
+		if code != 3 || !strings.Contains(out, "not judgeable") || len(left) != 0 {
+			t.Errorf("without WORK/judgeable: exit %d, %d files written (%s), want exit 3 and none: %s", code, len(left), out, a.Params["cmd"])
+		}
+		gated++
+	}
+	if gated != 4 {
+		t.Errorf("%d checkers or judges gated, want 4 (history checks, baseline, 1x, 2x)", gated)
+	}
+	if !kinds["v3_history_end"] || !kinds["collect_path"] || !kinds["v3_run_header"] {
+		t.Errorf("the judge phase must still close the history and collect: %v", kinds)
 	}
 }
 

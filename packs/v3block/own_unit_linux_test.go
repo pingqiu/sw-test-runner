@@ -25,7 +25,8 @@ const ownTestUnit = "[Unit]\nStartLimitIntervalSec=600\nStartLimitBurst=10\nDesc
 // exists. systemctl records each call; show answers the main pid,
 // ActiveState, Description and LoadState (loaded while a Description is
 // known) from files; stop kills the main pid, or fails with
-// FAKE_SD_STOP_FAIL.
+// FAKE_SD_STOP_FAIL. With FAKE_SD_SHOW_FAIL_AFTER_STOP, show ActiveState
+// prints its answer but exits 1 once a stop ran.
 func fakeSystemd(t *testing.T) (string, []string) {
 	t.Helper()
 	d := t.TempDir()
@@ -41,7 +42,8 @@ echo $! > "$FAKE_SD/mainpid"
 echo "$*" >> "$FAKE_SD/calls"
 case "$1 $3" in
   'show MainPID'|'show ExecMainPID') cat "$FAKE_SD/mainpid" 2> /dev/null || echo 0 ;;
-  'show ActiveState') cat "$FAKE_SD/active" 2> /dev/null || echo inactive ;;
+  'show ActiveState') cat "$FAKE_SD/active" 2> /dev/null || echo inactive
+    [ -n "${FAKE_SD_SHOW_FAIL_AFTER_STOP:-}" ] && [ -e "$FAKE_SD/stopped" ] && exit 1 ;;
   'show Description') cat "$FAKE_SD/desc" 2> /dev/null || echo ;;
   'show LoadState') if [ -e "$FAKE_SD/desc" ]; then echo loaded; else echo not-found; fi ;;
 esac
@@ -49,6 +51,7 @@ if [ "$1" = stop ]; then
   [ -n "${FAKE_SD_STOP_FAIL:-}" ] && exit 1
   p=$(cat "$FAKE_SD/mainpid" 2> /dev/null)
   case "$p" in ''|0|*[!0-9]*) ;; *) kill "$p" && echo "stop killed $p" >> "$FAKE_SD/calls" ;; esac
+  : > "$FAKE_SD/stopped"
 fi
 exit 0
 `
@@ -330,5 +333,36 @@ func TestOwnTeardownStopFailureIsNotCertified(t *testing.T) {
 	out, code = own(t, append(env, "NVME_SYSFS="+t.TempDir(), "FAKE_SD_STOP_FAIL=1"), "teardown", work, tok, "nqn.x:t-")
 	if code == 0 || !strings.Contains(out, "not certified") {
 		t.Fatalf("teardown with a failing stop: %d %q", code, out)
+	}
+}
+
+// A unit not certified stopped would start its holder again: the teardown
+// never signals that holder and is not certified (exit 1 keeps the claim). Rows:
+// the stop fails (the unit and its holder live on), and the stop succeeds
+// but the show after it fails (its "inactive" on stdout is not evidence).
+func TestOwnTeardownNeverSignalsAnUncertifiedUnitsHolder(t *testing.T) {
+	needLinux(t)
+	for _, c := range []struct {
+		name, knob, want string
+		alive            bool
+	}{
+		{"stop fails", "FAKE_SD_STOP_FAIL=1", "not signalled", true},
+		{"show after the stop fails", "FAKE_SD_SHOW_FAIL_AFTER_STOP=1", "cannot be read", false},
+	} {
+		work, tok, unitFile := unitRun(t)
+		sd, env := fakeSystemd(t)
+		out, code := own(t, env, "spawn", work, tok, "blockvolume-a-v001", "--unit", unitFile, "--", "sleep", "60")
+		if code != 0 {
+			t.Fatalf("%s: spawn: %d %q", c.name, code, out)
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(readFile(t, filepath.Join(sd, "mainpid"))))
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		out, code = own(t, append(env, "NVME_SYSFS="+t.TempDir(), c.knob), "teardown", work, tok, "nqn.x:t-")
+		if code == 0 || !strings.Contains(out, c.want) {
+			t.Errorf("%s: teardown %d, want not certified (exit 1, which keeps the claim) naming %q:\n%s", c.name, code, c.want, out)
+		}
+		if alive := syscall.Kill(pid, 0) == nil; c.alive && !alive {
+			t.Errorf("%s: the holder (pid %d) of a unit not certified stopped was signalled", c.name, pid)
+		}
 	}
 }
