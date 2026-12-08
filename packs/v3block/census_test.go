@@ -294,3 +294,31 @@ func TestANetCutInAnAlwaysPhaseIsRefusedAtLoad(t *testing.T) {
 		}
 	}
 }
+
+// The census of the build of record (seaweedfs 8ac17a92, seaweed-block/):
+// testdata/census-8ac17a92 holds its head-write-census.json and
+// head_cause.go as read there. net_cut's lists agree with it, the check
+// v3_census_check runs against the product under test (the L-6 run at that
+// build stopped on it while write_causes lacked list-publish, list-advance
+// and snapshot-delete-intent).
+func TestNetCutCausesMatchTheBuildOfRecord(t *testing.T) {
+	nc := loadNetCutCauses(t)
+	raw, err := os.ReadFile("testdata/census-8ac17a92/head-write-census.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl, err := os.ReadFile("testdata/census-8ac17a92/head_cause.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	census, err := censusCauses(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(census) != 21 {
+		t.Fatalf("the build of record's census has %d rows, want 21", len(census))
+	}
+	for _, d := range causeDrift(census, declaredCauses(string(decl)), nc) {
+		t.Errorf("at 8ac17a92: %s", d)
+	}
+}
