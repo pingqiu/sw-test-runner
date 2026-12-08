@@ -340,12 +340,6 @@ LEASE_EXPIRED_EXIT = 75
 HOLD_MIN_S = 30 + 20
 # The v1.1.3 known issue L3 counts in the failover cell (exact text only):
 # OWNER 144, untyped in v1.1.3 and a typed BUSY answer from v1.1.4.
-# The product code commit, and the docs-only head of the corresponding draft.
-# Add the upstream merge commit if it is squashed.
-TYPED_BUSY_COMMITS = frozenset((
-    '7ee43b691f7d887c4e34d1adecdfd2cefd85689e',
-    'c3b9f3e7f913600370b5bf80141783076051d6f0',
-))
 REGRANT_BUSY = 'workspace lease: authority writer busy; retry'
 REGRANT_BUSY_RULING = ('OWNER 144: the untyped re-grant busy answer is the v1.1.3 known issue; '
                        'the v1.1.4 typed-BUSY item answers it typed (BUSY)')
@@ -647,18 +641,10 @@ def p1_in(recs):
 
 
 def typed_busy_build(recs):
-    """A pinned product build or ancestry recorded in its run header."""
+    """The run header reports both signals from the master build commit."""
     header = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None)
-    facts = (header.get('result') or {}) if header else {}
-    if facts.get('typed_busy_build') is True:
-        return True
-    sha = facts.get('product_sha')
-    if isinstance(sha, str) and sha in TYPED_BUSY_COMMITS:
-        return True
-    contains = facts.get('product_contains')
-    return isinstance(contains, list) and any(
-        isinstance(sha, str) and sha in TYPED_BUSY_COMMITS for sha in contains
-    )
+    return bool(header and (header.get('result') or {}).get('typed_busy_build') is True)
+
 
 def served_since(recs, vol, launch_ns, before):
     """The first record after launch_ns and before `before` that shows vol's
@@ -1674,8 +1660,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
                 raise Unjudged('the renewal cell needs the step\'s renewer records (--renewals)')
             rs = read_renewals(renewals)
             _, stop, _ = renewal_span(rs)
-            busy_in_renewer_build = any(r['op'] == 'start' and r.get('typed_busy_build') is True for r in rs)
-            known_r = None if busy_fixed or busy_in_renewer_build else []
+            known_r = None if busy_fixed else []
             f, n = renewal_answers(rs, rows, stop, known_r)
             out['lines']['L3'] = merge_line(out['lines']['L3'], f, n)
             if known_r and out['lines']['L3']['verdict'] == PASS:

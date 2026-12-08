@@ -328,7 +328,7 @@ func main() {
 		}
 		close(trigger)
 	}()
-	setup := &Setup{TypedBusyBuild: busyKind.Descriptor().Values().ByNumber(6) != nil}
+	setup := &Setup{BusyDescriptor: busyKind.Descriptor().Values().ByNumber(6) != nil}
 	now := func() int64 { return time.Now().UnixNano() }
 	runErr := Run(trigger, rec, len(vs), now, setup, func(ctx context.Context, wg *sync.WaitGroup) {
 		for _, v := range vs {

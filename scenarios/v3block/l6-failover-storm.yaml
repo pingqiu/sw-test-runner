@@ -297,21 +297,17 @@ phases:
       - action: exec
         node: host
         timeout: 10s
+        save_as: master_product_sha
+        env.WORK: "{{ work }}"
+        cmd: cat "$WORK/product.sha"
+      - action: exec
+        node: host
+        timeout: 10s
         save_as: typed_busy_build
         env.SRC: "{{ product_src }}"
-        env.WORK: "{{ work }}"
-        cmd: |
-          set -eu
-          sha=$(cat "$WORK/product.sha")
-          prefix=$(git -C "$SRC" rev-parse --show-prefix)
-          proto=$(git -C "$SRC" show "$sha:${prefix}core/rpc/proto/workspace.proto")
-          service=$(git -C "$SRC" show "$sha:${prefix}core/host/master/workspace_service.go")
-          if printf '%s\n' "$proto" | grep -Eq 'BUSY[[:space:]]*=[[:space:]]*6;' &&
-             printf '%s\n' "$service" | grep -q 'WorkspaceLeaseRefusal_BUSY'; then
-            printf 'true\n'
-          else
-            printf 'false\n'
-          fi
+        env.SHA: "{{ master_product_sha }}"
+        env.CHECK: "{{ runner_src }}/scenarios/v3block/typed-busy-build.sh"
+        cmd: bash "$CHECK" "$SRC" "$SHA"
       # FM's and C5's HEAD-write causes against the census of the product
       # built above, before any cut (a net_cut scenario without it is
       # refused at load).
@@ -572,6 +568,7 @@ phases:
       - action: v3_run_header
         node: host
         product_loop_interval: ""
+        product_sha: "{{ master_product_sha }}"
         typed_busy_build: "{{ typed_busy_build }}"
         deviation: "{{ deviation }}"
       - action: v3_history_end

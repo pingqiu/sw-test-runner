@@ -231,6 +231,25 @@ phases:
           d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
           (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
           cat "$WORK/product.sha"
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: master_product_sha
+        env.WORK: "{{ work }}"
+        cmd: cat "$WORK/product.sha"
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: typed_busy_build
+        env.SRC: "{{ product_src }}"
+        env.SHA: "{{ master_product_sha }}"
+        env.CHECK: "{{ runner_src }}/scenarios/v3block/typed-busy-build.sh"
+        cmd: bash "$CHECK" "$SRC" "$SHA"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        product_sha: "{{ master_product_sha }}"
+        typed_busy_build: "{{ typed_busy_build }}"
       # The loader host: its own run directory and claim (its teardown is its
       # own), and v3renew built in its product checkout (as v3ctl is built).
       - action: exec
