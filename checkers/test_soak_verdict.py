@@ -1892,13 +1892,50 @@ class RgShortRow(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
+    def test_green_history_checks_own_1h_answer_is_accepted(self):
+        # RG's real answer on a 1 h series (history_check.py with the
+        # product reader), not a hand-written one: the parser takes it.
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        d = tempfile.mkdtemp(prefix='soakv-rg-')
+        try:
+            recs, base = [], 100 * S
+
+            def add(r, t):
+                recs.append(dict(r, seq=len(recs) + 1, mono_ns=base + int(t * S)))
+            add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start',
+                 'result': {'interval_seconds': 60, 'start_token': 't1'}}, 0)
+            for i in range(61):
+                add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+                     'result': {'kind': 'holder', 'state': 'active', 'holder': 'blockvolume-h1', 'server': 'h1', 'pid': 11,
+                                'start': '22', 'volume': 'v01', 'rss_bytes': 50 << 20, 'heap_inuse_bytes': 10 << 20, 'fds': 20,
+                                'threads': 12, 'wal_retained_lsns': 5, 'store_allocated_bytes': 4096,
+                                'store_apparent_bytes': 4096, 'store_block_bytes': 4096, 'tick': i + 1}}, i * 60)
+                add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+                     'result': {'kind': 'volume', 'state': 'active', 'volume': 'v01', 'objects': 100, 'tick': i + 1}}, i * 60 + 0.1)
+            add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end',
+                 'result': {'stopped_by': 'until', 'samples': 122, 'start_token': 't1'}}, 3700)
+            add({'kind': 'end', 'result': {'open_invocations': 0}}, 3701)
+            hist, out = os.path.join(d, 'h.jsonl'), os.path.join(d, 'c.json')
+            with open(hist, 'w', encoding='utf-8') as fh:
+                fh.write(''.join(json.dumps(r) + chr(10) for r in recs))
+            subprocess.run([sys.executable, '-I', os.path.join(here, 'history_check.py'), hist, '--json', out, '--product',
+                            os.path.join(here, '..', 'packs', 'v3block', 'product'), '--checkers', 'RG'],
+                           capture_output=True, check=False)
+            with open(out, encoding='utf-8') as fh:
+                self.assertEqual(json.load(fh)['RG']['verdict'], 'UNKNOWN')
+            ok, why = sv.judge_rg_short(out)
+            self.assertTrue(ok, why)
+        finally:
+            shutil.rmtree(d)
+
     def test_the_scenario_passes_the_flag_only_when_asked(self):
         y = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scenarios', 'v3block', 'soak-24h.yaml')
         with open(y, encoding='utf-8') as fh:
             s = fh.read()
         self.assertIn('  rg_short: ""\n', s)
         self.assertIn('env.RG_SHORT: "{{ rg_short }}"', s)
-        self.assertIn('${RG_SHORT:+--rg-short}', s)
+        self.assertIn('$([ "$RG_SHORT" = true ] && echo --rg-short)', s)
         self.assertIn('checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"', s)
 
 
