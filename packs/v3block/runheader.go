@@ -2,7 +2,10 @@ package v3block
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,13 +40,16 @@ var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_finger
 // cell's items as not applicable rather than unexercised.
 var runHeaderGiven = []string{"upgrade_back"}
 
-// runHeaderCommitLists are recorded whenever a step gives the param, as a
-// list of commit ids (space separated; empty: an empty list): product_contains,
-// the commits a judge names (P1's merge commit) that the built checkout
+// runHeaderCommitFiles are commit lists read from a file a step names:
+// product_contains_file, the probe's output ($WORK/product-contains), the
+// commits a judge names (P1's merge commit) that the build's own commit
 // contains, written on the box from that checkout (git merge-base
-// --is-ancestor), never declared by hand. A word that is not a commit id
-// refuses the step.
-var runHeaderCommitLists = []string{"product_contains"}
+// --is-ancestor against product.sha, the binaries' clean vcs stamp), never
+// declared by hand. Recorded as product_contains, a list (an empty file: an
+// empty list, verified none in); no file: the field absent, the build's
+// contents not probed. A word that is not a commit id, or a file that
+// cannot be read, refuses the step. product_contains itself is no param.
+var runHeaderCommitFiles = map[string]string{"product_contains_file": "product_contains"}
 
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
@@ -116,19 +122,29 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			res[k] = v
 		}
 	}
-	for _, k := range runHeaderCommitLists {
-		v, ok := act.Params[k]
+	for param, field := range runHeaderCommitFiles {
+		if _, ok := act.Params[field]; ok {
+			return nil, fmt.Errorf("v3_run_header: %s is not a param: it is read from %s, the probe's output", field, param)
+		}
+		path, ok := act.Params[param]
 		if !ok {
 			continue
 		}
+		raw, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // not probed: the field absent, never an empty list
+		}
+		if err != nil {
+			return nil, fmt.Errorf("v3_run_header: %s %s: %v", param, path, err)
+		}
 		ids := []string{}
-		for _, c := range strings.Fields(v) {
+		for _, c := range strings.Fields(string(raw)) {
 			if !commitID.MatchString(c) {
-				return nil, fmt.Errorf("v3_run_header: %s names %q, not a commit id (7 to 64 lowercase hex digits)", k, c)
+				return nil, fmt.Errorf("v3_run_header: %s names %q, not a commit id (7 to 64 lowercase hex digits)", path, c)
 			}
 			ids = append(ids, c)
 		}
-		res[k] = ids
+		res[field] = ids
 	}
 	for _, k := range runHeaderGiven {
 		if v, ok := act.Params[k]; ok {

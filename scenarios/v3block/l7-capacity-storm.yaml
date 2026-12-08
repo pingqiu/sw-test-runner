@@ -61,7 +61,11 @@
 # at most (baseline_min_ok + N) cuts of cut_every 4 MiB chunks, under half
 # the store, so 1x starts with room to fill.
 #
-#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+# product_src is the seaweed-block module inside a full-history
+# seaweedfs/seaweedfs checkout (a blobless clone serves; a shallow one is
+# refused: the build's contents are read from its history):
+#
+#   swblock run -env product_src=/path/seaweedfs/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l7a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l7-capacity-storm.yaml
 #
@@ -78,11 +82,10 @@ env:
   product_src: ""
   runner_src: ""
   weed: ""
-  # The commits the judges name, each read on the box against the built
-  # checkout (product_contains below): P1's merge commit, the overload
+  # The commits the judges name, each read on the box against the build's
+  # commit (the build phase's probe): P1's merge commit, the overload
   # judge's P1_MERGE_COMMIT (product PR 13542).
   p1_merge_commit: "3fe7854066236441f5c720d9922743585a5a172d"
-  product_contains: ""
   # The store's declared version: U5 and the put refused just after the
   # add were measured on 4.52 and 4.56; this cell runs 4.56.
   weed_version: "4.56"
@@ -277,28 +280,45 @@ phases:
           d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
           (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
           cat "$WORK/product.sha"
-      # The build's contents: the judges' commits the built checkout
-      # contains (git merge-base --is-ancestor against its HEAD; a commit it
-      # does not know refuses the run). The judge phase's run header records
-      # them; the capacity judge reads P1 in from it.
+      # The build's contents: the judges' commits that the build's own commit
+      # contains (git merge-base --is-ancestor against $WORK/product.sha,
+      # which each product binary's clean vcs stamp must equal; full history
+      # only), written to $WORK/product-contains. Any doubt refuses the run
+      # and writes no file. The judge phase's run header reads the file; the
+      # capacity judge reads P1 in from it.
       - action: exec
         node: host
         timeout: 30s
-        save_as: product_contains
         env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
         env.COMMITS: "{{ p1_merge_commit }}"
         cmd: |
           set -u
-          out=""
+          refuse() { echo "the build's contents cannot be told: $*" >&2; exit 2; }
+          out="$WORK/product-contains"
+          rm -f "$out" "$out.tmp"
+          built=$(cat "$WORK/product.sha") || refuse "no product.sha"
+          printf '%s\n' "$built" | grep -Eqx '[0-9a-f]{40}' || refuse "product.sha '$built' is not a commit id"
+          for b in blockmaster blockvolume sw-block; do
+            m=$(go version -m "$WORK/bin/$b" 2>&1) || refuse "go version -m $b: $m"
+            rev=$(printf '%s\n' "$m" | awk '$1 == "build" && $2 ~ /^vcs[.]revision=/ { sub(/^vcs[.]revision=/, "", $2); print $2 }')
+            mod=$(printf '%s\n' "$m" | awk '$1 == "build" && $2 ~ /^vcs[.]modified=/ { sub(/^vcs[.]modified=/, "", $2); print $2 }')
+            [ "$rev" = "$built" ] || refuse "$b vcs.revision '$rev' is not the build's $built"
+            [ "$mod" = false ] || refuse "$b vcs.modified '$mod': not a clean build of $built"
+          done
+          shallow=$(git -C "$SRC" rev-parse --is-shallow-repository 2>&1) || refuse "git rev-parse: $shallow"
+          [ "$shallow" = false ] || refuse "a shallow history ($shallow): ancestry cannot be read"
+          ids=""
           for c in $COMMITS; do
-            git -C "$SRC" merge-base --is-ancestor "$c" HEAD; rc=$?
+            git -C "$SRC" merge-base --is-ancestor "$c" "$built"; rc=$?
             case $rc in
-              0) out="$out $c" ;;
+              0) ids="$ids $c" ;;
               1) ;;
-              *) echo "commit $c: git merge-base exit $rc: the build's contents cannot be told" >&2; exit 2 ;;
+              *) refuse "commit $c: git merge-base exit $rc" ;;
             esac
           done
-          echo $out
+          printf '%s\n' "${ids# }" > "$out.tmp" && mv "$out.tmp" "$out" || refuse "cannot write $out"
+          cat "$out"
 
   - name: store
     actions:
@@ -547,12 +567,12 @@ phases:
   - name: judge
     always: true
     actions:
-      # The build's contents (product_contains, saved in the build phase;
-      # empty when the run stopped before it: none in).
+      # The build's contents (the build phase's probe output; no file when
+      # the run stopped before it: not probed, never none in).
       - action: v3_run_header
         node: host
         product_loop_interval: ""
-        product_contains: "{{ product_contains }}"
+        product_contains_file: "{{ work }}/product-contains"
       - action: v3_history_end
         node: host
       - action: collect_path
