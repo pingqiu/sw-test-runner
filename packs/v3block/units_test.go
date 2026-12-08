@@ -11,10 +11,11 @@ import (
 )
 
 // unitShow is one read of v1's unit (readUnitView's command): the host
-// clock at 2000 s, the recorded holder 4242 (start 100) started at 1900 s.
-func unitShow(restarts int, active, main string, rest ...string) string {
-	return strings.Join(append([]string{"NRestarts=" + strconv.Itoa(restarts), "ActiveState=" + active, "MainPID=" + main, "now=2000000000000",
-		"inc=4242 100", "start=4242 1900000000000"}, rest...), "\n") + "\n"
+// clock at 2000 s, the recorded holder 4242 (start 100) started at 1900 s
+// in invocation i4242; inv is the unit's InvocationID now.
+func unitShow(restarts int, active, main, inv string, rest ...string) string {
+	return strings.Join(append([]string{"NRestarts=" + strconv.Itoa(restarts), "ActiveState=" + active, "MainPID=" + main, "InvocationID=" + inv, "now=2000000000000",
+		"inc=4242 100", "start=4242 1900000000000 i4242"}, rest...), "\n") + "\n"
 }
 
 func unitReads(t *testing.T, actx *tr.ActionContext, p string, verb string) []tr.HistoryRecord {
@@ -33,8 +34,8 @@ func unitReads(t *testing.T, actx *tr.ActionContext, p string, verb string) []tr
 // holder moved to the new start, no holder_exit.
 func TestUnitRestartIsReadFromTheUnit(t *testing.T) {
 	actx, p, e := faultSetup(t)
-	f := (&fakeNode{}).on("systemctl show", ok(unitShow(1, "active", "4300",
-		"inc=4300 130", "exit=4242 75 1990000000000", "start=4300 1995000000000")))
+	f := (&fakeNode{}).on("systemctl show", ok(unitShow(1, "active", "4300", "i4300",
+		"inc=4300 130", "exit=4242 75 1990000000000", "start=4300 1995000000000 i4300")))
 	n, err := e.readUnits(context.Background(), actx, f)
 	if err != nil || n != 1 {
 		t.Fatalf("readUnits: %d %v", n, err)
@@ -72,7 +73,7 @@ func TestUnitRestartIsReadFromTheUnit(t *testing.T) {
 // holder_exit with that status, once, and no unit_restart.
 func TestUnitPreventedExitIsAHolderExit(t *testing.T) {
 	actx, p, e := faultSetup(t)
-	f := (&fakeNode{}).on("systemctl show", ok(unitShow(0, "failed", "0", "exit=4242 78 1990000000000")))
+	f := (&fakeNode{}).on("systemctl show", ok(unitShow(0, "failed", "0", "i4242", "exit=4242 78 1990000000000")))
 	for i := 0; i < 2; i++ {
 		if n, err := e.readUnits(context.Background(), actx, f); err != nil || n != 0 {
 			t.Fatalf("read %d: %d %v", i, n, err)
@@ -99,7 +100,7 @@ func TestUnitPreventedExitIsAHolderExit(t *testing.T) {
 // A unit waiting out its RestartSec (activating) records nothing yet.
 func TestUnitRestartPendingRecordsNothing(t *testing.T) {
 	actx, p, e := faultSetup(t)
-	f := (&fakeNode{}).on("systemctl show", ok(unitShow(0, "activating", "0", "exit=4242 75 1999000000000")))
+	f := (&fakeNode{}).on("systemctl show", ok(unitShow(0, "activating", "0", "i4242", "exit=4242 75 1999000000000")))
 	if n, err := e.readUnits(context.Background(), actx, f); err != nil || n != 0 {
 		t.Fatalf("%d %v", n, err)
 	}
@@ -136,19 +137,25 @@ func TestUnitReadRefusesWhatItCannotTie(t *testing.T) {
 // whose last start has no exit record.
 // R3: a malformed start or exit line, and a restart whose earlier start has
 // no exit record.
+// C3: the unit's snapshot is coherent with the ledger: its InvocationID is
+// the one the last start recorded, a running unit's MainPID is the last
+// start's pid, and every start has its start record.
 func TestUnitReadFailsClosed(t *testing.T) {
 	shortUnitSettle(t)
 	for name, c := range map[string]struct {
 		a    fakeAnswer
 		want string
 	}{
-		"R1 ledger gap: one restart, one start": {ok(unitShow(1, "active", "4300", "exit=4242 75 1990000000000")), "ledger gap"},
-		"R1 ledger gap: no restart, two starts": {ok(unitShow(0, "active", "4300", "inc=4300 130", "exit=4242 75 1990000000000")), "ledger gap"},
-		"R2 exit.fail":                          {ok(unitShow(0, "active", "4242", "fail=pid 4242: EXIT_CODE=odd EXIT_STATUS=x")), "exit.fail"},
-		"R2 stopped, last start no exit record": {ok(unitShow(0, "failed", "0")), "no exit record"},
-		"R3 malformed start line":               {ok(unitShow(0, "active", "4242", "start=4242 soon")), "malformed"},
-		"R3 malformed exit line":                {ok(unitShow(0, "activating", "0", "exit=4242 75")), "malformed"},
-		"R3 restart, earlier start no exit":     {ok(unitShow(1, "active", "4300", "inc=4300 130", "start=4300 1995000000000")), "no exit record"},
+		"R1 ledger gap: one restart, one start": {ok(unitShow(1, "active", "4300", "i4300", "exit=4242 75 1990000000000")), "ledger gap"},
+		"R1 ledger gap: no restart, two starts": {ok(unitShow(0, "active", "4300", "i4300", "inc=4300 130", "exit=4242 75 1990000000000")), "ledger gap"},
+		"R2 exit.fail":                          {ok(unitShow(0, "active", "4242", "i4242", "fail=pid 4242: EXIT_CODE=odd EXIT_STATUS=x")), "exit.fail"},
+		"R2 stopped, last start no exit record": {ok(unitShow(0, "failed", "0", "i4242")), "no exit record"},
+		"R3 malformed start line":               {ok(unitShow(0, "active", "4242", "i4242", "start=4242 soon")), "malformed"},
+		"R3 malformed exit line":                {ok(unitShow(0, "activating", "0", "i4242", "exit=4242 75")), "malformed"},
+		"R3 restart, earlier start no exit":     {ok(unitShow(1, "active", "4300", "i4300", "inc=4300 130", "start=4300 1995000000000 i4300")), "no exit record"},
+		"C3 invocation not the last start's":    {ok(unitShow(0, "active", "4242", "i9999")), "incoherent"},
+		"C3 main pid not the last start":        {ok(unitShow(0, "active", "4300", "i4242")), "incoherent"},
+		"C3 restarted start, no start record":   {ok(unitShow(1, "active", "4300", "i4300", "inc=4300 130", "exit=4242 75 1990000000000")), "start record"},
 	} {
 		actx, p, e := faultSetup(t)
 		_, err := e.readUnits(context.Background(), actx, (&fakeNode{}).on("systemctl show", c.a))
@@ -167,8 +174,8 @@ func TestUnitLedgerGapThatSettlesIsRead(t *testing.T) {
 	shortUnitSettle(t)
 	actx, p, e := faultSetup(t)
 	f := (&fakeNode{}).on("systemctl show",
-		ok(unitShow(1, "active", "4300", "exit=4242 75 1990000000000")),
-		ok(unitShow(1, "active", "4300", "inc=4300 130", "exit=4242 75 1990000000000", "start=4300 1995000000000")))
+		ok(unitShow(1, "active", "4300", "i4300", "exit=4242 75 1990000000000")),
+		ok(unitShow(1, "active", "4300", "i4300", "inc=4300 130", "exit=4242 75 1990000000000", "start=4300 1995000000000 i4300")))
 	if n, err := e.readUnits(context.Background(), actx, f); err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
 	}
@@ -190,7 +197,7 @@ func shortUnitSettle(t *testing.T) {
 func TestSuperviseReadsUnitsInsteadOfRelaunching(t *testing.T) {
 	actx, _, e := faultSetup(t)
 	actx.Vars["holder_unit"] = "/w/sw-blockvolume.service"
-	f := (&fakeNode{}).on("systemctl show", ok(unitShow(0, "activating", "0", "exit=4242 75 1999000000000")))
+	f := (&fakeNode{}).on("systemctl show", ok(unitShow(0, "activating", "0", "i4242", "exit=4242 75 1999000000000")))
 	if err := e.supervise(context.Background(), actx, f); err != nil {
 		t.Fatal(err)
 	}

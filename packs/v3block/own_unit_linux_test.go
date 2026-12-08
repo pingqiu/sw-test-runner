@@ -17,21 +17,40 @@ const ownTestUnit = "[Unit]\nStartLimitIntervalSec=600\nStartLimitBurst=10\nDesc
 	"ExecStart=/usr/local/bin/blockvolume \\\n  --master=${SWB_MASTER_ADDR}\nKillSignal=SIGTERM\nTimeoutStopSec=30s\n" +
 	"Restart=on-failure\nRestartPreventExitStatus=78 79\nRestartSec=5s\n"
 
-// fakeSystemd writes stand-ins for systemd-run (records its arguments,
-// starts the command after -- in the background, its pid as the unit's
-// main pid) and systemctl (records each call; show answers the main pid and
-// ActiveState from files; stop kills the main pid), and returns the env
-// that points m0-own.sh at them.
+// fakeSystemd writes stand-ins for systemd-run and systemctl, and returns
+// the env that points m0-own.sh at them. systemd-run records its arguments
+// and its --description (the unit's Description), and starts the command
+// after -- in the background with INVOCATION_ID set; its pid is the unit's
+// main pid. With FAKE_SD_RUN_FAIL it refuses, as for a unit name that
+// exists. systemctl records each call; show answers the main pid,
+// ActiveState, Description and LoadState (loaded while a Description is
+// known) from files; stop kills the main pid, or fails with
+// FAKE_SD_STOP_FAIL.
 func fakeSystemd(t *testing.T) (string, []string) {
 	t.Helper()
 	d := t.TempDir()
-	run := "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$FAKE_SD/run.args\"\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; shift\n" +
-		"setsid \"$@\" > /dev/null 2>&1 < /dev/null &\necho $! > \"$FAKE_SD/mainpid\"\n"
-	ctl := "#!/bin/bash\necho \"$*\" >> \"$FAKE_SD/calls\"\ncase \"$1 $3\" in\n" +
-		"  'show MainPID') cat \"$FAKE_SD/mainpid\" 2> /dev/null || echo 0 ;;\n" +
-		"  'show ExecMainPID') cat \"$FAKE_SD/mainpid\" 2> /dev/null || echo 0 ;;\n" +
-		"  'show ActiveState') cat \"$FAKE_SD/active\" 2> /dev/null || echo inactive ;;\nesac\n" +
-		"[ \"$1\" = stop ] && kill \"$(cat \"$FAKE_SD/mainpid\")\" && echo \"stop killed $(cat \"$FAKE_SD/mainpid\")\" >> \"$FAKE_SD/calls\"\nexit 0\n"
+	run := `#!/bin/bash
+printf '%s\n' "$@" > "$FAKE_SD/run.args"
+[ -n "${FAKE_SD_RUN_FAIL:-}" ] && { echo "Unit already exists" >&2; exit 1; }
+for a in "$@"; do case "$a" in --description=*) printf '%s\n' "${a#--description=}" > "$FAKE_SD/desc" ;; esac; done
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done; shift
+INVOCATION_ID=fakeinv setsid "$@" > /dev/null 2>&1 < /dev/null &
+echo $! > "$FAKE_SD/mainpid"
+`
+	ctl := `#!/bin/bash
+echo "$*" >> "$FAKE_SD/calls"
+case "$1 $3" in
+  'show MainPID'|'show ExecMainPID') cat "$FAKE_SD/mainpid" 2> /dev/null || echo 0 ;;
+  'show ActiveState') cat "$FAKE_SD/active" 2> /dev/null || echo inactive ;;
+  'show Description') cat "$FAKE_SD/desc" 2> /dev/null || echo ;;
+  'show LoadState') if [ -e "$FAKE_SD/desc" ]; then echo loaded; else echo not-found; fi ;;
+esac
+if [ "$1" = stop ]; then
+  [ -n "${FAKE_SD_STOP_FAIL:-}" ] && exit 1
+  kill "$(cat "$FAKE_SD/mainpid")" && echo "stop killed $(cat "$FAKE_SD/mainpid")" >> "$FAKE_SD/calls"
+fi
+exit 0
+`
 	for name, body := range map[string]string{"systemd-run": run, "systemctl": ctl} {
 		if err := os.WriteFile(filepath.Join(d, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -102,7 +121,7 @@ func TestOwnSpawnUnitRunsTheProductRestartPolicy(t *testing.T) {
 		t.Errorf("no start record: %v", err)
 	}
 	args := readFile(t, filepath.Join(sd, "run.args"))
-	for _, want := range []string{"--unit=" + unit, "Restart=on-failure", "RestartSec=5s", "RestartPreventExitStatus=78 79",
+	for _, want := range []string{"--unit=" + unit, "--description=sw-test-runner " + tok + " blockvolume-a-v001", "Restart=on-failure", "RestartSec=5s", "RestartPreventExitStatus=78 79",
 		"StartLimitIntervalSec=600", "StartLimitBurst=10", "KillSignal=SIGTERM", "TimeoutStopSec=30s",
 		"StandardOutput=append:" + log, "StandardError=append:" + log,
 		"ExecStopPost=/bin/bash " + ownScriptAbs(t) + " unit-exit " + work + " " + tok + " blockvolume-a-v001"} {
@@ -215,5 +234,94 @@ func TestOwnUnitExitRecordsTheWaitStatus(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(work, "log", "h.106.exit")); err == nil {
 		t.Error("a foreign token wrote an exit record")
+	}
+}
+
+// C1: the product refuses --volume-lock-dir-test-only under systemd
+// (INVOCATION_ID set: cmd/blockvolume/main.go:357-358 at seaweedfs
+// 8ac17a92), so spawn --unit refuses a command carrying it, in either form,
+// before anything is recorded or started.
+func TestOwnSpawnUnitRefusesTheTestOnlyLockDir(t *testing.T) {
+	needLinux(t)
+	for _, flag := range [][]string{{"--volume-lock-dir-test-only", "/x"}, {"--volume-lock-dir-test-only=/x"}} {
+		work, tok, unitFile := unitRun(t)
+		sd, env := fakeSystemd(t)
+		out, code := own(t, env, append([]string{"spawn", work, tok, "blockvolume-a-v001", "--unit", unitFile, "--", "sleep", "60"}, flag...)...)
+		if code == 0 || !strings.Contains(out, "refused under systemd") {
+			t.Fatalf("%v: %d %q", flag, code, out)
+		}
+		for _, f := range []string{filepath.Join(work, "units"), filepath.Join(sd, "run.args")} {
+			if _, err := os.Stat(f); err == nil {
+				t.Errorf("%v: %s exists after the refusal", flag, f)
+			}
+		}
+	}
+}
+
+// C2, the admission barrier: once the teardown has begun, spawn --unit
+// starts no unit and unit-exec (a unit's restart) starts nothing, records
+// nothing.
+func TestOwnUnitAdmissionClosesAtTeardown(t *testing.T) {
+	needLinux(t)
+	work, tok, unitFile := unitRun(t)
+	sd, env := fakeSystemd(t)
+	if out, code := own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", work, tok, "nqn.x:t-"); code != 0 {
+		t.Fatalf("teardown: %d %q", code, out)
+	}
+	out, code := own(t, env, "spawn", work, tok, "blockvolume-a-v001", "--unit", unitFile, "--", "sleep", "60")
+	if code == 0 || !strings.Contains(out, "teardown has begun") {
+		t.Fatalf("spawn after the teardown began: %d %q", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(sd, "run.args")); err == nil {
+		t.Error("systemd-run ran after the teardown began")
+	}
+	before, _ := os.ReadFile(filepath.Join(work, "owned"))
+	out, code = own(t, append(env, "INVOCATION_ID=x"), "unit-exec", work, tok, "blockvolume-a-v001", "--", "true")
+	if code == 0 || !strings.Contains(out, "teardown has begun") {
+		t.Fatalf("unit-exec after the teardown began: %d %q", code, out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(work, "owned")); string(after) != string(before) {
+		t.Errorf("unit-exec recorded a start after the teardown began: %q", after)
+	}
+}
+
+// C2, positive ownership: a unit name this run asked for but did not
+// create (systemd-run refused: the name is another's) is never stopped;
+// the teardown stops only a unit whose Description is this run's tag.
+func TestOwnTeardownStopsOnlyItsOwnUnits(t *testing.T) {
+	needLinux(t)
+	work, tok, unitFile := unitRun(t)
+	sd, env := fakeSystemd(t)
+	if err := os.WriteFile(filepath.Join(sd, "desc"), []byte("someone else's unit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code := own(t, append(env, "FAKE_SD_RUN_FAIL=1"), "spawn", work, tok, "blockvolume-a-v001", "--unit", unitFile, "--", "sleep", "60")
+	if code == 0 {
+		t.Fatalf("spawn over an existing unit: %d %q", code, out)
+	}
+	out, code = own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", work, tok, "nqn.x:t-")
+	calls, _ := os.ReadFile(filepath.Join(sd, "calls"))
+	if strings.Contains(string(calls), "stop swt-") {
+		t.Errorf("the teardown stopped a unit this run did not create:\n%s", calls)
+	}
+	if code != 0 {
+		t.Errorf("teardown: %d %q (a refused start owns nothing)", code, out)
+	}
+}
+
+// C2: a stop that fails is not a clean unit.
+func TestOwnTeardownStopFailureIsNotCertified(t *testing.T) {
+	needLinux(t)
+	work, tok, unitFile := unitRun(t)
+	sd, env := fakeSystemd(t)
+	out, code := own(t, env, "spawn", work, tok, "blockvolume-a-v001", "--unit", unitFile, "--", "sleep", "60")
+	if code != 0 {
+		t.Fatalf("spawn: %d %q", code, out)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(readFile(t, filepath.Join(sd, "mainpid"))))
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	out, code = own(t, append(env, "NVME_SYSFS="+t.TempDir(), "FAKE_SD_STOP_FAIL=1"), "teardown", work, tok, "nqn.x:t-")
+	if code == 0 || !strings.Contains(out, "not certified") {
+		t.Fatalf("teardown with a failing stop: %d %q", code, out)
 	}
 }

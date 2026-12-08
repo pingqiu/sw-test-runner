@@ -87,6 +87,11 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 	if s.Env["holder_unit"] != "{{ work }}/sw-blockvolume.service" || !strings.Contains(string(raw), `show "$(cat "$WORK/product.sha"):./deploy/systemd/sw-blockvolume.service" > "$WORK/sw-blockvolume.service"`) {
 		t.Fatalf("holder_unit %q: want the product unit file written by the build", s.Env["holder_unit"])
 	}
+	// Under systemd the product refuses the test-only lock directory
+	// (INVOCATION_ID set): the holders take the host's, as shipped.
+	if s.Env["lock_dirs_test_only"] == "true" {
+		t.Fatal("lock_dirs_test_only true with holders run as units: the product refuses --volume-lock-dir-test-only under systemd")
+	}
 	// N, K and the split: host 0's holders are half the pool, K = N/4 each.
 	pool, cut := strings.Fields(s.Env["pool"]), strings.Fields(s.Env["cut_volumes"])
 	if len(pool) != l6Int(t, s, "count") || 2*len(cut) != len(pool) || len(cut)%2 != 0 {
