@@ -1035,6 +1035,19 @@ class V5MasterWindow(unittest.TestCase):
                 v = self.pairing_run(ops, exit_at, probe=True)
                 self.assertEqual(v['verdict'], want, text(v))
 
+    # Each exit's bracket width (exit_ts_upper_ns - exit_ts_lower_ns) and
+    # the max are printed: inputs to the window bounds, not a verdict.
+    def test_green_v5_prints_each_exit_bracket_width_and_the_max(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        a = restart(r, 540, exit_at=529, reason='lease_expired', exit_ts_lower_ns=r.base + 528 * S)
+        b = restart(r, 541, exit_at=529.5, reason='lease_expired', volume='v02', exit_ts_lower_ns=r.base + int(529.25 * S))
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        c = v['conditions']['V5']
+        self.assertEqual(c['exit_bracket_width_ns'], {str(a['seq']): S, str(b['seq']): S // 4})
+        self.assertEqual(c['exit_bracket_width_max_ns'], S)
+
     # The slack each attributed window used is printed.
     def test_green_the_note_prints_the_completion_slack_used(self):
         r = Run()
