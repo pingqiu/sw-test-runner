@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -123,6 +124,65 @@ func TestUnitReadRefusesWhatItCannotTie(t *testing.T) {
 			t.Errorf("%s: no error", name)
 		}
 	}
+}
+
+// The fail-closed rows: a read that cannot account for every start and
+// every exit is a runner error naming why, never a silent record or a
+// silent skip (a runner gap must not read as a product verdict).
+// R1: the ledger's starts of a name must be NRestarts + 1 (a start that
+// never recorded itself is a ledger gap; a gap that settles within the
+// read's bound is read again, see TestUnitLedgerGapThatSettlesIsRead).
+// R2: an exit the hook could not record (NAME.exit.fail), or a stopped unit
+// whose last start has no exit record.
+// R3: a malformed start or exit line, and a restart whose earlier start has
+// no exit record.
+func TestUnitReadFailsClosed(t *testing.T) {
+	shortUnitSettle(t)
+	for name, c := range map[string]struct {
+		a    fakeAnswer
+		want string
+	}{
+		"R1 ledger gap: one restart, one start": {ok(unitShow(1, "active", "4300", "exit=4242 75 1990000000000")), "ledger gap"},
+		"R1 ledger gap: no restart, two starts": {ok(unitShow(0, "active", "4300", "inc=4300 130", "exit=4242 75 1990000000000")), "ledger gap"},
+		"R2 exit.fail":                          {ok(unitShow(0, "active", "4242", "fail=pid 4242: EXIT_CODE=odd EXIT_STATUS=x")), "exit.fail"},
+		"R2 stopped, last start no exit record": {ok(unitShow(0, "failed", "0")), "no exit record"},
+		"R3 malformed start line":               {ok(unitShow(0, "active", "4242", "start=4242 soon")), "malformed"},
+		"R3 malformed exit line":                {ok(unitShow(0, "activating", "0", "exit=4242 75")), "malformed"},
+		"R3 restart, earlier start no exit":     {ok(unitShow(1, "active", "4300", "inc=4300 130", "start=4300 1995000000000")), "no exit record"},
+	} {
+		actx, p, e := faultSetup(t)
+		_, err := e.readUnits(context.Background(), actx, (&fakeNode{}).on("systemctl show", c.a))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %v, want one naming %q", name, err, c.want)
+		}
+		if got := unitReads(t, actx, p, ""); len(got) != 0 {
+			t.Errorf("%s: records %+v written before the error", name, got)
+		}
+	}
+}
+
+// A restart's ledger line lands a moment after systemd counts the restart:
+// a gap that closes within the read's bound is read again, and recorded.
+func TestUnitLedgerGapThatSettlesIsRead(t *testing.T) {
+	shortUnitSettle(t)
+	actx, p, e := faultSetup(t)
+	f := (&fakeNode{}).on("systemctl show",
+		ok(unitShow(1, "active", "4300", "exit=4242 75 1990000000000")),
+		ok(unitShow(1, "active", "4300", "inc=4300 130", "exit=4242 75 1990000000000", "start=4300 1995000000000")))
+	if n, err := e.readUnits(context.Background(), actx, f); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if got := unitReads(t, actx, p, ""); len(got) != 1 || got[0].Verb != "unit_restart" {
+		t.Errorf("records %+v", got)
+	}
+}
+
+// shortUnitSettle shortens the reader's gap bound for a test.
+func shortUnitSettle(t *testing.T) {
+	t.Helper()
+	settle, every := unitReadSettle, unitReadEvery
+	unitReadSettle, unitReadEvery = 50*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { unitReadSettle, unitReadEvery = settle, every })
 }
 
 // With holder_unit set, supervise only reads: an exited holder is never

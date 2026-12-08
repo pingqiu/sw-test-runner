@@ -24,8 +24,18 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// unitReadSettle bounds how long a read waits for a ledger gap to close
+// (systemd counts a restart a moment before its start records itself in the
+// ledger), looking again every unitReadEvery; a gap still open at the
+// bound is a runner error.
+var (
+	unitReadSettle = 5 * time.Second
+	unitReadEvery  = 250 * time.Millisecond
 )
 
 // unitHolderName is the holder's name in the run's ledger and its unit's
