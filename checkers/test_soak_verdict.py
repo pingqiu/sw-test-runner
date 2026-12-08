@@ -434,10 +434,8 @@ def restart(r, at, reason=None, status=75, exit_at=None, volume='v01', **extra):
     stamp = r.base + int(at * S)
     res = {'volume': volume, 'exit_status': status, 'exited_ms_before': 5000, 'old_pid': '1', 'old_start': '100',
            'new_pid': '2', 'reason_state': 'missing', 'reason_unknown': 'no last-exit record'}
-    ex = stamp - 5 * S
-    if exit_at is not None:
-        ex = r.base + int(exit_at * S)
-        res.update(exit_ts=ex, due_ts=ex, launch_ts=ex, restart_sec=0, exited_ms_before=max(0, (stamp - ex) // 10 ** 6))
+    ex = stamp - 5 * S if exit_at is None else r.base + int(exit_at * S)
+    res.update(exit_ts=ex, due_ts=ex, launch_ts=ex, restart_sec=0, exited_ms_before=max(0, (stamp - ex) // 10 ** 6))
     # the exit bounded by the last live and the first gone observation
     res.update(exit_time_bounded=True, exit_ts_lower_ns=ex, exit_ts_upper_ns=ex)
     if reason is not None:
@@ -701,7 +699,8 @@ class V5MasterWindow(unittest.TestCase):
         if probe and last_kill is not None and last_restart is not None:
             r.kill_seq = last_kill
             r.answering(last_restart, 530, recorded_at=530)
-            r.outage(last_restart, 530, kill_mono_ns=r.recs[[x['seq'] for x in r.recs].index(last_kill)]['mono_ns'])
+            r.outage(last_restart, 530, kill_mono_ns=r.recs[[x['seq'] for x in r.recs].index(last_kill)]['mono_ns'],
+                     answering_mono_ns=r.base + 530 * S)
         restart(r, 540, exit_at=exit_at, reason='lease_expired')
         return r.judge(untyped_share=1.0)
 
@@ -758,7 +757,7 @@ class V5MasterWindow(unittest.TestCase):
         exit_at, kw = 529, {}
         if probe:
             r.answering(rs, 528.5, recorded_at=530)
-            r.outage(rs, 530, kill_mono_ns=r.base + 500 * S, answering_mono_ns=r.base + 528.5 * S)
+            r.outage(rs, 530, kill_mono_ns=r.base + 500 * S, answering_mono_ns=r.base + int(528.5 * S))
         if case == '1 two completions of the kill (ok, then refused)':
             r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
                    'outcome': 'refused', 'result': {}}, 500.02)
@@ -813,20 +812,62 @@ class V5MasterWindow(unittest.TestCase):
             restart(r, 540, exit_at=529, reason_state=DROP)
             return r.judge(untyped_share=1.0)
         elif case == '4 proven for another incarnation (pid_start)':
-            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '99', 'decided_at': 'x'}}
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '99', 'decided_at': '2026-12-08T00:00:00Z'}}
         elif case == '4 a proven reason state with no reason':
             restart(r, 540, exit_at=529, reason_state='proven')
+            return r.judge(untyped_share=1.0)
+        elif case == '1 a completion with a float of':
+            r.add({'kind': 'complete', 'of': float(r.kill_seq), 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
+                   'outcome': 'ok', 'result': {}}, 500.02)
+        elif case == '1 a foreign completion naming the kill':
+            r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Volume.Write', 'verb': 'write',
+                   'outcome': 'ok', 'result': {}}, 500.02)
+        elif case == '1 a first completion with no outcome':
+            kc = [x for x in r.recs if x.get('of') == r.kill_seq][0]
+            del kc['outcome']
+            r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
+                   'outcome': 'ok', 'result': {}}, 500.02)
+        elif case == '2 a duplicate probe record seq':
+            r.obs('note', 531, {})
+            r.recs[-1]['seq'] = r.recs[-2]['seq']
+        elif case == '2 a duplicate unit_restart seq':
+            u = restart(r, 540, exit_at=529, reason='lease_expired')
+            r.obs('note', 541, {})
+            r.recs[-1]['seq'] = u['seq']
+            return r.judge(untyped_share=1.0)
+        elif case == '2 a probe pair labelled process=holder':
+            r.recs[-1]['result']['process'] = 'holder'
+            r.recs[-2]['result']['process'] = 'holder'
+        elif case == '2 a master_answering with a non-integer stamp':
+            r.recs[-2]['mono_ns'] = float(r.recs[-2]['mono_ns'])
+        elif case == '2 a realized_outage stamped before its answer':
+            r.recs[-1]['mono_ns'] = r.base + 528 * S
+        elif case == '3 an exit bound after the launch':
+            kw = {'exit_ts_upper_ns': r.base + int(529.2 * S)}
+        elif case == '4 absent pid fields':
+            kw = {'old_pid': DROP, 'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid_start': '100',
+                                                 'decided_at': '2026-12-08T00:00:00Z'}}
+        elif case == '4 a decided_at that is not a time':
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': 'yesterday'}}
+        elif case == '4 an invented reason at exit 78':
+            restart(r, 540, exit_at=529, status=78, reason='invented_reason')
+            return r.judge(untyped_share=1.0)
+        elif case == '4 lease_expired at exit 78':
+            restart(r, 540, exit_at=529, status=78, reason='lease_expired')
+            return r.judge(untyped_share=1.0)
+        elif case == '0 a registered 78 reason':
+            restart(r, 540, exit_at=529, status=78, reason='superseded')
             return r.judge(untyped_share=1.0)
         elif case == '0 missing: the no-record row':
             restart(r, 540, exit_at=529)
             return r.judge(untyped_share=1.0)
         elif case == '4 a last-exit record for another pid':
-            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 99, 'pid_start': '100', 'decided_at': 'x'}}
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 99, 'pid_start': '100', 'decided_at': '2026-12-08T00:00:00Z'}}
         elif case == '4 a last-exit record for another code':
-            kw = {'last_exit': {'code': 1, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': 'x'}}
+            kw = {'last_exit': {'code': 1, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': '2026-12-08T00:00:00Z'}}
         elif case == '4 last-exit fields without a reason':
             restart(r, 540, exit_at=529, reason_source='last_exit_record',
-                    last_exit={'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': 'x'})
+                    last_exit={'code': 75, 'reason': 'lease_expired', 'pid': 1, 'pid_start': '100', 'decided_at': '2026-12-08T00:00:00Z'})
             return r.judge(untyped_share=1.0)
         elif case == '5 startup_probe_timeout in a master window':
             restart(r, 540, exit_at=529, reason='startup_probe_timeout')
@@ -870,6 +911,20 @@ class V5MasterWindow(unittest.TestCase):
         ('4 proven for another incarnation (pid_start)', 'UNKNOWN'),
         ('4 a proven reason state with no reason', 'UNKNOWN'),
         ('0 missing: the no-record row', 'PASS'),
+        ('0 a registered 78 reason', 'PASS'),
+        ('1 a completion with a float of', 'UNKNOWN'),
+        ('1 a foreign completion naming the kill', 'UNKNOWN'),
+        ('1 a first completion with no outcome', 'UNKNOWN'),
+        ('2 a duplicate probe record seq', 'UNKNOWN'),
+        ('2 a duplicate unit_restart seq', 'UNKNOWN'),
+        ('2 a probe pair labelled process=holder', 'UNKNOWN'),
+        ('2 a master_answering with a non-integer stamp', 'UNKNOWN'),
+        ('2 a realized_outage stamped before its answer', 'UNKNOWN'),
+        ('3 an exit bound after the launch', 'UNKNOWN'),
+        ('4 absent pid fields', 'UNKNOWN'),
+        ('4 a decided_at that is not a time', 'UNKNOWN'),
+        ('4 an invented reason at exit 78', 'UNKNOWN'),
+        ('4 lease_expired at exit 78', 'UNKNOWN'),
         ('5 startup_probe_timeout in a master window', 'UNKNOWN'),
         ('5 remote_unavailable in a master window', 'UNKNOWN'),
         ('5 master_too_old in a master window', 'UNKNOWN'),

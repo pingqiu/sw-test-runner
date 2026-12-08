@@ -231,9 +231,11 @@ missing with their counts), checkers (each
 named checker's verdict as read and as counted), product_findings, inputs.
 """
 import argparse
+import datetime
 import gzip
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -294,6 +296,18 @@ MASTER_REASONS = ('lease_expired', 'revoke_ack_unconfirmed', 'assignment_timeout
 # inside a master window too, unless a declared fault of their kind explains
 # them (none is declared yet).
 AMBIGUOUS_REASONS = ('startup_probe_timeout', 'remote_unavailable', 'master_too_old')
+# The product's exit reasons and the exit code of each (its registry: exit
+# 75 retry, 78 superseded or permanent, 79 revoked; cmd/blockvolume). A
+# proven reason types an exit only when it is listed here with the exit's
+# own status: an unlisted reason, or one paired with another code, is
+# UNKNOWN (fail-closed; a reason the product adds is listed here first).
+REASON_CODES = dict(
+    [(x, 75) for x in MASTER_REASONS + AMBIGUOUS_REASONS]
+    + [(x, 78) for x in ('superseded', 'head_fenced', 'layout_identity_mismatch', 'head_newer_version',
+                         'store_format_newer', 'store_lost', 'moved', 'deleted')]
+    + [('revoked', 79)])
+# The answer outcomes a completion may carry.
+OUTCOMES = ('ok', 'refused', 'refused_effect', 'unknown')
 EXIT_REASON_FIELD = 'reason'
 EXPECT_ROW_FIELD = 'expect_row'
 RUNNER_MODULES = ('Env', 'Runner')
@@ -387,17 +401,16 @@ class Reading:
         self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
         self.master_faults = []       # [start ns, end ns or None, the first invoke's seq] of each master-fault span
-        # For the restart table's windows (master_windows): every blockmaster
-        # kill and restart invoke with its answer, and the probe's records.
-        self.master_kill = {}         # kill invoke seq -> [mono_ns, outcome or None]
-        self.master_restart = {}      # restart invoke seq -> [mono_ns, outcome or None, completion mono_ns or None]
-        self.answering = []           # (kill_seq, restart_seq, answering_mono_ns) of each master_answering
-        self.outages = []             # (kill_seq, restart_seq, status, reason, kill_mono_ns) of each realized_outage
+        # The restart table's evidence, kept raw and parsed once, strictly, at
+        # judgement (ingest_evidence): blockmaster kill/restart invokes, every
+        # completion that names a seq, the probe's records, the unit_restarts.
+        self.ev_invokes = []          # (index, record) of each blockmaster kill/restart invoke
+        self.ev_completes = []        # (index, of, seq, op, verb, outcome, mono_ns) of each completion
+        self.ev_probes = []           # (index, record) of each master_answering / realized_outage
+        self.ev_units = []            # (index, record) of each unit_restart
         self.probe_records = False    # a master_answering or realized_outage record is in the history
-        self.master_bad = {}          # kill/restart invoke seq -> why its evidence is not canonical
         self._seqs, self.dup_seqs = set(), set()
-        self._early_of = set()        # completion `of`s read before any invoke of that seq
-        self.restart_defects = {}     # unit_restart index -> why its inputs are not canonical
+        self._n = 0                   # records read
         self.unit_restarts = []       # (exit mono_ns, exit_status, seq, volume, reason) of each unit_restart
         self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
         self.header = {}              # the run_header fields (the later record wins)
@@ -471,60 +484,33 @@ class Reading:
                 self.header.update(res)
             if verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) and res['chunk'].get('metadata_guard'):
                 self.guard_seen = True
-            if verb == UNIT_RESTART_VERB:
-                self.restarts += 1
-                ex, status, why, bad = unit_restart_inputs(r)
-                if bad:
-                    self.restart_defects[len(self.unit_restarts)] = bad
-                self.unit_restarts.append((ex, status, r.get('seq'), res.get('volume'), why))
         if kind in ('invoke', 'complete') and verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) \
                 and res['chunk'].get('metadata_guard'):
             self.guard_seen = True
+        self._n += 1
         seq = r.get('seq')
-        if _ns(seq) is not None:
+        if _int(seq):
             (self.dup_seqs if seq in self._seqs else self._seqs).add(seq)
         module = str(r.get('op') or '').split('.')[0]
         args = r.get('args') if isinstance(r.get('args'), dict) else {}
-        if kind == 'complete' and _ns(r.get('of')) is not None and r.get('of') not in self._seqs:
-            self._early_of.add(r.get('of'))
-        if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS \
-                and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
-            if _ns(seq) is None or seq <= 0 or _ns(t) is None:
-                self.master_bad[seq if _ns(seq) is not None else -len(self.master_bad) - 1] = \
-                    'a blockmaster %s invoke with seq %r, mono_ns %r' % (verb, seq, t)
-            if seq in self._early_of:
-                self.master_bad[seq] = 'a completion of the %s seq %s before its invoke' % (verb, seq)
-        if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS and isinstance(t, int) \
-                and _ns(seq) is not None and seq > 0 \
-                and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
-            if not self.master_faults or self.master_faults[-1][1] is not None:
-                self.master_faults.append([t, None, r.get('seq')])
-            if verb == 'kill':
-                self.master_kill[r.get('seq')] = [t, None]
-            if verb == 'restart':
-                self._master_restarts.add(r.get('seq'))
-                self.master_restart[r.get('seq')] = [t, None, None]
+        is_master = module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS \
+            and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS
+        if kind == 'invoke' and is_master:
+            self.ev_invokes.append((self._n, r))
+        if kind == 'complete' and isinstance(r.get('of'), (int, float)) and not isinstance(r.get('of'), bool):
+            self.ev_completes.append((self._n, r.get('of'), seq, r.get('op'), verb,
+                                      r.get('outcome') if 'outcome' in r else _ABSENT, t))
         if kind == 'observe' and verb in (MASTER_ANSWERING_VERB, REALIZED_OUTAGE_VERB):
             self.probe_records = True
-            if verb == MASTER_ANSWERING_VERB:
-                self.answering.append((res.get('kill_seq'), res.get('restart_seq'), res.get('answering_mono_ns'), t))
-            else:
-                self.outages.append((res.get('kill_seq'), res.get('restart_seq'), res.get('status'), res.get('reason'),
-                                     res.get('kill_mono_ns'), res.get('answering_mono_ns'), t))
-        of = r.get('of')
-        if kind == 'complete' and (of in self.master_kill or of in self.master_restart):
-            ent = self.master_kill.get(of) or self.master_restart.get(of)
-            if ent[1] is not None:
-                self.master_bad[of] = 'two completions of the blockmaster invoke seq %s (%s, then %s)' % (
-                    of, ent[1], r.get('outcome'))
-            elif _ns(t) is None or t < ent[0]:
-                self.master_bad[of] = 'the completion of seq %s at %r, before its invoke' % (of, t)
-            if ent[1] is None:
-                ent[1] = r.get('outcome')
-                if of in self.master_restart:
-                    ent[2] = t if _ns(t) is not None else None
-                else:
-                    ent.append(t if _ns(t) is not None else None)
+            self.ev_probes.append((self._n, r))
+        if kind == 'observe' and verb == UNIT_RESTART_VERB:
+            self.restarts += 1
+            self.ev_units.append((self._n, r))
+        if kind == 'invoke' and is_master and isinstance(t, int):
+            if not self.master_faults or self.master_faults[-1][1] is not None:
+                self.master_faults.append([t, None, r.get('seq')])
+            if verb == 'restart':
+                self._master_restarts.add(r.get('seq'))
         if kind == 'complete' and r.get('of') in self._master_restarts and isinstance(t, int):
             self._master_restarts.discard(r.get('of'))
             if self.master_faults and self.master_faults[-1][1] is None:
@@ -1130,135 +1116,258 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
     return cond(status, findings=f, steps=steps)
 
 
+_ABSENT = object()
+
+
+def _int(v):
+    """An integer: type int exactly (not bool, float or None)."""
+    return type(v) is int
+
+
 def _ns(v):
-    return v if isinstance(v, int) and not isinstance(v, bool) else None
+    return v if _int(v) else None
 
 
-def unit_restart_inputs(r):
-    """A unit_restart's ((exit lower ns, exit upper ns) or None, exit
-    status, reason or None, why its inputs are not canonical or None), by
-    the producer's contract, fail-closed:
-      - the exit status an integer, exited_ms_before a non-negative
-        number, the launch-timing bundle whole and
-        consistent where present (history_check.unit_timing);
-      - the exit time bounded: exit_time_bounded true, exit_ts_lower_ns <=
-        exit_ts_upper_ns integers (the last live and the first gone
-        observation of the same pid/start), the upper not after the record;
-        anything else has no exit time;
-      - reason_state 'proven': a reason with reason_source
-        last_exit_record and a last_exit agreeing with the event (reason,
-        code = exit status, pid = old_pid, pid_start = old_start, a
-        decided_at); 'missing': no record (no reason, no last_exit), only the
-        no-record row applies; any other state, or none: a defect."""
+_RFC3339 = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$')
+
+
+def _parse_time(v):
+    """An RFC 3339 time (the product's decided_at), or None."""
+    m = _RFC3339.match(v) if isinstance(v, str) else None
+    if not m:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(m.group(1) + (m.group(2) or '')[:7] +
+                                               ('+00:00' if m.group(3) == 'Z' else m.group(3)))
+    except ValueError:
+        return None
+
+
+def ingest_evidence(rd):
+    """Parses, once and strictly, every record the restart table reads; the
+    window logic reads only what this returns. A record that fails is never
+    read as valid: it marks what it names not canonical (UNKNOWN), and one
+    that names nothing usable closes every window.
+      - a blockmaster kill/restart invoke: a positive integer seq, unique in
+        the history, and an integer stamp;
+      - a completion naming it (`of` equal to its seq, whatever the type):
+        exactly one, with an integer `of` and a positive unique integer
+        seq, the invoke's own op and verb, an outcome in OUTCOMES, an
+        integer stamp at or after the invoke, read after it;
+      - a probe record (master_answering, realized_outage): a positive unique
+        integer seq, client runner, an integer stamp, result.process
+        blockmaster, integer kill_seq and restart_seq; master_answering an
+        integer answering_mono_ns at or before its stamp; realized_outage a
+        status observed or unknown, kill_mono_ns integer where given, and
+        observed with an integer answering_mono_ns at or before its stamp;
+      - a unit_restart (unit_restart_inputs).
+    Returns (invokes {seq: {verb, t, outcome, done}}, bad {seq: why},
+    closed_all [why], answering [(kill, restart, ns, stamp)], outages
+    [(kill, restart, status, reason, kill_mono_ns, answering ns, stamp)],
+    units [(exit bound or None, status, seq, volume, reason, why not
+    canonical or None)])."""
+    inv, bad, closed_all = {}, {}, []
+    for i, r in rd.ev_invokes:
+        seq, t, verb = r.get('seq'), r.get('mono_ns'), r.get('verb')
+        if not _int(seq) or seq <= 0 or not _int(t):
+            closed_all.append('a blockmaster %s invoke with seq %r, mono_ns %r' % (verb, seq, t))
+            continue
+        if seq in rd.dup_seqs:
+            bad[seq] = 'seq %s is not unique in the history' % seq
+        inv[seq] = {'verb': verb, 'op': r.get('op'), 't': t, 'i': i, 'outcome': None, 'done': None, 'n': 0}
+    for i, of, cseq, op, verb, outcome, t in rd.ev_completes:
+        e = inv.get(of)
+        if e is None:
+            continue
+        e['n'] += 1
+        k = int(of)
+        why = None
+        if not _int(of):
+            why = 'a completion with of %r, not an integer' % (of,)
+        elif not _int(cseq) or cseq <= 0 or cseq in rd.dup_seqs:
+            why = 'a completion with seq %r, not a unique positive integer' % (cseq,)
+        elif op != e['op'] or verb != e['verb']:
+            why = 'a completion of %s %s for the %s %s invoke' % (op, verb, e['op'], e['verb'])
+        elif outcome is _ABSENT or outcome not in OUTCOMES:
+            why = 'a completion with outcome %r' % (None if outcome is _ABSENT else outcome,)
+        elif not _int(t) or t < e['t'] or i < e['i']:
+            why = 'a completion at %r, before its invoke' % (t,)
+        if why:
+            bad.setdefault(k, why)
+        e['outcome'], e['done'] = (outcome if outcome is not _ABSENT else None), (t if _int(t) else None)
+    for k, e in inv.items():
+        if e['n'] > 1:
+            bad[k] = '%d completions of the blockmaster %s seq %s' % (e['n'], e['verb'], k)
+    answering, outages = [], []
+    for i, r in rd.ev_probes:
+        res = r.get('result') if isinstance(r.get('result'), dict) else {}
+        verb, seq, t = r.get('verb'), r.get('seq'), r.get('mono_ns')
+        ks, rs, at = res.get('kill_seq'), res.get('restart_seq'), res.get('answering_mono_ns')
+        why = None
+        if not _int(seq) or seq <= 0 or seq in rd.dup_seqs:
+            why = 'seq %r not a unique positive integer' % (seq,)
+        elif r.get('client') != 'runner' or res.get('process') != MASTER_PROCESS:
+            why = 'client %r, process %r' % (r.get('client'), res.get('process'))
+        elif not _int(t) or not _int(ks) or not _int(rs):
+            why = 'mono_ns %r, kill_seq %r, restart_seq %r not integers' % (t, ks, rs)
+        elif verb == MASTER_ANSWERING_VERB and (not _int(at) or at > t):
+            why = 'answering_mono_ns %r not an integer at or before its record %r' % (at, t)
+        elif verb == REALIZED_OUTAGE_VERB and res.get('status') not in ('observed', 'unknown'):
+            why = 'status %r' % (res.get('status'),)
+        elif verb == REALIZED_OUTAGE_VERB and 'kill_mono_ns' in res and not _int(res.get('kill_mono_ns')):
+            why = 'kill_mono_ns %r' % (res.get('kill_mono_ns'),)
+        elif verb == REALIZED_OUTAGE_VERB and res.get('status') == 'observed' and (not _int(at) or at > t):
+            why = 'observed with answering_mono_ns %r not at or before its record %r' % (at, t)
+        if why:
+            why = '%s seq %r: %s' % (verb, seq, why)
+            if _int(ks) and ks in inv:
+                bad.setdefault(ks, why)
+            else:
+                closed_all.append(why)
+            continue
+        if verb == MASTER_ANSWERING_VERB:
+            answering.append((ks, rs, at, t))
+        else:
+            outages.append((ks, rs, res.get('status'), res.get('reason'), res.get('kill_mono_ns'), at, t))
+    units = []
+    for i, r in rd.ev_units:
+        res = r.get('result') if isinstance(r.get('result'), dict) else {}
+        ex, status, why, defect = unit_restart_inputs(r, rd.dup_seqs)
+        units.append((ex, status, r.get('seq'), res.get('volume'), why, defect))
+    return inv, bad, closed_all, answering, outages, units
+
+
+def unit_restart_inputs(r, dup_seqs=()):
+    """A unit_restart's (exit bound (lower, upper) or None, exit status,
+    reason or None, why it is not canonical or None), by the producer's
+    contract, fail-closed:
+      - a positive integer seq unique in the history, client runner, an
+        integer stamp, a volume name, old_pid digits and old_start set;
+      - exit_status an integer, exited_ms_before a non-negative integer,
+        the launch-timing bundle present, whole and consistent
+        (history_check.unit_timing);
+      - the exit bounded: exit_time_bounded true, exit_ts_lower_ns <=
+        exit_ts_upper_ns <= launch_ts, integers (the last live and the first
+        gone observation of the same pid/start, before the relaunch);
+      - reason_state 'missing': no reason, last_exit or reason_source field
+        (only the no-record row applies); 'proven': a reason in
+        REASON_CODES with this exit's code, reason_source last_exit_record
+        and a last_exit agreeing with the event (reason, an integer code =
+        exit status, an integer pid = old_pid, pid_start = old_start, an
+        RFC 3339 decided_at); any other state, or none, is a defect."""
     res = r.get('result') if isinstance(r.get('result'), dict) else {}
-    t = r.get('mono_ns')
-    status = res.get('exit_status')
-    if _ns(t) is None:
-        return None, status, None, 'mono_ns %r is not an integer' % (t,)
-    if _ns(status) is None:
-        return None, status, None, 'exit_status %r is not an integer' % (status,)
+    t, seq, status = r.get('mono_ns'), r.get('seq'), res.get('exit_status')
+
+    def no(why):
+        return None, status, None, why
+
+    if not _int(seq) or seq <= 0 or seq in dup_seqs:
+        return no('seq %r is not a unique positive integer' % (seq,))
+    if r.get('client') != 'runner' or not _int(t):
+        return no('client %r, mono_ns %r' % (r.get('client'), t))
+    vol, pid, start = res.get('volume'), res.get('old_pid'), res.get('old_start')
+    if not (isinstance(vol, str) and vol) or not (isinstance(pid, str) and pid.isdigit() and int(pid) > 0) \
+            or not (isinstance(start, str) and start):
+        return no('volume %r, old_pid %r, old_start %r' % (vol, pid, start))
+    if not _int(status):
+        return no('exit_status %r is not an integer' % (status,))
+    if not _int(res.get('exited_ms_before')) or res['exited_ms_before'] < 0:
+        return no('exited_ms_before %r is not a non-negative integer' % (res.get('exited_ms_before'),))
     timing, bad = hc.unit_timing(r)
-    if bad:
-        return None, status, None, 'launch timing: %s' % bad
-    ago = res.get('exited_ms_before')
-    if not isinstance(ago, (int, float)) or isinstance(ago, bool) or ago != ago or ago < 0:
-        return None, status, None, 'exited_ms_before %r is not a non-negative number' % (ago,)
+    if bad or not timing:
+        return no('launch timing: %s' % (bad or 'none'))
     lo, hi = res.get('exit_ts_lower_ns'), res.get('exit_ts_upper_ns')
-    if res.get('exit_time_bounded') is not True or _ns(lo) is None or _ns(hi) is None or lo > hi or hi > t:
-        return None, status, None, 'the exit time is not bounded (exit_time_bounded %r, %r to %r)' % (
-            res.get('exit_time_bounded'), lo, hi)
+    if res.get('exit_time_bounded') is not True or not _int(lo) or not _int(hi) or not lo <= hi <= timing[2]:
+        return no('the exit time is not bounded before the relaunch (exit_time_bounded %r, %r to %r, launch_ts %r)' % (
+            res.get('exit_time_bounded'), lo, hi, timing[2]))
     ex = (lo, hi)
-    state, why, le = res.get('reason_state'), res.get(EXIT_REASON_FIELD), res.get('last_exit')
+    state = res.get('reason_state')
     if state == 'missing':
-        if why is not None or le is not None or res.get('reason_source') is not None:
-            return None, status, None, 'reason_state missing with last-exit fields (%r, %r)' % (why, le)
+        present = [k for k in (EXIT_REASON_FIELD, 'last_exit', 'reason_source') if k in res]
+        if present:
+            return no('reason_state missing with %s' % ', '.join(present))
         return ex, status, None, None
     if state != 'proven':
-        return None, status, None, 'reason_state %r: the last-exit reason is not proven' % (state,)
-    if not (isinstance(why, str) and why) or res.get('reason_source') != 'last_exit_record' or not isinstance(le, dict):
-        return None, status, None, 'reason_state proven without a reason and its last-exit record (%r, %r)' % (why, le)
-    if le.get('reason') != why or _ns(le.get('code')) != status or str(le.get('pid')) != str(res.get('old_pid')) \
-            or str(le.get('pid_start')) != str(res.get('old_start')) or res.get('old_start') in (None, '') \
-            or not (isinstance(le.get('decided_at'), str) and le.get('decided_at')):
-        return None, status, None, 'reason %s: its last-exit record does not agree with the event (%r; exit %s, old_pid %r, ' \
-            'old_start %r)' % (why, le, status, res.get('old_pid'), res.get('old_start'))
+        return no('reason_state %r: the last-exit reason is not proven' % (state,))
+    why, le = res.get(EXIT_REASON_FIELD), res.get('last_exit')
+    if REASON_CODES.get(why) != status:
+        return no('reason %r with exit %s: not in the product registry with that code' % (why, status))
+    if res.get('reason_source') != 'last_exit_record' or not isinstance(le, dict):
+        return no('reason %s without its last-exit record' % why)
+    if le.get('reason') != why or not _int(le.get('code')) or le['code'] != status or not _int(le.get('pid')) \
+            or str(le['pid']) != pid or le.get('pid_start') != start or _parse_time(le.get('decided_at')) is None:
+        return no('reason %s: its last-exit record does not agree with the event (%r; exit %s, old_pid %s, old_start %s)'
+                  % (why, le, status, pid, start))
     return ex, status, why, None
 
 
-def master_windows(rd):
-    """The restart table's master-fault windows, from canonical inputs
-    only: one per ok kill of the blockmaster, paired with the ok restart of
-    that same kill; anything else opens none (its exits are UNKNOWN).
-    Canonical: every kill and restart invoke a unique positive integer seq
-    with an integer stamp, at most one completion each, after it; the kill
-    completed before its restart was invoked. A stamp is never read from a
-    refused, failed or unanswered invoke; the window starts at the ok
-    kill's own invoke stamp.
+def master_windows(rd, ev=None):
+    """The restart table's master-fault windows, from ingest_evidence's
+    parsed records only: one per ok kill of the blockmaster, paired with
+    the ok restart of that same kill; anything else opens none (its exits
+    are UNKNOWN). The kill completed before its restart was invoked; a
+    stamp is never read from a refused, failed or unanswered invoke; the
+    window starts at the ok kill's own invoke stamp.
       - With the probe's records in the history (#329): the restart is the
         one that a realized_outage 'observed' and a master_answering name
         with this kill_seq and its restart_seq; every record of that pair
-        must agree (no other status, one answering_mono_ns, kill_mono_ns =
-        the kill's invoke stamp where given), and the answer lies inside
-        the restart (invoke to completion) and at or before its record. The
-        window ends at answering_mono_ns + MASTER_ANSWERING_SLACK_S. A
-        record of another restart of the same kill neither opens nor
-        vetoes it.
+        must agree (no other status, one answering_mono_ns, at or before
+        every record of the pair, kill_mono_ns = the kill's invoke stamp
+        where given), and the answer lies inside the restart (invoke to
+        completion). The window ends at answering_mono_ns +
+        MASTER_ANSWERING_SLACK_S. A record of another restart of the same
+        kill neither opens nor vetoes it.
       - Without them: the first ok restart after the ok kill, no other kill
         invoked between; the window ends at that restart's completion +
         MASTER_EXIT_SLACK_S.
-    Returns [(kill seq, start, end, slack used, None)] for open windows and
+    A parse failure that names no kill closes every window. Returns
+    [(kill seq, start, end, slack used, None)] for open windows and
     [(kill seq, start, end or None, None, why none)] otherwise."""
+    inv, bad, closed_all, answering, outages, _ = ev or ingest_evidence(rd)
+    kills = sorted((e['t'], k) for k, e in inv.items() if e['verb'] == 'kill')
+    restarts = sorted((e['t'], k) for k, e in inv.items() if e['verb'] == 'restart')
+    if closed_all:
+        return [(None, min([e['t'] for e in inv.values()] or [0]), None, None,
+                 'blockmaster evidence not canonical: %s' % closed_all[0])]
     out = []
-    bad = dict(rd.master_bad)
-    for k in list(rd.master_kill) + list(rd.master_restart):
-        if k in rd.dup_seqs:
-            bad.setdefault(k, 'seq %s is not unique in the history' % k)
-    kills = sorted((v[0], k) for k, v in rd.master_kill.items())
-    restarts = sorted((v[0], k) for k, v in rd.master_restart.items())
-    for k, why in bad.items():
-        if k not in rd.master_kill and k not in rd.master_restart:
-            out.append((k, min([v[0] for v in rd.master_kill.values()] or [0]), None, None, why))
     for kt, kseq in kills:
-        kent = rd.master_kill[kseq]
+        kent = inv[kseq]
         if kseq in bad:
             out.append((kseq, kt, None, None, bad[kseq]))
             continue
-        if kent[1] != 'ok':
+        if kent['outcome'] != 'ok':
             continue  # a refused, failed or unanswered kill opens nothing and lends no stamp
-        kdone = kent[2] if len(kent) > 2 else None
+        kdone = kent['done']
 
         def usable(rseq):
-            rent = rd.master_restart.get(rseq)
-            return rent is not None and rseq not in bad and rent[1] == 'ok' and rent[0] > kt \
-                and kdone is not None and kdone <= rent[0] and _ns(rent[2]) is not None
+            rent = inv.get(rseq)
+            return rent is not None and rent['verb'] == 'restart' and rseq not in bad and rent['outcome'] == 'ok' \
+                and rent['t'] > kt and kdone is not None and kdone <= rent['t'] and rent['done'] is not None
 
         if rd.probe_records:
             pair, why = None, None
-            for rseq in sorted({o[1] for o in rd.outages if o[0] == kseq and _ns(o[1]) is not None}
-                               | {a[1] for a in rd.answering if a[0] == kseq and _ns(a[1]) is not None},
-                               key=str):
-                outs = [o for o in rd.outages if o[0] == kseq and o[1] == rseq]
-                ans = [a for a in rd.answering if a[0] == kseq and a[1] == rseq]
+            for rseq in sorted({o[1] for o in outages if o[0] == kseq} | {a[1] for a in answering if a[0] == kseq}):
+                outs = [o for o in outages if o[0] == kseq and o[1] == rseq]
+                ans = [a for a in answering if a[0] == kseq and a[1] == rseq]
                 if not usable(rseq):
                     why = why or 'restart seq %s is not an ok restart after the settled kill' % rseq
                     continue
-                rent = rd.master_restart[rseq]
+                rent = inv[rseq]
                 stamps = {a[2] for a in ans} | {o[5] for o in outs if o[5] is not None}
+                at = next(iter(stamps)) if len(stamps) == 1 else None
                 if not outs or not ans:
                     why = why or 'restart seq %s has no %s' % (rseq, 'realized_outage' if not outs else 'master_answering')
                 elif any(o[2] != 'observed' for o in outs):
-                    why = 'realized_outage %s for restart seq %s' % (
-                        '/'.join(sorted({str(o[2]) for o in outs})), rseq)
-                elif len(stamps) != 1 or _ns(next(iter(stamps))) is None:
-                    why = 'answering_mono_ns %s for restart seq %s: not one integer' % (sorted(map(str, stamps)), rseq)
+                    why = 'realized_outage %s for restart seq %s' % ('/'.join(sorted({str(o[2]) for o in outs})), rseq)
+                elif at is None:
+                    why = 'answering_mono_ns %s for restart seq %s: not one' % (sorted(stamps), rseq)
                 elif any(o[4] is not None and o[4] != kt for o in outs):
                     why = 'kill_mono_ns %s is not the kill invoke stamp %s' % ([o[4] for o in outs], kt)
-                elif not (rent[0] <= next(iter(stamps)) <= rent[2]) or any(next(iter(stamps)) > a[3] for a in ans
-                                                                           if _ns(a[3]) is not None):
-                    why = 'answering_mono_ns %s outside restart seq %s (%s to %s) or after its record' % (
-                        next(iter(stamps)), rseq, rent[0], rent[2])
+                elif not rent['t'] <= at <= rent['done'] or any(at > x[-1] for x in outs + ans):
+                    why = 'answering_mono_ns %s outside restart seq %s (%s to %s) or after a record of the pair' % (
+                        at, rseq, rent['t'], rent['done'])
                 else:
-                    pair = next(iter(stamps))
+                    pair = at
                     break
             if pair is None:
                 out.append((kseq, kt, None, None, why or 'no realized_outage observed and master_answering for kill seq %s'
@@ -1267,19 +1376,19 @@ def master_windows(rd):
                 out.append((kseq, kt, pair + MASTER_ANSWERING_SLACK_S * S,
                             '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S), None))
             continue
-        nxt = [(rt, rseq) for rt, rseq in restarts if rt > kt and rd.master_restart[rseq][1] == 'ok']
+        nxt = [(rt, rseq) for rt, rseq in restarts if rt > kt and inv[rseq]['outcome'] == 'ok']
         if not nxt:
             out.append((kseq, kt, None, None, 'no ok restart after it'))
             continue
         rt, rseq = nxt[0]
-        done = rd.master_restart[rseq][2]
         if any(kt < t2 < rt for t2, k2 in kills if k2 != kseq):
             out.append((kseq, kt, None, None, 'another kill before its restart seq %s' % rseq))
         elif not usable(rseq):
             out.append((kseq, kt, None, None, bad.get(rseq) or 'restart seq %s is not an ok restart after the settled kill'
                         % rseq))
         else:
-            out.append((kseq, kt, done + MASTER_EXIT_SLACK_S * S, 'restart completion + %d s' % MASTER_EXIT_SLACK_S, None))
+            out.append((kseq, kt, inv[rseq]['done'] + MASTER_EXIT_SLACK_S * S,
+                        'restart completion + %d s' % MASTER_EXIT_SLACK_S, None))
     return out
 
 
@@ -1303,10 +1412,12 @@ def attribute_restarts(rd):
     Sets rd.restarts_untyped (its list, and the renewal signals); returns
     {fault seq: [(restart seq, 'record' | 'window, no record')]}."""
     by_fault, untyped, renewal, slack = {}, [], [], {}
-    windows = master_windows(rd)
-    for i, (ex, status, seq, vol, why) in enumerate(rd.unit_restarts):
-        if i in rd.restart_defects:
-            untyped.append((seq, vol, status, 'inputs not canonical: %s' % rd.restart_defects[i]))
+    ev = ingest_evidence(rd)
+    windows = master_windows(rd, ev)
+    rd.unit_restarts = [u[:5] for u in ev[5]]
+    for ex, status, seq, vol, why, defect in ev[5]:
+        if defect:
+            untyped.append((seq, vol, status, 'inputs not canonical: %s' % defect))
             continue
         hit, closed = None, None
         if status == MASTER_EXIT_STATUS and ex is not None:
