@@ -3,7 +3,7 @@ judged from the run's history alone.
 
 python3 -I overload_judge.py HISTORY.jsonl --step 2x --budgets BUDGETS.json
     [--baseline-history H] [--recovery-from VERB] [--product DIR]
-    [--cell snapshot|capacity|failover|renewal] [--renewals RECORDS.jsonl] [--holder-logs DIR]
+    [--cell snapshot|capacity|failover|renewal|restart] [--renewals RECORDS.jsonl] [--holder-logs DIR]
 
 The cell (default snapshot, the L-8 snapshot storm) names what L4's second
 half reads: snapshot, the delete intent (below); capacity (the L-7 capacity
@@ -284,7 +284,7 @@ KNOWN_ISSUE = 'KNOWN_ISSUE'
 KNOWN_ISSUE_SUMMARY = 'L3 failed only on the declared known issue'
 LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
 STEPS = ('baseline', '1x', '2x')
-CELLS = ('snapshot', 'capacity', 'failover', 'renewal')
+CELLS = ('snapshot', 'capacity', 'failover', 'renewal', 'restart')
 # The renewal cell (L-3): the step's renewer records (v3renew), one file per
 # step, judged beside the history (renewals are never history records: an
 # invocation is recorded before its command, and the renewer runs on another
@@ -526,7 +526,7 @@ def crash_na_rule(crash, killed):
     return crash == NO_CRASH and not killed
 
 
-def crash_na(recs, step):
+def crash_na(recs, step, master_only=False):
     """The checkers whose "not exercised" does not apply to the step: DUR
     when crash_na_rule holds for the step; otherwise none."""
     if step is None:
@@ -539,11 +539,12 @@ def crash_na(recs, step):
         lo, hi = step_window(recs, step)
     except Unjudged:
         return ()
-    killed = any(r['kind'] == 'invoke' and r.get('verb') == 'kill' and lo <= r['mono_ns'] <= hi for r in recs)
+    killed = any(r['kind'] == 'invoke' and r.get('verb') == 'kill' and lo <= r['mono_ns'] <= hi
+                 and not (master_only and (r.get('args') or {}).get('process') == 'blockmaster') for r in recs)
     return ('DUR',) if crash_na_rule(starts[0]['result'].get('crash'), killed) else ()
 
 
-def l1(recs, safety, step=None):
+def l1(recs, safety, step=None, master_only=False):
     """L1 on the probe series only: the load traffic is judged by L2 and L3.
     The scenario settles every unknown by a typed read after each step and
     verifies each volume, with placement observations at the step ends; an
@@ -556,7 +557,7 @@ def l1(recs, safety, step=None):
     view = probe_history(recs)
     raw = {r['seq']: r['raw_seq'] for r in view}
     lines = [json.dumps(r) for r in view]
-    na = crash_na(recs, step)
+    na = crash_na(recs, step, master_only)
     out = safety(lines, na=na) if na else safety(lines)
 
     def name(m):
@@ -675,7 +676,34 @@ def served_since(recs, vol, launch_ns, before):
     return None
 
 
-def l2(recs, lo, hi, budgets, interval, cell='snapshot', starts=None):
+# Measured grace after the restart reply for an old holder to finish its
+# exit. It is attribution evidence, not a renewal or recovery budget.
+MASTER_EXIT_GRACE_NS = 5_000_000_000
+MASTER_EXIT_REASONS = frozenset((
+    'lease_expired', 'revoke_ack_unconfirmed', 'assignment_timeout',
+    'remote_unavailable', 'startup_probe_timeout', 'master_too_old',
+    'volume_record_unavailable',
+))
+
+
+def master_restart_window(recs, lo, hi):
+    """The L-5 step declares one blockmaster stop and one same-store restart."""
+    fault_ops = [(i, c) for i, c in hc.operations(recs)
+                 if lo <= i['mono_ns'] <= hi and (i.get('args') or {}).get('process') == 'blockmaster'
+                 and i['verb'] in ('kill', 'restart')]
+    if len(fault_ops) != 2:
+        return None
+    (stop, stopped), (restart, ready) = fault_ops
+    if (stop['verb'], restart['verb']) != ('kill', 'restart') or stopped is None or ready is None:
+        return None
+    if stopped['outcome'] != 'ok' or ready['outcome'] != 'ok':
+        return None
+    if not stop['mono_ns'] <= stopped['mono_ns'] <= restart['mono_ns'] <= ready['mono_ns'] <= hi:
+        return None
+    return stop['mono_ns'], ready['mono_ns'], ready['seq']
+
+
+def l2(recs, lo, hi, budgets, interval, cell='snapshot', starts=None, master_window=None):
     fails, unknowns, notes = [], [], []
     exits = [r for r in recs if r['kind'] == 'observe' and r.get('verb') in EXIT_VERBS and lo <= r['mono_ns'] <= hi]
     relaunches = {}
@@ -688,6 +716,20 @@ def l2(recs, lo, hi, budgets, interval, cell='snapshot', starts=None):
             relaunches.setdefault(vol, []).append(r['seq'])
         if last is not None and last[0] == 'kill':
             notes.append('exit of %s at seq %d after the declared kill seq %d' % (vol or '(no volume)', r['seq'], last[1]['seq']))
+        elif cell == 'restart' and status == START_PROBE_TIMEOUT_EXIT:
+            timing, why = hc.unit_timing(r)
+            reason = (r.get('result') or {}).get('last_exit_reason')
+            if timing is None:
+                unknowns.append('exit 75 of %s at seq %d: missing or invalid exit timing (%s)'
+                                % (vol, r['seq'], why or 'no timing'))
+            elif master_window is None or not master_window[0] <= timing[0] <= master_window[1] + MASTER_EXIT_GRACE_NS:
+                unknowns.append('exit 75 of %s at seq %d outside the declared master fault: %s'
+                                % (vol, r['seq'], reason or 'no record'))
+            elif reason and reason not in MASTER_EXIT_REASONS:
+                unknowns.append('exit 75 of %s at seq %d: master fault does not explain reason %s'
+                                % (vol, r['seq'], reason))
+            else:
+                notes.append('exit 75 of %s at seq %d: %s' % (vol, r['seq'], reason or 'window, no record'))
         elif cell == 'capacity' and status == START_PROBE_TIMEOUT_EXIT:
             launch = last[1] if last is not None else None
             launch_ns = launch['mono_ns'] if launch is not None else recs[0]['mono_ns'] - 1
@@ -1043,8 +1085,8 @@ def l4(recs, lo, hi, recovery_from, series, cell='snapshot', only=None, anchor_a
                     fails.append('recovery of %s %s: probes not ok after the first ok, within %d s: seqs %s' % (vol, verb, RECOVERY_S, bad[:5]))
                 else:
                     notes.append('%s %s ok %.1f s after %s' % (vol, verb, (after[first][1]['mono_ns'] - anchor) / 1e9, what))
-    if cell == 'renewal':
-        notes.append('intent not applicable: the renewal cell judges the probe series only')
+    if cell in ('renewal', 'restart'):
+        notes.append('intent not applicable: the %s cell judges the probe series only' % cell)
         return combine(fails, unknowns, notes), w
     if cell == 'capacity':
         vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'cut'})
@@ -1614,7 +1656,7 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
     if cell not in CELLS:
         raise ValueError('cell %r: one of %s' % (cell, ', '.join(CELLS)))
-    applies = not (cell in ('capacity', 'failover', 'renewal') and step == BASELINE_STEP)
+    applies = not (cell in ('capacity', 'failover', 'renewal', 'restart') and step == BASELINE_STEP)
     names = tuple(n for n in LINES[1:] if applies or n != 'L4') + ((('U5',) if applies else ()) + ('START', 'VERSION') if cell == 'capacity' else ()) \
         + (('R1',) if cell == 'renewal' else ())
     if cell == 'failover':
@@ -1629,10 +1671,10 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
     elif not applies and cell == 'failover':
         out['not_applicable'] = {k: 'the failover cell\'s baseline step: no cut (L1-L3 and CUT judged)' for k in ('L4', 'FENCE')}
     elif not applies:
-        out['not_applicable'] = {'L4': 'the renewal cell\'s baseline step: it measures (L1-L3 and R1 judged)'}
+        out['not_applicable'] = {'L4': 'the %s cell baseline step measures without an injected fault' % cell}
     try:
         recs = hc.read_history(lines)
-        out['lines']['L1'] = l1(recs, safety, step)
+        out['lines']['L1'] = l1(recs, safety, step, master_only=cell == 'restart')
     except (hc.Malformed, KeyError, TypeError) as e:
         out['lines']['L1'] = line(UNKNOWN, ['safety not judged: the history does not read: %r' % (e,)])
     try:
@@ -1653,11 +1695,12 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         out['window'] = [lo, hi]
         starts = {}
         cut = cut_of(recs, lo, hi) if cell == 'failover' else None
+        master_window = master_restart_window(recs, lo, hi) if cell == 'restart' else None
         if cell == 'failover':
             out['lines']['CUT'] = cut_line(recs, lo, hi, step, cut)
             out['lines']['L2'] = l2_failover(recs, lo, hi, budgets, interval, cut)
         else:
-            out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
+            out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts, master_window)
         known = [] if cell == 'failover' else None
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'],
                                 fence_skip(recs, cut) if cell == 'failover' and applies else None, known)
@@ -1693,6 +1736,16 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             out['observations']['heal_to_serve'] = heal_to_serve(recs, cut)
         if cell == 'failover':
             out['observations']['regrant_writer_busy_log'] = regrant_busy_log(recs, step, lo, hi, holder_logs)
+        elif applies and cell == 'restart':
+            if master_window is None:
+                out['lines']['L4'], w = line(UNKNOWN, ['no completed master stop/restart pair in the step']), None
+            else:
+                start, ready, seq = master_window
+                out['observations']['master_outage'] = {
+                    'seconds': (ready - start) / 1e9, 'reply_seq': seq,
+                }
+                out['lines']['L4'], w = l4(recs, lo, hi, None, series, cell,
+                                           anchor_at=(ready, 'blockmaster reply seq %d' % seq))
         elif applies:
             out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, room=room)
         if cell == 'capacity':
@@ -1723,7 +1776,7 @@ def main(argv):
     ap.add_argument('--recovery-from', help='the verb whose first ok completion in the step starts L4\'s clock (default: the stop record)')
     ap.add_argument('--product', default=DEFAULT_PRODUCT, help='the product description directory (checks.json, outcomes.json)')
     ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default), capacity (L-7: L4 on the next cut, the U5 line), failover (L-6: L2 split into cut volumes and bystanders, L4 on the cut volumes, the CUT and FENCE lines) '
-                    'or renewal (L-3: --renewals, the R1 line)')
+                    'renewal (L-3: --renewals, the R1 line), or restart (L-5: L4 from the master reply)')
     ap.add_argument('--renewals', help='the renewal cell: the step\'s renewer records (v3renew --out)')
     ap.add_argument('--holder-logs', help='the failover cell: the holder log directory (SERVER.NS.log files), for the '
                     'regrant_writer_busy_log observation only')

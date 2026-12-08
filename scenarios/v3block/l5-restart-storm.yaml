@@ -1,0 +1,193 @@
+# L-5 restart storm, single-host profile. Baseline leaves blockmaster up.
+# The stress steps hold it stopped for 15 s and 30 s before the same-store
+# restart. These are injected hold lengths, not promises about gRPC outage
+# duration. See docs/l5-restart-storm.md for sizing and the verdict.
+name: v3block-l5-restart-storm
+timeout: 2h
+always_timeout: 12m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  runner_src: ""
+  weed: ""
+  port_base: "21000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/l5-run-"
+  declared: "999"
+  live: "8"
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  write_blocks: "1"
+  master_first_wait: "180"
+  restart_ready_seconds: "180"
+  attach_ready_seconds: "120"
+  healthy_wait: "180"
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
+  chunk_path: "/l5"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  baseline_duration: "1050s"
+  hold_1x: "15s"
+  hold_2x: "30s"
+  observe_after: "90s"
+  record_holder_exit: "true"
+  probe_client: "probe"
+  probe_lbas: "3000"
+  load_blocks: "2048"
+  probe_every_seconds: "10"
+  sample_seconds: "2"
+  series_cap_seconds: "3600"
+  budgets: '{"min_samples":30,"rss_mib_max":128,"rss_slope_mib_h_max":2,"host_mem_pct_max":80,"fds_max":1024}'
+
+env_enums:
+  live: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  exclusive: ["true"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - include: master-restart-setup.yaml
+
+  - name: series-start
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        env.BUDGETS: "{{ budgets }}"
+        env.WORK: "{{ work }}"
+        cmd: printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
+      - action: v3_background
+        node: host
+        mode: start
+        name: sampler
+        run: v3_sample_resources
+        volumes: "{{ live_volumes }}"
+        master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        interval_seconds: "{{ sample_seconds }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - action: v3_background
+        node: host
+        mode: start
+        name: probes
+        run: v3_probe_series
+        volumes: "{{ live_volumes }}"
+        lbas: "{{ probe_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        every_seconds: "{{ probe_every_seconds }}"
+        probe_client: "{{ probe_client }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+
+  - name: step-baseline
+    actions:
+      - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
+      - {action: sleep, node: host, duration: "{{ baseline_duration }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_load_step, node: host, step: baseline, edge: stop}
+
+  - name: check-baseline
+    actions: &check_live
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v002, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v003, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v004, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v005, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v006, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v007, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v008, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_observe, node: host, volume: v008, when: {var: live, in: ["8"]}}
+      - {action: v3_op_verify, node: host, volume: v008, when: {var: live, in: ["8"]}}
+
+  - name: step-1x
+    actions:
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
+      - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: sleep, node: host, duration: "{{ hold_1x }}"}
+      - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
+      - {action: sleep, node: host, duration: "{{ observe_after }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+
+  - name: check-1x
+    actions: *check_live
+
+  - name: step-2x
+    actions:
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
+      - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: sleep, node: host, duration: "{{ hold_2x }}"}
+      - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
+      - {action: sleep, node: host, duration: "{{ observe_after }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+
+  - name: check-2x
+    actions: *check_live
+
+  - name: series-stop
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes}
+      - {action: v3_background, node: host, mode: stop, name: sampler}
+
+  - name: teardown
+    always: true
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ own_script }}"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - {action: v3_history_end, node: host}
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: daemon-logs
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: |
+          rc=0
+          for step in baseline 1x 2x; do
+            python3 -I "$JUDGE" "$HIST" --step "$step" --cell restart --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-$step.json" || rc=1
+          done
+          exit "$rc"
