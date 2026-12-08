@@ -148,13 +148,14 @@ Validity conditions (the soak model's text, then how it is read here):
       holder's last-exit record (the unit reads it, unit_restart.reason);
       a master-fault window is one ok kill of the blockmaster and the ok
       restart of that same kill (master_windows); no stamp is read from a
-      refused, failed or unanswered invoke. With the probe's records
-      (master_answering, realized_outage) it needs both joined on the
+      refused, failed or unanswered invoke. When the run header declares
+      master_answering_version >= 1 or either probe record is present,
+      it needs master_answering and realized_outage joined on the
       kill_seq and the same restart_seq, the realized_outage 'observed',
       and runs from its kill_mono_ns to the answering_mono_ns +
       MASTER_ANSWERING_SLACK_S (1 s, provisional); without such a pair it
-      opens none. A history with no probe record at all pairs the ok kill
-      with the first ok restart after it, no other kill between, and runs
+      opens none. A legacy history with neither declaration nor probe record
+      pairs the ok kill with the first ok restart after it, no other kill between, and runs
       to that restart's completion + MASTER_EXIT_SLACK_S (8 s,
       unmeasured). Many to one; the
       slack each window used is printed. A reason outside the 75 class: typed by it. A
@@ -267,7 +268,7 @@ UNIT_RESTART_VERB = 'unit_restart'
 # A holder's exit after a runner restart of the blockmaster: status 75 (the
 # holder's exit when its master connection is lost), within the master-fault
 # window or this many seconds after the master restart completed, used only
-# when no master_answering record ends the window. Unmeasured: soak 3 (24 h,
+# for legacy histories without probe support. Unmeasured: soak 3 (24 h,
 # 323 master restarts) had 968 of 1002 relaunched exits within 5 s of a
 # restart completion and its latest at 7.141 s; 8 s covers that maximum, with
 # no margin derived from it. A wider slack types more exits: it is never
@@ -433,7 +434,7 @@ class Reading:
         self.ev_completes = []        # (index, of, seq, op, verb, outcome, mono_ns) of each completion
         self.ev_probes = []           # (index, record) of each master_answering / realized_outage
         self.ev_units = []            # (index, record) of each unit_restart
-        self.probe_records = False    # a master_answering or realized_outage record is in the history
+        self.require_probe_pair = False  # declared capability or a probe record in the history
         self._seqs, self.dup_seqs = set(), set()
         self._n = 0                   # records read
         self.unit_restarts = []       # (exit mono_ns, exit_status, seq, volume, reason) of each unit_restart
@@ -507,6 +508,9 @@ class Reading:
                 self.preflight = r
             if verb == HEADER_VERB:
                 self.header.update(res)
+                version = res.get('master_answering_version')
+                if _int(version) and version >= 1:
+                    self.require_probe_pair = True
             if verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) and res['chunk'].get('metadata_guard'):
                 self.guard_seen = True
         if kind in ('invoke', 'complete') and verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) \
@@ -526,7 +530,7 @@ class Reading:
             self.ev_completes.append((self._n, r.get('of'), seq, r.get('op'), verb,
                                       r.get('outcome') if 'outcome' in r else _ABSENT, t))
         if kind == 'observe' and verb in (MASTER_ANSWERING_VERB, REALIZED_OUTAGE_VERB):
-            self.probe_records = True
+            self.require_probe_pair = True
             self.ev_probes.append((self._n, r))
         if kind == 'observe' and verb == UNIT_RESTART_VERB:
             self.restarts += 1
@@ -1392,7 +1396,7 @@ def master_windows(rd, ev=None):
     # a one-to-one component; a kill or a restart in more than one eligible
     # pair is ambiguous, and every kill it touches opens none.
     elig, kwhy, claims = {}, {}, {}
-    if rd.probe_records:
+    if rd.require_probe_pair:
         for _, _, kseq in kills:
             if kseq in bad or inv[kseq]['outcome'] != 'ok':
                 continue
@@ -1412,7 +1416,7 @@ def master_windows(rd, ev=None):
             continue
         if kent['outcome'] != 'ok':
             continue  # a refused, failed or unanswered kill opens nothing and lends no stamp
-        if rd.probe_records:
+        if rd.require_probe_pair:
             e = elig.get(kseq, [])
             if len(e) > 1:
                 out.append((kseq, kt, None, None, 'kill seq %s has %d eligible ok restarts (seq %s): ambiguous'
