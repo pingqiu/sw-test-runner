@@ -706,28 +706,51 @@ spawn)
   if [ -n "$unitf" ]; then
   # --unit FILE: CMD runs as the transient systemd unit swt-<token>-NAME
   # with FILE's restart and stop properties (unit_props), so systemd, not
-  # the runner, starts it again. The unit is recorded in WORK/units BEFORE
-  # it is started (the teardown stops every unit there); it runs in the
-  # caller's network namespace (spawn runs inside it, through ip netns
-  # exec; PID 1 does not) and appends its output to the log. Each start
-  # (unit-exec) records its own pid, which exec keeps, in the ledger and
-  # its wall time in WORK/log/NAME.PID.start; each stop (unit-exit) writes
-  # WORK/log/NAME.PID.exit, as the waiter below does. The launch's
-  # identity is the ledger's line for the unit's first main pid.
+  # the runner, starts it again. It runs in the caller's network namespace
+  # (spawn runs inside it, through ip netns exec; PID 1 does not) and
+  # appends its output to the log. Each start (unit-exec) records its own
+  # pid, which exec keeps, in the ledger, and its wall time and the unit's
+  # InvocationID in WORK/log/NAME.PID.start; each stop (unit-exit) writes
+  # WORK/log/NAME.PID.exit, as the waiter below does. The launch's identity
+  # is the ledger's line for the unit's first main pid.
+  # Admission: under the run's unit lock (WORK/units.lock, which the
+  # teardown takes to close admission), refused once the teardown began
+  # (WORK/closing); the lock is held until systemd-run has answered, so a
+  # teardown that holds it sees every admitted unit created or refused.
+  # Ownership: the unit's Description is this run's tag ("sw-test-runner
+  # TOKEN NAME"), which the teardown checks before it stops anything; the
+  # unit is recorded "intent" before systemd-run, then "started" or
+  # "refused" (a name another unit holds is never this run's).
+  # systemd-run gets no copy of the lock's descriptor (8>&-): nothing it
+  # leaves behind can hold the lock past this spawn.
+  # The product refuses --volume-lock-dir-test-only under systemd
+  # (INVOCATION_ID set): a command carrying it is refused here.
     [ -z "$stall" ] || die "--unit with --stall: the stall watch needs the spawn's own child"
+    for a in "$@"; do
+      case "$a" in --volume-lock-dir-test-only|--volume-lock-dir-test-only=*)
+        die "$name: --volume-lock-dir-test-only is refused under systemd by the product (INVOCATION_ID set): not started" ;;
+      esac
+    done
     props=$(unit_props "$unitf") || die "$unitf cannot be read or sets no Restart or RestartSec: $name not started"
     case "$name" in *[!A-Za-z0-9_.-]*) die "$name is not a unit name: not started" ;; esac
     unit=$(unit_name "$tok" "$name")
-    echo "$unit $name" >> "$w/units" || die "unit $unit could not be recorded in $w/units: $name not started"
     ns=$(ip netns identify 2> /dev/null) || die "the caller's network namespace cannot be read: $name not started"
     self=$(readlink -f "$0") || die "the path of $0 cannot be read: $name not started"
+    exec 8>> "$w/units.lock" || die "the unit lock $w/units.lock cannot be opened: $name not started"
+    flock -w 30 8 || die "the unit lock $w/units.lock was not taken within 30 s: $name not started"
+    [ ! -e "$w/closing" ] || die "the run's teardown has begun: $name not started"
     : > "$log" || die "log $log cannot be written: $name not started"
-    args=(--unit="$unit" --quiet)
+    echo "intent $unit $name" >> "$w/units" || die "unit $unit could not be recorded in $w/units: $name not started"
+    args=(--unit="$unit" --description="sw-test-runner $tok $name" --quiet)
     while IFS= read -r p; do args+=(-p "$p"); done <<< "$props"
     args+=(-p "StandardOutput=append:$log" -p "StandardError=append:$log" -p "ExecStopPost=/bin/bash $self unit-exit $w $tok $name")
     [ -z "$ns" ] || args+=(-p "NetworkNamespacePath=${OWN_NETNS_DIR:-/var/run/netns}/$ns")
-    err=$("${OWN_SYSTEMD_RUN:-systemd-run}" "${args[@]}" -- /bin/bash "$self" unit-exec "$w" "$tok" "$name" -- "$@" 2>&1 > /dev/null) ||
-      die "systemd-run of $unit failed: $(printf '%s' "$err" | head -1) (recorded in $w/units: the teardown stops it)"
+    if ! err=$("${OWN_SYSTEMD_RUN:-systemd-run}" "${args[@]}" -- /bin/bash "$self" unit-exec "$w" "$tok" "$name" -- "$@" 2>&1 > /dev/null 8>&-); then
+      echo "refused $unit $name" >> "$w/units"
+      die "systemd-run of $unit failed: $(printf '%s' "$err" | head -1) (not started; the teardown stops only a unit carrying this run's tag)"
+    fi
+    echo "started $unit $name" >> "$w/units" || die "unit $unit started but not recorded started in $w/units (its tag is this run's: the teardown stops it)"
+    exec 8>&-
     pid="" st=""
     for i in $(seq 1 200); do
       m=$("${OWN_SYSTEMCTL:-systemctl}" show -p MainPID --value "$unit" 2> /dev/null)
@@ -903,14 +926,20 @@ spawn)
   die "$name (pid $pid) did not hold ports ${ports[*]} within 120 s" ;;
 unit-exec)
   # A unit's ExecStart (spawn --unit): record this start (the unit's main
-  # pid, which exec keeps) in the ledger, then its wall time, then become
-  # CMD. A start that cannot be recorded runs nothing (exit 1).
+  # pid, which exec keeps) in the ledger, then its start record "<wall ns>
+  # <InvocationID>" (written whole, by a rename), then become CMD. Nothing
+  # starts once the run's teardown has begun (WORK/closing), outside
+  # systemd (no INVOCATION_ID), or when either record cannot be written
+  # (exit 1: the reader then names the gap).
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
   [ "${1:-}" = -- ] || die "unit-exec needs -- before the command"; shift
+  [ ! -e "$w/closing" ] || die "the run's teardown has begun: $name not started"
+  case "${INVOCATION_ID:-}" in ''|*[!0-9a-zA-Z]*) die "no INVOCATION_ID (not a systemd start): $name not started" ;; esac
   st=$(start_of $$) || die "the identity of pid $$ cannot be read: $name not started"
   echo "$$ $st $name" >> "$w/owned" || die "the ledger append failed: $name not started"
-  date +%s%N > "$w/log/$name.$$.start"
+  sf="$w/log/$name.$$.start"
+  { echo "$(date +%s%N) $INVOCATION_ID" > "$sf.tmp" && mv "$sf.tmp" "$sf"; } || die "the start record $sf could not be written: $name not started"
   exec "$@" ;;
 unit-exit)
   # A unit's ExecStopPost: its main process's exit as the spawn's waiter
@@ -959,23 +988,50 @@ teardown)
   done
   # The run's units (spawn --unit) before any process: a stopped unit starts
   # nothing again, while a holder killed by its pid below would be started
-  # again by its unit. Each is recorded before it starts, so none is
-  # missed; one not certified inactive (systemd's own answer) keeps rc=1.
+  # again by its unit. Admission is closed first: under the unit lock (held
+  # by a spawn until its systemd-run answered), WORK/closing is made, after
+  # which no spawn admits a unit and no unit-exec starts a holder; so the
+  # units recorded now are all there will be. A unit is stopped only when
+  # systemd shows it carrying this run's tag (its Description,
+  # "sw-test-runner TOKEN NAME"): a name another holds is never touched. One
+  # whose state cannot be read, whose stop fails, or that is not inactive
+  # (or failed) after it, is not certified (rc=1).
+  units=""
+  if ! { exec 8>> "$w/units.lock" && flock -w 30 8 && : > "$w/closing"; } 2> /dev/null; then
+    echo "m0-own: the unit admission of $w could not be closed: its units not certified" >&2; rc=1
+  fi
+  exec 8>&-
   in_listing "$w" units
   case $? in
     0) units=$(cat "$w/units") || { echo "m0-own: $w/units exists but cannot be read: not certified" >&2; rc=1; units=""; } ;;
     1) units="" ;;
     *) echo "m0-own: $w cannot be listed: its units not certified" >&2; rc=1; units="" ;;
   esac
-  while read -r u _; do
+  sctl=${OWN_SYSTEMCTL:-systemctl}
+  while read -r u uname; do
     [ -n "$u" ] || continue
-    "${OWN_SYSTEMCTL:-systemctl}" stop "$u" 2> /dev/null
-    "${OWN_SYSTEMCTL:-systemctl}" reset-failed "$u" 2> /dev/null
-    case "$("${OWN_SYSTEMCTL:-systemctl}" show -p ActiveState --value "$u" 2> /dev/null)" in
+    if ! load=$("$sctl" show -p LoadState --value "$u" 2> /dev/null) || ! desc=$("$sctl" show -p Description --value "$u" 2> /dev/null) || [ -z "$load" ]; then
+      echo "m0-own: unit $u: its state cannot be read: not certified" >&2; rc=1; continue
+    fi
+    started=$(printf '%s\n' "$units" | awk -v u="$u" '$1 == "started" && $2 == u { f = 1 } END { print f + 0 }')
+    if [ "$load" = not-found ]; then
+      echo "m0-own: unit $u already gone"; continue
+    fi
+    if [ "$desc" != "sw-test-runner $tok $uname" ]; then
+      if [ "$started" = 1 ]; then
+        echo "m0-own: unit $u was started by this run but now carries \"$desc\": untouched, not certified" >&2; rc=1
+      else
+        echo "m0-own: unit $u is not this run's (\"$desc\"): untouched"
+      fi
+      continue
+    fi
+    "$sctl" stop "$u" 2> /dev/null || { echo "m0-own: stop of unit $u failed: not certified" >&2; rc=1; continue; }
+    "$sctl" reset-failed "$u" 2> /dev/null
+    case "$("$sctl" show -p ActiveState --value "$u" 2> /dev/null)" in
       inactive|failed) echo "m0-own: stopped unit $u" ;;
       *) echo "m0-own: unit $u not certified stopped" >&2; rc=1 ;;
     esac
-  done <<< "$(printf '%s\n' "$units" | awk '!seen[$1]++')"
+  done <<< "$(printf '%s\n' "$units" | awk '$1 == "intent" && !seen[$2]++ { print $2, $3 }')"
   # Newest first: the run's own processes before the store they depend on.
   # The list is read once; an unreadable list certifies nothing.
   list=$(tac "$w/owned") || { echo "m0-own: cannot read $w/owned: cleanup not certified" >&2; exit 1; }

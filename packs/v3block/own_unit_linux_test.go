@@ -47,7 +47,8 @@ case "$1 $3" in
 esac
 if [ "$1" = stop ]; then
   [ -n "${FAKE_SD_STOP_FAIL:-}" ] && exit 1
-  kill "$(cat "$FAKE_SD/mainpid")" && echo "stop killed $(cat "$FAKE_SD/mainpid")" >> "$FAKE_SD/calls"
+  p=$(cat "$FAKE_SD/mainpid" 2> /dev/null)
+  case "$p" in ''|0|*[!0-9]*) ;; *) kill "$p" && echo "stop killed $p" >> "$FAKE_SD/calls" ;; esac
 fi
 exit 0
 `
@@ -111,7 +112,8 @@ func TestOwnSpawnUnitRunsTheProductRestartPolicy(t *testing.T) {
 	pid, _ := strconv.Atoi(main)
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	unit := "swt-" + tok[:12] + "-blockvolume-a-v001.service"
-	if got := readFile(t, filepath.Join(work, "units")); got != unit+" blockvolume-a-v001\n" {
+	nl := string(rune(10))
+	if got := readFile(t, filepath.Join(work, "units")); got != "intent "+unit+" blockvolume-a-v001"+nl+"started "+unit+" blockvolume-a-v001"+nl {
 		t.Errorf("WORK/units %q", got)
 	}
 	if !strings.Contains(readFile(t, filepath.Join(work, "owned")), main+" ") {
@@ -165,11 +167,16 @@ func TestOwnSpawnUnitRefusals(t *testing.T) {
 			t.Errorf("%s exists after the refusal", f)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(work, "units"), []byte("swt-x-blockvolume-a-v001.service blockvolume-a-v001\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sd, "active"), []byte("active\n"), 0o644); err != nil {
-		t.Fatal(err)
+	// A unit of this run (its tag) that stays active after the stop.
+	for f, body := range map[string]string{
+		filepath.Join(work, "units"): "intent swt-x-blockvolume-a-v001.service blockvolume-a-v001\nstarted swt-x-blockvolume-a-v001.service blockvolume-a-v001\n",
+		filepath.Join(sd, "desc"):    "sw-test-runner " + tok + " blockvolume-a-v001\n",
+		filepath.Join(sd, "active"):  "active\n",
+		filepath.Join(sd, "mainpid"): "0\n",
+	} {
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out, code = own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", work, tok, "nqn.x:t-")
 	if code == 0 || !strings.Contains(out, "unit swt-x-blockvolume-a-v001.service not certified stopped") {

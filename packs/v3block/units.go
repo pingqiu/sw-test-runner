@@ -21,7 +21,9 @@ package v3block
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,10 +31,11 @@ import (
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// unitReadSettle bounds how long a read waits for a ledger gap to close
-// (systemd counts a restart a moment before its start records itself in the
-// ledger), looking again every unitReadEvery; a gap still open at the
-// bound is a runner error.
+// unitReadSettle bounds how long a read waits for a ledger gap or an
+// incoherent snapshot to close (systemd counts a restart, and gives it its
+// InvocationID and MainPID, a moment before the start records itself),
+// looking again every unitReadEvery; one still open at the bound is a
+// runner error.
 var (
 	unitReadSettle = 5 * time.Second
 	unitReadEvery  = 250 * time.Millisecond
@@ -50,12 +53,14 @@ func holderUnitName(owner, name string) string {
 	return "swt-" + owner + "-" + name + ".service"
 }
 
-// unitStart is one start of a holder's unit: its ledger identity and the
-// wall times (ns, 0 when not written) of its start and of its exit, with
-// the exit's wait status (-1 when not written).
+// unitStart is one start of a holder's unit: its ledger identity, its
+// start record (the wall time, ns, and the unit's InvocationID it ran in;
+// inv empty when not written), and its exit record (the wall time and the
+// wait status, -1 when not written).
 type unitStart struct {
 	pid, start      string
 	startNs, exitNs int64
+	inv             string
 	status          int
 }
 
@@ -64,20 +69,25 @@ type unitView struct {
 	nRestarts int
 	active    string
 	mainPID   string
+	inv       string // the unit's InvocationID
 	nowNs     int64
 	starts    []unitStart
+	// fails are the lines of NAME.exit.fail: exits the hook could not tie
+	// to a start.
+	fails []string
 }
 
 // readUnitView reads one holder's unit and its ledger lines in one command.
 func readUnitView(ctx context.Context, node runner, work, unit, name string) (unitView, error) {
 	cmd := fmt.Sprintf(`u=%s; n=%s; w=%s
-systemctl show -p NRestarts -p ActiveState -p MainPID "$u" || exit 3
+systemctl show -p NRestarts -p ActiveState -p MainPID -p InvocationID "$u" || exit 3
 echo "now=$(date +%%s%%N)"
 awk -v n="$n" '$3 == n { print "inc=" $1 " " $2 }' "$w/owned" || exit 3
 for p in $(awk -v n="$n" '$3 == n { print $1 }' "$w/owned"); do
-  [ -f "$w/log/$n.$p.start" ] && echo "start=$p $(cat "$w/log/$n.$p.start")"
-  [ -f "$w/log/$n.$p.exit" ] && echo "exit=$p $(cat "$w/log/$n.$p.exit")"
+  if [ -f "$w/log/$n.$p.start" ]; then echo "start=$p $(cat "$w/log/$n.$p.start")" || exit 3; fi
+  if [ -f "$w/log/$n.$p.exit" ]; then echo "exit=$p $(cat "$w/log/$n.$p.exit")" || exit 3; fi
 done
+if [ -f "$w/log/$n.exit.fail" ]; then sed 's/^/fail=/' "$w/log/$n.exit.fail" || exit 3; fi
 exit 0`, shellQuote(unit), shellQuote(name), shellQuote(work))
 	out, stderr, code, err := node.Run(ctx, cmd)
 	if err != nil || code != 0 {
@@ -86,6 +96,11 @@ exit 0`, shellQuote(unit), shellQuote(name), shellQuote(work))
 	return parseUnitView(out)
 }
 
+// parseUnitView reads the command's lines: systemctl show's properties in
+// one call (one snapshot), the ledger's starts, and the records. A start
+// line is "PID NS INVOCATION" and an exit line "PID STATUS NS" (pid, ns and
+// status all digits), of a pid the ledger names; any other is malformed,
+// never skipped.
 func parseUnitView(out string) (unitView, error) {
 	v := unitView{nRestarts: -1}
 	for _, l := range strings.Split(out, "\n") {
@@ -105,6 +120,8 @@ func parseUnitView(out string) (unitView, error) {
 			v.active = val
 		case "MainPID":
 			v.mainPID = val
+		case "InvocationID":
+			v.inv = val
 		case "now":
 			n, err := strconv.ParseInt(val, 10, 64)
 			if err != nil {
@@ -117,24 +134,32 @@ func parseUnitView(out string) (unitView, error) {
 			}
 			v.starts = append(v.starts, unitStart{pid: f[0], start: f[1], status: -1})
 		case "start", "exit":
-			if len(f) < 2 {
-				continue
+			if len(f) != 3 {
+				return v, fmt.Errorf("malformed %s record %q", k, val)
 			}
-			ns, _ := strconv.ParseInt(f[len(f)-1], 10, 64)
-			for i := range v.starts {
-				s := &v.starts[i]
-				if s.pid != f[0] {
-					continue
-				}
-				if k == "start" {
-					s.startNs = ns
-				} else if len(f) == 3 {
-					s.exitNs = ns
-					if n, err := strconv.Atoi(f[1]); err == nil {
-						s.status = n
-					}
-				}
+			numeric := f
+			if k == "start" {
+				numeric = f[:2] // the invocation is the third word
 			}
+			nums := make([]int64, len(f))
+			for i, x := range numeric {
+				n, err := strconv.ParseInt(x, 10, 64)
+				if err != nil || !digits.MatchString(x) {
+					return v, fmt.Errorf("malformed %s record %q", k, val)
+				}
+				nums[i] = n
+			}
+			i := slices.IndexFunc(v.starts, func(s unitStart) bool { return s.pid == f[0] })
+			if i < 0 {
+				return v, fmt.Errorf("malformed %s record %q: pid %s is not in the ledger", k, val, f[0])
+			}
+			if k == "start" {
+				v.starts[i].startNs, v.starts[i].inv = nums[1], f[2]
+			} else {
+				v.starts[i].status, v.starts[i].exitNs = int(nums[1]), nums[2]
+			}
+		case "fail":
+			v.fails = append(v.fails, val)
 		}
 	}
 	if v.nRestarts < 0 || v.active == "" || v.nowNs == 0 {
@@ -143,19 +168,79 @@ func parseUnitView(out string) (unitView, error) {
 	return v, nil
 }
 
+// errLedgerGap: the ledger's starts of a holder are not its unit's starts
+// (NRestarts + 1). It closes by itself only in the moment between systemd
+// counting a restart and the start recording itself (unit-exec), so a read
+// looks again within unitReadSettle before it fails.
+var errLedgerGap = errors.New("ledger gap")
+
+// errIncoherent: the unit's snapshot and the ledger name different starts
+// (its InvocationID is not the last start's, a running unit's MainPID is
+// not the last start's pid, or the last start's record is not written
+// yet). Like a ledger gap it closes only in the moment a start records
+// itself, so a read looks again within unitReadSettle before it fails.
+var errIncoherent = errors.New("incoherent snapshot")
+
+// checkUnitView fails closed: every start of the unit is in the ledger,
+// every start the unit restarted has its exit, a stopped unit's last start
+// has its exit, and the exit hook recorded every exit it saw. A read that
+// cannot account for one of these is a runner error, never a record.
+func checkUnitView(uv unitView, unit, name string) error {
+	if len(uv.fails) > 0 {
+		return fmt.Errorf("%s: the exit hook could not record an exit (%s.exit.fail): %s", unit, name, strings.Join(uv.fails, "; "))
+	}
+	if len(uv.starts) != uv.nRestarts+1 {
+		return fmt.Errorf("%s: %w: %d starts of %s in the run's ledger, the unit counts NRestarts %d", unit, errLedgerGap, len(uv.starts), name, uv.nRestarts)
+	}
+	for _, s := range uv.starts[:len(uv.starts)-1] {
+		if s.status < 0 {
+			return fmt.Errorf("%s: start pid %s was restarted but has no exit record (%s.%s.exit)", unit, s.pid, name, s.pid)
+		}
+	}
+	last := uv.starts[len(uv.starts)-1]
+	if (uv.active == "inactive" || uv.active == "failed") && last.status < 0 {
+		return fmt.Errorf("%s: the unit is %s but its last start pid %s has no exit record (%s.%s.exit)", unit, uv.active, last.pid, name, last.pid)
+	}
+	for _, s := range uv.starts[:len(uv.starts)-1] {
+		if s.inv == "" {
+			return fmt.Errorf("%s: start pid %s has no start record (%s.%s.start)", unit, s.pid, name, s.pid)
+		}
+	}
+	switch {
+	case last.inv == "":
+		return fmt.Errorf("%s: %w: the last start pid %s has no start record (%s.%s.start)", unit, errIncoherent, last.pid, name, last.pid)
+	case uv.inv != last.inv:
+		return fmt.Errorf("%s: %w: the unit's InvocationID %s is not the last start's (pid %s, %s)", unit, errIncoherent, uv.inv, last.pid, last.inv)
+	case uv.active == "active" && uv.mainPID != last.pid:
+		return fmt.Errorf("%s: %w: the unit runs MainPID %s, the last start in the ledger is pid %s", unit, errIncoherent, uv.mainPID, last.pid)
+	}
+	return nil
+}
+
+// unitRead is one held volume's checked read.
+type unitRead struct {
+	v          *opVolume
+	unit, name string
+	uv         unitView
+	hist       int64
+	cur        int
+}
+
 // readUnits records, for every held volume, the unit's starts after the
 // volume's recorded holder (unit_restart) and a final exit it did not
 // restart (holder_exit), and moves the recorded holder to the latest start.
+// Every volume is read and checked before anything is recorded: a read
+// that fails leaves no partial record.
 func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runner) (int, error) {
 	pol, err := loadUnitPolicy(ctx, actx, node, e)
 	if err != nil {
 		return 0, err
 	}
-	n := 0
+	var reads []unitRead
 	for _, name := range strings.Fields(actx.Vars[specOrderVar]) {
 		v, err := loadVolume(actx, name)
 		if err != nil {
-			return n, err
+			return 0, err
 		}
 		if !held(v) || v.PID == "" {
 			continue
@@ -163,52 +248,60 @@ func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runne
 		if v.Extra == nil {
 			v.Extra = map[string]string{}
 		}
-		hname := unitHolderName(v)
-		unit := holderUnitName(e.owner, hname)
-		uv, err := readUnitView(ctx, node, e.work, unit, hname)
+		r := unitRead{v: v, name: unitHolderName(v)}
+		r.unit = holderUnitName(e.owner, r.name)
+		settle := time.Now().Add(unitReadSettle)
+		for {
+			r.uv, err = readUnitView(ctx, node, e.work, r.unit, r.name)
+			if err == nil {
+				err = checkUnitView(r.uv, r.unit, r.name)
+			}
+			if !(errors.Is(err, errLedgerGap) || errors.Is(err, errIncoherent)) || !time.Now().Before(settle) {
+				break
+			}
+			if !pause(ctx, unitReadEvery) {
+				return 0, ctx.Err()
+			}
+		}
 		if err != nil {
-			return n, err
+			return 0, fmt.Errorf("%s: %w", name, err)
 		}
-		hist := actx.History.Now()
-		at := func(ns int64) int64 { return hist - (uv.nowNs - ns) }
-		cur := -1
-		for i, s := range uv.starts {
-			if s.pid == v.PID && s.start == v.PIDStart {
-				cur = i
-			}
+		r.hist = actx.History.Now()
+		r.cur = slices.IndexFunc(r.uv.starts, func(s unitStart) bool { return s.pid == v.PID && s.start == v.PIDStart })
+		if r.cur < 0 {
+			return 0, fmt.Errorf("%s: its recorded holder (pid %s, start %s) is not in the ledger as %s", name, v.PID, v.PIDStart, r.name)
 		}
-		if cur < 0 {
-			return n, fmt.Errorf("%s: its recorded holder (pid %s, start %s) is not in the ledger as %s", name, v.PID, v.PIDStart, hname)
-		}
-		for j := cur + 1; j < len(uv.starts); j++ {
+		reads = append(reads, r)
+	}
+	n := 0
+	for _, r := range reads {
+		v, uv, unit, name := r.v, r.uv, r.unit, r.v.Name
+		at := func(ns int64) int64 { return r.hist - (uv.nowNs - ns) }
+		for j := r.cur + 1; j < len(uv.starts); j++ {
 			old, nw := uv.starts[j-1], uv.starts[j]
-			r := map[string]any{"volume": name, "unit": unit, "source": "systemd", "restart_sec": pol.RestartSec,
+			rec := map[string]any{"volume": name, "unit": unit, "source": "systemd", "restart_sec": pol.RestartSec,
 				"old_pid": old.pid, "old_start": old.start, "new_pid": nw.pid, "new_start": nw.start,
-				"n_restarts": uv.nRestarts, "starts_in_ledger": len(uv.starts)}
-			if old.status >= 0 {
-				r["exit_status"], r["exit_ts"], r["due_ts"] = old.status, at(old.exitNs), at(old.exitNs)+pol.restartSec().Nanoseconds()
-			} else {
-				r["detail"] = "no exit record of the earlier start (WORK/log/" + hname + "." + old.pid + ".exit)"
-			}
+				"n_restarts": uv.nRestarts, "starts_in_ledger": len(uv.starts),
+				"exit_status": old.status, "exit_ts": at(old.exitNs), "due_ts": at(old.exitNs) + pol.restartSec().Nanoseconds()}
 			if nw.startNs > 0 {
-				r["launch_ts"] = at(nw.startNs)
+				rec["launch_ts"] = at(nw.startNs)
 			}
-			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "unit_restart", Volume: name, Result: r}); err != nil {
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "unit_restart", Volume: name, Result: rec}); err != nil {
 				return n, err
 			}
-			actx.Log("  unit_restart(%s): %s exit %v, pid %s -> %s", name, unit, r["exit_status"], old.pid, nw.pid)
+			actx.Log("  unit_restart(%s): %s exit %d, pid %s -> %s", name, unit, old.status, old.pid, nw.pid)
 			n++
 			v.PID, v.PIDStart = nw.pid, nw.start
-			v.Extra["exit_file"] = e.work + "/log/" + hname + "." + nw.pid + ".exit"
+			v.Extra["exit_file"] = e.work + "/log/" + r.name + "." + nw.pid + ".exit"
 		}
 		// The latest start exited and the unit will not start it again
 		// (inactive or failed: a prevented status, a clean exit, or the
 		// start limit): one holder_exit, once per start.
 		last := uv.starts[len(uv.starts)-1]
 		if last.status >= 0 && (uv.active == "inactive" || uv.active == "failed") && v.Extra["unit_exit_seen"] != last.pid {
-			r := map[string]any{"volume": name, "unit": unit, "source": "systemd", "pid": last.pid, "start": last.start,
+			rec := map[string]any{"volume": name, "unit": unit, "source": "systemd", "pid": last.pid, "start": last.start,
 				"exit_status": last.status, "exit_ts": at(last.exitNs), "active_state": uv.active, "n_restarts": uv.nRestarts}
-			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "holder_exit", Volume: name, Result: r}); err != nil {
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "holder_exit", Volume: name, Result: rec}); err != nil {
 				return n, err
 			}
 			actx.Log("  holder_exit(%s): %s exit %d, not restarted (%s)", name, unit, last.status, uv.active)

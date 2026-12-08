@@ -177,7 +177,10 @@ env:
   chunk_path: "/l6"
   chunk_collection: ""
   chunk_replication: "000"
-  lock_dirs_test_only: "true"
+  # The holders run under systemd (holder_unit), where the product refuses
+  # --volume-lock-dir-test-only (INVOCATION_ID set): they take the host's
+  # lock directory, as shipped (/run/sw-block/locks; the host is exclusive).
+  lock_dirs_test_only: "false"
   bin_dir: "{{ work }}/bin"
   # blockmaster on the root's loopback (host 0's groups dial their relays:
   # v3_op_spec cut_master, cut_master_b); weed and the filer on the veth's

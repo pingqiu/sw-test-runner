@@ -3850,6 +3850,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "units.go: unitReadSettle 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "units.go: unitReadSettle 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v0-holder-profile.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
