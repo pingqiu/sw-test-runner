@@ -149,11 +149,11 @@ Validity conditions (the soak model's text, then how it is read here):
       a master-fault window is one ok kill of the blockmaster and the ok
       restart of that same kill (master_windows); no stamp is read from a
       refused, failed or unanswered invoke. With the probe's records
-      (master_answering, realized_outage: kill_seq, restart_seq) it runs
-      from that kill's kill_mono_ns to the answering_mono_ns +
-      MASTER_ANSWERING_SLACK_S (1 s, provisional), and opens none when the
-      kill's realized_outage is not 'observed' or no master_answering
-      names it. A history with no probe record at all pairs the ok kill
+      (master_answering, realized_outage) it needs both joined on the
+      kill_seq and the same restart_seq, the realized_outage 'observed',
+      and runs from its kill_mono_ns to the answering_mono_ns +
+      MASTER_ANSWERING_SLACK_S (1 s, provisional); without such a pair it
+      opens none. A history with no probe record at all pairs the ok kill
       with the first ok restart after it, no other kill between, and runs
       to that restart's completion + MASTER_EXIT_SLACK_S (8 s,
       unmeasured). Many to one; the
@@ -1106,13 +1106,14 @@ def master_windows(rd):
     """The restart table's master-fault windows: one per ok kill of the
     blockmaster, paired with the ok restart of that same kill; a stamp is
     never read from a refused, failed or unanswered invoke.
-      - With the probe's records in the history (#329): the restart is the
-        one its master_answering names for that kill_seq (an ok restart
-        invoked after the kill); the window runs from the realized_outage's
-        kill_mono_ns for that kill_seq (else the ok kill's own stamp) to
-        the answering_mono_ns + MASTER_ANSWERING_SLACK_S. A realized_outage
-        for that kill not 'observed', or no master_answering for it, opens
-        none.
+      - With the probe's records in the history (#329): the window needs
+        a realized_outage 'observed' and a master_answering joined on that
+        kill_seq and the same restart_seq (an ok restart invoked after the
+        kill); it runs from that realized_outage's kill_mono_ns (else the
+        ok kill's own stamp) to the answering_mono_ns +
+        MASTER_ANSWERING_SLACK_S. Without such a pair it opens none; a
+        record of another restart of the same kill neither opens nor
+        vetoes it.
       - Without them: the restart is the first ok restart after the ok
         kill, with no other kill invoked between; the window runs from the
         kill's stamp to that restart's completion + MASTER_EXIT_SLACK_S.
@@ -1126,17 +1127,28 @@ def master_windows(rd):
         if rd.master_kill[kseq][1] != 'ok':
             continue  # a refused, failed or unanswered kill opens nothing and lends no stamp
         if rd.probe_records:
-            bad = [x for x in rd.outages if x[0] == kseq and x[2] != 'observed']
-            ans = [x for x in rd.answering if x[0] == kseq and x[1] in rd.master_restart
-                   and rd.master_restart[x[1]][1] == 'ok' and rd.master_restart[x[1]][0] > kt and _ns(x[2]) is not None]
-            km = [x[4] for x in rd.outages if x[0] == kseq and _ns(x[4]) is not None]
-            start = km[0] if km else kt
-            if bad:
-                out.append((kseq, start, None, None, 'realized_outage %s (%s)' % (bad[0][2], bad[0][3])))
-            elif not ans:
-                out.append((kseq, start, None, None, 'no master_answering for kill seq %s' % kseq))
+            # The pair: a realized_outage 'observed' and a master_answering
+            # for this kill_seq and the same restart_seq, an ok restart
+            # invoked after the kill. A record of another restart of the
+            # same kill neither opens nor vetoes it.
+            pair = None
+            for o in rd.outages:
+                rseq = o[1]
+                if o[0] != kseq or o[2] != 'observed' or rseq not in rd.master_restart \
+                        or rd.master_restart[rseq][1] != 'ok' or not rd.master_restart[rseq][0] > kt:
+                    continue
+                ans = [a[2] for a in rd.answering if a[0] == kseq and a[1] == rseq and _ns(a[2]) is not None]
+                if ans:
+                    pair = (_ns(o[4]) if _ns(o[4]) is not None else kt, ans[0])
+                    break
+            if pair is None:
+                other = [o for o in rd.outages if o[0] == kseq and o[2] != 'observed']
+                why = 'no realized_outage observed and master_answering for kill seq %s and the same ok restart' % kseq
+                if other:
+                    why += ' (realized_outage %s for restart seq %s: %s)' % (other[0][2], other[0][1], other[0][3])
+                out.append((kseq, kt, None, None, why))
             else:
-                out.append((kseq, start, ans[0][2] + MASTER_ANSWERING_SLACK_S * S,
+                out.append((kseq, pair[0], pair[1] + MASTER_ANSWERING_SLACK_S * S,
                             '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S), None))
             continue
         nxt = [(rt, rseq) for rt, rseq in restarts if rt > kt and rd.master_restart[rseq][1] == 'ok']

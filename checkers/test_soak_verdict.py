@@ -536,6 +536,7 @@ class V5MasterWindow(unittest.TestCase):
         r = Run()
         rs = r.master_fault(500, 510, 530)
         r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S)
         restart(r, 540, exit_at=520 + sv.MASTER_ANSWERING_SLACK_S - 0.5, reason='lease_expired')
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
@@ -544,6 +545,7 @@ class V5MasterWindow(unittest.TestCase):
         r = Run()
         rs = r.master_fault(500, 510, 530)
         r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S)
         # inside the completion + slack window, but past answering + its slack
         restart(r, 540, exit_at=520 + sv.MASTER_ANSWERING_SLACK_S + 1, reason='lease_expired')
         v = r.judge(untyped_share=1.0)
@@ -558,7 +560,7 @@ class V5MasterWindow(unittest.TestCase):
         v = r.judge(untyped_share=1.0)
         # the history has the probe's records: no completion + slack fallback
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
-        self.assertIn('no master_answering', text(v))
+        self.assertIn('no realized_outage observed and master_answering', text(v))
 
     def test_red_a_master_answering_for_another_kill_does_not_end_the_window(self):
         r = Run()
@@ -595,7 +597,7 @@ class V5MasterWindow(unittest.TestCase):
         restart(r, 540, exit_at=533, reason='lease_expired')
         v = r.judge(untyped_share=1.0)
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
-        self.assertIn('no master_answering', text(v))
+        self.assertIn('no realized_outage observed and master_answering', text(v))
 
     def test_red_a_master_answering_without_its_mono_ns_does_not_end_the_window(self):
         r = Run()
@@ -691,6 +693,41 @@ class V5MasterWindow(unittest.TestCase):
                 v = self.pairing_run(ops, exit_at, probe=False)
                 self.assertEqual(v['verdict'], want, text(v))
 
+    # With the probe's records, a window needs a realized_outage 'observed'
+    # and a master_answering for the same kill_seq AND restart_seq.
+    def join_run(self, case):
+        r = Run()
+        r.kill_seq = r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, 500, 500.01)
+        kmono = r.base + 500 * S
+        if case == 'an observed outage for another restart':
+            r1 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 505, 506, outcome='refused')
+            r2 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+            r.outage(r1, 506, kill_mono_ns=kmono, answering_mono_ns=r.base + 530 * S)  # labelled the refused restart
+            r.answering(r2, 530, recorded_at=530)
+        elif case == 'an unknown outage of a refused restart, then the ok retry':
+            r1 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 505, 506, outcome='refused')
+            r.outage(r1, 506, status='unknown', kill_mono_ns=kmono)
+            r2 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+            r.answering(r2, 530, recorded_at=530)
+            r.outage(r2, 530, kill_mono_ns=kmono, answering_mono_ns=r.base + 530 * S)
+        elif case == 'an answering with no realized_outage':
+            r2 = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+            r.answering(r2, 530, recorded_at=530)
+        restart(r, 540, exit_at=530.5, reason='lease_expired')
+        return r.judge(untyped_share=1.0)
+
+    JOIN = [
+        ('an observed outage for another restart', 'UNKNOWN'),
+        ('an unknown outage of a refused restart, then the ok retry', 'PASS'),
+        ('an answering with no realized_outage', 'UNKNOWN'),
+    ]
+
+    def test_pairing_table_joins_the_probe_records_on_kill_and_restart(self):
+        for case, want in self.JOIN:
+            with self.subTest(case):
+                v = self.join_run(case)
+                self.assertEqual(v['verdict'], want, text(v))
+
     def test_pairing_table_with_probe_records(self):
         for name, ops, exit_at, want in self.PAIRING:
             with self.subTest(name):
@@ -710,6 +747,7 @@ class V5MasterWindow(unittest.TestCase):
         r = Run()
         rs = r.master_fault(500, 510, 530)
         r.answering(rs, 520, recorded_at=531)
+        r.outage(rs, 531, answering_mono_ns=r.base + 520 * S)
         restart(r, 540, exit_at=520.5, reason='lease_expired')
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
