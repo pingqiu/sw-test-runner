@@ -237,10 +237,13 @@ func TestSoak24hAlwaysPathLeavesTheVerdictItsBound(t *testing.T) {
 		if d, err := time.ParseDuration(a.Timeout); err == nil && d > 0 {
 			bound = d
 		}
-		select {
-		case <-time.After(bound / alwaysScale):
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		// The step runs to its scaled bound on the engine's context: a
+		// context of its own ending then, never a raw sleep.
+		busy, cancel := context.WithTimeout(ctx, bound/alwaysScale)
+		<-busy.Done()
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if name == "checkers" {
 			return nil, fmt.Errorf("history_check: a checker FAIL (exit 1)")
