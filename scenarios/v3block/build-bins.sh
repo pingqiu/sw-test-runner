@@ -33,6 +33,8 @@
 #     silently.
 # Each daemon's -version line is kept in OUT/build.version, and the format
 # in OUT/store.format.
+# PINNED_PRODUCT_BUILD selects the shared clean builder for a build from
+# source. Its compiler configuration is recorded in OUT/product.go-env.
 set -eu
 SRC=${1:?product checkout}; RUNNER=${2:?runner checkout}; OUT=${3:?out dir}; PREBUILT=${4:-}; TAGS=${5:-}
 case "$TAGS" in *[!A-Za-z0-9_,.-]*) echo "build tags $TAGS: letters, digits, _ . - and commas only" >&2; exit 2 ;; esac
@@ -74,7 +76,18 @@ if [ -n "$PREBUILT" ]; then
   echo "binaries $OUT: prebuilt from $PREBUILT"
 else
   mkdir -p "$OUT"
-  for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build ${TAGS:+-tags "$TAGS"} -o "$OUT/$b" ./cmd/$b); done
+  if [ -n "${PINNED_PRODUCT_BUILD:-}" ]; then
+    [ -z "$TAGS" ] || { echo "the pinned product build does not accept build tags" >&2; exit 2; }
+    dirty=$(git -C "$SRC" status --porcelain --untracked-files=all)
+    [ -z "$dirty" ] || { echo "the pinned product checkout is dirty" >&2; exit 2; }
+    export GOFLAGS= GOENV=off GOWORK=off
+    bash "$PINNED_PRODUCT_BUILD" "$SRC" "$OUT" > "$OUT/product.go-env"
+    [ "$(git -C "$SRC" rev-parse HEAD)" = "$head" ] || { echo "product HEAD changed during the build" >&2; exit 2; }
+    dirty=$(git -C "$SRC" status --porcelain --untracked-files=all)
+    [ -z "$dirty" ] || { echo "the product checkout changed during the build" >&2; exit 2; }
+  else
+    for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build ${TAGS:+-tags "$TAGS"} -o "$OUT/$b" ./cmd/$b); done
+  fi
   d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
   (cd "$SRC" && go build -o "$OUT/v3ctl" "./$(basename "$d")"); rm -r "$d"
   echo "binaries $OUT: built on this host"
@@ -112,5 +125,8 @@ printf '%s' "$versions"
 echo "store format: ${FMT:-none (not a lab build)}"
 echo "$head" > "$OUT/product.sha"
 [ -z "$TAGS" ] || echo "$TAGS" > "$OUT/build.tags"
-(cd "$OUT" && for b in $BINS; do printf '%s  %s\n' "$(sha256sum < "$b" | cut -c1-64)" "$b"; done > SHA256SUMS)
+(cd "$OUT" && for b in $BINS; do
+  sum=$(sha256sum < "$b") || exit 2
+  printf '%s  %s\n' "${sum%% *}" "$b"
+done > SHA256SUMS)
 cat "$OUT/product.sha" "$OUT/SHA256SUMS"

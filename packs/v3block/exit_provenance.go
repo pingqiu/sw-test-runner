@@ -22,12 +22,12 @@ const lastExitSnapshotMissing = "missing"
 // time on one boot. LiveFrom is sampled before the most recent successful /proc read.
 // FirstWall and Baseline identify the first observed state of its exit file.
 type holderExitWitness struct {
-	PID, PIDStart string
-	Boot          string
-	Revision      string
-	LiveFrom      int64
-	FirstWall     int64
-	Baseline      string
+	PID, PIDStart    string
+	Boot             string
+	ExecutableSHA256 string
+	LiveFrom         int64
+	FirstWall        int64
+	Baseline         string
 }
 
 func lastExitRecordPath(argv []string) string {
@@ -40,9 +40,9 @@ func lastExitRecordPath(argv []string) string {
 }
 
 const exitEvidenceLookup = `
+import hashlib
 import os
 import stat
-import subprocess
 import sys
 import time
 
@@ -70,31 +70,21 @@ def proc_fields(path):
         raise ValueError("invalid proc stat")
     return fields[0], fields[19]
 
-def clean_revision(path, start):
+def executable_sha256(path, start):
     exe = os.path.join(os.path.dirname(path), "exe")
     try:
         with open(exe, "rb") as binary:
-            fd = binary.fileno()
-            original = os.fstat(fd)
-            metadata = subprocess.run(
-                ["go", "version", "-m", "/proc/self/fd/" + str(fd)],
-                pass_fds=(fd,), check=True, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=2,
-                env=dict(os.environ, GOTOOLCHAIN="local", GOENV="off", GOFLAGS="", GOWORK="off"),
-            ).stdout
+            original = os.fstat(binary.fileno())
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: binary.read(1 << 20), b""):
+                digest.update(chunk)
             state, current_start = proc_fields(path)
             current = os.stat(exe)
             if current_start != start or state in (b"Z", b"X", b"x") or not os.path.samestat(original, current):
                 return b""
-    except (OSError, ValueError, subprocess.SubprocessError):
+            return digest.hexdigest().encode()
+    except (OSError, ValueError):
         return b""
-    settings = [line.strip().split(b"\t", 1)[1] for line in metadata.splitlines()
-                if line.strip().startswith(b"build\tvcs.")]
-    modified = [value for value in settings if value.startswith(b"vcs.modified=")]
-    revisions = [value.split(b"=", 1)[1] for value in settings if value.startswith(b"vcs.revision=")]
-    if modified == [b"vcs.modified=false"] and len(revisions) == 1:
-        return revisions[0]
-    return b""
 
 def process(path, start, record):
     try:
@@ -110,7 +100,7 @@ def process(path, start, record):
             evidence = sidecar(record)
         except (OSError, ValueError):
             return identity
-        return identity + str(now).encode() + b"\nrevision " + clean_revision(path, tick) + b"\n" + evidence
+        return identity + str(now).encode() + b"\nsha256 " + executable_sha256(path, tick) + b"\n" + evidence
     return identity
 
 def boot():
@@ -180,17 +170,17 @@ func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, ar
 	witness.LiveFrom = from
 	if witness.Baseline == "" {
 		wall, baseline, _ := strings.Cut(extra, "\n")
-		revision := ""
+		executableDigest := ""
 		stampLine, fileState, _ := strings.Cut(baseline, "\n")
-		if stamp, ok := strings.CutPrefix(stampLine, "revision "); ok {
+		if stamp, ok := strings.CutPrefix(stampLine, "sha256 "); ok {
 			baseline = fileState
-			if sessionCommitID.MatchString(stamp) {
-				revision = stamp
+			if executableSHA256.MatchString(stamp) {
+				executableDigest = stamp
 			}
 		}
 		if stamp, err := strconv.ParseInt(wall, 10, 64); err == nil && stamp > 0 {
 			if digest := exitRecordFingerprint(baseline); digest != "" {
-				witness.FirstWall, witness.Baseline, witness.Revision = stamp, digest, revision
+				witness.FirstWall, witness.Baseline, witness.ExecutableSHA256 = stamp, digest, executableDigest
 			}
 		}
 	}
@@ -209,7 +199,7 @@ func exitRecordFingerprint(raw string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(record))))
 }
 
-func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64, goneBoot, productCommit string, registry func() map[string]int) map[string]any {
+func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64, goneBoot, holderSHA string, registry func() map[string]int) map[string]any {
 	file := lastExitRecordPath(argv)
 	if file == "" {
 		return lastExitUnconfirmed("unproven", "the holder's last-exit path is unknown")
@@ -225,14 +215,14 @@ func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv
 	if w := v.ExitWitness; w != nil && w.Boot != boot {
 		return lastExitUnconfirmed("unproven", "the holder was observed live on a different boot")
 	}
-	return incarnationLastExit(evidence, v, status, exitWall, boot, productCommit, registry)
+	return incarnationLastExit(evidence, v, status, exitWall, boot, holderSHA, registry)
 }
 
 func lastExitUnconfirmed(state, detail string) map[string]any {
 	return map[string]any{"reason_state": state, "reason_unknown": detail}
 }
 
-func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, boot, productCommit string, registry func() map[string]int) map[string]any {
+func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, boot, holderSHA string, registry func() map[string]int) map[string]any {
 	digest := exitRecordFingerprint(raw)
 	if digest == lastExitSnapshotMissing {
 		return lastExitUnconfirmed("missing", "no last-exit record")
@@ -265,8 +255,8 @@ func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, bo
 	if digest == witness.Baseline || decided < witness.FirstWall || decided > exitWall {
 		return lastExitUnconfirmed("contradictory", "last-exit record predates the incarnation sample or falls after wait")
 	}
-	if witness.Revision == "" || witness.Revision != productCommit {
-		return lastExitUnconfirmed("unproven", "the exited holder's clean executable revision does not match the product pin")
+	if witness.ExecutableSHA256 == "" || witness.ExecutableSHA256 != holderSHA {
+		return lastExitUnconfirmed("unproven", "the exited holder executable does not match the recorded build digest")
 	}
 	reasons := registry()
 	if reasons == nil {
@@ -277,7 +267,7 @@ func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, bo
 	}
 	return map[string]any{"reason": record.Reason, "reason_source": "last_exit_record", "reason_state": "proven",
 		"last_exit": map[string]any{"code": status, "reason": record.Reason, "pid": record.Facts.PID,
-			"pid_start": witness.PIDStart, "boot_id": boot, "vcs_revision": witness.Revision, "decided_at": record.DecidedAt}}
+			"pid_start": witness.PIDStart, "boot_id": boot, "executable_sha256": witness.ExecutableSHA256, "decided_at": record.DecidedAt}}
 }
 
 func readHolderExitRegistry(ctx context.Context, node runner, src, commit string) map[string]int {

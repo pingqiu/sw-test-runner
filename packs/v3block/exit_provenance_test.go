@@ -16,6 +16,8 @@ const (
 
 func exitEvidence(boot, payload string) string { return "boot " + boot + "\n" + payload }
 
+var testHolderSHA = strings.Repeat("b", 64)
+
 func holderExitJSON(wall int64) string {
 	return "present\n" + fmt.Sprintf(`{"version":1,"code":75,"reason":"lease_expired","facts":{"pid":4242,"volume_id":"v1"},"decided_at":%q}`,
 		time.Unix(0, wall).UTC().Format(time.RFC3339Nano))
@@ -25,7 +27,7 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	const first = int64(1_999_999_900_000_000_000)
 	good := holderExitJSON(first + int64(time.Second))
 	t.Run("absent configuration is not evidence of a missing file", func(t *testing.T) {
-		r := readIncarnationLastExit(t.Context(), &fakeNode{}, &opVolume{}, nil, 75, first, exitBootA, productSHA, nil)
+		r := readIncarnationLastExit(t.Context(), &fakeNode{}, &opVolume{}, nil, 75, first, exitBootA, testHolderSHA, nil)
 		if r["reason_state"] != "unproven" {
 			t.Fatalf("result: %+v", r)
 		}
@@ -47,12 +49,12 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := &opVolume{Name: "v1", PID: "4242", PIDStart: "100",
-				ExitWitness: &holderExitWitness{PID: "4242", PIDStart: tc.witnessStart, Boot: exitBootA, Revision: productSHA, FirstWall: first, Baseline: exitRecordFingerprint(tc.baseline)}}
+				ExitWitness: &holderExitWitness{PID: "4242", PIDStart: tc.witnessStart, Boot: exitBootA, ExecutableSHA256: testHolderSHA, FirstWall: first, Baseline: exitRecordFingerprint(tc.baseline)}}
 			status := tc.status
 			if status == 0 {
 				status = 75
 			}
-			r := incarnationLastExit(tc.record, v, status, first+int64(2*time.Second), exitBootA, productSHA,
+			r := incarnationLastExit(tc.record, v, status, first+int64(2*time.Second), exitBootA, testHolderSHA,
 				func() map[string]int { return map[string]int{"lease_expired": 75} })
 			if r["reason_state"] != tc.state || (r["reason"] != nil) != (tc.state == "proven") {
 				t.Fatalf("result: %+v", r)
@@ -66,14 +68,15 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 
 func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 	for _, tc := range []struct {
-		name, liveBoot, liveRevision string
-		bounded, proven              bool
+		name, liveBoot, liveDigest string
+		bounded, proven, receipt   bool
 	}{
-		{"without live evidence", "", "", false, false},
-		{"matching clean executable", exitBootA, productSHA, true, true},
-		{"same PID and start ticks on a different boot", exitBootB, productSHA, false, false},
-		{"executable metadata unreadable", exitBootA, "", true, false},
-		{"executable revision mismatches pin", exitBootA, strings.Repeat("a", 40), true, false},
+		{"without live evidence", "", "", false, false, true},
+		{"matching recorded executable", exitBootA, testHolderSHA, true, true, true},
+		{"same PID and start ticks on a different boot", exitBootB, testHolderSHA, false, false, true},
+		{"executable unreadable", exitBootA, "", true, false, true},
+		{"executable digest mismatches record", exitBootA, strings.Repeat("a", 64), true, false, true},
+		{"no build receipt", exitBootA, testHolderSHA, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const wall = int64(1_999_999_900_000_000_000)
@@ -89,6 +92,14 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 				t.Fatal(err)
 			}
 			actx.Vars[unitPolicyVar] = string(policyJSON)
+			receipt, err := json.Marshal(recordedProductBuild{Commit: productSHA, GoEnv: pinnedProductGoEnv,
+				SHA256: map[string]string{"blockvolume": testHolderSHA}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.receipt {
+				actx.Vars[productBuildState] = string(receipt)
+			}
 			exited(t, actx)
 			argv := append(slices.Clone(holderArgv), "--durable-root", "/w/vol/a-v1")
 			raw, err := json.Marshal(argv)
@@ -104,7 +115,7 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 			node.rules[1].answers = []fakeAnswer{ok(exitEvidence(exitBootA, "absent\n"))}
 			if tc.liveBoot != "" {
 				node.rules[1].answers = []fakeAnswer{
-					ok(exitEvidence(tc.liveBoot, fmt.Sprintf("start 100\n%d\nrevision %s\nmissing\n", wall, tc.liveRevision))),
+					ok(exitEvidence(tc.liveBoot, fmt.Sprintf("start 100\n%d\nsha256 %s\nmissing\n", wall, tc.liveDigest))),
 					ok(exitEvidence(exitBootA, "absent\n")),
 				}
 				if err := env.supervise(t.Context(), actx, node); err != nil {

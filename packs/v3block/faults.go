@@ -1160,13 +1160,16 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		return err
 	}
 	lim := newSessionLimit(node, superviseSessions)
+	var build recordedProductBuild
+	var holderSHA string
 	// The unit commit identifies the old holder only for a single-build run.
 	// In an upgrade it identifies the relaunch binary, so its registry cannot
 	// certify the exited holder.
+	if opParamVars(actx, "builds") == "" && json.Unmarshal([]byte(actx.Vars[productBuildState]), &build) == nil &&
+		build.Commit == pol.Commit && build.GoEnv == pinnedProductGoEnv && executableSHA256.MatchString(build.SHA256[unitHolderBinary]) {
+		holderSHA = build.SHA256[unitHolderBinary]
+	}
 	registry := sync.OnceValue(func() map[string]int {
-		if opParamVars(actx, "builds") != "" {
-			return nil
-		}
 		return readHolderExitRegistry(ctx, lim, actx.Vars["product_src"], pol.Commit)
 	})
 	type relaunch struct {
@@ -1225,7 +1228,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, pol.Commit, registry)
+			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, holderSHA, registry)
 			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
 				select {
 				case <-ctx.Done():
