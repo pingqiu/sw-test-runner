@@ -1,0 +1,84 @@
+package v3block
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
+)
+
+func (p *faultProc) markMasterKill(ctx context.Context) {
+	if p.Name != "blockmaster" {
+		return
+	}
+	p.KillSeq, p.KillMonoNs = 0, 0
+	if op, ok := declared.OpOf(ctx); ok {
+		if stamp, open := op.History.InvocationStamp(op.Seq); open {
+			p.KillSeq, p.KillMonoNs = op.Seq, stamp
+		}
+	}
+}
+
+// Like the startup serving wait, resolve must obtain an answer. Each call
+// uses at most ten seconds and is capped by the remaining readiness bound.
+func waitMasterServing(ctx context.Context, node runner, e opEnv, p *faultProc, volume string, bound time.Duration) string {
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	for ctx.Err() == nil {
+		if !alive(ctx, node, p.PID, p.Start) {
+			if ctx.Err() != nil {
+				break
+			}
+			return "the restarted blockmaster is not running"
+		}
+		call := min(10*time.Second, time.Until(deadline))
+		if call <= 0 {
+			break
+		}
+		probe, done := context.WithTimeout(ctx, call)
+		probeDeadline, _ := probe.Deadline()
+		answered := masterResolveAnswers(probe, node, e, volume, call)
+		within := probe.Err() == nil && time.Now().Before(probeDeadline)
+		done()
+		if answered && within {
+			return ""
+		}
+		if !pause(ctx, 500*time.Millisecond) {
+			break
+		}
+	}
+	return fmt.Sprintf("the master did not answer within its readiness bound (%s)", bound)
+}
+
+func recordMasterOutage(ctx context.Context, history *tr.History, killSeq uint64, killMonoNs int64, outcome string, restart map[string]any) error {
+	stamp := history.Now()
+	op, _ := declared.OpOf(ctx)
+	result := map[string]any{
+		"process": "blockmaster", "kill_seq": killSeq, "kill_mono_ns": killMonoNs, "restart_seq": op.Seq,
+	}
+	elapsed := stamp - killMonoNs
+	if genOutageOK {
+		result["max_seconds"] = genOutage.maxSeconds
+		if outcome == tr.OutcomeOK {
+			result["exceeds_max_seconds"] = elapsed > int64(time.Duration(genOutage.maxSeconds)*time.Second)
+		}
+	}
+	if outcome == tr.OutcomeOK {
+		serving := map[string]any{
+			"process": "blockmaster", "kill_seq": killSeq, "restart_seq": op.Seq,
+			"serving_mono_ns": stamp, "witness": "v3ctl resolve",
+			"pid": restart["pid"], "pid_start": restart["pid_start"],
+		}
+		if err := history.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "master_serving", Result: serving}); err != nil {
+			return err
+		}
+		result["status"], result["serving_mono_ns"], result["duration_ns"] = "observed", stamp, elapsed
+	} else {
+		result["status"], result["elapsed_without_witness_ns"] = "unknown", elapsed
+		result["reason"] = "master_serving_unconfirmed"
+	}
+	return history.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "realized_outage", Result: result})
+}

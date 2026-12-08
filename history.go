@@ -196,6 +196,14 @@ func (h *History) Invoke(r HistoryRecord) (uint64, error) {
 	return r.Seq, nil
 }
 
+// InvocationStamp returns the history clock stamp of a still-open invocation.
+func (h *History) InvocationStamp(seq uint64) (int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, ok := h.open[seq]
+	return r.MonoNs, ok
+}
+
 // Complete records the end of invocation of with its outcome and result.
 func (h *History) Complete(of uint64, outcome string, result map[string]any) error {
 	if outcome != OutcomeOK && outcome != OutcomeRefused && outcome != OutcomeRefusedEffect && outcome != OutcomeUnknown {

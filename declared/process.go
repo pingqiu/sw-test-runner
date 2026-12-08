@@ -758,6 +758,9 @@ func (x *Executor) kill(s *scope, ctx context.Context, p *ProcessStep, set func(
 		res["detail"] = "recording the kill: " + err.Error()
 		return tr.OutcomeUnknown, res
 	}
+	if x.ProcessKilled != nil {
+		x.ProcessKilled(ctx, s.subjects[p.Subject])
+	}
 	if err := set("killed_argv", argv); err != nil {
 		res["detail"] = "recording the kill: " + err.Error()
 		return tr.OutcomeUnknown, res
@@ -929,6 +932,9 @@ func (x *Executor) stop(s *scope, ctx context.Context, p *ProcessStep, set func(
 	if err := set("killed_pid", pid); err != nil {
 		res["detail"] = "recording the stop: " + err.Error()
 		return tr.OutcomeUnknown, res
+	}
+	if x.ProcessKilled != nil {
+		x.ProcessKilled(ctx, s.subjects[p.Subject])
 	}
 	if err := set("killed_argv", argv); err != nil {
 		res["detail"] = "recording the stop: " + err.Error()

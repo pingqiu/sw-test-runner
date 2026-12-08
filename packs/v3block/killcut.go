@@ -215,6 +215,7 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 				return miss("killed but command line unreadable: " + err.Error())
 			}
 			p.KilledPID, p.Argv = p.PID, argv
+			p.markMasterKill(ctx)
 			p.save(actx)
 			res["pid"], res["start"], res["killed"] = p.PID, p.Start, true
 			if why := waitGone(ctx, node, p.PID, p.Start, 5*time.Second); why != "" {

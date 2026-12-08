@@ -336,6 +336,9 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			sent := kerr == nil && kcode == 0 && strings.HasPrefix(strings.TrimSpace(out), "sent ")
 			gone := waitGone(ctx, node, pid, start, 10*time.Second)
 			p.PID, p.Start, p.KilledPID = pid, start, pid
+			if sent {
+				p.markMasterKill(ctx)
+			}
 			p.save(actx)
 			res["pid"], res["pid_start"], res["attempt"] = pid, start, n
 			// stopped: the catch's own SIGSTOP went and the process was then seen

@@ -1050,6 +1050,8 @@ type Executor struct {
 	// Process resolves a process param: the process's record as a subject,
 	// or why the runner knows no such process (the operation is refused).
 	Process func(ctx context.Context, actx *tr.ActionContext, act tr.Action, node Runner, name string) (Subject, string)
+	// ProcessKilled observes a signal confirmed sent to a process.
+	ProcessKilled func(context.Context, Subject)
 	// BeforeStart, when set, checks a process's argv on its node before the
 	// launch: an error refuses the start with nothing launched; the values
 	// it returns join the step's result. actx is the action's context (the
