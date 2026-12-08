@@ -112,6 +112,8 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_await_maintenance": v3OpAwaitMaintenance, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
 		// The exit of a volume's current holder after a start: its code and the product's reason (holderexit.go).
 		"v3_op_holder_exit": v3OpHolderExit,
+		// The restarts of holders run as systemd units (units.go): read, never made.
+		"v3_unit_restarts": v3UnitRestarts,
 		// The format gate's operator commands (formatgate.go): finalize-format and retire-host.
 		"v3_op_finalize_format": v3OpFinalizeFormat, "v3_op_retire_host": v3OpRetireHost,
 		// A CPU profile of a volume's holder (cpuprofile.go): SIGUSR1 to its recorded identity.

@@ -78,6 +78,15 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 	if !s.Phases[idx["teardown"]].Always || !s.Phases[idx["judge"]].Always {
 		t.Fatal("teardown and judge must always run")
 	}
+	// The holders run as units of the product's unit file, written by the
+	// build at the commit built.
+	raw, err := os.ReadFile(l6Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Env["holder_unit"] != "{{ work }}/sw-blockvolume.service" || !strings.Contains(string(raw), `show "$(cat "$WORK/product.sha"):./deploy/systemd/sw-blockvolume.service" > "$WORK/sw-blockvolume.service"`) {
+		t.Fatalf("holder_unit %q: want the product unit file written by the build", s.Env["holder_unit"])
+	}
 	// N, K and the split: host 0's holders are half the pool, K = N/4 each.
 	pool, cut := strings.Fields(s.Env["pool"]), strings.Fields(s.Env["cut_volumes"])
 	if len(pool) != l6Int(t, s, "count") || 2*len(cut) != len(pool) || len(cut)%2 != 0 {
@@ -156,8 +165,11 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 			load(step, mid[0], "{{ baseline_duration }}")
 			continue
 		}
-		if len(mid) != 5 {
-			t.Fatalf("step %s window: %d actions, want load, cut, load (the hold), heal, load", step, len(mid))
+		if len(mid) != 6 {
+			t.Fatalf("step %s window: %d actions, want load, cut, load (the hold), heal, load, unit read", step, len(mid))
+		}
+		if mid[5].Action != "v3_unit_restarts" {
+			t.Errorf("step %s: %s before the stop, want v3_unit_restarts (the cut holders' unit restarts inside the step's window)", step, mid[5].Action)
 		}
 		load(step, mid[0], "{{ pre_seconds }}s")
 		load(step, mid[2], "{{ hold_seconds }}s")
