@@ -694,6 +694,26 @@ class P1Pin(unittest.TestCase):
         self.assertFalse(oj.p1_in([dict(hdr, result={'product_contains': []})])[0])
         self.assertFalse(oj.p1_in([dict(hdr, result={})])[0])
 
+    def test_red_the_header_carrying_the_field_is_read_not_the_first(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_contains': [oj.P1_MERGE_COMMIT]}}
+        other = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_sha': 'abcdef1'}}
+        self.assertTrue(oj.p1_in([other, hdr])[0])
+
+    def test_red_two_headers_carrying_the_field_read_p1_not_in(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_contains': [oj.P1_MERGE_COMMIT]}}
+        got, why = oj.p1_in([hdr, dict(hdr)])
+        self.assertFalse(got)
+        self.assertIn('2 run headers', why)
+
+    def test_red_an_unprobed_build_is_told_from_a_verified_absence(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {}}
+        got, why = oj.p1_in([hdr])
+        self.assertFalse(got)
+        self.assertIn('not probed', why)
+        got, why = oj.p1_in([dict(hdr, result={'product_contains': []})])
+        self.assertFalse(got)
+        self.assertIn('does not contain', why)
+
 
 class Relaunch(unittest.TestCase):
     """A holder relaunched during the capacity fill: before the holder

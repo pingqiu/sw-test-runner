@@ -27,10 +27,12 @@ func p1MergeCommit(t *testing.T) string {
 }
 
 // L-7's build's contents, written on the box: after the product build, one
-// exec saves product_contains, the judges' commits (env p1_merge_commit, the
-// judge's P1_MERGE_COMMIT) that are ancestors of the built checkout's HEAD;
-// the judge phase's run header records it before the history closes, and
-// the capacity judge reads P1 in from it.
+// exec (env COMMITS the judge's P1_MERGE_COMMIT) writes $WORK/product-contains,
+// the commits that are ancestors of the build's own commit ($WORK/product.sha,
+// each product binary's clean vcs stamp equal to it), never the checkout's
+// live HEAD; the judge phase's run header reads that file (product_contains_file)
+// before the history closes. No step takes product_contains as a param, so
+// no -env can declare it.
 func TestL7RecordsTheBuildsContents(t *testing.T) {
 	s, err := tr.ParseFile(l7Scenario)
 	if err != nil {
@@ -39,20 +41,26 @@ func TestL7RecordsTheBuildsContents(t *testing.T) {
 	if got, want := s.Env["p1_merge_commit"], p1MergeCommit(t); got != want {
 		t.Fatalf("env p1_merge_commit %q, want the judge's %q", got, want)
 	}
-	var built, saved, header, end int = -1, -1, -1, -1
-	var contains tr.Action
-	i := 0
+	if _, ok := s.Env["product_contains"]; ok {
+		t.Errorf("env product_contains is declared: a -env could assert the build's contents")
+	}
+	var built, probed, header, end int = -1, -1, -1, -1
+	var probe tr.Action
+	headers, i := 0, 0
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
+			if _, ok := a.Params["product_contains"]; ok {
+				t.Errorf("phase %s action %d (%s) takes product_contains as a param", p.Name, i, a.Action)
+			}
 			switch {
 			case p.Name == "build" && strings.Contains(a.Params["cmd"], `go build -o "$WORK/bin/$b"`):
 				built = i
-			case p.Name == "build" && a.SaveAs == "product_contains":
-				saved, contains = i, a
+			case p.Name == "build" && a.Params["env.COMMITS"] != "":
+				probed, probe = i, a
 			case p.Name == "judge" && a.Action == "v3_run_header":
-				header = i
-				if a.Params["product_contains"] != "{{ product_contains }}" {
-					t.Errorf("run header product_contains %q, want {{ product_contains }}", a.Params["product_contains"])
+				header, headers = i, headers+1
+				if a.Params["product_contains_file"] != "{{ work }}/product-contains" {
+					t.Errorf("run header product_contains_file %q, want {{ work }}/product-contains", a.Params["product_contains_file"])
 				}
 			case p.Name == "judge" && a.Action == "v3_history_end":
 				end = i
@@ -60,33 +68,54 @@ func TestL7RecordsTheBuildsContents(t *testing.T) {
 			i++
 		}
 	}
-	if built < 0 || saved < built || header < 0 || end < header {
-		t.Fatalf("build %d, product_contains %d, run header %d, history end %d: want the product built, then product_contains saved, and the header before the history ends", built, saved, header, end)
+	if built < 0 || probed < built || header < 0 || end < header || headers != 1 {
+		t.Fatalf("build %d, probe %d, run header %d (%d of them), history end %d: want the product built, then probed, and one header before the history ends", built, probed, header, headers, end)
 	}
-	if contains.Params["env.SRC"] != "{{ product_src }}" || contains.Params["env.COMMITS"] != "{{ p1_merge_commit }}" || strings.TrimSpace(contains.Params["cmd"]) != productContainsCmd {
-		t.Fatalf("the product_contains step: %+v", contains.Params)
+	if probe.Params["env.SRC"] != "{{ product_src }}" || probe.Params["env.WORK"] != "{{ work }}" || probe.Params["env.COMMITS"] != "{{ p1_merge_commit }}" || strings.TrimSpace(probe.Params["cmd"]) != productContainsCmd {
+		t.Fatalf("the product_contains probe: %+v", probe.Params)
 	}
 }
 
-// productContainsCmd lists the commits of $COMMITS that are ancestors of
-// the checkout's HEAD (git merge-base --is-ancestor: 0 in, 1 not in); any
-// other answer (a commit unknown to the checkout) refuses the run: the
-// build's contents cannot be told.
+// productContainsCmd writes $WORK/product-contains, the commits of $COMMITS
+// that are ancestors of the build's commit: $WORK/product.sha (a full commit
+// id), which each product binary's vcs stamp must equal with vcs.modified
+// false (a dirty tree's build contains no named commit). The checkout must
+// hold full history (a shallow one can answer "not an ancestor" for a
+// truncated path). git merge-base --is-ancestor: 0 in, 1 not in. Anything
+// else refuses the run with exit 2 and no file: the build's contents cannot
+// be told, which the header records as not probed, never as none in.
 const productContainsCmd = `set -u
-out=""
+refuse() { echo "the build's contents cannot be told: $*" >&2; exit 2; }
+out="$WORK/product-contains"
+rm -f "$out" "$out.tmp"
+built=$(cat "$WORK/product.sha") || refuse "no product.sha"
+printf '%s\n' "$built" | grep -Eqx '[0-9a-f]{40}' || refuse "product.sha '$built' is not a commit id"
+for b in blockmaster blockvolume sw-block; do
+  m=$(go version -m "$WORK/bin/$b" 2>&1) || refuse "go version -m $b: $m"
+  rev=$(printf '%s\n' "$m" | awk '$1 == "build" && $2 ~ /^vcs[.]revision=/ { sub(/^vcs[.]revision=/, "", $2); print $2 }')
+  mod=$(printf '%s\n' "$m" | awk '$1 == "build" && $2 ~ /^vcs[.]modified=/ { sub(/^vcs[.]modified=/, "", $2); print $2 }')
+  [ "$rev" = "$built" ] || refuse "$b vcs.revision '$rev' is not the build's $built"
+  [ "$mod" = false ] || refuse "$b vcs.modified '$mod': not a clean build of $built"
+done
+shallow=$(git -C "$SRC" rev-parse --is-shallow-repository 2>&1) || refuse "git rev-parse: $shallow"
+[ "$shallow" = false ] || refuse "a shallow history ($shallow): ancestry cannot be read"
+ids=""
 for c in $COMMITS; do
-  git -C "$SRC" merge-base --is-ancestor "$c" HEAD; rc=$?
+  git -C "$SRC" merge-base --is-ancestor "$c" "$built"; rc=$?
   case $rc in
-    0) out="$out $c" ;;
+    0) ids="$ids $c" ;;
     1) ;;
-    *) echo "commit $c: git merge-base exit $rc: the build's contents cannot be told" >&2; exit 2 ;;
+    *) refuse "commit $c: git merge-base exit $rc" ;;
   esac
 done
-echo $out`
+printf '%s\n' "${ids# }" > "$out.tmp" && mv "$out.tmp" "$out" || refuse "cannot write $out"
+cat "$out"`
 
-// The run header's product_contains: the commit ids given, space separated,
-// recorded as a list whenever the param is given (empty: none in); a word
-// that is not a commit id refuses the step with nothing recorded.
+// The run header's product_contains, read from product_contains_file (the
+// probe's output): its commit ids, space separated, recorded as a list (an
+// empty file: an empty list, verified none in); no file: the field absent
+// (not probed); a word that is not a commit id, or a file that cannot be
+// read, refuses the step with nothing recorded.
 func TestRunHeaderRecordsTheBuildsContents(t *testing.T) {
 	run := func(params map[string]string) ([]tr.HistoryRecord, error) {
 		p := filepath.Join(t.TempDir(), "h.jsonl")
@@ -106,7 +135,14 @@ func TestRunHeaderRecordsTheBuildsContents(t *testing.T) {
 		}
 		return obs, rerr
 	}
-	recs, err := run(map[string]string{"product_contains": "3fe7854066236441f5c720d9922743585a5a172d abcdef1"})
+	file := func(body string) string {
+		f := filepath.Join(t.TempDir(), "product-contains")
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	recs, err := run(map[string]string{"product_contains_file": file("3fe7854066236441f5c720d9922743585a5a172d abcdef1\n")})
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("%+v %v", recs, err)
 	}
@@ -114,16 +150,26 @@ func TestRunHeaderRecordsTheBuildsContents(t *testing.T) {
 	if len(got) != 2 || got[0] != "3fe7854066236441f5c720d9922743585a5a172d" || got[1] != "abcdef1" {
 		t.Fatalf("product_contains %#v", recs[0].Result["product_contains"])
 	}
-	recs, err = run(map[string]string{"product_contains": ""})
+	recs, err = run(map[string]string{"product_contains_file": file("\n")})
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("%+v %v", recs, err)
 	}
 	if got, ok := recs[0].Result["product_contains"].([]any); !ok || len(got) != 0 {
-		t.Fatalf("an empty product_contains: %#v, want an empty list (none in)", recs[0].Result["product_contains"])
+		t.Fatalf("an empty file: %#v, want an empty list (verified none in)", recs[0].Result["product_contains"])
 	}
-	for _, bad := range []string{"{{ product_contains }}", "3fe78540 main", "XYZ1234"} {
-		if recs, err := run(map[string]string{"product_contains": bad}); err == nil || len(recs) != 0 {
-			t.Errorf("product_contains %q accepted: %+v", bad, recs)
+	recs, err = run(map[string]string{"product_contains_file": filepath.Join(t.TempDir(), "absent")})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("%+v %v", recs, err)
+	}
+	if v, ok := recs[0].Result["product_contains"]; ok {
+		t.Fatalf("no file (not probed) recorded product_contains %#v, want the field absent", v)
+	}
+	for _, bad := range []string{file("{{ product_contains }}"), file("3fe78540 main"), file("XYZ1234"), t.TempDir()} {
+		if recs, err := run(map[string]string{"product_contains_file": bad}); err == nil || len(recs) != 0 {
+			t.Errorf("product_contains_file %q accepted: %+v", bad, recs)
 		}
+	}
+	if recs, err := run(map[string]string{"product_contains": "3fe7854066236441f5c720d9922743585a5a172d"}); err == nil || len(recs) != 0 {
+		t.Errorf("product_contains as a param accepted: %+v", recs)
 	}
 }
