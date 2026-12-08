@@ -2,8 +2,10 @@ package v3block
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/actions"
@@ -33,6 +35,14 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	scenario, phases := l5Scenario(t)
 	if scenario.Env["hold_1x"] != "15s" || scenario.Env["hold_2x"] != "30s" {
 		t.Fatal("missing measured outage sizes")
+	}
+	if scenario.Name != "v3block-l5-two-restart-profile" {
+		t.Fatalf("unexpected scenario name %q", scenario.Name)
+	}
+	observe, err := time.ParseDuration(scenario.Env["observe_after"])
+	recovery, recoveryErr := strconv.Atoi(scenario.Env["recovery_deadline_seconds"])
+	if err != nil || recoveryErr != nil || recovery != 180 || observe < time.Duration(recovery+10)*time.Second {
+		t.Fatalf("observation %s must cover the %d s deadline and a probe interval", observe, recovery)
 	}
 	for _, step := range []string{"baseline", "1x", "2x"} {
 		phase := phases["step-"+step]

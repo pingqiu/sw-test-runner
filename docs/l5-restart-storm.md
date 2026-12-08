@@ -1,4 +1,4 @@
-# L-5 master restart storm
+# L-5 two-restart profile
 
 [The L-5 scenario](../scenarios/v3block/l5-restart-storm.yaml) keeps the
 same declared volumes and holders throughout the run. The probe series reads
@@ -59,9 +59,11 @@ separate state filesystem.
 - **RED** when the evidence proves a lost acknowledged write, corrupt
   data, or a holder serving after its lease ended. A confirmed
   unplanned crash, OOM, restart loop, holder exit while its lease was
-  still valid, or an untyped product timeout outside an attributed
-  outage is also RED. After the first answered master RPC, each live
-  volume must recover successful reads and writes within 180 seconds.
+  still valid, or any other untyped product timeout outside an
+  attributed outage is also RED. Record corroborated untyped BUSY
+  re-grants on affected builds as **KNOWN**. After the first answered
+  master RPC, each live volume must recover reads and writes within
+  180 seconds.
   Call a recovery miss RED only when the probe stream covers the
   deadline and shows the miss.
 - **UNKNOWN** when the build receipt, required probe or verification
@@ -69,11 +71,24 @@ separate state filesystem.
   restart steps this also includes a missing or invalid pair of
   `master_answering` and `realized_outage` records, an unbounded or
   straddling holder exit, or a missing, ambiguous, or unproven reason
-  or lease end when those facts are needed. Report the missing fact
-  and the affected step or volume.
+  or lease end when those facts are needed. L4 is UNKNOWN if another
+  fault window opens before the recovery deadline. Report the missing
+  fact and the affected step or volume.
 
 An attributed exit 75 with proven `lease_expired` at or after that
 holder's lease end is the expected fail-closed behavior for the
 intentional 15 or 30 second hold. The hold can exceed the 10 second
 no-interruption envelope. Check the lease fence, data integrity, and
 recovery evidence before accepting the step.
+
+For L1, compare the proven exit record's decision timestamp with the
+lease end of the same incarnation on the holder's clock. Use the
+runner's clock for fault-window attribution. If the holder-clock
+evidence cannot place the exit relative to lease end, leave the lease
+check UNKNOWN.
+
+The 180-second recovery deadline allows 30 seconds of lease TTL plus
+20 seconds of clock skew for the re-grant barrier, 120 seconds for
+reattach, and one 10-second probe interval. Each restart step observes
+for at least 190 seconds after the restart action, leaving one further
+probe interval before the step ends.

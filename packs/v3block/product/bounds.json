@@ -4770,14 +4770,19 @@
     "basis": "param: hold_2x"
   },
   {
-    "id": "l5-restart-storm.yaml: env observe_after unclassified 90s",
-    "value": "90",
-    "basis": "param: observe_after"
+    "id": "l5-restart-storm.yaml: env observe_after unclassified 190s",
+    "value": "190",
+    "basis": "progress: 180s recovery deadline plus one 10s probe interval"
   },
   {
     "id": "l5-restart-storm.yaml: env probe_every_seconds",
     "value": "10s",
     "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env recovery_deadline_seconds",
+    "value": "180s",
+    "basis": "progress: re-grant barrier (30s lease TTL + 20s clock skew), 120s reattach budget, and one 10s probe interval"
   },
   {
     "id": "l5-restart-storm.yaml: env restart_ready_seconds",

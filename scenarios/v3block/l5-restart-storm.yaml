@@ -1,8 +1,8 @@
-# L-5 restart storm, single-host profile. Baseline leaves blockmaster up.
+# L-5 two-restart profile, single host. Baseline leaves blockmaster up.
 # The stress steps hold it stopped for 15 s and 30 s before the same-store
 # restart. These are injected hold lengths. See docs/l5-restart-storm.md
 # for the sizing evidence and shared attribution.
-name: v3block-l5-restart-storm
+name: v3block-l5-two-restart-profile
 timeout: 2h
 always_timeout: 12m
 
@@ -37,7 +37,8 @@ env:
   baseline_duration: "1050s"
   hold_1x: "15s"
   hold_2x: "30s"
-  observe_after: "90s"
+  recovery_deadline_seconds: "180"
+  observe_after: "190s"
   probe_client: "probe"
   probe_lbas: "3000"
   load_blocks: "2048"
@@ -371,8 +372,9 @@ phases:
         env.CHECKERS: "{{ runner_src }}/checkers"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/l5-restart-evidence.json"
+        env.RECOVERY: "{{ recovery_deadline_seconds }}"
         cmd: |
-          python3 -I - "$CHECKERS" "$HIST" "$OUT" <<'PY'
+          python3 -I - "$CHECKERS" "$HIST" "$OUT" "$RECOVERY" <<'PY'
           import json
           import pathlib
           import sys
@@ -381,7 +383,11 @@ phases:
           from soak_verdict import attribute_restarts, master_windows, read
 
           history = read(sys.argv[2])
-          report = {"history_error": history.parse_error}
+          report = {
+              "profile": "two-restart profile",
+              "recovery_deadline_seconds": int(sys.argv[4]),
+              "history_error": history.parse_error,
+          }
           if not history.parse_error:
               report["attributed_restarts"] = attribute_restarts(history)
               report["untyped_restarts"] = history.restarts_untyped_list

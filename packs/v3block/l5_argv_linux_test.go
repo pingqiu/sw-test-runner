@@ -108,7 +108,7 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("requires python3")
 	}
-	_, phases := l5Scenario(t)
+	scenario, phases := l5Scenario(t)
 	fixture := testkit.NewFixture(t)
 	checkers, err := filepath.Abs("../../checkers")
 	if err != nil {
@@ -142,13 +142,15 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 		t.Fatalf("holder evidence directories: %v", files)
 	}
 	runChild(t, fixture, "bash", []string{"-c", actions[len(actions)-1].Params["cmd"]}, []string{
-		"CHECKERS=" + checkers, "HIST=" + history, "OUT=" + out,
+		"CHECKERS=" + checkers, "HIST=" + history, "OUT=" + out, "RECOVERY=" + scenario.Env["recovery_deadline_seconds"],
 	})
 	raw, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var report struct {
+		Profile      string `json:"profile"`
+		Recovery     int    `json:"recovery_deadline_seconds"`
 		HistoryError string `json:"history_error"`
 		Windows      []struct {
 			KillSeq int    `json:"kill_seq"`
@@ -158,7 +160,8 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 	if err := json.Unmarshal(raw, &report); err != nil {
 		t.Fatal(err)
 	}
-	if report.HistoryError != "" || len(report.Windows) != 1 || report.Windows[0].KillSeq != 2 ||
+	if report.Profile != "two-restart profile" || report.Recovery != 180 ||
+		report.HistoryError != "" || len(report.Windows) != 1 || report.Windows[0].KillSeq != 2 ||
 		!strings.Contains(report.Windows[0].Unknown, "no realized_outage observed and master_answering") {
 		t.Fatalf("missing probe pair did not produce the shared diagnostic: %s", raw)
 	}
