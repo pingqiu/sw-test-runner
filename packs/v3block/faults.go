@@ -1225,7 +1225,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, registry)
+			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, pol.Commit, registry)
 			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
 				select {
 				case <-ctx.Done():

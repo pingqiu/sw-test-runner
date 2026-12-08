@@ -24,6 +24,7 @@ const lastExitSnapshotMissing = "missing"
 type holderExitWitness struct {
 	PID, PIDStart string
 	Boot          string
+	Revision      string
 	LiveFrom      int64
 	FirstWall     int64
 	Baseline      string
@@ -41,6 +42,7 @@ func lastExitRecordPath(argv []string) string {
 const exitEvidenceLookup = `
 import os
 import stat
+import subprocess
 import sys
 import time
 
@@ -59,26 +61,56 @@ def sidecar(path):
     finally:
         os.close(directory)
 
-def process(path, start, record):
-    try:
-        with open(path, "rb") as proc:
-            data = proc.read(4097)
-    except FileNotFoundError:
-        return b"absent\n"
+def proc_fields(path):
+    with open(path, "rb") as proc:
+        data = proc.read(4097)
     _, delimiter, fields = data.rpartition(b") ")
     fields = fields.split()
     if len(data) > 4096 or not delimiter or len(fields) < 20 or not fields[19].isdigit():
         raise ValueError("invalid proc stat")
-    if fields[0] in (b"Z", b"X", b"x"):
+    return fields[0], fields[19]
+
+def clean_revision(path, start):
+    exe = os.path.join(os.path.dirname(path), "exe")
+    try:
+        with open(exe, "rb") as binary:
+            fd = binary.fileno()
+            original = os.fstat(fd)
+            metadata = subprocess.run(
+                ["go", "version", "-m", "/proc/self/fd/" + str(fd)],
+                pass_fds=(fd,), check=True, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=2,
+                env=dict(os.environ, GOTOOLCHAIN="local", GOENV="off", GOFLAGS="", GOWORK="off"),
+            ).stdout
+            state, current_start = proc_fields(path)
+            current = os.stat(exe)
+            if current_start != start or state in (b"Z", b"X", b"x") or not os.path.samestat(original, current):
+                return b""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return b""
+    settings = [line.strip().split(b"\t", 1)[1] for line in metadata.splitlines()
+                if line.strip().startswith(b"build\tvcs.")]
+    modified = [value for value in settings if value.startswith(b"vcs.modified=")]
+    revisions = [value.split(b"=", 1)[1] for value in settings if value.startswith(b"vcs.revision=")]
+    if modified == [b"vcs.modified=false"] and len(revisions) == 1:
+        return revisions[0]
+    return b""
+
+def process(path, start, record):
+    try:
+        state, tick = proc_fields(path)
+    except FileNotFoundError:
         return b"absent\n"
-    identity = b"start " + fields[19] + b"\n"
-    if record and fields[19] == start.encode():
+    if state in (b"Z", b"X", b"x"):
+        return b"absent\n"
+    identity = b"start " + tick + b"\n"
+    if record and tick == start.encode():
         now = time.time_ns()
         try:
             evidence = sidecar(record)
         except (OSError, ValueError):
             return identity
-        return identity + str(now).encode() + b"\n" + evidence
+        return identity + str(now).encode() + b"\nrevision " + clean_revision(path, tick) + b"\n" + evidence
     return identity
 
 def boot():
@@ -148,9 +180,17 @@ func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, ar
 	witness.LiveFrom = from
 	if witness.Baseline == "" {
 		wall, baseline, _ := strings.Cut(extra, "\n")
+		revision := ""
+		stampLine, fileState, _ := strings.Cut(baseline, "\n")
+		if stamp, ok := strings.CutPrefix(stampLine, "revision "); ok {
+			baseline = fileState
+			if sessionCommitID.MatchString(stamp) {
+				revision = stamp
+			}
+		}
 		if stamp, err := strconv.ParseInt(wall, 10, 64); err == nil && stamp > 0 {
 			if digest := exitRecordFingerprint(baseline); digest != "" {
-				witness.FirstWall, witness.Baseline = stamp, digest
+				witness.FirstWall, witness.Baseline, witness.Revision = stamp, digest, revision
 			}
 		}
 	}
@@ -169,7 +209,7 @@ func exitRecordFingerprint(raw string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(record))))
 }
 
-func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64, goneBoot string, registry func() map[string]int) map[string]any {
+func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv []string, status int, exitWall int64, goneBoot, productCommit string, registry func() map[string]int) map[string]any {
 	file := lastExitRecordPath(argv)
 	if file == "" {
 		return lastExitUnconfirmed("unproven", "the holder's last-exit path is unknown")
@@ -185,14 +225,14 @@ func readIncarnationLastExit(ctx context.Context, node runner, v *opVolume, argv
 	if w := v.ExitWitness; w != nil && w.Boot != boot {
 		return lastExitUnconfirmed("unproven", "the holder was observed live on a different boot")
 	}
-	return incarnationLastExit(evidence, v, status, exitWall, boot, registry)
+	return incarnationLastExit(evidence, v, status, exitWall, boot, productCommit, registry)
 }
 
 func lastExitUnconfirmed(state, detail string) map[string]any {
 	return map[string]any{"reason_state": state, "reason_unknown": detail}
 }
 
-func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, boot string, registry func() map[string]int) map[string]any {
+func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, boot, productCommit string, registry func() map[string]int) map[string]any {
 	digest := exitRecordFingerprint(raw)
 	if digest == lastExitSnapshotMissing {
 		return lastExitUnconfirmed("missing", "no last-exit record")
@@ -225,6 +265,9 @@ func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, bo
 	if digest == witness.Baseline || decided < witness.FirstWall || decided > exitWall {
 		return lastExitUnconfirmed("contradictory", "last-exit record predates the incarnation sample or falls after wait")
 	}
+	if witness.Revision == "" || witness.Revision != productCommit {
+		return lastExitUnconfirmed("unproven", "the exited holder's clean executable revision does not match the product pin")
+	}
 	reasons := registry()
 	if reasons == nil {
 		return lastExitUnconfirmed("unproven", "the exited build's reason registry is unavailable")
@@ -234,7 +277,7 @@ func incarnationLastExit(raw string, v *opVolume, status int, exitWall int64, bo
 	}
 	return map[string]any{"reason": record.Reason, "reason_source": "last_exit_record", "reason_state": "proven",
 		"last_exit": map[string]any{"code": status, "reason": record.Reason, "pid": record.Facts.PID,
-			"pid_start": witness.PIDStart, "boot_id": boot, "decided_at": record.DecidedAt}}
+			"pid_start": witness.PIDStart, "boot_id": boot, "vcs_revision": witness.Revision, "decided_at": record.DecidedAt}}
 }
 
 func readHolderExitRegistry(ctx context.Context, node runner, src, commit string) map[string]int {

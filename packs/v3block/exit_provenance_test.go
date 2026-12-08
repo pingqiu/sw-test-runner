@@ -25,7 +25,7 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	const first = int64(1_999_999_900_000_000_000)
 	good := holderExitJSON(first + int64(time.Second))
 	t.Run("absent configuration is not evidence of a missing file", func(t *testing.T) {
-		r := readIncarnationLastExit(t.Context(), &fakeNode{}, &opVolume{}, nil, 75, first, exitBootA, nil)
+		r := readIncarnationLastExit(t.Context(), &fakeNode{}, &opVolume{}, nil, 75, first, exitBootA, productSHA, nil)
 		if r["reason_state"] != "unproven" {
 			t.Fatalf("result: %+v", r)
 		}
@@ -47,12 +47,12 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := &opVolume{Name: "v1", PID: "4242", PIDStart: "100",
-				ExitWitness: &holderExitWitness{PID: "4242", PIDStart: tc.witnessStart, Boot: exitBootA, FirstWall: first, Baseline: exitRecordFingerprint(tc.baseline)}}
+				ExitWitness: &holderExitWitness{PID: "4242", PIDStart: tc.witnessStart, Boot: exitBootA, Revision: productSHA, FirstWall: first, Baseline: exitRecordFingerprint(tc.baseline)}}
 			status := tc.status
 			if status == 0 {
 				status = 75
 			}
-			r := incarnationLastExit(tc.record, v, status, first+int64(2*time.Second), exitBootA,
+			r := incarnationLastExit(tc.record, v, status, first+int64(2*time.Second), exitBootA, productSHA,
 				func() map[string]int { return map[string]int{"lease_expired": 75} })
 			if r["reason_state"] != tc.state || (r["reason"] != nil) != (tc.state == "proven") {
 				t.Fatalf("result: %+v", r)
@@ -66,12 +66,14 @@ func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 
 func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 	for _, tc := range []struct {
-		name, liveBoot string
-		bounded        bool
+		name, liveBoot, liveRevision string
+		bounded, proven              bool
 	}{
-		{"without live evidence", "", false},
-		{"same incarnation was observed live", exitBootA, true},
-		{"same PID and start ticks on a different boot", exitBootB, false},
+		{"without live evidence", "", "", false, false},
+		{"matching clean executable", exitBootA, productSHA, true, true},
+		{"same PID and start ticks on a different boot", exitBootB, productSHA, false, false},
+		{"executable metadata unreadable", exitBootA, "", true, false},
+		{"executable revision mismatches pin", exitBootA, strings.Repeat("a", 40), true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const wall = int64(1_999_999_900_000_000_000)
@@ -102,7 +104,7 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 			node.rules[1].answers = []fakeAnswer{ok(exitEvidence(exitBootA, "absent\n"))}
 			if tc.liveBoot != "" {
 				node.rules[1].answers = []fakeAnswer{
-					ok(exitEvidence(tc.liveBoot, fmt.Sprintf("start 100\n%d\nmissing\n", wall))),
+					ok(exitEvidence(tc.liveBoot, fmt.Sprintf("start 100\n%d\nrevision %s\nmissing\n", wall, tc.liveRevision))),
 					ok(exitEvidence(exitBootA, "absent\n")),
 				}
 				if err := env.supervise(t.Context(), actx, node); err != nil {
@@ -128,7 +130,11 @@ func TestUnitRestartPublishesOnlyObservedExitBounds(t *testing.T) {
 			}
 			lo, okLo := r["exit_ts_lower_ns"].(float64)
 			hi, okHi := r["exit_ts_upper_ns"].(float64)
-			if !okLo || !okHi || lo > hi || hi > float64(recs[0].MonoNs) || r["reason_state"] != "proven" {
+			reason := "unproven"
+			if tc.proven {
+				reason = "proven"
+			}
+			if !okLo || !okHi || lo > hi || hi > float64(recs[0].MonoNs) || r["reason_state"] != reason {
 				t.Fatalf("wrong exit evidence: %+v", r)
 			}
 		})
