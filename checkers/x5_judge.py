@@ -134,7 +134,17 @@ BLOCK = 4096
 S = 10**9
 SAMPLE_VERBS = ('resource_sample', 'resource_sampling_start', 'resource_sampling_end', 'step_skipped')
 
-FAIL_RULES = ('untyped_cut', 'ok_cut_unreadable', 'read_failed', 'verify_findings', 'other_exit', 'restart_loop')
+FAIL_RULES = ('untyped_cut', 'ok_cut_unreadable', 'read_failed', 'verify_findings', 'other_exit', 'restart_loop', 'cut_handles_bound')
+# The product's manual cut handles: at most four per volume, each held until
+# its cut's end + the cut's window (timeout_seconds, else 5 min) + 5 s, with
+# no eviction (core/host/volume/manual_cut.go:12-13, 59-61, 75;
+# INV-CUT-HANDLE-LIFETIME-001). A cut refused cut_busy handles_full is
+# judged against them: fewer than four earlier cuts of the same holder
+# incarnation that may still hold a handle is a FAIL (refused inside the
+# bound); four or more is UNKNOWN (the cell paced its cuts wrong).
+HANDLES_MAX = 4
+HANDLE_GRACE_S = 5
+HANDLE_WINDOW_DEFAULT_S = 300
 # The mutation test's switch: a rule named here records no FAIL. Empty in a run.
 _MUTED = frozenset()
 
@@ -218,10 +228,41 @@ def _judge_ok_cut(out, recs, volume, comp, checks, what):
     dur = (checks or {}).get('DUR') if isinstance(checks, dict) else None
     if not isinstance(dur, dict):
         U('%s (seq %d) answered ok and no checkers result shows DUR' % (what, comp['seq']))
+    elif dur.get('verdict') == 'FAIL' and dur.get('fail_kind') == 'coverage':
+        U('%s (seq %d) answered ok and DUR judged nothing (coverage: %s)' % (what, comp['seq'], '; '.join(map(str, (dur.get('findings') or [])[:2]))))
     elif dur.get('verdict') == 'FAIL':
         _fail(out, 'ok_cut_unreadable', '%s (seq %d) answered ok and DUR FAILs: %s' % (what, comp['seq'], '; '.join(map(str, (dur.get('findings') or [])[:3]))))
     elif dur.get('verdict') != 'PASS':
         U('%s (seq %d) answered ok and DUR is %s' % (what, comp['seq'], dur.get('verdict')))
+
+
+def handles_full(comp):
+    """A cut refused for the handle bound (code cut_busy, its answer's
+    detail naming handles_full)."""
+    r = _res(comp)
+    return comp is not None and comp.get('outcome') != 'ok' and r.get('code') == 'cut_busy' and 'handles_full' in str(r.get('detail') or '')
+
+
+def live_handles(recs, volume, cuts, inv):
+    """The seqs of the earlier cuts of the volume's current holder
+    incarnation (invoked after the last completed kill or restart of it)
+    that may still hold a handle when the cut invoked at inv was decided:
+    answered ok, or unknown, or never answered (each may have been
+    admitted), and its answer + window + grace not before inv."""
+    since = max((c['mono_ns'] for i, c in hc.operations(recs)
+                 if c is not None and i.get('verb') in ('kill', 'restart') and i['seq'] < inv['seq']
+                 and (_vol_of(i) == volume or (i.get('args') or {}).get('volume') == volume)), default=-1)
+    live = []
+    for i, c in cuts:
+        if i['seq'] >= inv['seq'] or i['mono_ns'] <= since:
+            continue
+        if c is not None and c.get('outcome') not in ('ok', 'unknown'):
+            continue
+        w = (i.get('args') or {}).get('timeout_seconds')
+        w = w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else HANDLE_WINDOW_DEFAULT_S
+        if c is None or c['mono_ns'] + (w + HANDLE_GRACE_S) * S >= inv['mono_ns']:
+            live.append(i['seq'])
+    return live
 
 
 def _acked(fills, volume, lba, before_seq):
@@ -290,6 +331,16 @@ def judge(recs, mode, volume='v001', checks=None, codes=None):
     if len(more) < MORE_CUTS:
         U('%d cut(s) after the window start, not the four the cell asks' % len(more))
     for inv, comp in judged:
+        if handles_full(comp):
+            live = live_handles(recs, volume, cuts, inv)
+            out['cuts'].append({'seq': inv['seq'], 'answer': 'handles_full', 'live_handles': live})
+            if len(live) < HANDLES_MAX:
+                _fail(out, 'cut_handles_bound', 'the cut invoked at seq %d answered handles_full with %d earlier cut(s) of this holder incarnation '
+                      'inside their handle lifetime (seq %s), fewer than %d: refused inside the bound' % (inv['seq'], len(live), live, HANDLES_MAX))
+            else:
+                U('the cut invoked at seq %d answered handles_full with %d earlier cuts of this holder incarnation inside their handle '
+                  'lifetime (seq %s): the cell paced its cuts wrong, not judged' % (inv['seq'], len(live), live))
+            continue
         kind, why = answer(comp, codes)
         out['cuts'].append({'seq': inv['seq'], 'answer': kind, 'code': why if kind == 'typed' else None})
         if kind == 'untyped':

@@ -399,9 +399,10 @@ pause)
   # SIGCONT returned and before the process is read running (bash's own
   # clock and a builtin read: no fork in between), so "alive" proves the
   # process ran after C.
+  # Stopped or traced (T, t), a zombie or dead (Z, X) is not running: "unseen".
   "$launcher" bash -c 'pid=$1 st=$2 bound=$3 proc=$4 ack=$5
     startof() { local s; s=$(cat "$proc/$pid/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "${20}"; }
-    alive() { local s; read -r s < "$proc/$pid/stat" 2> /dev/null || return 1; s=${s##*) }; set -- $s; [ "${20:-}" = "$st" ] && [ "$1" != Z ] && [ "$1" != X ]; }
+    alive() { local s; read -r s < "$proc/$pid/stat" 2> /dev/null || return 1; s=${s##*) }; set -- $s; [ "${20:-}" = "$st" ] && case "$1" in Z|X|T|t) false ;; *) true ;; esac; }
     say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
     cont() { printf "%s\n" "$1" > "$ack.cont.tmp" && mv "$ack.cont.tmp" "$ack.cont"; }
     [ "$(startof)" = "$st" ] || { say "refused the process is gone or recycled"; exit 0; }
@@ -423,7 +424,7 @@ pause)
   [ -e "$ack" ] || fail_json "$name" "pause not acknowledged within ${OWN_ACK_WAIT:-5} s: the helper may still stop pid $pid, and it continues it by $bound s"
   read -r what rest < "$ack"
   case "$what" in
-  paused) printf '{"outcome":"ok","process":"%s","pid":%s,"paused_ns":%s,"bound_seconds":%s,"error":""}\n' "$name" "$pid" "$rest" "$bound" ;;
+  paused) printf '{"outcome":"ok","process":"%s","pid":%s,"pid_start":%s,"paused_ns":%s,"bound_seconds":%s,"error":""}\n' "$name" "$pid" "$st" "$rest" "$bound" ;;
   refused) refuse_json "$name" "$rest: nothing stopped" ;;
   *) fail_json "$name" "pause acknowledgement unreadable: $what $rest" ;;
   esac ;;
@@ -441,7 +442,7 @@ continue)
   case "$(proc_state "$pid" "$st")" in
   running)
     kill -CONT "$pid" || fail_json "$name" "SIGCONT of pid $pid failed"
-    printf '{"outcome":"ok","process":"%s","pid":%s,"continued_ns":%s,"exited":false,"exit_status":0,"exit_ns":0,"reason":"","error":""}\n' "$name" "$pid" "$(date +%s%N)"
+    printf '{"outcome":"ok","process":"%s","pid":%s,"pid_start":%s,"continued_ns":%s,"exited":false,"exit_status":0,"exit_ns":0,"reason":"","error":""}\n' "$name" "$pid" "$st" "$(date +%s%N)"
     exit 0 ;;
   gone) ;;
   *) fail_json "$name" "$name (pid $pid): its identity cannot be read" ;;
@@ -461,9 +462,11 @@ continue)
   [ "$what" = continued ] || fail_json "$name" "$gone: the pause's helper found it gone at the bound (it exited while stopped)"
   case "$c" in ''|*[!0-9]*) fail_json "$name" "$gone: malformed continue record: $what $c $seen" ;; esac
   [ "$seen" = alive ] || fail_json "$name" "$gone: not seen running after the continue at $c: its exit window holds the continue"
-  [ "$xns" -ge "$c" ] || fail_json "$name" "$gone: its exit record ($xns) is before the continue ($c)"
-  printf '{"outcome":"ok","process":"%s","pid":%s,"continued_ns":%s,"exited":true,"exit_status":%s,"exit_ns":%s,"reason":"%s","error":""}\n' \
-    "$name" "$pid" "$c" "$xs" "$xns" "exited by itself after the continue: seen running after it, exit record status $xs (not judged here)" ;;
+  # Strictly after: an exit stamped at the continue itself is not ordered
+  # after it by these stamps (the "alive" read is the independent witness).
+  [ "$xns" -gt "$c" ] || fail_json "$name" "$gone: its exit record ($xns) is not after the continue ($c)"
+  printf '{"outcome":"ok","process":"%s","pid":%s,"pid_start":%s,"continued_ns":%s,"exited":true,"exit_status":%s,"exit_ns":%s,"reason":"%s","error":""}\n' \
+    "$name" "$pid" "$st" "$c" "$xs" "$xns" "exited by itself after the continue: seen running after it, exit record status $xs (not judged here)" ;;
 claim)
   w=$2 slots=${3:-} excl=${4:-false}
   case "$w" in /*) ;; *) die "WORK must be absolute" ;; esac

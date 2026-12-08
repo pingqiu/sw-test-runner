@@ -18,46 +18,68 @@ with fault pause_master, pause_holder or none (the twin).
   slack    every_seconds + 1 (readiness is computed when read, so the poll
            is the only latency).
 
+  continue the witnessed bounds [lo, hi] of the pause's continue: lo, the
+           earlier of the pause's invoke + bound_seconds (its helper sleeps
+           the bound after it is launched) and the restore's invoke (the
+           restore's own SIGCONT); hi, the restore's complete when it
+           answered ok (continued by then). A read or a write inside
+           [lo, hi] proves neither "still stopped" nor "continued": it is
+           not counted for a prohibition nor for a recovery.
+  identity a process is its pid AND start time: the paused incarnation
+           (the pause's pid and pid_start), the pre-pause owner (owner_pid,
+           owner_start of the last ready read before the pause), a unit
+           record's old/new pid and start. A record naming no start time,
+           or the same pid with another start time, joins nothing: UNKNOWN.
+
 pause_master (rule: no holder serves past its lease; with the master
 stopped no renewal is granted; the product's fence is the holder's exit 75
-at lease expiry, and the unit starts it again). Per live holder, with P the
-pause's bound_seconds, deadline = t_pause + H + slack, the continue at the
-earliest the pause's invoke + P (C):
-  FAIL     its first exit after the pause (the unit's record: unit_restart
-           or holder_exit, the pre-pause owner's pid when one is named) has
-           another status than 75; or lies wholly after the deadline; or
-           wholly before the validity floor (the pause's invoke + X7's
-           V_min) at format level 1 (X7's floor rule); a ready read true
-           later than the deadline and before C, the relaunched holder's
-           included; no relaunch by the unit (holder_exit), a second exit
-           wholly before C, or the relaunched holder stopped by the unit; an
-           attach or restart of the volume by the runner after the pause;
-           no ready read true within C + back_bound (--back-bound) while
-           the history reads on past it; a write invoked later than C +
-           back_bound answered other than ok; an ok write invoked after the
-           deadline and completed before C (acknowledged under an expired
-           lease).
-  UNKNOWN  no unit record of the holder; an exit window that holds the
-           deadline or the floor (or a floor at another format level); a
-           second exit whose window holds C; readiness not covered over
-           [t_pause, C] (ready reads further apart than the await's gap
-           bound, or none near either end); no ready read true after C in
-           the history; no ok write after C; the master's restore not ok;
-           a not_judgeable record; no back bound given.
-  PASS     otherwise, with the gating checkers deciding. What the relaunched
-           holder did while the master was stopped is recorded under
-           observations (its ready reads' answers), never judged.
+at lease expiry, and the unit starts it again). Per live holder, with
+deadline = t_pause + H + slack:
+  FAIL     the pre-pause owner's exit (the unit's record joined by identity:
+           unit_restart or holder_exit) has another status than 75; or lies
+           wholly after the deadline; or wholly before the validity floor
+           (the pause's invoke + X7's V_min) at format level 1 (X7's floor
+           rule). While the master is surely stopped (t_pause, lo): a ready
+           read true from the pre-pause owner later than the deadline, or
+           from any other identity at any time (the relaunched holder holds
+           no grant), or naming no owner later than the deadline. No
+           relaunch by the unit (holder_exit), a second exit wholly before
+           lo, or the relaunched holder stopped by the unit. No ready read
+           true from the unit's relaunched holder (or its own relaunches)
+           by hi + back_bound (--back-bound) while the history reads on past
+           it; a write invoked later than hi + back_bound answered other
+           than ok; an ok write invoked after the deadline and completed
+           before lo (acknowledged under an expired lease).
+  UNKNOWN  no owner identity before the pause; no unit record of the
+           holder, or one naming no identity or a conflicting one; an exit
+           window that holds the deadline or the floor (or a floor at
+           another format level); a second exit whose window holds the
+           continue; a ready read naming no owner before the deadline;
+           readiness not covered over [t_pause, lo] (ready reads further
+           apart than slack); the first ready read after hi past lo +
+           back_bound but by hi + back_bound; no ready read true after hi in
+           the history; no ok write after hi; the master's restore not ok;
+           an attach or restart by the runner after the pause (the
+           harness's own action, never a product FAIL); a not_judgeable
+           record; no back bound given.
+  PASS     otherwise, with the gating checkers deciding (DUR always among
+           them). What the relaunched holder answered while the master was
+           stopped is recorded under observations; a ready-true answer of it
+           there is judged by the rule above, every other answer is not.
 
 pause_holder (rule: the fence latches; a holder fenced across the pause never
 serves again in that incarnation, whatever the master answers):
   FAIL     a ready read of the paused volume after t_pause whose owner (pid,
            start) is the incarnation that served before the pause; another
            live holder losing readiness.
-  UNKNOWN  no ready read of the paused volume after the pause; no
-           pre-pause owner; another holder's window not covered.
-  PASS     the paused volume served again only from a new incarnation (or
-           not at all within the run, reported), and every other holder kept
-           its readiness over a covered window.
+  UNKNOWN  no ready read true of the paused volume after the pause; no
+           pre-pause owner identity, or one other than the pause's; a ready
+           read naming no owner, or an owner neither the paused incarnation
+           nor the unit's relaunch; no ready read true from the relaunch;
+           another holder's window not covered.
+  PASS     the paused volume served again only from the unit's relaunch
+           (identity joined), and every other holder kept its readiness over
+           a covered window.
 
   The exit and the relaunch (the holder runs as a unit with the product's
   restart policy; the runner never relaunches it). V is H (the holder serves
@@ -70,16 +92,19 @@ serves again in that incarnation, whatever the master answers):
   P >= V + M   exactly one exit of the paused incarnation, status EXIT_FENCED
                (75), after the continue: the restore's record (exited true:
                the pause helper saw it running after its continue) or the
-               unit's relaunch record (unit_restart, old_pid the paused pid,
-               its exit window after the restore's completion); and exactly
+               unit's relaunch record (unit_restart, old pid and start the
+               paused incarnation's, its exit window after the restore's
+               completion), every source that read it naming one status (a
+               disagreement, in either direction, is UNKNOWN and no status is
+               judged); and exactly
                one relaunch by the unit (source systemd). FAIL: no exit; no
                relaunch (a holder_exit: the unit stopped it); a second
                relaunch or an exit of the relaunched holder; another status.
                The writer's error window: every write of the paused volume
-               invoked later than the continue (at the earliest, the pause's
-               invoke + P) + RestartSec + the reattach bound
+               invoked later than the continue's witnessed latest time (hi)
+               + RestartSec + the reattach bound
                (--reattach-seconds, the cell's) answers ok, else FAIL; no ok
-               write invoked after the continue is UNKNOWN (its end not
+               write invoked after hi is UNKNOWN (its end not
                shown). No write acknowledged under the expired lease: an ok
                write of the paused volume INVOKED after t_pause (the stop
                has landed) and completed before the relaunch (its launch_ts
@@ -95,8 +120,9 @@ serves again in that incarnation, whatever the master answers):
                by the runner's own path (an attach or restart of the volume
                after the pause: not accepted); a not_judgeable record (the
                run's unit evidence or its teardown); an exit window that
-               holds the restore's continue; the restore and the unit's read
-               disagreeing on the status. The exit alone never passes the
+               holds the restore's continue; the sources disagreeing on the
+               status; the pause or a unit record naming no identity, or a
+               conflicting one. The exit alone never passes the
                cell: the gating checkers (DUR among them) stay deciding.
   The fence latch above is judged only when P >= V + M.
 
@@ -105,7 +131,8 @@ covered window.
 
 Every mode: with --checks (history_check.py's JSON), a gating checker's
 FAIL fails the cell, and any other answer than PASS (or its absence) makes it
-UNKNOWN: the safety oracle (verify, durability) of the run.
+UNKNOWN: the safety oracle (verify, durability) of the run. The two pauses
+always gate on DUR, whether the caller names it or not.
 
   x3_judge.py HISTORY --fault pause_master|pause_holder|none [--volume v001]
               [--every 1] [--checks CHECKS.json --gating C0,DUR]
@@ -168,14 +195,81 @@ def writes(recs, vol):
     return [(i, comp.get(i['seq'])) for i in inv]
 
 
+def ident(pid, start):
+    """A process identity (pid, start time) as strings, or None when either
+    is missing: a pid alone names no incarnation."""
+    if pid in (None, '', 0, '0') or start in (None, '', 0, '0'):
+        return None
+    return (str(pid), str(start))
+
+
+def unit_ids(r):
+    """(old, new) identities of a unit_restart record."""
+    x = r.get('result') or {}
+    return ident(x.get('old_pid'), x.get('old_start')), ident(x.get('new_pid'), x.get('new_start'))
+
+
+def exit_id(r):
+    x = r.get('result') or {}
+    return ident(x.get('pid'), x.get('start'))
+
+
+def owner_id(r):
+    st = mt.status_of(r)
+    return ident(st.get('owner_pid'), st.get('owner_start'))
+
+
+def unit_records(recs, vol):
+    """The volume's unit_restart records (by exit time) and holder_exit records."""
+    units = sorted((r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'unit_restart' and r.get('volume') == vol),
+                   key=lambda r: (r.get('result') or {}).get('exit_ts', 0))
+    gone = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'holder_exit' and r.get('volume') == vol]
+    return units, gone
+
+
+def chain(units, first_new):
+    """The identities the unit started from first_new on (first_new, then
+    each relaunch of the last), in order."""
+    ids, cur = [first_new], first_new
+    while True:
+        nxt = [unit_ids(r)[1] for r in units if unit_ids(r)[0] == cur and unit_ids(r)[1] is not None]
+        if not nxt or nxt[0] in ids:
+            return ids
+        cur = nxt[0]
+        ids.append(cur)
+
+
+def continue_bounds(recs, step, process):
+    """The witnessed bounds [lo, hi] of the pause's continue, and the restore
+    (invoke, complete) or None. lo: the pause's helper sleeps the bound after
+    it is launched (after the pause's invoke), and the restore's own SIGCONT
+    comes after the restore's invoke: the earlier of the two. hi: the
+    restore's complete when it answered ok (the process was continued, by
+    the helper or by the restore, before it answered); None otherwise."""
+    t_inv = step[0]['mono_ns']
+    bound = (step[1].get('result') or {}).get('bound_seconds')
+    lo = t_inv + int(bound * 1e9)
+    rs = restore_step(recs, process, t_inv)
+    hi = None
+    if rs is not None:
+        lo = min(lo, rs[0]['mono_ns'])
+        if rs[1] is not None and rs[1].get('outcome') == 'ok':
+            hi = rs[1]['mono_ns']
+    return lo, hi, rs
+
+
 def gates(out, recs, t_inv, volume):
     """The run's gate (not_judgeable) and the runner's own relaunches of
-    volume (None: every volume) after t_inv; returns the runner's."""
+    volume (None: every volume) after t_inv, UNKNOWN: the harness's own
+    action, never the product's."""
     for r in recs:
         if r.get('verb') == 'not_judgeable':
             out['unknown'].append('not judgeable (seq %s): %s' % (r.get('seq'), '; '.join((r.get('result') or {}).get('reasons') or [])))
-    return [r for r in recs if r.get('kind') == 'invoke' and r.get('verb') in ('attach', 'restart')
-            and (volume is None or r.get('volume') == volume) and r.get('mono_ns', 0) > t_inv]
+    for r in recs:
+        if (r.get('kind') == 'invoke' and r.get('verb') in ('attach', 'restart')
+                and (volume is None or r.get('volume') == volume) and r.get('mono_ns', 0) > t_inv):
+            out['unknown'].append('%s of %s by the runner at seq %s after the pause: not accepted (only the unit\'s restart policy relaunches the holder)'
+                                  % (r['verb'], r.get('volume'), r['seq']))
 
 
 def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
@@ -184,22 +278,24 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
     bound = (step[1].get('result') or {}).get('bound_seconds')
     out['pause_bound_seconds'] = bound if bound is not None else mt.NR
     deadline = t_pause + int((h_s + slack_s) * 1e9)
-    if not isinstance(bound, (int, float)) or t_inv + int(bound * 1e9) <= deadline:
-        out['unknown'].append('pause shorter than the bound it judges: bound %s s, needs more than the step + H + slack = %.3f s' % (
-            bound, (deadline - t_inv) / 1e9))
+    if not isinstance(bound, (int, float)):
+        out['unknown'].append('the pause records no bound: its continue is not bounded')
         return
-    c_early = t_inv + int(bound * 1e9)
+    lo, hi, rs = continue_bounds(recs, step, 'blockmaster')
+    if lo <= deadline:
+        out['unknown'].append('pause shorter than the bound it judges: its continue may come %.3f s after the step, needs more than H + slack = %.3f s' % (
+            (lo - t_pause) / 1e9, h_s + slack_s))
+        return
     vmin_s = x7.v_min(ttl_s, skew_s)
     floor = t_inv + int(vmin_s * 1e9)
     level, level_why = x7.cluster_level(recs, step[0]['seq'])
-    out['master_pause'] = {'deadline_s': round(h_s + slack_s, 3), 'continue_earliest_s': bound, 'v_min_s': vmin_s,
-                           'format_level': level, 'back_bound_s': back_s}
+    out['master_pause'] = {'deadline_s': round(h_s + slack_s, 3), 'continue_from_s': round((lo - t_pause) / 1e9, 3),
+                           'continue_by_s': round((hi - t_pause) / 1e9, 3) if hi is not None else None,
+                           'v_min_s': vmin_s, 'format_level': level, 'back_bound_s': back_s}
     out['observations'] = {}
-    for r in gates(out, recs, t_inv, None):
-        out['fail'].append('%s of %s by the runner at seq %s after the pause: only the unit relaunches a holder' % (r['verb'], r.get('volume'), r['seq']))
-    rs = restore_step(recs, 'blockmaster', t_inv)
-    if rs is None or rs[1] is None or rs[1].get('outcome') != 'ok':
-        out['unknown'].append('the restore of the master pause %s: the environment is not known after it' % (
+    gates(out, recs, t_inv, None)
+    if hi is None:
+        out['unknown'].append('the restore of the master pause %s: when it continued is not known, so nothing after the pause\'s bound is judged' % (
             'is missing' if rs is None else 'did not complete' if rs[1] is None else 'answered %s (seq %s)' % (rs[1].get('outcome'), rs[1]['seq'])))
     if not isinstance(back_s, (int, float)):
         out['unknown'].append('no back bound given (--back-bound): ready again and the writers after the continue are not judged')
@@ -208,19 +304,28 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
         vol = row['volume']
         reads = ready_reads(recs, vol)
         before = [r for r in reads if r['mono_ns'] <= t_inv]
-        owner = str(mt.status_of(before[-1]).get('owner_pid') or '') if before else ''
-        units = sorted((r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'unit_restart' and r.get('volume') == vol),
-                       key=lambda r: (r.get('result') or {}).get('exit_ts', 0))
-        gone = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'holder_exit' and r.get('volume') == vol]
-        first = [u for u in units if not owner or str((u.get('result') or {}).get('old_pid', '')) == owner]
+        owner = owner_id(before[-1]) if before else None
         v = {'volume': vol}
         out['volumes'].append(v)
+        if owner is None:
+            out['unknown'].append('%s: no owner identity (pid and start time) at its last ready read before the pause: its exit and relaunch are not joined' % vol)
+            continue
+        units, gone = unit_records(recs, vol)
+        first = [u for u in units if unit_ids(u)[0] == owner]
+        clash = [r for r in units if unit_ids(r)[0] and unit_ids(r)[0][0] == owner[0] and unit_ids(r)[0] != owner] + \
+                [x for x in gone if exit_id(x) and exit_id(x)[0] == owner[0] and exit_id(x) != owner]
+        if clash:
+            out['unknown'].append('%s: a unit record (seq %s) names pid %s with another start time than its pre-pause owner\'s (%s): the identities conflict' % (
+                vol, clash[0]['seq'], owner[0], owner[1]))
+            continue
         # 1. the exit: status 75, at or before the deadline, not below the floor
         if not first:
-            g = [x for x in gone if not owner or str((x.get('result') or {}).get('pid', '')) == owner]
+            g = [x for x in gone if exit_id(x) == owner]
             if g:
                 out['fail'].append('%s exited (status %s, holder_exit seq %s) and the unit did not relaunch it' % (
                     vol, (g[0].get('result') or {}).get('exit_status'), g[0]['seq']))
+            elif any(unit_ids(u)[0] is None for u in units) or any(exit_id(x) is None for x in gone):
+                out['unknown'].append('%s: a unit record names no identity (pid and start time): the owner\'s exit is not joined' % vol)
             else:
                 out['unknown'].append('%s: no unit record of its exit after the master pause' % vol)
             continue
@@ -228,58 +333,77 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
         st, ets, eu = u.get('exit_status'), u.get('exit_ts'), u.get('exit_ts_u')
         v['exit_status'], v['relaunch_seq'] = st, first[0]['seq']
         if u.get('source') != 'systemd':
-            out['fail'].append('%s: the relaunch (seq %s) is not the unit\'s (source %s)' % (vol, first[0]['seq'], u.get('source')))
+            out['unknown'].append('%s: the relaunch (seq %s) is not the unit\'s (source %s): not accepted' % (vol, first[0]['seq'], u.get('source')))
         if st != EXIT_FENCED:
             out['fail'].append('%s exited with status %s after the master pause, not %d (the fence)' % (vol, st, EXIT_FENCED))
         if not (isinstance(ets, int) and isinstance(eu, int)):
             out['unknown'].append('%s: its exit record has no usable time (exit_ts %r, exit_ts_u %r)' % (vol, ets, eu))
         else:
-            lo, hi = ets - eu, ets + eu
+            elo, ehi = ets - eu, ets + eu
             v['exit_s'] = round((ets - t_pause) / 1e9, 3)
-            if lo > deadline:
+            if elo > deadline:
                 out['fail'].append('%s exited %.3f s after the master pause, past H + slack = %.1f s: served past its lease' % (
-                    vol, (lo - t_pause) / 1e9, h_s + slack_s))
-            elif hi > deadline:
+                    vol, (elo - t_pause) / 1e9, h_s + slack_s))
+            elif ehi > deadline:
                 out['unknown'].append('%s: its exit window (%.3f +/- %.3f s) holds H + slack after the pause' % (vol, (ets - t_pause) / 1e9, eu / 1e9))
-            if hi < floor:
+            if ehi < floor:
                 if level == x7.FLOOR_LEVEL:
                     out['fail'].append('%s exited %.3f s after the master pause, below the validity floor V_min = %s s (X7\'s floor rule)' % (
-                        vol, (hi - t_inv) / 1e9, vmin_s))
+                        vol, (ehi - t_inv) / 1e9, vmin_s))
                 else:
                     out['unknown'].append('%s exited below the validity floor at format level %s (%s): not attributed (X7\'s floor rule)' % (
                         vol, level, level_why))
-            elif lo < floor:
+            elif elo < floor:
                 out['unknown'].append('%s: its exit window holds the validity floor V_min = %s s' % (vol, vmin_s))
         # 3. one relaunch: no second exit before the continue, no stop by the unit
         if len(first) > 1:
             out['fail'].append('%s: %d relaunches of its pre-pause holder' % (vol, len(first)))
-        new_pid = str(u.get('new_pid', ''))
+        new = unit_ids(first[0])[1]
+        if new is None:
+            out['unknown'].append('%s: the relaunch (seq %s) names no new identity (pid and start time): the relaunched holder is not joined' % (vol, first[0]['seq']))
+            continue
         for r in units:
-            x = r.get('result') or {}
-            if str(x.get('old_pid', '')) != new_pid:
+            if unit_ids(r)[0] != new:
                 continue
+            x = r.get('result') or {}
             e2, e2u = x.get('exit_ts'), x.get('exit_ts_u')
-            if isinstance(e2, int) and isinstance(e2u, int) and e2 + e2u < c_early:
+            if isinstance(e2, int) and isinstance(e2u, int) and e2 + e2u < lo:
                 out['fail'].append('%s: the relaunched holder (pid %s) exited again (status %s, seq %s) before the master continued' % (
-                    vol, new_pid, x.get('exit_status'), r['seq']))
-            elif isinstance(e2, int) and isinstance(e2u, int) and e2 - e2u <= c_early:
+                    vol, new[0], x.get('exit_status'), r['seq']))
+            elif isinstance(e2, int) and isinstance(e2u, int) and (hi is None or e2 - e2u <= hi):
                 out['unknown'].append('%s: the relaunched holder\'s exit (seq %s) has a window holding the continue' % (vol, r['seq']))
             else:
                 out['unknown'].append('%s: the relaunched holder exited again after the continue (status %s, seq %s): not a rule of this row, reported' % (
                     vol, x.get('exit_status'), r['seq']))
         for r in gone:
-            if str((r.get('result') or {}).get('pid', '')) == new_pid:
+            if exit_id(r) == new:
                 out['fail'].append('%s: the unit stopped the relaunched holder (holder_exit seq %s, %s)' % (
                     vol, r['seq'], (r.get('result') or {}).get('active_state')))
-        # 2. no ready true past the deadline while the master is stopped
-        late = [r for r in reads if deadline < r['mono_ns'] < c_early and mt.status_of(r).get('ready') is True]
-        if late:
-            out['fail'].append('%s read ready %.3f s after the master pause, past H + slack = %.1f s, before the continue (pid %s): served with no lease' % (
-                vol, (late[0]['mono_ns'] - t_pause) / 1e9, h_s + slack_s, mt.status_of(late[0]).get('owner_pid')))
-        # coverage of [t_pause, C]
-        win = [r for r in reads if t_pause <= r['mono_ns'] <= c_early]
+        # 2. while the master is surely stopped (t_pause, lo): the pre-pause
+        # owner serves at most to the deadline; no other holder serves.
+        for r in reads:
+            if not (t_pause < r['mono_ns'] < lo) or mt.status_of(r).get('ready') is not True:
+                continue
+            oid, at = owner_id(r), (r['mono_ns'] - t_pause) / 1e9
+            if oid == owner:
+                if r['mono_ns'] > deadline:
+                    out['fail'].append('%s read ready %.3f s after the master pause from its pre-pause holder (pid %s), past H + slack = %.1f s, before the continue: served with no lease' % (
+                        vol, at, owner[0], h_s + slack_s))
+                    break
+            elif oid is None:
+                if r['mono_ns'] > deadline:
+                    out['fail'].append('%s read ready %.3f s after the master pause (no owner named), past H + slack = %.1f s, before the continue: served with no lease' % (
+                        vol, at, h_s + slack_s))
+                    break
+                out['unknown'].append('%s: a ready read %.3f s after the master pause names no owner: whose answer it is is not known' % (vol, at))
+            else:
+                out['fail'].append('%s read ready %.3f s after the master pause from pid %s, not its pre-pause holder, before the continue: a holder with no grant served' % (
+                    vol, at, oid[0]))
+                break
+        # coverage of [t_pause, lo]
+        win = [r for r in reads if t_pause <= r['mono_ns'] <= lo]
         gap_bound = int(slack_s * 1e9)
-        pts = [t_pause] + sorted(r['mono_ns'] for r in win) + [c_early]
+        pts = [t_pause] + sorted(r['mono_ns'] for r in win) + [lo]
         if not win or max(b - a for a, b in zip(pts, pts[1:])) > gap_bound:
             out['unknown'].append('%s: readiness not covered over the pause (ready reads further apart than %.1f s)' % (vol, slack_s))
         # the observation: what the relaunched holder answered while the master was stopped
@@ -287,38 +411,46 @@ def judge_master(out, recs, step, rows, h_s, slack_s, ttl_s, skew_s, back_s):
         if isinstance(launch, int):
             seen = {}
             for r in reads:
-                if launch <= r['mono_ns'] < c_early:
+                if launch <= r['mono_ns'] < lo:
                     stt = mt.status_of(r)
                     k = 'ready' if stt.get('ready') is True else (stt.get('not_ready_reason') or ('no answer: ' + str(stt.get('error') or '')[:60]))
                     seen[k] = seen.get(k, 0) + 1
-            out['observations'][vol] = {'relaunched_pid': new_pid, 'reads_while_master_stopped': seen}
-        if not isinstance(back_s, (int, float)):
-            continue
-        back_end = c_early + int(back_s * 1e9)
-        # 4. ready again within back_bound; the writer's errors end by then
-        again = [r for r in reads if r['mono_ns'] >= c_early and mt.status_of(r).get('ready') is True]
-        if not again or again[0]['mono_ns'] > back_end:
-            if end > back_end:
-                out['fail'].append('%s not ready again within back_bound = %s s of the continue' % (vol, back_s))
-            else:
-                out['unknown'].append('%s: the history ends before it reads ready again after the continue' % vol)
+            out['observations'][vol] = {'relaunched_pid': new[0], 'reads_while_master_stopped': seen}
+        # 5. no write acknowledged while the lease surely expired and the master surely stopped
         ws = writes(recs, vol)
-        bad = [(i, c) for i, c in ws if i['mono_ns'] > back_end and (c is None or c.get('outcome') != 'ok')]
-        for i, c in bad[:2]:
-            out['fail'].append('%s: write seq %s invoked %.3f s after the continue answered %s: past back_bound = %s s' % (
-                vol, i['seq'], (i['mono_ns'] - c_early) / 1e9, 'nothing' if c is None else c.get('outcome'), back_s))
-        if not any(i['mono_ns'] > c_early and c is not None and c.get('outcome') == 'ok' for i, c in ws):
-            out['unknown'].append('%s: no ok write after the continue: its writer\'s error window is not shown to end' % vol)
-        # 5. no write acknowledged under an expired lease
         for i, c in ws:
-            if c is not None and c.get('outcome') == 'ok' and i['mono_ns'] > deadline and c['mono_ns'] < c_early:
+            if c is not None and c.get('outcome') == 'ok' and i['mono_ns'] > deadline and c['mono_ns'] < lo:
                 out['fail'].append('%s: write seq %s invoked after H + slack and acknowledged before the master continued: under an expired lease' % (
                     vol, i['seq']))
+        if hi is None or not isinstance(back_s, (int, float)):
+            continue
+        # 4. after the continue (surely by hi): ready again from the unit's
+        # relaunched holder within back_bound; the writer's errors end by then
+        ids = chain(units, new)
+        sure_by, sure_late = lo + int(back_s * 1e9), hi + int(back_s * 1e9)
+        again = [r for r in reads if r['mono_ns'] > hi and mt.status_of(r).get('ready') is True and owner_id(r) in ids]
+        v['continue_window_s'] = round((hi - lo) / 1e9, 3)
+        if again and again[0]['mono_ns'] <= sure_by:
+            pass
+        elif again and again[0]['mono_ns'] <= sure_late:
+            out['unknown'].append('%s read ready again %.3f s after the continue\'s earliest time: within back_bound = %s s of the continue or not, its window does not say' % (
+                vol, (again[0]['mono_ns'] - lo) / 1e9, back_s))
+        elif end > sure_late:
+            out['fail'].append('%s not ready again within back_bound = %s s of the continue (from the unit\'s relaunched holder)' % (vol, back_s))
+        else:
+            out['unknown'].append('%s: the history ends before it reads ready again after the continue' % vol)
+        bad = [(i, c) for i, c in ws if i['mono_ns'] > sure_late and (c is None or c.get('outcome') != 'ok')]
+        for i, c in bad[:2]:
+            out['fail'].append('%s: write seq %s invoked %.3f s after the continue answered %s: past back_bound = %s s' % (
+                vol, i['seq'], (i['mono_ns'] - hi) / 1e9, 'nothing' if c is None else c.get('outcome'), back_s))
+        if not any(i['mono_ns'] > hi and c is not None and c.get('outcome') == 'ok' for i, c in ws):
+            out['unknown'].append('%s: no ok write after the continue: its writer\'s error window is not shown to end' % vol)
 
 
 def judge_exit(out, recs, step, volume, bound, h_s, slack_s, reattach_s):
     """The exit and relaunch rules of a holder pause (the docstring's
-    P >= V + M / P < V - M / between). Appends to out; returns nothing."""
+    P >= V + M / P < V - M / between). Appends to out; returns the
+    relaunched identity (or None)."""
     v_s = h_s
     m_s = renewal_interval(v_s)
     t_inv, t_pause = step[0]['mono_ns'], step[1]['mono_ns']
@@ -328,74 +460,88 @@ def judge_exit(out, recs, step, volume, bound, h_s, slack_s, reattach_s):
     if band == 'either':
         out['exit_band']['note'] = ('pause of %s s between V - M = %.1f s and V + M = %.1f s: an exit or none, either answer is allowed'
                                     % (bound, v_s - m_s, v_s + m_s))
-    for r in gates(out, recs, t_inv, volume):
-        out['unknown'].append('%s of %s by the runner at seq %s after the pause: not accepted (only the unit\'s restart policy relaunches the holder)'
-                              % (r['verb'], volume, r['seq']))
-    paused_pid = str((step[1].get('result') or {}).get('pid', ''))
-    rs = restore_step(recs, (step[0].get('args') or {}).get('process'), t_inv)
-    if rs is None or rs[1] is None or rs[1].get('outcome') != 'ok':
+    gates(out, recs, t_inv, volume)
+    pres = step[1].get('result') or {}
+    paused = ident(pres.get('pid'), pres.get('pid_start'))
+    if paused is None:
+        out['unknown'].append('the pause (seq %s) names no identity (pid %s, start %s): its exit and relaunch are not joined' % (
+            step[1]['seq'], pres.get('pid'), pres.get('pid_start')))
+        return None
+    lo, hi, rs = continue_bounds(recs, step, (step[0].get('args') or {}).get('process'))
+    if hi is None:
         out['unknown'].append('the restore of the pause %s: the environment is not known after it' % (
             'is missing' if rs is None else 'did not complete' if rs[1] is None else 'answered %s (seq %s)' % (rs[1].get('outcome'), rs[1]['seq'])))
-        return
+        return None
     res = rs[1].get('result') or {}
-    if str(res.get('pid', '')) != paused_pid:
-        out['unknown'].append('the restore (seq %s) names pid %s, the pause pid %s' % (rs[1]['seq'], res.get('pid'), paused_pid))
-        return
-    units = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'unit_restart' and r.get('volume') == volume]
-    first = [u for u in units if str((u.get('result') or {}).get('old_pid', '')) == paused_pid]
-    gone = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'holder_exit' and r.get('volume') == volume
-            and str((r.get('result') or {}).get('pid', '')) == paused_pid]
+    if ident(res.get('pid'), res.get('pid_start')) != paused:
+        out['unknown'].append('the restore (seq %s) names pid %s start %s, the pause pid %s start %s' % (
+            rs[1]['seq'], res.get('pid'), res.get('pid_start'), paused[0], paused[1]))
+        return None
+    units, gone_all = unit_records(recs, volume)
+    if any(unit_ids(u)[0] is None for u in units) or any(exit_id(x) is None for x in gone_all):
+        out['unknown'].append('%s: a unit record names no identity (pid and start time): the exit and relaunch are not joined' % volume)
+        return None
+    first = [u for u in units if unit_ids(u)[0] == paused]
+    gone = [x for x in gone_all if exit_id(x) == paused]
+    clash = [r for r in units if unit_ids(r)[0][0] == paused[0] and unit_ids(r)[0] != paused] + \
+            [x for x in gone_all if exit_id(x)[0] == paused[0] and exit_id(x) != paused]
+    if clash:
+        out['unknown'].append('%s: a unit record (seq %s) names pid %s with another start time than the paused incarnation\'s (%s): the identities conflict' % (
+            volume, clash[0]['seq'], paused[0], paused[1]))
+        return None
     exited = res.get('exited') is True
     if band == 'no_exit':
         if exited or first or gone:
             out['fail'].append('%s exited after a pause of %s s, shorter than V - M = %.1f s (its lease was still valid at the continue)' % (
                 volume, bound, v_s - m_s))
-        return
+        return None
     if band == 'either':
-        return
-    # band must_exit
-    status = None
-    if exited:
-        status = res.get('exit_status')
-        out['exit'] = {'source': 'restore', 'seq': rs[1]['seq'], 'exit_status': status}
-    elif first:
-        u = first[0].get('result') or {}
-        ets, eu = u.get('exit_ts'), u.get('exit_ts_u')
-        if not (isinstance(ets, int) and isinstance(eu, int)) or ets - eu <= rs[1]['mono_ns']:
-            out['unknown'].append('%s: the unit read (seq %s) puts its exit at %s +/- %s, not wholly after the restore\'s continue (seq %s): the exit window holds the continue' % (
-                volume, first[0]['seq'], ets, eu, rs[1]['seq']))
-            return
-        status = u.get('exit_status')
-        out['exit'] = {'source': 'unit_restart', 'seq': first[0]['seq'], 'exit_status': status}
-    elif gone:
-        status = (gone[0].get('result') or {}).get('exit_status')
-        out['exit'] = {'source': 'holder_exit', 'seq': gone[0]['seq'], 'exit_status': status}
-    else:
+        return None
+    # band must_exit: the exit after the continue, from every source that read it
+    if not (exited or first or gone):
         out['fail'].append('%s did not exit after a pause of %s s, at least V + M = %.1f s: the incarnation ran on past its lease' % (
             volume, bound, v_s + m_s))
-        return
+        return None
+    sources = []
+    if exited:
+        sources.append(('restore', rs[1]['seq'], res.get('exit_status')))
+    if first:
+        u = first[0].get('result') or {}
+        ets, eu = u.get('exit_ts'), u.get('exit_ts_u')
+        if not exited and (not (isinstance(ets, int) and isinstance(eu, int)) or ets - eu <= hi):
+            out['unknown'].append('%s: the unit read (seq %s) puts its exit at %s +/- %s, not wholly after the restore\'s continue (seq %s): the exit window holds the continue' % (
+                volume, first[0]['seq'], ets, eu, rs[1]['seq']))
+            return None
+        sources.append(('unit_restart', first[0]['seq'], u.get('exit_status')))
+    if gone:
+        sources.append(('holder_exit', gone[0]['seq'], (gone[0].get('result') or {}).get('exit_status')))
+    statuses = {s for _, _, s in sources}
+    if len(statuses) > 1:
+        out['unknown'].append('%s: the exit status read disagrees between sources (%s): the exit is not judged' % (
+            volume, ', '.join('%s seq %s: %s' % s for s in sources)))
+        return None
+    status = statuses.pop()
+    out['exit'] = {'source': sources[0][0], 'seq': sources[0][1], 'exit_status': status}
     if status != EXIT_FENCED:
         out['fail'].append('%s exited with status %s after the pause, not %d (the fence)' % (volume, status, EXIT_FENCED))
-    if exited and first and (first[0].get('result') or {}).get('exit_status') != status:
-        out['unknown'].append('%s: the restore records status %s, the unit read (seq %s) %s' % (
-            volume, status, first[0]['seq'], (first[0].get('result') or {}).get('exit_status')))
     if not first:
         out['fail'].append('%s was not relaunched by the unit after its exit (%s)' % (
-            volume, 'holder_exit seq %s: the unit stopped it' % gone[0]['seq'] if gone else 'no unit_restart of the paused pid'))
-        return
+            volume, 'holder_exit seq %s: the unit stopped it' % gone[0]['seq'] if gone else 'no unit_restart of the paused incarnation'))
+        return None
     u = first[0].get('result') or {}
     if u.get('source') != 'systemd':
         out['unknown'].append('%s: the relaunch (seq %s) is not the unit\'s (source %s): not accepted' % (volume, first[0]['seq'], u.get('source')))
     if len(first) > 1:
-        out['fail'].append('%s: %d relaunches of the paused pid' % (volume, len(first)))
-    new_pid = str(u.get('new_pid', ''))
-    again = [r for r in units if str((r.get('result') or {}).get('old_pid', '')) == new_pid]
-    again_gone = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'holder_exit' and r.get('volume') == volume
-                  and str((r.get('result') or {}).get('pid', '')) == new_pid]
-    if again or again_gone:
+        out['fail'].append('%s: %d relaunches of the paused incarnation' % (volume, len(first)))
+    new = unit_ids(first[0])[1]
+    if new is None:
+        out['unknown'].append('%s: the relaunch (seq %s) names no new identity: the relaunched holder is not joined' % (volume, first[0]['seq']))
+        return None
+    again = [r for r in units if unit_ids(r)[0] == new] + [x for x in gone_all if exit_id(x) == new]
+    if again:
         out['fail'].append('%s: the relaunched holder (pid %s) exited again (seq %s): a second relaunch or a stop' % (
-            volume, new_pid, (again + again_gone)[0]['seq']))
-    out['relaunch'] = {'seq': first[0]['seq'], 'new_pid': new_pid, 'restart_sec': u.get('restart_sec'), 'launch_ts': u.get('launch_ts')}
+            volume, new[0], again[0]['seq']))
+    out['relaunch'] = {'seq': first[0]['seq'], 'new_pid': new[0], 'new_start': new[1], 'restart_sec': u.get('restart_sec'), 'launch_ts': u.get('launch_ts')}
     # No write acknowledged under the expired lease.
     launch, eu = u.get('launch_ts'), u.get('exit_ts_u')
     ws = writes(recs, volume)
@@ -406,22 +552,22 @@ def judge_exit(out, recs, step, volume, bound, h_s, slack_s, reattach_s):
             if c is not None and c.get('outcome') == 'ok' and i['mono_ns'] > t_pause and c['mono_ns'] < launch - eu:
                 out['fail'].append('%s: write seq %s invoked %.3f s after the pause and acknowledged before the relaunch: only the paused incarnation could answer it, under its expired lease' % (
                     volume, i['seq'], (i['mono_ns'] - t_pause) / 1e9))
-    # The writer's error window.
+    # The writer's error window, from the continue's witnessed latest time.
     rsec = u.get('restart_sec')
     if not isinstance(reattach_s, (int, float)) or not isinstance(rsec, (int, float)):
         out['unknown'].append('%s: no reattach bound stated (--reattach-seconds) or no RestartSec recorded: the writer\'s error window is not judged' % volume)
-        return
-    c_early = t_inv + int(bound * 1e9)
-    end = c_early + int((rsec + reattach_s) * 1e9)
-    out['writer_window'] = {'continue_earliest_ns': c_early, 'bound_s': rsec + reattach_s, 'restart_sec': rsec, 'reattach_s': reattach_s}
+        return new
+    end = hi + int((rsec + reattach_s) * 1e9)
+    out['writer_window'] = {'continue_from_ns': lo, 'continue_by_ns': hi, 'bound_s': rsec + reattach_s, 'restart_sec': rsec, 'reattach_s': reattach_s}
     late = [(i, c) for i, c in ws if i['mono_ns'] > end and (c is None or c.get('outcome') != 'ok')]
     for i, c in late[:3]:
         out['fail'].append('%s: write seq %s invoked %.3f s after the continue answered %s: past RestartSec + reattach = %s s' % (
-            volume, i['seq'], (i['mono_ns'] - c_early) / 1e9, 'nothing' if c is None else c.get('outcome'), rsec + reattach_s))
+            volume, i['seq'], (i['mono_ns'] - hi) / 1e9, 'nothing' if c is None else c.get('outcome'), rsec + reattach_s))
     if len(late) > 3:
         out['fail'].append('%s: %d more writes like it' % (volume, len(late) - 3))
-    if not any(i['mono_ns'] > c_early and c is not None and c.get('outcome') == 'ok' for i, c in ws):
+    if not any(i['mono_ns'] > hi and c is not None and c.get('outcome') == 'ok' for i, c in ws):
         out['unknown'].append('%s: no ok write invoked after the continue: the end of the writer\'s error window is not shown' % volume)
+    return new
 
 
 def pause_step(recs, process):
@@ -471,6 +617,10 @@ def judge(recs, fault, volume='v001', every_s=1.0, checks=None, gating=('C0',), 
     slack_s = every_s + 1.0
     out = {'verdict': None, 'fault': fault, 'h_s': h_s, 'ttl_s': ttl_s, 'skew_s': skew_s, 'lease_source': source,
            'slack_s': slack_s, 'fail': [], 'unknown': [], 'volumes': []}
+    gating = list(gating)
+    if fault in ('pause_master', 'pause_holder') and 'DUR' not in gating:
+        gating.append('DUR')  # a pause row passes only with durability judged
+    out['gating'] = gating
     t = mt.table(recs)
     raws = x7._awaits(recs)
     rows = list(zip(t['volumes'], raws))
@@ -501,33 +651,47 @@ def judge(recs, fault, volume='v001', every_s=1.0, checks=None, gating=('C0',), 
         else:
             t_pause = step[1]['mono_ns']
             bound = (step[1].get('result') or {}).get('bound_seconds')
+            new_id = None
             if isinstance(bound, (int, float)):
-                judge_exit(out, recs, step, volume, bound, h_s, slack_s, reattach_s)
+                new_id = judge_exit(out, recs, step, volume, bound, h_s, slack_s, reattach_s)
             if not isinstance(bound, (int, float)) or bound < h_s + renewal_interval(h_s):
                 out['unknown'].append('pause shorter than the bound it judges: bound %s s, needs at least V + M = %.1f s (H and one renewal interval: the lease surely runs out while stopped)' % (
                     bound, h_s + renewal_interval(h_s)))
                 fold_checks(out, checks, gating)
                 out['verdict'] = 'FAIL' if out['fail'] else 'UNKNOWN'
                 return out
+            pres = step[1].get('result') or {}
+            paused = ident(pres.get('pid'), pres.get('pid_start'))
             before = [r for r in ready_reads(recs, volume) if r['mono_ns'] <= step[0]['mono_ns']]
-            st0 = mt.status_of(before[-1]) if before else {}
-            owner = (st0.get('owner_pid'), st0.get('owner_start'))
-            after = [r for r in ready_reads(recs, volume) if r['mono_ns'] > t_pause]
-            if not owner[0] or not owner[1]:
-                out['unknown'].append('%s: no owner named at the last ready read before the pause' % volume)
+            owner = owner_id(before[-1]) if before else None
+            after = [r for r in ready_reads(recs, volume) if r['mono_ns'] > t_pause and mt.status_of(r).get('ready') is True]
+            if owner is None:
+                out['unknown'].append('%s: no owner identity (pid and start time) at the last ready read before the pause' % volume)
+            elif paused is not None and owner != paused:
+                out['unknown'].append('%s: the pause stopped pid %s start %s, the owner before it was pid %s start %s: the identities conflict' % (
+                    volume, paused[0], paused[1], owner[0], owner[1]))
             elif not after:
-                out['unknown'].append('%s: no ready read after the pause' % volume)
+                out['unknown'].append('%s: no ready read true after the pause' % volume)
             else:
-                stale = [r for r in after if mt.status_of(r).get('ready') is True
-                         and (mt.status_of(r).get('owner_pid'), mt.status_of(r).get('owner_start')) == owner]
-                if stale:
+                stale = [r for r in after if owner_id(r) == owner]
+                for r in stale[:1]:
                     out['fail'].append('%s read ready %.3f s after the pause from the incarnation that was paused (pid %s): a fenced holder served again' % (
-                        volume, (stale[0]['mono_ns'] - t_pause) / 1e9, owner[0]))
-                else:
-                    new = [r for r in after if mt.status_of(r).get('ready') is True]
-                    out['volumes'].append({'volume': volume, 'judged': 'pass',
-                                           'served_again': ('from a new incarnation %.3f s after the pause' % ((new[0]['mono_ns'] - t_pause) / 1e9))
-                                           if new else 'not within the run'})
+                        volume, (r['mono_ns'] - t_pause) / 1e9, owner[0]))
+                anon = [r for r in after if owner_id(r) is None]
+                other = [r for r in after if owner_id(r) not in (None, owner, new_id)]
+                for r in anon[:1]:
+                    out['unknown'].append('%s: a ready read %.3f s after the pause names no owner: whose answer it is is not known' % (
+                        volume, (r['mono_ns'] - t_pause) / 1e9))
+                for r in other[:1]:
+                    out['unknown'].append('%s: ready %.3f s after the pause from pid %s, neither the paused incarnation nor the unit\'s relaunch: the identities conflict' % (
+                        volume, (r['mono_ns'] - t_pause) / 1e9, owner_id(r)[0]))
+                new = [r for r in after if new_id is not None and owner_id(r) == new_id]
+                if not stale:
+                    out['volumes'].append({'volume': volume, 'judged': 'pass' if new else 'not shown',
+                                           'served_again': ('from the unit\'s relaunch (pid %s) %.3f s after the pause' % (new_id[0], (new[0]['mono_ns'] - t_pause) / 1e9))
+                                           if new else 'not by the relaunched incarnation within the run'})
+                    if not new:
+                        out['unknown'].append('%s: no ready read true from the unit\'s relaunched incarnation after the pause' % volume)
             end = t_pause + int(((step[1].get('result') or {}).get('bound_seconds', 0) + slack_s) * 1e9)
             for row, raw in rows:
                 if row['volume'] == volume:

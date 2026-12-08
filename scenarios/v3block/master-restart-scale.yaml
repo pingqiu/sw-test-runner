@@ -321,14 +321,17 @@ phases:
           # holders run as units with it: holder_unit).
           if [ -n "$SRC" ]; then git -C "$SRC" show "$(cat "$WORK/product.sha"):./deploy/systemd/sw-blockvolume.service" > "$WORK/sw-blockvolume.service"; fi
       # X3 pause_holder and pause_master need the holders as units, on the
-      # shipped lock directory: refused otherwise, before anything starts.
+      # shipped lock directory, and DUR among the checkers: refused
+      # otherwise, before anything starts.
       - action: exec
         node: host
         timeout: 30s
         env.HU: "{{ holder_unit }}"
         env.LD: "{{ lock_dirs_test_only }}"
         env.WORK: "{{ work }}"
+        env.CK: "{{ checkers }}"
         cmd: |
+          case ",$CK," in *,DUR,*) ;; *) echo "faults pause_holder and pause_master are judged with DUR: checkers $CK names none (x3_judge.py requires it too)" >&2; exit 2 ;; esac
           [ -n "$HU" ] || { echo "faults pause_holder and pause_master need holder_unit (the holders as units: WORK/sw-blockvolume.service)" >&2; exit 2; }
           [ "$LD" = false ] || { echo "faults pause_holder and pause_master run units: lock_dirs_test_only must be false" >&2; exit 2; }
           [ -s "$WORK/sw-blockvolume.service" ] || { echo "no product unit file in WORK" >&2; exit 2; }
