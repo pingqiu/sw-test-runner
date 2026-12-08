@@ -1075,7 +1075,7 @@ def judge_checkers(checks, names, reasons):
 
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
-          expectations=None, sampler_streams=None):
+          expectations=None, sampler_streams=None, session_volume=None):
     reasons = []
     rd = read(history)
     conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons,

@@ -16,7 +16,7 @@ import soak_verdict as sv  # noqa: E402
 S = 10 ** 9
 H = 3600
 CHECKERS = 'C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG'  # the soak's deciding set (soak-24h.yaml checkers)
-KINDS = ('holder', 'volume')  # the sampler kinds the seeded run declares
+KINDS = ('holder:holder', 'volume')  # the sampler streams the seeded run declares: one per holder, and the volume series
 
 # A small expectation table (the shape of packs/v3block/product/expectations.json):
 # test.any admits every answer, so the controls of the other conditions
@@ -84,7 +84,10 @@ class Run:
 
     def sweep(self, t, kinds=('holder', 'volume')):
         for k in kinds:
-            self.obs('resource_sample', t, {'kind': k, 'state': 'active', 'tick': int(t // 60) + 1}, volume='v01')
+            res = {'kind': k, 'state': 'active', 'tick': int(t // 60) + 1}
+            if k == 'holder':
+                res.update(holder='blockvolume-h1', server='h1')
+            self.obs('resource_sample', t, res, volume='v01')
 
     def op(self, verb, volume, args, outcome, result, at, opname='HolderInterface.Write', row='test.any', dt=0.1,
            generated=True):
@@ -114,7 +117,7 @@ class Run:
         """Remove the records in [lo, hi) seconds that pred selects."""
         self.recs = [r for r in self.recs if not (self.base + lo * S <= r['mono_ns'] < self.base + hi * S and pred(r))]
 
-    def judge(self, untyped_share=0.05, gap=300, checkers=None, kinds=KINDS, **kw):
+    def judge(self, untyped_share=0.05, gap=300, checkers=None, kinds=KINDS, session_volume='sv', **kw):
         d = tempfile.mkdtemp(prefix='soakv-')
         try:
             hist = os.path.join(d, 'history.jsonl')
@@ -144,7 +147,7 @@ class Run:
                 tp = None
             return sv.judge(hist, checks, (CHECKERS if checkers is None else checkers).split(','), window_s=self.window, gap_limit_s=gap,
                             untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, expectations=tp,
-                            **dict(kw, sampler_streams=kinds))
+                            **dict(kw, sampler_streams=kinds, session_volume=session_volume))
         finally:
             shutil.rmtree(d)
 
@@ -246,6 +249,35 @@ class V1Window(unittest.TestCase):
         v = r.judge(kinds=('holder', 'volume@2'))
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('sampler stream volume slot 1: observation gap', text(v))
+
+    def holder2(self, r, lo, hi, state='active', step=60):
+        t = lo
+        while t <= hi:
+            r.obs('resource_sample', t, {'kind': 'holder', 'state': state, 'tick': 1, 'holder': 'blockvolume-h2', 'server': 'h2'},
+                  volume='v02')
+            t += step
+
+    def test_red_one_sampled_holder_does_not_hide_an_unread_one(self):
+        r = Run()
+        self.holder2(r, 0, r.window, state='unread')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V1']['status'], 'not met')
+        self.assertIn('holder blockvolume-h2', text(v))
+
+    def test_red_a_holder_unread_from_some_point_to_its_last_sample_is_a_gap(self):
+        r = Run()
+        self.holder2(r, 0, 3000)
+        self.holder2(r, 3060, r.window, state='unread')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('holder blockvolume-h2', text(v))
+
+    def test_green_a_holder_is_owed_only_while_the_sampler_names_it(self):
+        r = Run()
+        self.holder2(r, 1800, 4200)  # it joins late and leaves early (a spare's holder, a deleted name's)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
 
     def test_green_every_declared_slot_stream_writing_passes(self):
         r = Run()
@@ -626,6 +658,66 @@ class V2Composed(unittest.TestCase):
         self.assertEqual(v['verdict'], 'INVALID', text(v))
         self.assertIn('carry no expectation row', text(v))
 
+    def test_red_a_rowless_call_on_a_volume_the_generator_never_named_is_invalid(self):
+        r = self.run_()
+        r.op('write', 'v99', {'lba': 1}, 'ok', {}, 900, row=None, generated=False)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_red_a_rowless_call_before_the_generator_starts_is_invalid(self):
+        r = self.run_()
+        r.op('create', 'v07', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_red_rowless_session_calls_need_the_session_volume_declared(self):
+        v = self.run_().judge(session_volume=None)
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def snapdel(self, r, at, name, outcome='refused', result=None, n=1, step=30):
+        for k in range(n):
+            r.op('snapshot_delete', 'v05', {'name': name}, outcome,
+                 {'code': 'layout_busy', 'detail': 'busy'} if result is None else result, at + step * k,
+                 opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+
+    def test_green_three_busy_answers_settled_by_an_ok_for_the_same_delete(self):
+        r = self.run_()
+        self.snapdel(r, 500, 'snap-a', n=3)
+        self.snapdel(r, 600, 'snap-a', outcome='ok', result={})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_an_unknown_for_the_same_delete_does_not_settle_three_busy_answers(self):
+        r = self.run_()
+        self.snapdel(r, 500, 'snap-a', n=3)
+        self.snapdel(r, 600, 'snap-a', outcome='unknown', result={'detail': 'timeout after 90s'})
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+        self.assertGreaterEqual(v['conditions']['V2']['rows']['unknown'], 3, v['conditions']['V2']['rows'])
+
+    def test_red_an_ok_for_another_snapshot_does_not_settle_three_busy_answers(self):
+        r = self.run_()
+        self.snapdel(r, 500, 'snap-a', n=3)
+        self.snapdel(r, 600, 'snap-b', outcome='ok', result={})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_an_ok_for_another_request_does_not_settle_busy_answers(self):
+        r = self.run_()
+        for k in range(2):
+            r.op('snapshot_delete', 'v05', {'name': 'snap-a', 'request_id': 'q1'}, 'refused', {'code': 'layout_busy'},
+                 500 + 30 * k, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        r.op('snapshot_delete', 'v05', {'name': 'snap-a', 'request_id': 'q2'}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap',
+             row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
     def test_red_a_row_for_another_action_is_invalid(self):
         for verb, rid in (('write', 'observe.volume'), ('write', 'snapdel.free'), ('delete', 'create.fresh')):
             r = self.run_()
@@ -982,7 +1074,8 @@ class CLI(unittest.TestCase):
                 fh.write('1\n')
             out = os.path.join(d, 'v.json')
             code = sv.main([hist, '--checks', checks, '--checkers', CHECKERS, '--window', str(r.window), '--gap-limit', '300',
-                            '--untyped-share', '0.05', '--teardown-rc', rc1, '--sampler-streams', ' '.join(KINDS), '--json', out])
+                            '--untyped-share', '0.05', '--teardown-rc', rc1, '--sampler-streams', ' '.join(KINDS),
+                            '--session-volume', 'sv', '--json', out])
             self.assertEqual(code, 1)
             with open(out, encoding='utf-8') as fh:
                 self.assertEqual(json.load(fh)['verdict'], 'INVALID')
