@@ -1167,7 +1167,8 @@ def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, he
         s.op(ci, 'fault_apply', '', CUT_LAT, result=res, args=args, op='Env.NetCut')
         s.op(hinv, 'fault_restore', '', S, result=hres, args=hargs, op='Env.NetUncut')
         for v in vols:
-            s.observe(cc + 26 * S, 'unit_restart', {'volume': v, 'exit_status': 75, 'restart_sec': 5, 'exit_ts': cc + 20 * S})
+            s.observe(cc + 26 * S, 'unit_restart', {'volume': v, 'exit_status': 75, 'restart_sec': 5, 'exit_ts': cc + 20 * S, 'exit_ts_u': S // 2,
+                                                    'unit': 'u-' + v, 'old_pid': str(100 + FVOLS.index(v)), 'new_pid': '8' + v[1:]})
         windows.append((set(vols), cc + FENCE_S * S, hinv + S + recover))
 
     def answer(v, t):
@@ -1320,7 +1321,7 @@ class Failover(unittest.TestCase):
     def test_red_a_second_relaunch_of_a_cut_volume_during_the_cut_fails_l2(self):
         def edit(s):
             s.observe(cut_proven('2x') + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5,
-                                                                   'exit_ts': cut_proven('2x') + 44 * S})
+                                                                   'exit_ts': cut_proven('2x') + 44 * S, 'exit_ts_u': S // 2})
         out = fjudge(run_failover(edit=edit))
         self.assertOnly(out, 'L2', 'FAIL')
         self.assertTrue(any('second relaunch of cut volume v001' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
@@ -1336,7 +1337,7 @@ class Failover(unittest.TestCase):
     def test_a_cut_volume_exit_before_the_cut_is_undeclared(self):
         def edit(s):
             s.observe(FSTEPS['2x'][0] + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5,
-                                                                  'exit_ts': FSTEPS['2x'][0] + 44 * S})
+                                                                  'exit_ts': FSTEPS['2x'][0] + 44 * S, 'exit_ts_u': S // 2})
         self.assertOnly(fjudge(run_failover(edit=edit)), 'L2', 'FAIL')
 
     # Units are read in a batch just before the step's stop, so a unit
@@ -1345,15 +1346,15 @@ class Failover(unittest.TestCase):
     # exit before the cut is an undeclared exit, one inside the cut is the
     # cut's relaunch; an exit time missing or not a time in the step is
     # UNKNOWN.
-    def unit_read_at_the_stop(self, exit_ts, drop_key=False):
+    def unit_read_at_the_stop(self, exit_ts, drop_key=False, u=S // 2, at=None):
         def edit(s):
             for r in list(s.ev):
                 if r[2].get('verb') == 'unit_restart' and r[2]['result']['volume'] == 'v001' and r[0] > FSTEPS['2x'][0]:
                     s.ev.remove(r)
-            res = {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5, 'exit_ts': exit_ts}
+            res = {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5, 'exit_ts': exit_ts, 'exit_ts_u': u}
             if drop_key:
-                del res['exit_ts']
-            s.observe(FSTEPS['2x'][1] - S, 'unit_restart', res)
+                del res[drop_key if isinstance(drop_key, str) else 'exit_ts']
+            s.observe(FSTEPS['2x'][1] - S if at is None else at, 'unit_restart', res)
         return fjudge(run_failover(edit=edit))
 
     def test_red_a_pre_cut_exit_read_after_the_cut_is_not_the_cut_relaunch(self):
@@ -1372,6 +1373,90 @@ class Failover(unittest.TestCase):
             out = self.unit_read_at_the_stop(ts, drop_key=drop)
             self.assertEqual(out['lines']['L2']['verdict'], 'UNKNOWN', '%s: %s' % (name, out['lines']['L2']))
             self.assertTrue(any('exit_ts' in u for u in out['lines']['L2']['findings']), '%s: %s' % (name, out['lines']['L2']))
+
+    # The exit time is an estimate: the read maps the host's wall clock to
+    # the history's by one clock sample taken inside the read, so exit_ts
+    # carries exit_ts_u, the read's duration on the history's clock. Twins
+    # of a pre-cut exit 2 s before the cut's invocation, both read late at
+    # the step's stop: with u = 1 s the exit is before the cut (FAIL); with
+    # u = 5 s the window [exit_ts - u, exit_ts + u] holds the cut's
+    # invocation, so the exit cannot be placed (UNKNOWN), never the cut's.
+    def test_red_a_delayed_read_of_a_pre_cut_exit_at_the_boundary_is_unknown(self):
+        cut = FSTEPS['2x'][0] + CUT_AT
+        out = self.unit_read_at_the_stop(cut - 2 * S, u=5 * S)
+        self.assertOnly(out, 'L2', 'UNKNOWN')
+        self.assertTrue(any('exit_ts_u' in f and 'v001' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+        out = self.unit_read_at_the_stop(cut - 2 * S, u=S)
+        self.assertOnly(out, 'L2', 'FAIL')
+
+    def test_red_an_exit_window_holding_the_heal_is_unknown(self):
+        heal = cut_proven('2x') + HOLD
+        self.assertOnly(self.unit_read_at_the_stop(heal - S, u=3 * S), 'L2', 'UNKNOWN')
+
+    def test_red_an_exit_later_than_its_observation_is_unknown(self):
+        ets = cut_proven('2x') + 20 * S
+        self.assertOnly(self.unit_read_at_the_stop(ets, at=ets - S), 'L2', 'UNKNOWN')
+
+    def test_red_an_exit_without_a_usable_uncertainty_is_unknown(self):
+        ets = cut_proven('2x') + 20 * S
+        for name, u, drop in (('missing', 0, 'exit_ts_u'), ('negative', -S, False), ('not a number', '1s', False), ('a bool', True, False)):
+            out = self.unit_read_at_the_stop(ets, u=u, drop_key=drop)
+            self.assertEqual(out['lines']['L2']['verdict'], 'UNKNOWN', '%s: %s' % (name, out['lines']['L2']))
+
+    # A cut holder's unit waits RestartSec before starting it again: the
+    # sampler then reads the holder as stopped. Such a sample counts as
+    # restarting, not unread, only when (1) its own unit snapshot shows
+    # activating/auto-restart, (2) the unit's exit record for the ledger
+    # pid it last saw is 75, (3) that exit lies in the cut of a cut volume,
+    # (4) the sample is within RestartSec plus one sample interval of the
+    # exit, and (5) a unit_restart of that unit from that pid follows; at
+    # most one gap per cut volume per cut. Anything else stays unread.
+    def stopped_sample(self, vol='v001', after=2 * S, holder='blockvolume-h0', restart=True, extra=None, restart_set=None, own_restart=False, **unit):
+        u = {'name': 'u-' + vol, 'active_state': 'activating', 'sub_state': 'auto-restart', 'n_restarts': 0,
+             'invocation_id': 'i1', 'ledger_pid': str(100 + FVOLS.index(vol)), 'exit_status': 75}
+        u.update(unit)
+
+        def edit(s):
+            ets = cut_proven('2x') + 20 * S
+            for r in list(s.ev):
+                if r[2].get('verb') == 'unit_restart' and r[2]['result']['volume'] == vol and r[0] > FSTEPS['2x'][0]:
+                    if not restart:
+                        s.ev.remove(r)
+                    elif restart_set:
+                        r[2]['result'].update(restart_set)
+            if own_restart:
+                # A unit_restart of this (uncut) volume, tied to its unit and pid, its exit in the cut.
+                s.observe(ets + 6 * S, 'unit_restart', {'volume': vol, 'exit_status': 75, 'restart_sec': 5, 'exit_ts': ets, 'exit_ts_u': S // 2,
+                                                        'unit': u['name'], 'old_pid': u['ledger_pid'], 'new_pid': '9' + vol[1:]})
+            for k, (dt, uu) in enumerate([(after, u)] + (extra or [])):
+                s.observe(ets + dt, 'resource_sample', {'kind': 'holder', 'tick': 900 + k, 'holder': holder, 'volume': vol, 'state': 'stopped',
+                                                        'pid': None, 'start': None, 'rss_bytes': None, 'fds': None, 'threads': None,
+                                                        'unread': [], 'unit': uu}, volume=vol)
+        return fjudge(run_failover(edit=edit))
+
+    def test_red_a_cut_holder_read_stopped_in_its_restart_gap_is_restarting(self):
+        out = self.stopped_sample()
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        self.assertTrue(any('restarting' in n and 'v001' in n for n in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_a_stopped_holder_missing_any_condition_is_not_tolerated(self):
+        for name, kw in (('(1) the unit not auto-restarting', {'sub_state': 'dead', 'active_state': 'failed'}),
+                         ('(1) no unit snapshot', {'name': None, 'active_state': None, 'sub_state': None}),
+                         ('(2) no exit record for the ledger pid', {'exit_status': None}),
+                         ('(2) another exit status', {'exit_status': 1}),
+                         ('(3) a bystander', {'vol': 'v003', 'holder': 'blockvolume-h2'}),
+                         ('(3) a bystander with its own restart in the cut', {'vol': 'v003', 'holder': 'blockvolume-h2', 'own_restart': True}),
+                         ('(3) the exit before the cut', {'restart_set': {'exit_ts': cut_proven('2x') - 85 * S}, 'after': -100 * S}),
+                         ('(4) past RestartSec plus one interval', {'after': 16 * S}),
+                         ('(5) no restart follows', {'restart': False}),
+                         ('(2) not the pid the samples last saw running', {'ledger_pid': '7999', 'restart_set': {'old_pid': '7999'}}),
+                         ('(5) the restart is from another pid', {'restart_set': {'old_pid': '7999'}}),
+                         ('(5) the restart is of another unit', {'restart_set': {'unit': 'u-other'}}),
+                         ('one gap per cut volume per cut', {'extra': [(3 * S, {'name': 'u-v001', 'active_state': 'activating', 'sub_state': 'auto-restart',
+                                                                                 'n_restarts': 1, 'invocation_id': 'i2', 'ledger_pid': '100', 'exit_status': 75})]})):
+            out = self.stopped_sample(**kw)
+            self.assertNotEqual(out['lines']['L2']['verdict'], 'PASS', '%s: %s' % (name, out['lines']['L2']))
+            self.assertTrue(any('not read' in u for u in out['lines']['L2']['findings']), '%s: %s' % (name, out['lines']['L2']))
 
     # control 8: both relays proven at 2x
     def test_red_2x_with_relay_b_proof_missing_from_the_probe_is_unknown(self):

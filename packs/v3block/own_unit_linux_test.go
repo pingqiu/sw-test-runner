@@ -366,3 +366,46 @@ func TestOwnTeardownNeverSignalsAnUncertifiedUnitsHolder(t *testing.T) {
 		}
 	}
 }
+
+// The teardown certifies its cleanup itself: WORK/teardown.certified holds
+// this run's token, written only on exit 0 of the run's own teardown. A
+// teardown that is not certified (a failing stop) writes none; one called
+// with another token (the run acquired nothing: exit 0, nothing touched)
+// writes none either.
+func TestOwnTeardownCertifiesWithItsToken(t *testing.T) {
+	needLinux(t)
+	for _, c := range []struct {
+		name, knob string
+		wrongTok   bool
+	}{
+		{"clean", "", false},
+		{"stop fails", "FAKE_SD_STOP_FAIL=1", false},
+		{"another token", "", true},
+	} {
+		work, tok, unitFile := unitRun(t)
+		sd, env := fakeSystemd(t)
+		out, code := own(t, env, "spawn", work, tok, "blockvolume-a-v001", "--unit", unitFile, "--", "sleep", "60")
+		if code != 0 {
+			t.Fatalf("%s: spawn: %d %q", c.name, code, out)
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(readFile(t, filepath.Join(sd, "mainpid"))))
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		use := tok
+		if c.wrongTok {
+			use = "0123456789abcdef0123456789abcdef"
+		}
+		tenv := append(env, "NVME_SYSFS="+t.TempDir())
+		if c.knob != "" {
+			tenv = append(tenv, c.knob)
+		}
+		out, code = own(t, tenv, "teardown", work, use, "nqn.x:t-")
+		got, err := os.ReadFile(filepath.Join(work, "teardown.certified"))
+		want := c.name == "clean"
+		if want && (code != 0 || err != nil || strings.TrimSpace(string(got)) != tok) {
+			t.Errorf("%s: teardown %d, certification %q (%v): want this run's token (%s)", c.name, code, got, err, out)
+		}
+		if !want && err == nil {
+			t.Errorf("%s: teardown %d wrote a certification %q (%s)", c.name, code, got, out)
+		}
+	}
+}

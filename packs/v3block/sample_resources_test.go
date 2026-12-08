@@ -55,6 +55,8 @@ type sampleNode struct {
 	storeStatus, storeUsed, storeFree string
 	// meminfo is the host's /proc/meminfo ("": the read fails).
 	meminfo string
+	// units: a unit name -> systemctl show's ActiveState and SubState lines.
+	units map[string]string
 }
 
 func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -83,6 +85,13 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 		return "", false
 	}
 	switch {
+	case strings.Contains(cmd, "systemctl show -p ActiveState -p SubState"):
+		for u, v := range n.units {
+			if strings.Contains(cmd, u) {
+				return v, "", 0, nil
+			}
+		}
+		return "", "Unit not loaded", 1, nil
 	case strings.HasPrefix(cmd, "find "):
 		if n.authority == "" {
 			return "", "find: '/w/master/authority': No such file or directory", 1, nil
@@ -1014,6 +1023,53 @@ func TestSampleResourcesRecordsTheHostMemory(t *testing.T) {
 		}
 		if name != "no MemAvailable" && hs[0]["mem_total"] != nil {
 			t.Fatalf("%s: %v", name, hs[0])
+		}
+	}
+}
+
+// A unit holder read as stopped (its unit may be waiting out RestartSec)
+// records its unit's snapshot: one systemctl show's ActiveState, SubState,
+// NRestarts and InvocationID, the ledger's last pid of the holder and that
+// pid's exit status (null: no exit record). An active holder, a run whose
+// holders are not units, or an answer that cannot be read records none.
+func TestSampleResourcesRecordsTheUnitSnapshotOfAStoppedUnitHolder(t *testing.T) {
+	const unit = "swt-0123456789ab-blockvolume-b-v01.service"
+	const show = "ActiveState=activating\nSubState=auto-restart\nNRestarts=0\nInvocationID=abc\nledger_pid=4000\n"
+	units := map[string]string{"holder_unit": "/w/u.service", "owner": "0123456789abcdef"}
+	for name, c := range map[string]struct {
+		params map[string]string
+		answer string
+		want   string
+	}{
+		"in its restart gap": {units, show + "exit=75 1700000000000000000\n",
+			"map[active_state:activating exit_status:75 invocation_id:abc ledger_pid:4000 n_restarts:0 name:" + unit + " sub_state:auto-restart]"},
+		"no exit record": {units, show,
+			"map[active_state:activating exit_status:<nil> invocation_id:abc ledger_pid:4000 n_restarts:0 name:" + unit + " sub_state:auto-restart]"},
+		"a malformed exit record": {units, show + "exit=75\n", "<nil>"},
+		"no unit answer":          {units, "", "<nil>"},
+		"holders not units":       {map[string]string{}, show + "exit=75 1\n", "<nil>"},
+	} {
+		node := sampleHost()
+		if c.answer != "" {
+			node.units = map[string]string{unit: c.answer}
+		}
+		params := map[string]string{"duration_seconds": "1", "until": "-"}
+		for k, v := range c.params {
+			params[k] = v
+		}
+		_, recs, err := sampleRun(t, node, params, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		by := map[string]map[string]any{}
+		for _, s := range samples(recs, "holder") {
+			by[fmt.Sprint(s["holder"])] = s
+		}
+		if got := fmt.Sprint(by["blockvolume-b-v01"]["unit"]); got != c.want {
+			t.Errorf("%s: stopped holder unit %s, want %s", name, got, c.want)
+		}
+		if _, has := by["blockvolume-a-v01"]["unit"]; has {
+			t.Errorf("%s: the active holder records a unit", name)
 		}
 	}
 }

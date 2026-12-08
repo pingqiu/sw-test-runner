@@ -264,21 +264,48 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 func TestL6JudgesOnlyAJudgeableRun(t *testing.T) {
 	s, idx := l6Parse(t)
 	own := filepath.Join(t.TempDir(), "own.sh")
-	td := l6Step(t, s, idx, "teardown", "teardown")
+	// The certification is m0-own.sh's own (its token, on exit 0), never
+	// the step's; the claim step clears one left in WORK first, whether or
+	// not the claim then succeeds.
+	if td := l6Step(t, s, idx, "teardown", "teardown"); strings.Contains(td.Params["cmd"], "teardown.certified") {
+		t.Errorf("the teardown step writes the certification itself: %s", td.Params["cmd"])
+	}
+	cl := l6Step(t, s, idx, "build", `claim "$WORK"`)
 	for _, rc := range []int{0, 1} {
 		work := t.TempDir()
+		for _, f := range []string{"teardown.certified", "judgeable"} {
+			if err := os.WriteFile(filepath.Join(work, f), []byte("stale\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(own, []byte(fmt.Sprintf("exit %d\n", rc)), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		code, out := l6Guard(t, td, map[string]string{"OWN": own, "WORK": work})
-		_, err := os.Stat(filepath.Join(work, "teardown.certified"))
-		if code != rc || (rc == 0) != (err == nil) {
-			t.Errorf("teardown exit %d: step exit %d, teardown.certified present %v (%s): want it only after exit 0", rc, code, err == nil, out)
+		code, out := l6Guard(t, cl, map[string]string{"OWN": own, "WORK": work})
+		for _, f := range []string{"teardown.certified", "judgeable"} {
+			if _, err := os.Stat(filepath.Join(work, f)); code != rc || err == nil {
+				t.Errorf("claim exit %d: step exit %d, a stale %s left (%s)", rc, code, f, out)
+			}
 		}
+	}
+	// Every unit read is named, and the gate requires exactly those.
+	var reads []string
+	for _, step := range []string{"step-1x", "step-2x"} {
+		for _, a := range s.Phases[idx[step]].Actions {
+			if a.Action == "v3_unit_restarts" {
+				reads = append(reads, a.Params["read"])
+			}
+		}
+	}
+	if strings.Join(reads, " ") != "1x 2x" {
+		t.Errorf("unit reads named %q, want 1x and 2x", reads)
 	}
 	jacts := s.Phases[idx["judge"]].Actions
 	if jacts[0].Action != "v3_judgeable" || jacts[0].Node != "host" {
 		t.Fatalf("the judge phase's first action is %s, want v3_judgeable on the host", jacts[0].Action)
+	}
+	if jacts[0].Params["unit_reads"] != strings.Join(reads, " ") {
+		t.Errorf("v3_judgeable requires unit reads %q, want the scenario's %q", jacts[0].Params["unit_reads"], reads)
 	}
 	kinds := map[string]bool{}
 	gated := 0

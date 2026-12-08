@@ -3,12 +3,16 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // unitShow is one read of v1's unit (readUnitView's command): the host
@@ -172,49 +176,153 @@ func TestUnitReadFailsClosed(t *testing.T) {
 	}
 }
 
-// The judge phase's gate (v3_judgeable): the run is judged only when every
-// unit read succeeded and the teardown certified its cleanup. Then, and
-// only then, WORK/judgeable is written; otherwise one observe not_judgeable
-// names why and the action fails. A stale WORK/judgeable is removed first.
+// The judge phase's gate (v3_judgeable), through the real reads and the
+// real gate command (bash, on a WORK of real files) with a clean teardown:
+// the run is judged only when every required unit read (v3_judgeable's
+// unit_reads) left its completion record and WORK/teardown.certified holds
+// this run's token. Then, and only then, WORK/judgeable is written;
+// otherwise one observe not_judgeable names why, the action fails, and a
+// stale WORK/judgeable is gone.
 func TestJudgeableOnlyWithCompleteUnitEvidenceAndACertifiedTeardown(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash")
+	}
 	shortUnitSettle(t)
+	good := ok(unitShow(0, "active", "4242", "i4242"))
+	gap := ok(unitShow(1, "active", "4300", "i4300", "exit=4242 75 1990000000000"))
 	for name, c := range map[string]struct {
-		failedRead bool
-		check      fakeAnswer
-		want       string
+		reads    []string // the reads run, in order; "-2x" one refused before its read
+		answer2x fakeAnswer
+		required []string
+		cert     string // WORK/teardown.certified; "" none, "dir" a judgeable mark that cannot be removed
+		want     string
 	}{
-		"complete":                      {false, ok("teardown=certified\n"), ""},
-		"a unit read failed":            {true, ok("teardown=certified\n"), "unit read failed"},
-		"teardown not certified":        {false, ok(""), "teardown"},
-		"the markers cannot be checked": {false, fakeAnswer{code: 3, errOut: "rm: cannot remove"}, "cannot be checked"},
+		"complete":                      {[]string{"1x", "2x"}, good, []string{"1x", "2x"}, "tok", ""},
+		"2x failed before its read":     {[]string{"1x", "-2x"}, good, []string{"1x", "2x"}, "tok", "unit read 2x"},
+		"2x failed in its read":         {[]string{"1x", "2x"}, gap, []string{"1x", "2x"}, "tok", "unit read 2x"},
+		"2x never reached":              {[]string{"1x"}, good, []string{"1x", "2x"}, "tok", "unit read 2x"},
+		"no reads declared":             {[]string{"1x", "2x"}, good, nil, "tok", "no unit reads"},
+		"teardown not certified":        {[]string{"1x", "2x"}, good, []string{"1x", "2x"}, "", "teardown"},
+		"another run's certification":   {[]string{"1x", "2x"}, good, []string{"1x", "2x"}, "other", "teardown"},
+		"the markers cannot be checked": {[]string{"1x", "2x"}, good, []string{"1x", "2x"}, "dir", "cannot be checked"},
 	} {
 		actx, p, e := faultSetup(t)
-		if c.failedRead {
-			if _, err := e.readUnits(context.Background(), actx, (&fakeNode{}).on("systemctl show", ok(unitShow(1, "active", "4300", "i4300", "exit=4242 75 1990000000000")))); err == nil {
-				t.Fatalf("%s: the read did not fail", name)
+		e.work = filepath.ToSlash(t.TempDir())
+		mark := filepath.Join(e.work, "judgeable")
+		switch c.cert {
+		case "":
+		case "dir":
+			if err := os.MkdirAll(filepath.Join(mark, "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			if err := os.WriteFile(filepath.Join(e.work, "teardown.certified"), []byte(c.cert+"\n"), 0o644); err != nil {
+				t.Fatal(err)
 			}
 		}
-		f := (&fakeNode{}).on("teardown.certified", c.check).on(": >", ok(""))
-		_, err := e.judgeable(context.Background(), actx, f)
-		if len(f.calls) == 0 || !strings.Contains(f.calls[0], `rm -f "$w/judgeable"`) {
-			t.Errorf("%s: calls %q: the stale mark is not removed first", name, f.calls)
+		if c.cert != "dir" {
+			if err := os.WriteFile(mark, []byte("stale\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
+		actx.Vars["holder_unit"] = "/w/sw-blockvolume.service"
+		for _, rd := range c.reads {
+			a := good
+			if rd == "2x" || rd == "-2x" {
+				a = c.answer2x
+			}
+			if rd[0] == '-' {
+				rd = rd[1:]
+				actx.Vars["holder_unit"] = ""
+			}
+			_, _ = e.unitRestarts(context.Background(), actx, (&fakeNode{}).on("systemctl show", a), rd)
+			actx.Vars["holder_unit"] = "/w/sw-blockvolume.service"
+		}
+		_, err := e.judgeable(context.Background(), actx, bashNode{}, c.required)
+		st, statErr := os.Stat(mark)
+		marked := statErr == nil && !st.IsDir()
 		recs := unitReads(t, actx, p, "not_judgeable")
 		if c.want == "" {
-			if err != nil || !f.issued(": >") || len(recs) != 0 {
-				t.Errorf("%s: error %v, marked %v, records %+v: want judgeable", name, err, f.issued(": >"), recs)
+			if err != nil || !marked || len(recs) != 0 {
+				t.Errorf("%s: error %v, marked %v, records %+v: want judgeable", name, err, marked, recs)
 			}
 			continue
 		}
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: error %v, want one naming %q", name, err, c.want)
 		}
-		if f.issued(": >") {
-			t.Errorf("%s: WORK/judgeable written", name)
+		if marked {
+			t.Errorf("%s: WORK/judgeable present", name)
 		}
 		if len(recs) != 1 || !strings.Contains(fmt.Sprint(recs[0].Result), c.want) {
 			t.Errorf("%s: records %+v, want one not_judgeable naming %q", name, recs, c.want)
 		}
+	}
+}
+
+// v3_unit_restarts names its read (param read): a read that completes
+// leaves its completion record; one refused before the read, or failing in
+// it, leaves none; a read with no name is refused.
+func TestUnitRestartsRecordsItsCompletion(t *testing.T) {
+	shortUnitSettle(t)
+	actx, _, e := faultSetup(t)
+	actx.Vars["holder_unit"] = "/w/sw-blockvolume.service"
+	if _, err := e.unitRestarts(context.Background(), actx, (&fakeNode{}).on("systemctl show", ok(unitShow(0, "active", "4242", "i4242"))), ""); err == nil {
+		t.Error("a read with no name was not refused")
+	}
+	if _, err := e.unitRestarts(context.Background(), actx, (&fakeNode{}).on("systemctl show", ok(unitShow(0, "active", "4242", "i4242"))), "1x"); err != nil {
+		t.Fatal(err)
+	}
+	if actx.Vars[unitReadVar("1x")] == "" {
+		t.Error("a completed read left no completion record")
+	}
+	if _, err := e.unitRestarts(context.Background(), actx, (&fakeNode{}).on("systemctl show", ok(unitShow(1, "active", "4300", "i4300", "exit=4242 75 1990000000000"))), "2x"); err == nil {
+		t.Fatal("the gap read did not fail")
+	}
+	if actx.Vars[unitReadVar("2x")] != "" {
+		t.Error("a failed read left a completion record")
+	}
+}
+
+// delayNode answers as its inner node, each command taking d.
+type delayNode struct {
+	t     *testing.T
+	inner runner
+	d     time.Duration
+}
+
+func (s delayNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	start := time.Now()
+	wctx, cancel := testkit.Deadline(s.t, ctx, s.d+5*time.Second)
+	defer cancel()
+	if err := testkit.Poll(wctx, 5*time.Millisecond, func(context.Context) (bool, error) { return time.Since(start) >= s.d, nil }); err != nil {
+		return "", "", -1, err
+	}
+	return s.inner.Run(ctx, cmd)
+}
+
+func (s delayNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return s.Run(ctx, cmd)
+}
+
+// The read maps the host's wall clock to the history's by one clock sample
+// taken inside the read command: every exit_ts carries exit_ts_u, the
+// read's duration on the history's clock (the bracket of History.Now
+// before and after), and exit_ts sits mid-bracket.
+func TestUnitRestartCarriesItsReadBracket(t *testing.T) {
+	actx, p, e := faultSetup(t)
+	f := (&fakeNode{}).on("systemctl show", ok(unitShow(1, "active", "4300", "i4300",
+		"inc=4300 130", "exit=4242 75 1990000000000", "start=4300 1995000000000 i4300")))
+	if n, err := e.readUnits(context.Background(), actx, delayNode{t, f, 60 * time.Millisecond}); err != nil || n != 1 {
+		t.Fatalf("readUnits: %d %v", n, err)
+	}
+	got := unitReads(t, actx, p, "unit_restart")
+	if len(got) != 1 {
+		t.Fatalf("records %+v", got)
+	}
+	u, okU := got[0].Result["exit_ts_u"].(float64)
+	if !okU || u < 60e6 {
+		t.Errorf("exit_ts_u %v: want the read's duration (at least 60 ms)", got[0].Result["exit_ts_u"])
 	}
 }
 
