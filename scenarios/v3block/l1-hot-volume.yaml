@@ -353,7 +353,7 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.WORK: "{{ work }}"
         env.OUT: "{{ artifacts_dir }}"
-        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.JUDGE: "{{ runner_src }}/scenarios/v3block/l1_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
         cmd: python3 -I "$JUDGE" "$HIST" --step baseline --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
       - action: exec
@@ -362,7 +362,7 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.WORK: "{{ work }}"
         env.OUT: "{{ artifacts_dir }}"
-        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.JUDGE: "{{ runner_src }}/scenarios/v3block/l1_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
         when: {var: steps, equals: all}
         cmd: python3 -I "$JUDGE" "$HIST" --step 1x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
@@ -372,7 +372,7 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.WORK: "{{ work }}"
         env.OUT: "{{ artifacts_dir }}"
-        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.JUDGE: "{{ runner_src }}/scenarios/v3block/l1_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
         when: {var: steps, equals: all}
         cmd: python3 -I "$JUDGE" "$HIST" --step 2x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"
