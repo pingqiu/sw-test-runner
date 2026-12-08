@@ -1531,3 +1531,7 @@ func v3OpHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	}
 	return e.healthy(ctx, actx, node, time.Duration(actions.ParseInt(optionalParam(act, "wait_seconds"), 0))*time.Second)
 }
+
+// masterAnsweringVerb is the observation a master restart records when its
+// readiness wait ends: the first answered RPC, or the bounded refusal.
+const masterAnsweringVerb = "master_answering"
