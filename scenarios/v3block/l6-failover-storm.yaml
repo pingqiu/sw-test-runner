@@ -554,9 +554,11 @@ phases:
         timeout: 1m
         env.WORK: "{{ work }}"
         cmd: |
-          case "$WORK" in /?*/?*) ;; *) echo "holder sweep: no work dir ($WORK), nothing swept"; exit 0 ;; esac
+          case "$WORK" in /?*/?*) ;; *) echo "UNKNOWN: no work dir ($WORK): the sweep certifies nothing" >&2; exit 1 ;; esac
+          [ "$(id -u)" = 0 ] || { echo "UNKNOWN: the sweep needs root (another user's /proc/PID/exe is unreadable)" >&2; exit 1; }
           left=""
           for p in /proc/[0-9]*; do
+            # As root an exe is unreadable only for a kernel thread or a process gone mid-scan.
             e=$(readlink "$p/exe" 2>/dev/null) || continue
             case "$e" in "$WORK"/bin/*) left="$left ${p#/proc/}:$e" ;; esac
           done
