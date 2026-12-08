@@ -674,10 +674,63 @@ def relaunch(s, t, vol, old_pid, exit_status=75):
                                   'new_start': '78', 'exit_ts': ex, 'due_ts': ex + 5 * S, 'launch_ts': ex + 5 * S}, volume=vol)
 
 
+GO_ENV = 'GOFLAGS= GOENV=off GOWORK=off'
+
+
 def build(p1_in):
     def more(s):
-        s.observe(0, 'run_header', {'product_loop_interval': '', 'product_sha': 'aaaaaaa', 'product_contains': [P1] if p1_in else []})
+        s.observe(0, 'run_header', {'product_loop_interval': '', 'product_sha': 'aaaaaaa', 'product_contains': [P1] if p1_in else [],
+                                    'product_go_env': GO_ENV})
     return more
+
+
+class P1Pin(unittest.TestCase):
+    """The holder start fix P1 merged (seaweedfs/seaweedfs PR 13542, merge
+    commit read from the repository): the judge names that commit, so a run
+    header listing it among the build's contents reads P1 in."""
+
+    def test_red_p1_merge_commit_is_pr_13542s_merge(self):
+        self.assertEqual(oj.P1_MERGE_COMMIT, '3fe7854066236441f5c720d9922743585a5a172d')
+
+    def test_red_a_header_naming_it_reads_p1_in(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_contains': [oj.P1_MERGE_COMMIT], 'product_go_env': GO_ENV}}
+        self.assertTrue(oj.p1_in([hdr])[0])
+        self.assertFalse(oj.p1_in([dict(hdr, result={'product_contains': []})])[0])
+        self.assertFalse(oj.p1_in([dict(hdr, result={})])[0])
+
+    def test_red_the_header_carrying_the_field_is_read_not_the_first(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_contains': [oj.P1_MERGE_COMMIT], 'product_go_env': GO_ENV}}
+        other = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_sha': 'abcdef1'}}
+        self.assertTrue(oj.p1_in([other, hdr])[0])
+
+    def test_red_two_headers_carrying_the_field_read_p1_not_in(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_contains': [oj.P1_MERGE_COMMIT]}}
+        got, why = oj.p1_in([hdr, dict(hdr)])
+        self.assertFalse(got)
+        self.assertIn('2 run headers', why)
+
+    def test_red_the_pinned_go_env_string_is_runner_326s(self):
+        self.assertEqual(oj.PRODUCT_GO_ENV, GO_ENV)
+
+    def test_red_a_build_without_the_pinned_go_env_reads_p1_not_in(self):
+        base = {'product_contains': [oj.P1_MERGE_COMMIT]}
+        for res in (base, dict(base, product_go_env='GOFLAGS=-overlay=/tmp/o.json GOENV=off GOWORK=off'), dict(base, product_go_env='')):
+            got, why = oj.p1_in([{'kind': 'observe', 'verb': 'run_header', 'result': res}])
+            self.assertFalse(got, res)
+            self.assertIn('Go environment', why)
+        # the env on another header does not count: the one carrying product_contains must carry it
+        got, _ = oj.p1_in([{'kind': 'observe', 'verb': 'run_header', 'result': {'product_go_env': GO_ENV}},
+                           {'kind': 'observe', 'verb': 'run_header', 'result': base}])
+        self.assertFalse(got)
+
+    def test_red_an_unprobed_build_is_told_from_a_verified_absence(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {}}
+        got, why = oj.p1_in([hdr])
+        self.assertFalse(got)
+        self.assertIn('not probed', why)
+        got, why = oj.p1_in([dict(hdr, result={'product_contains': [], 'product_go_env': GO_ENV})])
+        self.assertFalse(got)
+        self.assertIn('does not contain', why)
 
 
 class Relaunch(unittest.TestCase):
