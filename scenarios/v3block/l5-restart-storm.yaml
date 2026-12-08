@@ -1,0 +1,384 @@
+# L-5 two-restart profile, single host. Baseline leaves blockmaster up.
+# The stress steps hold it stopped for 15 s and 30 s before the same-store
+# restart. These are injected hold lengths. See docs/l5-restart-storm.md
+# for the sizing evidence and shared attribution.
+name: v3block-l5-two-restart-profile
+timeout: 2h
+always_timeout: 12m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  runner_src: ""
+  weed: ""
+  port_base: "21000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/l5-run-"
+  declared: "999"
+  live: "8"
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  write_blocks: "1"
+  master_first_wait: "180"
+  restart_ready_seconds: "180"
+  attach_ready_seconds: "120"
+  healthy_wait: "180"
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
+  chunk_path: "/l5"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  baseline_duration: "1050s"
+  hold_1x: "15s"
+  hold_2x: "30s"
+  recovery_deadline_seconds: "180"
+  observe_after: "190s"
+  probe_client: "probe"
+  probe_lbas: "3000"
+  load_blocks: "2048"
+  probe_every_seconds: "10"
+  sample_seconds: "2"
+  series_cap_seconds: "3600"
+  workers_settled: "pending"
+
+env_enums:
+  live: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  exclusive: ["true"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  # The names: v001..v<declared> declared, v001..v<live> live; the blocks
+  # each live volume's write covers. Checked before anything is claimed.
+  - name: names
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: declared_volumes
+        env.N: "{{ declared }}"
+        env.L: "{{ live }}"
+        cmd: |
+          set -eu
+          case "$N" in ''|*[!0-9]*) echo "declared is a whole number: '$N'" >&2; exit 2 ;; esac
+          case "$L" in [1-8]) ;; *) echo "live is 1..8: '$L'" >&2; exit 2 ;; esac
+          [ "$N" -ge "$L" ] && [ "$N" -le 999 ] || { echo "declared $N is not within live $L .. 999" >&2; exit 2; }
+          seq -f 'v%03g' 1 "$N" | tr '\n' ' ' | sed 's/ $//'
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: live_volumes
+        env.L: "{{ live }}"
+        cmd: seq -f 'v%03g' 1 "$L" | tr '\n' ' ' | sed 's/ $//'
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: write_lbas
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.W: "{{ write_blocks }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$W"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and write_blocks are whole numbers: $S $B $W" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096" >&2; exit 2; }
+          [ "$W" -ge 1 ] && [ "$W" -le "$B" ] || { echo "write_blocks $W is not within 1 .. durable_blocks $B" >&2; exit 2; }
+          seq -s ' ' 0 $((W - 1))
+
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
+
+  # The run's ports sized for the declared set (its block and slots); the
+  # preflight bind-tests the daemons and the live volumes' holders only (the
+  # declared-only volumes never start a holder, and their ports lie in the
+  # claimed slots).
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ declared_volumes }}"
+        listen_volumes: "{{ live_volumes }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.PINNED_PRODUCT_BUILD: "{{ runner_src }}/scenarios/v3block/build-product-clean.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
+        product_build_dir: "{{ work }}/bin"
+        workspace_ttl: "{{ workspace_ttl }}"
+        workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/mr-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  # Every declared name in the cluster spec before the master starts; the
+  # first start imports them all, then the master answers (healthy: it runs
+  # and answers, no volume held yet).
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ declared_volumes }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.SKEW: "{{ workspace_max_clock_skew }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --workspace-max-clock-skew "$SKEW" --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ master_first_wait }}"}
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        cmd: stat -Lc '%d %n' "$WORK/master/authority" "$WORK/master/lifecycle" "$WORK/weed/v" "$WORK/weed/f" > "$WORK/log/state-filesystems.txt"
+
+  # The live volumes: each created, attached (its holder, its kernel NVMe/TCP
+  # connection), then its readiness observed: the awaits' start value.
+  - name: live
+    actions:
+      - {action: v3_op_create, node: host, volume: v001, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v001, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v002, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v002, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v003, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v003, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v004, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v004, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v005, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v005, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v006, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v006, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v007, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v007, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v008, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_attach, node: host, volume: v008, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+
+  - name: series-start
+    actions:
+      - action: v3_background
+        node: host
+        mode: start
+        name: sampler
+        run: v3_sample_resources
+        volumes: "{{ live_volumes }}"
+        master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        interval_seconds: "{{ sample_seconds }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - action: v3_background
+        node: host
+        mode: start
+        name: probes
+        run: v3_probe_series
+        volumes: "{{ live_volumes }}"
+        lbas: "{{ probe_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        every_seconds: "{{ probe_every_seconds }}"
+        probe_client: "{{ probe_client }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+
+  - name: step-baseline
+    actions:
+      - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
+      - {action: sleep, node: host, duration: "{{ baseline_duration }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_load_step, node: host, step: baseline, edge: stop}
+
+  - name: check-baseline
+    actions: &check_live
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v002, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v003, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v004, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v005, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v006, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v007, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v008, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_observe, node: host, volume: v008, when: {var: live, in: ["8"]}}
+      - {action: v3_op_verify, node: host, volume: v008, when: {var: live, in: ["8"]}}
+
+  - name: step-1x
+    actions:
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: sleep, node: host, duration: "{{ hold_1x }}"}
+      - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
+      - {action: sleep, node: host, duration: "{{ observe_after }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+
+  - name: check-1x
+    actions: *check_live
+
+  - name: step-2x
+    actions:
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: sleep, node: host, duration: "{{ hold_2x }}"}
+      - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
+      - {action: sleep, node: host, duration: "{{ observe_after }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+
+  - name: check-2x
+    actions: *check_live
+
+  - name: teardown
+    always: true
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true", wait_seconds: "60", timeout: 65s}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true", wait_seconds: "60", timeout: 65s}
+      - {action: v3_background, node: host, mode: check_settled, names: "probes sampler", save_as: workers_settled}
+      - action: exec
+        node: host
+        timeout: 3m
+        when: {var: workers_settled, equals: settled}
+        env.OWN: "{{ own_script }}"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: collect
+    always: true
+    actions:
+      - {action: v3_history_end, node: host, when: {var: workers_settled, equals: settled}}
+      - action: exec
+        node: host
+        timeout: 2m
+        when: {var: workers_settled, equals: settled}
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log "$WORK"/vol/*.log.pid "$WORK"/vol/*.log.exit; do
+            if [ -f "$f" ]; then cp -- "$f" "$WORK/log/holders/"; fi
+          done
+      - action: collect_path
+        node: host
+        when: {var: workers_settled, equals: settled}
+        path: "{{ work }}/log"
+        name: daemon-logs
+      - action: exec
+        node: host
+        timeout: 2m
+        when: {var: workers_settled, equals: settled}
+        env.CHECKERS: "{{ runner_src }}/checkers"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/l5-restart-evidence.json"
+        env.RECOVERY: "{{ recovery_deadline_seconds }}"
+        env.LIVE: "{{ live_volumes }}"
+        env.REPORT: "{{ runner_src }}/scenarios/v3block/l5-restart-evidence.py"
+        cmd: python3 -I "$REPORT" "$CHECKERS" "$HIST" "$OUT" "$RECOVERY" "$LIVE"

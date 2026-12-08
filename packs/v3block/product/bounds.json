@@ -4718,5 +4718,185 @@
     "id": "soak.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
     "value": "3,127.0,0.1,001,2,1",
     "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: always_timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: build[3] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: collect[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: collect[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env attach_ready_seconds",
+    "value": "120s",
+    "basis": "param: attach_ready_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env baseline_duration unclassified 1050s",
+    "value": "1050",
+    "basis": "param: baseline_duration"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env hold_1x unclassified 15s",
+    "value": "15",
+    "basis": "param: hold_1x"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env hold_2x unclassified 30s",
+    "value": "30",
+    "basis": "param: hold_2x"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env observe_after unclassified 190s",
+    "value": "190",
+    "basis": "progress: 180s recovery deadline plus one 10s probe interval"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env recovery_deadline_seconds",
+    "value": "180s",
+    "basis": "progress: re-grant barrier (30s lease TTL + 20s clock skew), 120s reattach budget, and one 10s probe interval"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env restart_ready_seconds",
+    "value": "180s",
+    "basis": "param: restart_ready_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env sample_seconds",
+    "value": "2s",
+    "basis": "param: sample_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env series_cap_seconds",
+    "value": "3600s",
+    "basis": "param: series_cap_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env workspace_max_clock_skew unclassified 20s",
+    "value": "20",
+    "basis": "param: workspace_max_clock_skew"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env workspace_ttl unclassified 30s",
+    "value": "30",
+    "basis": "param: workspace_ttl"
+  },
+  {
+    "id": "l5-restart-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: master[3] exec timeout",
+    "value": "10s",
+    "basis": "progress: record filesystem device IDs before exercising restart faults"
+  },
+  {
+    "id": "l5-restart-storm.yaml: names[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: names[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: names[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[2] v3_op_stop_master timeout",
+    "value": "45s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[4] v3_op_restart timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[2] v3_op_stop_master timeout",
+    "value": "45s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[4] v3_op_restart timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[0] v3_background timeout",
+    "value": "65s",
+    "basis": "progress: allow the 60s probe settlement wait to report its own result"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[1] v3_background timeout",
+    "value": "65s",
+    "basis": "progress: allow the 60s sampler settlement wait to report its own result"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[3] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
   }
 ]
