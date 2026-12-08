@@ -47,3 +47,33 @@ leaves its exit reasons unproven.
 holder restarts, and untyped restarts using the same functions as the
 soak verdict. The windows use the answered RPC and paired outage record.
 The bundle retains the typed history and resource samples for review.
+
+## Pre-GO decision rules
+
+Apply the rules separately to the baseline, 1x, and 2x steps. Review them
+before the run. Use the declared build and eight live holders. Record
+the master's state filesystem and label the row shared if the filer
+writes to that filesystem. Qualifying the isolated row requires a
+separate state filesystem.
+
+- **RED** when the evidence proves a lost acknowledged write, corrupt
+  data, or a holder serving after its lease ended. A confirmed
+  unplanned crash, OOM, restart loop, holder exit while its lease was
+  still valid, or an untyped product timeout outside an attributed
+  outage is also RED. After the first answered master RPC, each live
+  volume must recover successful reads and writes within 180 seconds.
+  Call a recovery miss RED only when the probe stream covers the
+  deadline and shows the miss.
+- **UNKNOWN** when the build receipt, required probe or verification
+  coverage, or clean setup and teardown evidence is missing. On the
+  restart steps this also includes a missing or invalid pair of
+  `master_answering` and `realized_outage` records, an unbounded or
+  straddling holder exit, or a missing, ambiguous, or unproven reason
+  or lease end when those facts are needed. Report the missing fact
+  and the affected step or volume.
+
+An attributed exit 75 with proven `lease_expired` at or after that
+holder's lease end is the expected fail-closed behavior for the
+intentional 15 or 30 second hold. The hold can exceed the 10 second
+no-interruption envelope. Check the lease fence, data integrity, and
+recovery evidence before accepting the step.

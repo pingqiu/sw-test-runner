@@ -124,6 +124,23 @@ func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	actions := phases["collect"].Actions
+	work := filepath.Join(fixture.Dir(), "work with space")
+	if err := os.MkdirAll(filepath.Join(work, "vol"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"holder.log", "holder.log.pid", "holder.log.exit", "durable-store"} {
+		if err := os.WriteFile(filepath.Join(work, "vol", name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runChild(t, fixture, "bash", []string{"-c", actions[1].Params["cmd"]}, []string{"WORK=" + work})
+	files, err := os.ReadDir(filepath.Join(work, "log", "holders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 3 || files[0].Name() != "holder.log" || files[1].Name() != "holder.log.exit" || files[2].Name() != "holder.log.pid" {
+		t.Fatalf("holder evidence directories: %v", files)
+	}
 	runChild(t, fixture, "bash", []string{"-c", actions[len(actions)-1].Params["cmd"]}, []string{
 		"CHECKERS=" + checkers, "HIST=" + history, "OUT=" + out,
 	})

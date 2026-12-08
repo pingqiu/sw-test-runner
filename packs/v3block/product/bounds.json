@@ -4740,7 +4740,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l5-restart-storm.yaml: collect[2] exec timeout",
+    "id": "l5-restart-storm.yaml: collect[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: collect[3] exec timeout",
     "value": "2m",
     "basis": "unmeasured"
   },
