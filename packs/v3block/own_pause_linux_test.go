@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -125,5 +127,208 @@ func TestOwnPauseIsOneAcknowledgedHelper(t *testing.T) {
 	}
 	if st := pauseState(t, pid); st == "T" {
 		t.Fatalf("still stopped after the bound with a delayed caller: %s", st)
+	}
+}
+
+// selfExiter is a process that exits 75 by itself 0.2 s after it is
+// continued (its SIGCONT trap), as a holder fences and drains first,
+// recorded in the ledger as
+// name; exited closes when it has been reaped, with its wait status.
+func selfExiter(t *testing.T, work, tok, name string) (pid int, exited chan int) {
+	t.Helper()
+	cmd := exec.Command("bash", "-c", `trap "sleep 0.2; exit 75" CONT; while :; do sleep 0.05; done`)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	exited = make(chan int, 1)
+	go func() { _ = cmd.Wait(); exited <- cmd.ProcessState.ExitCode() }()
+	time.Sleep(200 * time.Millisecond) // the trap is set
+	if out, code := own(t, nil, "record", work, tok, name, strconv.Itoa(cmd.Process.Pid)); code != 0 {
+		t.Fatalf("record: %d %q", code, out)
+	}
+	return cmd.Process.Pid, exited
+}
+
+// writeExit writes the exit record the spawn waiter or the unit's exit hook
+// writes (WORK/log/NAME.PID.exit: STATUS NS).
+func writeExit(t *testing.T, work, name string, pid, status int, ns int64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(work, "log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "log", fmt.Sprintf("%s.%d.exit", name, pid)), []byte(fmt.Sprintf("%d %d\n", status, ns)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The restore of a pause whose process exited by itself after the continue
+// (the X3 holder that finds its lease expired and exits 75) is ok with the
+// exit recorded, ONLY when: (1) the pause record's pid and start time are one
+// ledger line of the name and its exit record exists; (2) the pause's helper
+// saw it running after its SIGCONT returned, so the exit lies after the
+// continue's completion; (3) the status is recorded as read, not judged.
+// Red controls, each unknown (exit 1) and never ok: no exit record; an exit
+// record stamped before the continue; a process killed while stopped (no
+// continue record yet, then the helper's "gone"); not seen running after the
+// continue; another start time for the pid (another incarnation).
+func TestOwnContinueAfterAnExitByItself(t *testing.T) {
+	needLinux(t)
+	answer := func(out string) map[string]any {
+		var a map[string]any
+		_ = json.Unmarshal([]byte(strings.TrimSpace(out)), &a)
+		return a
+	}
+	claim := func() (string, string) {
+		work := filepath.Join(t.TempDir(), "work")
+		tok, code := own(t, nil, "claim", work)
+		if code != 0 {
+			t.Fatalf("claim: %d %q", code, tok)
+		}
+		return work, strings.TrimSpace(tok)
+	}
+	// paused: a self-exiter paused for 1 s and reaped after the helper's
+	// continue; returns its pid, status and the pause's ack file.
+	paused := func(work, tok, name string) (int, int, string) {
+		pid, exited := selfExiter(t, work, tok, name)
+		if out, code := own(t, nil, "pause", work, tok, name, "1"); code != 0 {
+			t.Fatalf("pause: %d %q", code, out)
+		}
+		var st int
+		select {
+		case st = <-exited:
+		case <-time.After(8 * time.Second):
+			t.Fatal("the paused process did not exit after its continue")
+		}
+		b, err := os.ReadFile(filepath.Join(work, ".pause-"+name+".last"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := strings.Fields(string(b))
+		if len(f) != 3 || f[0] != strconv.Itoa(pid) {
+			t.Fatalf("pause record %q", b)
+		}
+		for i := 0; i < 50; i++ {
+			if _, err := os.Stat(f[2] + ".cont"); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return pid, st, f[2]
+	}
+	contRecord := func(ack string) (string, int64) {
+		b, err := os.ReadFile(ack + ".cont")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := strings.Fields(string(b))
+		if len(f) != 3 || f[0] != "continued" {
+			t.Fatalf("continue record %q", b)
+		}
+		c, _ := strconv.ParseInt(f[1], 10, 64)
+		return f[2], c
+	}
+
+	// Green: exit 75 after the continue, seen running after it.
+	work, tok := claim()
+	pid, st, ack := paused(work, tok, "blockvolume-a-v001")
+	if st != 75 {
+		t.Fatalf("the self-exiter exited %d", st)
+	}
+	seen, c := contRecord(ack)
+	if seen != "alive" {
+		t.Fatalf("the helper did not see it running after its continue: %s", seen)
+	}
+	writeExit(t, work, "blockvolume-a-v001", pid, 75, time.Now().UnixNano())
+	out, code := own(t, nil, "continue", work, tok, "blockvolume-a-v001")
+	a := answer(out)
+	if code != 0 || a["outcome"] != "ok" || a["exited"] != true || a["exit_status"] != float64(75) || a["pid"] != float64(pid) ||
+		a["continued_ns"] != float64(c) || a["exit_ns"].(float64) < float64(c) || !strings.Contains(fmt.Sprint(a["reason"]), "after the continue") {
+		t.Fatalf("exit by itself after the continue: %d %q", code, out)
+	}
+	// (3) the status is recorded as read: another status is still ok here
+	// (the judge, not the restore, decides on it).
+	writeExit(t, work, "blockvolume-a-v001", pid, 3, time.Now().UnixNano())
+	if out, code := own(t, nil, "continue", work, tok, "blockvolume-a-v001"); code != 0 || answer(out)["exit_status"] != float64(3) {
+		t.Fatalf("status 3 not recorded as read: %d %q", code, out)
+	}
+
+	unknown := func(what, want string, out string, code int) {
+		t.Helper()
+		a := answer(out)
+		if code != 1 || a["outcome"] != "unknown" || !strings.Contains(fmt.Sprint(a["error"]), want) {
+			t.Errorf("%s: want unknown naming %q, got %d %q", what, want, code, out)
+		}
+	}
+	// No exit record.
+	if err := os.Remove(filepath.Join(work, "log", fmt.Sprintf("blockvolume-a-v001.%d.exit", pid))); err != nil {
+		t.Fatal(err)
+	}
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
+	unknown("no exit record", "no exit record", out, code)
+	// An exit record stamped before the continue.
+	writeExit(t, work, "blockvolume-a-v001", pid, 75, c-1)
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
+	unknown("exit before the continue", "before the continue", out, code)
+	// Not seen running after the continue: the window holds the continue.
+	writeExit(t, work, "blockvolume-a-v001", pid, 75, time.Now().UnixNano())
+	if err := os.WriteFile(ack+".cont", []byte(fmt.Sprintf("continued %d unseen\n", c)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
+	unknown("unseen after the continue", "holds the continue", out, code)
+	if err := os.WriteFile(ack+".cont", []byte(fmt.Sprintf("continued %d alive\n", c)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Another incarnation: the pause record's start time is not the
+	// ledger's for that pid.
+	last := filepath.Join(work, ".pause-blockvolume-a-v001.last")
+	b, _ := os.ReadFile(last)
+	f := strings.Fields(string(b))
+	if err := os.WriteFile(last, []byte(f[0]+" 1"+f[1]+" "+f[2]+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
+	unknown("another start time", "not one line of", out, code)
+	if err := os.WriteFile(last, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Restored, the green answer stands again.
+	if out, code := own(t, nil, "continue", work, tok, "blockvolume-a-v001"); code != 0 || answer(out)["exited"] != true {
+		t.Fatalf("restored records: %d %q", code, out)
+	}
+
+	// Killed while stopped: before the helper's bound there is no continue
+	// record; at the bound the helper finds it gone.
+	work, tok = claim()
+	pid, _ = selfExiter(t, work, tok, "blockvolume-a-v002")
+	if out, code := own(t, nil, "pause", work, tok, "blockvolume-a-v002", "2"); code != 0 {
+		t.Fatalf("pause: %d %q", code, out)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50 && running(pid); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	writeExit(t, work, "blockvolume-a-v002", pid, 137, time.Now().UnixNano())
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v002")
+	unknown("killed while stopped, before the bound", "recorded no continue", out, code)
+	time.Sleep(2500 * time.Millisecond)
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v002")
+	unknown("killed while stopped, after the bound", "found it gone", out, code)
+
+	// A running process is continued as before (exited false).
+	work, tok = claim()
+	spid := sleeper(t)
+	if out, code := own(t, nil, "record", work, tok, "weed-filer", strconv.Itoa(spid)); code != 0 {
+		t.Fatalf("record: %d %q", code, out)
+	}
+	if out, code := own(t, nil, "pause", work, tok, "weed-filer", "30"); code != 0 {
+		t.Fatalf("pause: %d %q", code, out)
+	}
+	out, code = own(t, nil, "continue", work, tok, "weed-filer")
+	if a := answer(out); code != 0 || a["outcome"] != "ok" || a["exited"] != false || pauseState(t, spid) == "T" {
+		t.Fatalf("running: %d %q", code, out)
 	}
 }
