@@ -680,6 +680,21 @@ def build(p1_in):
     return more
 
 
+class P1Pin(unittest.TestCase):
+    """The holder start fix P1 merged (seaweedfs/seaweedfs PR 13542, merge
+    commit read from the repository): the judge names that commit, so a run
+    header listing it among the build's contents reads P1 in."""
+
+    def test_red_p1_merge_commit_is_pr_13542s_merge(self):
+        self.assertEqual(oj.P1_MERGE_COMMIT, '3fe7854066236441f5c720d9922743585a5a172d')
+
+    def test_red_a_header_naming_it_reads_p1_in(self):
+        hdr = {'kind': 'observe', 'verb': 'run_header', 'result': {'product_contains': [oj.P1_MERGE_COMMIT]}}
+        self.assertTrue(oj.p1_in([hdr])[0])
+        self.assertFalse(oj.p1_in([dict(hdr, result={'product_contains': []})])[0])
+        self.assertFalse(oj.p1_in([dict(hdr, result={})])[0])
+
+
 class Relaunch(unittest.TestCase):
     """A holder relaunched during the capacity fill: before the holder
     start fix (P1) is in the build, UNKNOWN naming it; once it is, a holder
