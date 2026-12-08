@@ -200,7 +200,7 @@ phases:
         env.EXCL: "{{ exclusive }}"
         env.COUNT: "{{ count }}"
         env.POOL: "{{ pool }}"
-        env.GROUPS: "{{ cut_groups }}"
+        env.NGROUPS: "{{ cut_groups }}"
         env.PRE: "{{ pre_seconds }}"
         env.HOLD: "{{ hold_seconds }}"
         env.AFTER: "{{ after_seconds }}"
@@ -210,7 +210,7 @@ phases:
           [ "$EXCL" = true ] || { echo "exclusive $EXCL: this scenario runs only with the host alone (exclusive true): refused before the claim" >&2; exit 2; }
           want=""; for i in $(seq 1 "$COUNT"); do want="$want $(printf 'v%03d' "$i")"; done
           [ "$(echo $POOL)" = "$(echo $want)" ] || { echo "pool '$POOL' is not v001..v$(printf '%03d' "$COUNT")" >&2; exit 2; }
-          [ "$GROUPS" = 2 ] || { echo "cut_groups $GROUPS: the failover cell cuts two groups (A at 1x, A and B at 2x): refused before the build" >&2; exit 2; }
+          [ "$NGROUPS" = 2 ] || { echo "cut_groups $NGROUPS: the failover cell cuts two groups (A at 1x, A and B at 2x): refused before the build" >&2; exit 2; }
           for n in "$PRE" "$HOLD" "$AFTER" "$RH"; do case "$n" in ''|*[!0-9]*) echo "not a number of seconds: $n" >&2; exit 2 ;; esac; done
           [ $((AFTER + RH + PRE)) -ge 600 ] || { echo "steps spaced $((AFTER + RH + PRE)) s from a heal to the next cut, under 600 s (the unit's start-limit window): refused before the build" >&2; exit 2; }
           [ "$HOLD" -ge 60 ] || { echo "hold $HOLD s under 60 s: a re-grant barrier (cut + 50 s at most) may still run at the heal: refused before the build" >&2; exit 2; }

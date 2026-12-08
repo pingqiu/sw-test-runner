@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -295,16 +296,9 @@ func l6Guard(t *testing.T, a tr.Action, vals map[string]string) (int, string) {
 	if err != nil {
 		t.Skip("no bash")
 	}
+	a = l6ExecShape(a, vals)
 	cmd := exec.Command(bash, "-c", a.Params["cmd"])
 	cmd.Env = os.Environ()
-	for k, v := range a.Params {
-		if name, ok := strings.CutPrefix(k, "env."); ok {
-			if x, ok := vals[name]; ok {
-				v = x
-			}
-			cmd.Env = append(cmd.Env, name+"="+v)
-		}
-	}
 	out, err := cmd.CombinedOutput()
 	if ee, ok := err.(*exec.ExitError); ok {
 		return ee.ExitCode(), string(out)
@@ -312,6 +306,31 @@ func l6Guard(t *testing.T, a tr.Action, vals map[string]string) (int, string) {
 		t.Fatal(err)
 	}
 	return 0, string(out)
+}
+
+// l6ExecShape is the step as the exec action runs it (actions.prefixEnvVars,
+// under the node's bash): its env values, vals overriding, as NAME=value
+// prefixes on sh -c, so a name bash manages (GROUPS) loses its value here as
+// it does on a host. The step's own map is not changed.
+func l6ExecShape(a tr.Action, vals map[string]string) tr.Action {
+	var names []string
+	for k := range a.Params {
+		if name, ok := strings.CutPrefix(k, "env."); ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var line []string
+	for _, name := range names {
+		v := a.Params["env."+name]
+		if x, ok := vals[name]; ok {
+			v = x
+		}
+		line = append(line, name+"="+shellQuote(v))
+	}
+	line = append(line, "sh", "-c", shellQuote(a.Params["cmd"]))
+	a.Params = map[string]string{"cmd": strings.Join(line, " ")}
+	return a
 }
 
 func l6Step(t *testing.T, s *tr.Scenario, idx map[string]int, phase, marker string) tr.Action {
@@ -333,7 +352,7 @@ func l6Step(t *testing.T, s *tr.Scenario, idx map[string]int, phase, marker stri
 func TestL6GuardsRefuse(t *testing.T) {
 	s, idx := l6Parse(t)
 	build := l6Step(t, s, idx, "build", "under 600 s")
-	ok := map[string]string{"EXCL": "true", "COUNT": s.Env["count"], "POOL": s.Env["pool"], "GROUPS": s.Env["cut_groups"],
+	ok := map[string]string{"EXCL": "true", "COUNT": s.Env["count"], "POOL": s.Env["pool"], "NGROUPS": s.Env["cut_groups"],
 		"PRE": s.Env["pre_seconds"], "HOLD": s.Env["hold_seconds"], "AFTER": s.Env["after_seconds"], "RH": s.Env["recovery_hold_seconds"]}
 	if code, out := l6Guard(t, build, ok); code != 0 {
 		t.Fatalf("the scenario's own values refused: %d %s", code, out)
@@ -341,8 +360,8 @@ func TestL6GuardsRefuse(t *testing.T) {
 	for name, bad := range map[string]map[string]string{
 		"spacing 599 s":    {"PRE": "179"},
 		"hold 59 s":        {"HOLD": "59"},
-		"one group":        {"GROUPS": "1"},
-		"no groups":        {"GROUPS": ""},
+		"one group":        {"NGROUPS": "1"},
+		"no groups":        {"NGROUPS": ""},
 		"pool not v001..":  {"POOL": "v001 v002"},
 		"not exclusive":    {"EXCL": "false"},
 		"spacing not a nr": {"AFTER": "5m"},
