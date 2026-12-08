@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -58,6 +59,8 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 			}
 		} else if !reflect.DeepEqual(faultActions, []string{"v3_op_stop_master", "v3_op_restart:blockmaster"}) {
 			t.Fatalf("%s fault actions: %v", step, faultActions)
+		} else if phase.Actions[1].Action != "v3_op_healthy" || phase.Actions[2].Action != "v3_op_stop_master" {
+			t.Fatalf("%s must observe live holder incarnations before stopping the master", step)
 		}
 	}
 	starts := map[string]string{}
@@ -76,5 +79,20 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	collect := phases["collect"].Actions
 	if len(collect) == 0 || collect[0].Action != "v3_history_end" {
 		t.Fatal("the bundle must close its typed history before collecting artifacts")
+	}
+	if report := collect[len(collect)-1].Params["cmd"]; !strings.Contains(report, "from soak_verdict import attribute_restarts, master_windows, read") {
+		t.Fatal("the evidence report must use the shared soak reader and attribution")
+	}
+	built, recorded := false, false
+	for _, action := range phases["build"].Actions {
+		if action.Params["env.PINNED_PRODUCT_BUILD"] == "{{ runner_src }}/scenarios/v3block/build-product-clean.sh" {
+			built = true
+		}
+		if action.Action == "v3_run_header" && action.Params["product_build_dir"] == "{{ work }}/bin" {
+			recorded = built
+		}
+	}
+	if !recorded {
+		t.Fatal("build the pinned product before recording its binary digests")
 	}
 }

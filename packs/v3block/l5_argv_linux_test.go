@@ -3,7 +3,9 @@
 package v3block
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +14,46 @@ import (
 
 	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
+
+func TestL5ScenarioLaunchesTheBuildOfRecord(t *testing.T) {
+	_, phases := l5Scenario(t)
+	fixture := testkit.NewFixture(t)
+	stub := filepath.Join(fixture.Dir(), "build.sh")
+	record := filepath.Join(fixture.Dir(), "argv")
+	work := filepath.Join(fixture.Dir(), "work with space")
+	pinned := filepath.Join(fixture.Dir(), "runner source", "scenarios", "v3block", "build-product-clean.sh")
+	src := filepath.Join(fixture.Dir(), "product source")
+	runner := filepath.Join(fixture.Dir(), "runner source")
+	const capture = `set -eu
+printf '%s\0' "$PINNED_PRODUCT_BUILD" "$@" > "$RECORD"
+mkdir -p "$3"
+printf '%s\n' fixture > "$3/product.sha"
+`
+	if err := os.WriteFile(stub, []byte(capture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range phases["build"].Actions {
+		pin := action.Params["env.PINNED_PRODUCT_BUILD"]
+		if pin == "" {
+			continue
+		}
+		runChild(t, fixture, "bash", []string{"-c", action.Params["cmd"]}, []string{
+			"BINS=" + stub, "RECORD=" + record, "WORK=" + work, "SRC=" + src, "RUNNER=" + runner,
+			"PRE=", "PINNED_PRODUCT_BUILD=" + strings.ReplaceAll(pin, "{{ runner_src }}", runner),
+		})
+		got, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv := strings.Split(strings.TrimSuffix(string(got), "\x00"), "\x00")
+		want := []string{pinned, src, runner, filepath.Join(work, "bin"), ""}
+		if !slices.Equal(argv, want) {
+			t.Fatalf("launched build argv %q, want %q", argv, want)
+		}
+		return
+	}
+	t.Fatal("missing pinned build action")
+}
 
 func TestL5ScenarioLaunchesMasterWithTheSameStoresAndChunkFlags(t *testing.T) {
 	_, phases := l5Scenario(t)
@@ -60,4 +102,47 @@ func TestL5ScenarioLaunchesMasterWithTheSameStoresAndChunkFlags(t *testing.T) {
 		return
 	}
 	t.Fatal("missing blockmaster launch")
+}
+
+func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("requires python3")
+	}
+	_, phases := l5Scenario(t)
+	fixture := testkit.NewFixture(t)
+	checkers, err := filepath.Abs("../../checkers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := filepath.Join(fixture.Dir(), "history.jsonl")
+	out := filepath.Join(fixture.Dir(), "l5-restart-evidence.json")
+	const records = `{"kind":"observe","seq":1,"mono_ns":1,"client":"runner","verb":"run_header","result":{"master_answering_version":1}}
+{"kind":"invoke","seq":2,"mono_ns":2,"client":"runner","op":"Env.Kill","verb":"kill","args":{"process":"blockmaster"}}
+{"kind":"complete","seq":3,"of":2,"mono_ns":3,"client":"runner","op":"Env.Kill","verb":"kill","outcome":"ok"}
+`
+	if err := os.WriteFile(history, []byte(records), 0600); err != nil {
+		t.Fatal(err)
+	}
+	actions := phases["collect"].Actions
+	runChild(t, fixture, "bash", []string{"-c", actions[len(actions)-1].Params["cmd"]}, []string{
+		"CHECKERS=" + checkers, "HIST=" + history, "OUT=" + out,
+	})
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		HistoryError string `json:"history_error"`
+		Windows      []struct {
+			KillSeq int    `json:"kill_seq"`
+			Unknown string `json:"unknown"`
+		} `json:"master_windows"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.HistoryError != "" || len(report.Windows) != 1 || report.Windows[0].KillSeq != 2 ||
+		!strings.Contains(report.Windows[0].Unknown, "no realized_outage observed and master_answering") {
+		t.Fatalf("missing probe pair did not produce the shared diagnostic: %s", raw)
+	}
 }

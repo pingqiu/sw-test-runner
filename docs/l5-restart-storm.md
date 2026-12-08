@@ -29,15 +29,21 @@ holder fan-out. It does not reproduce the 65-holder peak or qualify a
 multi-host deployment. Run only on a dedicated Linux test host with NVMe/TCP
 and the existing master-restart fixture prerequisites.
 
-## Evidence and pending judgment
+## Build and evidence
 
 The post-step probes read back the probe blocks, observe each holder, and
 verify every live volume. The teardown stops both background workers and
 the run's owned processes. The collection phase closes the typed history
 and saves the daemon logs.
 
-The Draft collects evidence only. The overload verdict will use the shared
-[soak verdict helpers](https://github.com/pingqiu/sw-test-runner/pull/301)
-after they land. They will bind last-exit records to holder PIDs and
-attribute exits to declared master-fault windows. L-5 will use the recorded
-gRPC reply as the recovery anchor. This scenario has no lab result.
+Build from the clean build-of-record checkout with `prebuilt_bin` empty.
+The shared pinned build records the binary hashes in the run header.
+Before each stop, the runner samples the live holder incarnations. The
+shared holder exit reader uses those observations and the build receipt
+to establish reasons. A copied prebuilt without the clean build receipt
+leaves its exit reasons unproven.
+
+`l5-restart-evidence.json` reports the master fault windows, attributed
+holder restarts, and untyped restarts using the same functions as the
+soak verdict. The windows use the answered RPC and paired outage record.
+The bundle retains the typed history and resource samples for review.
