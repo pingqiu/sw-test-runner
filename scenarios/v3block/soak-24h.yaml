@@ -245,6 +245,14 @@ env:
   # ok with no code). The target share is 0 once the product's last-exit
   # record lands; until then it is this parameter.
   soak_window_seconds: "86400"
+  # The 1 h smoke row only (gen_seconds, plan_seconds and soak_window_seconds
+  # 3600): "true" passes --rg-short to the verdict. RG still runs (checkers
+  # below is unchanged) and must answer UNKNOWN only because each series'
+  # span after its warm-up is below RG_MIN_SPAN_H; it leaves that row's
+  # deciding set and is reported "RG: not judgeable at 1 h (by design;
+  # judged in soak 4)", never PASS. The verdict refuses it on a window RG
+  # can judge (3 h or more), so it cannot shrink the 24 h soak.
+  rg_short: ""
   soak_gap_limit_seconds: "300"
   soak_untyped_share: "0.05"
   # The sampler streams the verdict requires (V1): the volume of each of
@@ -719,5 +727,6 @@ phases:
         env.OWNED: "{{ artifacts_dir }}/owned"
         env.VERDICT: "{{ runner_src }}/checkers/soak_verdict.py"
         env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
+        env.RG_SHORT: "{{ rg_short }}"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"

@@ -1755,5 +1755,312 @@ class CLI(unittest.TestCase):
             shutil.rmtree(d)
 
 
+# The 1 h smoke row (soak-24h.yaml rg_short): RG runs and must answer
+# UNKNOWN only because every series' span after the warm-up is below
+# RG_MIN_SPAN_H; RG leaves the row's deciding set and the row says it is not
+# judgeable at 1 h. RG_NAMES are the product reader's series names
+# (product_block.py RESOURCE_SERIES).
+RG_NAMES = ('rss', 'heap_inuse', 'fds', 'threads', 'wal', 'objects')
+
+
+HOLDER_OWNER = 'blockvolume-h1 pid 11 start 22'  # _rg_owner: a holder's name and its lifetime (pid, start)
+RUN_SERIES = tuple((n, HOLDER_OWNER) for n in ('rss', 'heap_inuse', 'fds', 'threads', 'wal')) + (('objects', 'v01'),)
+
+
+def rg_1h(series=RUN_SERIES, span=0.0, points=0, extra_coverage=(), unread=0, drop_names=(), **cov):
+    """RG's answer for a 1 h run, in history_check.py's shape: every series
+    noted not judged (its span after the 1 h warm-up below 2 h), one coverage
+    finding per series name with no judged series. drop_names removes a
+    name whole: its coverage entry, its finding and its notes."""
+    notes, cov_f, coverage = [], [], {}
+    for n, o in series:
+        if n in drop_names:
+            continue
+        notes.append('%s %s: %d sample(s) over %.1f h after its 1 h warm-up: fewer than RG judges (8 over 2 h): not judged'
+                     % (n, o, points, span))
+        coverage.setdefault(n, {'judged': 0, 'owners': [], 'not_judged': 0})['not_judged'] += 1
+    for n in RG_NAMES:
+        if n in drop_names:
+            continue
+        coverage.setdefault(n, {'judged': 0, 'owners': [], 'not_judged': 0})
+        cov_f.append('no %s series with enough samples to judge: RG never PASSes on too few samples' % n)
+    cov_f += list(extra_coverage)
+    owners = sorted({o for n, o in series if o != 'v01'})
+    coverage.update({'not_covered': {}, 'reported': {}, 'load': {}, 'store_cap': {'judged': 60, 'owners': owners},
+                     'capped': [], 'uncovered': [],
+                     'unread': {o: {'rss': {'whole': {'unread': unread, 'active': 60, 'fraction': unread / 60.0}}} for o in owners}})
+    coverage.update(cov)
+    return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': cov_f + notes,
+            'kinds': ['coverage'] * len(cov_f) + ['note'] * len(notes), 'coverage': coverage}
+
+
+def with_values(r):
+    """The seeded run's samples carrying the values RG reads (product_block.py
+    RESOURCE_SERIES): one holder lifetime (pid 11, start 22) and volume v01."""
+    for x in r.recs:
+        if x.get('verb') != 'resource_sample':
+            continue
+        res = x['result']
+        if res.get('kind') == 'holder':
+            res.update(pid=11, start='22', volume='v01', rss_bytes=50 << 20, heap_inuse_bytes=10 << 20, fds=20, threads=12,
+                       wal_retained_lsns=5, store_allocated_bytes=4096, store_apparent_bytes=4096, store_block_bytes=4096)
+        elif res.get('kind') == 'volume':
+            res.update(volume='v01', objects=100)
+    return r
+
+
+class RgShortRow(unittest.TestCase):
+    """Smoke row 9 (the 1 h soak): RG reported, never deciding, never PASS."""
+
+    def run1h(self, rg=None):
+        r = with_values(Run(window=H))
+        if rg is None:
+            del r.checks['RG']
+        else:
+            r.checks['RG'] = rg
+        return r
+
+    def test_green_the_1h_row_passes_with_rg_not_judgeable(self):
+        v = self.run1h(rg_1h()).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn(sv.RG_SHORT_LINE, v['reasons'])
+        self.assertEqual(sv.RG_SHORT_LINE, 'RG: not judgeable at 1 h (by design; judged in soak 4)')
+        self.assertNotEqual(v['checkers']['RG'], 'PASS')
+        self.assertEqual(v['rg_short']['accepted'], True)
+        self.assertIs(v['rg_short']['growth_evidence'], False)
+
+    def test_red_without_the_flag_the_1h_row_stays_unknown(self):
+        v = self.run1h(rg_1h()).judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_rg_missing_from_the_checks_fails_the_rehearsal(self):
+        v = self.run1h(None).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('RG', text(v))
+
+    def test_red_rg_capped_fails_the_rehearsal(self):
+        rg = rg_1h(extra_coverage=['capped: no resource_sampling_end record: the sampler did not end its run (a cap cut it)'],
+                   capped=['no resource_sampling_end record: the sampler did not end its run (a cap cut it)'])
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_a_missing_series_fails_the_rehearsal(self):
+        v = self.run1h(rg_1h(series=RUN_SERIES[:5], objects={'judged': 0, 'owners': [], 'not_judged': 0})).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('objects', text(v))
+
+    def test_red_a_series_short_on_points_not_span_fails_the_rehearsal(self):
+        v = self.run1h(rg_1h(span=2.5, points=3)).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_an_unread_value_fails_the_rehearsal(self):
+        v = self.run1h(rg_1h(unread=2)).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_an_uncovered_owner_fails_the_rehearsal(self):
+        rg = rg_1h(extra_coverage=['blockvolume-h2: rss unread in 40 of 60 active samples'], uncovered=['blockvolume-h2'])
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_no_resource_sample_fails_the_rehearsal(self):
+        rg = {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['no resource sample in the history: RG not exercised'],
+              'kinds': ['coverage'], 'coverage': {}}
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_rg_fail_fails_the_row(self):
+        rg = rg_1h()
+        rg.update(verdict='FAIL', fail_kind='violation', findings=['blockvolume-h1: the store file allocated beyond its size'] + rg['findings'],
+                  kinds=['violation'] + rg['kinds'])
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_rg_pass_is_not_a_1h_answer(self):
+        v = self.run1h({'verdict': 'PASS', 'judged': 6, 'findings': [], 'kinds': [], 'coverage': {}}).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_mutant_rg_unknown_for_another_reason_with_all_else_green_is_not_a_pass(self):
+        # Every other line green; RG UNKNOWN for a reason other than the span.
+        rg = rg_1h(extra_coverage=['no sample holds both store_allocated_bytes and store_apparent_bytes: the store cap not judged'])
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_whole_series_name_removed_from_the_report_fails_the_rehearsal(self):
+        # The objects entry, its finding and its note all gone: the run's
+        # samples still owe that series.
+        v = self.run1h(rg_1h(drop_names=('objects',))).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('objects', text(v))
+
+    def test_mutant_a_duplicated_note_cannot_stand_for_a_missing_series(self):
+        # The objects note replaced by a second rss note: the count still
+        # matches, the series do not.
+        rg = rg_1h()
+        i = next(i for i, x in enumerate(rg['findings']) if x.startswith('objects v01:'))
+        rg['findings'][i] = next(x for x in rg['findings'] if x.startswith('rss '))
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_mutant_a_note_for_another_owner_cannot_stand_for_the_runs(self):
+        rg = rg_1h(series=RUN_SERIES[:5] + (('objects', 'v02'),))
+        v = self.run1h(rg).judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_a_long_recorded_run_with_a_short_window_is_refused(self):
+        # 3 h of samples submitted with the 1 h window: RG could judge it.
+        r = with_values(Run(window=3 * H))
+        r.window = H
+        r.checks['RG'] = rg_1h()
+        with self.assertRaises(ValueError):
+            r.judge(rg_short=True)
+
+    def test_mutant_the_recorded_span_just_under_the_cutoff_is_judged(self):
+        # Samples over 2 h 59 min with a 1 h window: still below what RG
+        # needs; the row is judged (its V1 then reads its own window).
+        r = with_values(Run(window=3 * H - 60))
+        r.window = H
+        r.checks['RG'] = rg_1h()
+        v = r.judge(rg_short=True)
+        self.assertLess(v['rg_short']['recorded_extent_seconds'], 3 * H)
+        self.assertGreaterEqual(v['rg_short']['recorded_extent_seconds'], 3 * H - 60)
+
+    def test_cli_refuses_a_long_recorded_run_with_a_short_window(self):
+        r = with_values(Run(window=3 * H))
+        d = tempfile.mkdtemp(prefix='soakv-cli-')
+        try:
+            hist = os.path.join(d, 'h.jsonl')
+            with open(hist, 'w', encoding='utf-8') as fh:
+                for x in r.recs:
+                    fh.write(json.dumps(x) + chr(10))
+            checks = os.path.join(d, 'c.json')
+            with open(checks, 'w', encoding='utf-8') as fh:
+                json.dump(dict(r.checks, RG=rg_1h()), fh)
+            code = sv.main([hist, '--checks', checks, '--checkers', CHECKERS, '--window', '3600', '--gap-limit', '300',
+                            '--untyped-share', '0.05', '--sampler-streams', ' '.join(KINDS), '--session-volume', 'sv', '--rg-short'])
+            self.assertEqual(code, 2)
+        finally:
+            shutil.rmtree(d)
+
+    def test_red_a_3h_sampler_window_with_normal_edge_gaps_is_refused(self):
+        # The sampler starts at 0 and ends after 3 h; its first read at 1 min
+        # and its last at 2 h 59 min (first..last under 3 h): a recorded 3 h
+        # run, refused whatever --window says.
+        r = with_values(Run(window=3 * H))
+        r.drop(0, 1, lambda x: x.get('verb') == 'resource_sample')
+        r.drop(3 * H, 3 * H + 1, lambda x: x.get('verb') == 'resource_sample')
+        r.window = H
+        r.checks['RG'] = rg_1h()
+        with self.assertRaises(ValueError):
+            r.judge(rg_short=True)
+
+    def test_mutant_a_sampler_window_under_3h_is_judged(self):
+        r = with_values(Run(window=3 * H - 120))
+        r.window = H
+        r.checks['RG'] = rg_1h()
+        v = r.judge(rg_short=True)
+        self.assertLess(v['rg_short']['recorded_extent_seconds'], 3 * H)
+
+    def test_red_a_required_metric_with_no_series_in_the_run_fails_the_row(self):
+        # No sample carries objects; RG gives its usual no-series finding,
+        # not_judged 0 and no note: missing coverage, never a short span.
+        r = with_values(Run(window=H))
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result'].pop('objects', None)
+        r.checks['RG'] = rg_1h(series=RUN_SERIES[:5])
+        v = r.judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('objects', text(v))
+
+    def test_mutant_one_holder_metric_with_no_series_fails_the_row(self):
+        r = with_values(Run(window=H))
+        for x in r.recs:
+            if x.get('verb') == 'resource_sample':
+                x['result'].pop('wal_retained_lsns', None)
+        r.checks['RG'] = rg_1h(series=tuple(k for k in RUN_SERIES if k[0] != 'wal'))
+        v = r.judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('wal', text(v))
+
+    def test_red_the_flag_is_refused_on_a_window_rg_can_judge(self):
+        with self.assertRaises(ValueError):
+            Run(window=3 * H).judge(rg_short=True)
+
+    def test_the_other_checkers_still_decide(self):
+        r = self.run1h(rg_1h())
+        r.checks['MO'] = {'verdict': 'FAIL', 'findings': ['MO not exercised'], 'judged': 0, 'kinds': ['coverage'], 'fail_kind': 'coverage'}
+        v = r.judge(rg_short=True)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_the_rg_list_need_not_name_rg_but_rg_must_still_run(self):
+        v = self.run1h(rg_1h()).judge(rg_short=True, checkers='C0,C1,C2,C3,C5,C6,C7,DUR,MO')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_cli_refuses_the_flag_on_a_24h_window(self):
+        r = Run(window=H)
+        d = tempfile.mkdtemp(prefix='soakv-cli-')
+        try:
+            hist = os.path.join(d, 'h.jsonl')
+            with open(hist, 'w', encoding='utf-8') as fh:
+                for x in r.recs:
+                    fh.write(json.dumps(x) + '\n')
+            checks = os.path.join(d, 'c.json')
+            with open(checks, 'w', encoding='utf-8') as fh:
+                json.dump(r.checks, fh)
+            code = sv.main([hist, '--checks', checks, '--checkers', CHECKERS, '--window', '86400', '--gap-limit', '300',
+                            '--untyped-share', '0.05', '--sampler-streams', ' '.join(KINDS), '--session-volume', 'sv', '--rg-short'])
+            self.assertEqual(code, 2)
+        finally:
+            shutil.rmtree(d)
+
+    def test_green_history_checks_own_1h_answer_is_accepted(self):
+        # RG's real answer on a 1 h series (history_check.py with the
+        # product reader), not a hand-written one: the parser takes it.
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        d = tempfile.mkdtemp(prefix='soakv-rg-')
+        try:
+            recs, base = [], 100 * S
+
+            def add(r, t):
+                recs.append(dict(r, seq=len(recs) + 1, mono_ns=base + int(t * S)))
+            add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start',
+                 'result': {'interval_seconds': 60, 'start_token': 't1'}}, 0)
+            for i in range(61):
+                add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+                     'result': {'kind': 'holder', 'state': 'active', 'holder': 'blockvolume-h1', 'server': 'h1', 'pid': 11,
+                                'start': '22', 'volume': 'v01', 'rss_bytes': 50 << 20, 'heap_inuse_bytes': 10 << 20, 'fds': 20,
+                                'threads': 12, 'wal_retained_lsns': 5, 'store_allocated_bytes': 4096,
+                                'store_apparent_bytes': 4096, 'store_block_bytes': 4096, 'tick': i + 1}}, i * 60)
+                add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+                     'result': {'kind': 'volume', 'state': 'active', 'volume': 'v01', 'objects': 100, 'tick': i + 1}}, i * 60 + 0.1)
+            add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end',
+                 'result': {'stopped_by': 'until', 'samples': 122, 'start_token': 't1'}}, 3700)
+            add({'kind': 'end', 'result': {'open_invocations': 0}}, 3701)
+            hist, out = os.path.join(d, 'h.jsonl'), os.path.join(d, 'c.json')
+            with open(hist, 'w', encoding='utf-8') as fh:
+                fh.write(''.join(json.dumps(r) + chr(10) for r in recs))
+            subprocess.run([sys.executable, '-I', os.path.join(here, 'history_check.py'), hist, '--json', out, '--product',
+                            os.path.join(here, '..', 'packs', 'v3block', 'product'), '--checkers', 'RG'],
+                           capture_output=True, check=False)
+            with open(out, encoding='utf-8') as fh:
+                self.assertEqual(json.load(fh)['RG']['verdict'], 'UNKNOWN')
+            names, series, span = sv.rg_run_series(hist)
+            self.assertEqual(len(series), 6)
+            ok, why = sv.judge_rg_short(out, names, series)
+            self.assertTrue(ok, why)
+        finally:
+            shutil.rmtree(d)
+
+    def test_the_scenario_passes_the_flag_only_when_asked(self):
+        y = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scenarios', 'v3block', 'soak-24h.yaml')
+        with open(y, encoding='utf-8') as fh:
+            s = fh.read()
+        self.assertIn('  rg_short: ""\n', s)
+        self.assertIn('env.RG_SHORT: "{{ rg_short }}"', s)
+        self.assertIn('$([ "$RG_SHORT" = true ] && echo --rg-short)', s)
+        self.assertIn('checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"', s)
+
+
 if __name__ == '__main__':
     unittest.main()
