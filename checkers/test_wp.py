@@ -503,9 +503,12 @@ def loaded_cuts_history(gap=False):
     between two blocks instead (one completed, the next not yet invoked)."""
     h = Hist()
     h.observe('v3', 0)
-    for verb in ('create', 'attach', 'fill'):
+    for verb in ('create', 'attach'):
         h.op(verb, 'v3')
         h.observe('v3', 0)
+    # The fill as the block pack records it: the args state what it wrote.
+    h.complete(h.invoke('fill', 'v3', args={'round': 'p', 'chunks': 1, 'lba_stride': 1024, 'block_bytes': 4096}))
+    h.observe('v3', 0)
     h.cut('v3', 1 * MS)
     h.observe('v3', 1, 1 * MS)
     lba = 16

@@ -266,10 +266,14 @@ func TestOwnContinueAfterAnExitByItself(t *testing.T) {
 	}
 	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
 	unknown("no exit record", "no exit record", out, code)
-	// An exit record stamped before the continue.
+	// An exit record stamped before the continue, or at it: the stamps do
+	// not order it after the continue.
 	writeExit(t, work, "blockvolume-a-v001", pid, 75, c-1)
 	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
-	unknown("exit before the continue", "before the continue", out, code)
+	unknown("exit before the continue", "not after the continue", out, code)
+	writeExit(t, work, "blockvolume-a-v001", pid, 75, c)
+	out, code = own(t, nil, "continue", work, tok, "blockvolume-a-v001")
+	unknown("exit stamped at the continue", "not after the continue", out, code)
 	// Not seen running after the continue: the window holds the continue.
 	writeExit(t, work, "blockvolume-a-v001", pid, 75, time.Now().UnixNano())
 	if err := os.WriteFile(ack+".cont", []byte(fmt.Sprintf("continued %d unseen\n", c)), 0o644); err != nil {
@@ -330,5 +334,81 @@ func TestOwnContinueAfterAnExitByItself(t *testing.T) {
 	out, code = own(t, nil, "continue", work, tok, "weed-filer")
 	if a := answer(out); code != 0 || a["outcome"] != "ok" || a["exited"] != false || pauseState(t, spid) == "T" {
 		t.Fatalf("running: %d %q", code, out)
+	}
+}
+
+// The pause helper's "alive" after its continue is the witness that a later
+// exit lies after the continue: a process read stopped or traced (T, t)
+// after the SIGCONT is not running, so the record says "unseen" and a later
+// gone restore is unknown, never ok. The process's /proc entry is a copy the
+// test controls (PROC), read stopped once the pause is acknowledged.
+func TestOwnPauseWitnessIsNotAStoppedProcess(t *testing.T) {
+	needLinux(t)
+	cmd := exec.Command("bash", "-c", `while :; do sleep 0.05; done`)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+	pid := cmd.Process.Pid
+	fake := t.TempDir()
+	pdir := filepath.Join(fake, strconv.Itoa(pid))
+	if err := os.MkdirAll(pdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	real, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setState := func(state string) {
+		t.Helper()
+		s := string(real)
+		i := strings.LastIndex(s, ") ")
+		f := strings.Fields(s[i+2:])
+		f[0] = state
+		if err := os.WriteFile(filepath.Join(pdir, "stat"), []byte(s[:i+2]+strings.Join(f, " ")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setState("S")
+	env := []string{"PROC=" + fake}
+	work := filepath.Join(t.TempDir(), "work")
+	tok, code := own(t, env, "claim", work)
+	if code != 0 {
+		t.Fatalf("claim: %d %q", code, tok)
+	}
+	tok = strings.TrimSpace(tok)
+	name := "blockvolume-a-v001"
+	if out, code := own(t, env, "record", work, tok, name, strconv.Itoa(pid)); code != 0 {
+		t.Fatalf("record: %d %q", code, out)
+	}
+	if out, code := own(t, env, "pause", work, tok, name, "1"); code != 0 {
+		t.Fatalf("pause: %d %q", code, out)
+	}
+	setState("T") // read stopped after the helper's SIGCONT
+	b, err := os.ReadFile(filepath.Join(work, ".pause-"+name+".last"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := strings.Fields(string(b))[2]
+	var rec []byte
+	for i := 0; i < 50; i++ {
+		if rec, err = os.ReadFile(ack + ".cont"); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	f := strings.Fields(string(rec))
+	if len(f) != 3 || f[0] != "continued" || f[2] != "unseen" {
+		t.Fatalf("a process read stopped after the continue: continue record %q, want continued C unseen", rec)
+	}
+	// Gone afterwards with an exit record after C: still unknown.
+	if err := os.RemoveAll(pdir); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := strconv.ParseInt(f[1], 10, 64)
+	writeExit(t, work, name, pid, 75, c+1_000_000)
+	out, code := own(t, env, "continue", work, tok, name)
+	if code != 1 || !strings.Contains(out, "holds the continue") {
+		t.Fatalf("gone after a stopped read: want unknown naming the continue window, got %d %q", code, out)
 	}
 }

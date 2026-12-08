@@ -1938,6 +1938,102 @@ class DUR(unittest.TestCase):
         self.assertIn("scope: same holder, same store, one replica (M2); replicated volumes are M3's and not judged here", v['findings'])
         self.assertIn('one replica', hc.dur.__doc__)
 
+
+def fill(chunks, rnd='r1', outcome='ok', vol='v1', stride=1024, block_bytes=4096):
+    """A fill step as the block pack records it: one operation writing the
+    round tag at lba k*stride for k in 0..chunks-1, nothing else."""
+    args = {'round': rnd, 'chunks': chunks, 'lba_stride': stride, 'block_bytes': block_bytes,
+            'content': 'the tag %s|%s|<lba>| repeated to %d bytes at lba = k*lba_stride for k in 0..chunks-1' % (vol, rnd, block_bytes)}
+    return ('fill', vol, args, outcome, {})
+
+
+def tag(lba, rnd='r1', vol='v1', block_bytes=4096):
+    """The sha256 of the block a fill writes at lba, computed here from the content rule."""
+    import hashlib
+    t = ('%s|%s|%d|' % (vol, rnd, lba)).encode()
+    return hashlib.sha256((t * (block_bytes // len(t) + 1))[:block_bytes]).hexdigest()
+
+
+class Fill(unittest.TestCase):
+    """C1 and DUR take an ok fill as acknowledged, flushed writes of its round
+    tag at lba k*stride (the fill fsyncs once and is ok only after it), an
+    unknown fill as maybe-written per block, a refused one as nothing written."""
+
+    def check(self, *steps):
+        return hc.check(dump(synth(*steps)))
+
+    def test_the_tag_hash_is_the_recorded_content_rule(self):
+        # The values a real run read back after an ok fill of v001 round r1.
+        self.assertEqual(tag(0, vol='v001'), '3c777c20c960dd2d467c874003e2e13c2b0b7226912621b10585930967d6df3e')
+        self.assertEqual(tag(1024, vol='v001'), 'ad52e5d138358464ab2a15956a90dbd541aa57092b72918fed1873a50f7ee634')
+
+    def test_an_ok_fill_read_back_passes_c1(self):
+        v = self.check(fill(2, vol='v001'), rd(0, tag(0, vol='v001'), vol='v001'), rd(1024, tag(1024, vol='v001'), vol='v001'))
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+
+    def test_an_ok_fill_uses_the_recorded_stride_and_block_size(self):
+        v = self.check(fill(3, stride=8, block_bytes=512), *[rd(k * 8, tag(k * 8, block_bytes=512)) for k in range(3)])
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+
+    def test_an_ok_fill_read_back_after_a_kill_passes_dur(self):
+        v = self.check(fill(2), HKILL, rd(0, tag(0)), rd(1024, tag(1024)))
+        self.assertEqual(v['DUR']['verdict'], 'PASS', v['DUR'])
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+
+    def test_an_ok_fill_replaces_an_earlier_write(self):
+        v = self.check(w(0, A), fill(1), rd(0, tag(0)))
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+
+    def test_an_unknown_fill_may_or_may_not_have_written_each_block(self):
+        for got in (hc.ZERO, tag(0)):
+            v = self.check(fill(2, outcome='unknown'), rd(0, got), rd(1024, hc.ZERO))
+            self.assertEqual(v['C1']['verdict'], 'PASS', (got, v['C1']))
+            v = self.check(fill(2, outcome='unknown'), HKILL, rd(0, got), rd(1024, tag(1024)))
+            self.assertEqual(v['DUR']['verdict'], 'PASS', (got, v['DUR']))
+        v = self.check(w(0, A), fill(1, outcome='unknown'), rd(0, A))
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+
+    # Red controls: the seeded defects C1 and DUR must still catch.
+    def test_red_a_wrong_value_after_an_ok_fill_fails(self):
+        v = self.check(fill(2), rd(0, JUNK), rd(1024, tag(1024)))
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+        self.assertTrue(any('lba 0' in x and 'not one of' in x for x in v['C1']['findings']), v['C1'])
+        v = self.check(fill(2), HKILL, rd(0, tag(0)), rd(1024, JUNK))
+        self.assertEqual(v['DUR']['verdict'], 'FAIL', v['DUR'])
+
+    def test_red_another_rounds_tag_after_an_ok_fill_fails(self):
+        v = self.check(fill(1, rnd='r2'), rd(0, tag(0, rnd='r1')))
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+
+    def test_red_the_old_value_after_an_ok_fill_fails(self):
+        v = self.check(w(0, A), fill(1), rd(0, A))
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+
+    def test_red_an_ok_fill_is_flushed_so_zero_after_a_kill_fails_dur(self):
+        v = self.check(fill(1), HKILL, rd(0, hc.ZERO))
+        self.assertEqual(v['DUR']['verdict'], 'FAIL', v['DUR'])
+        self.assertTrue(any('ZERO although a durable write exists' in x for x in v['DUR']['findings']), v['DUR'])
+
+    def test_red_an_unknown_fill_allows_no_third_value(self):
+        v = self.check(fill(1, outcome='unknown'), rd(0, JUNK))
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+        v = self.check(fill(1, outcome='unknown'), HKILL, rd(0, JUNK))
+        self.assertEqual(v['DUR']['verdict'], 'FAIL', v['DUR'])
+
+    def test_red_a_refused_fill_writes_nothing(self):
+        v = self.check(w(5, A), fill(1, outcome='refused'), rd(5, A), rd(0, tag(0)))
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+        v = self.check(w(5, A), fill(1, outcome='refused'), rd(5, A), rd(0, hc.ZERO))
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+        v = self.check(w(5, A), fill(1, outcome='refused'), HKILL, rd(5, A), rd(0, tag(0)))
+        self.assertEqual(v['DUR']['verdict'], 'FAIL', v['DUR'])
+        self.assertTrue(any('lba 0' in x and 'not one of' in x for x in v['DUR']['findings']), v['DUR'])
+
+    def test_red_a_filled_block_never_read_afterwards_fails_c1(self):
+        v = self.check(fill(2), rd(0, tag(0)))
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+        self.assertTrue(any('written, never read afterwards: 1 (v1 lba 1024)' in x for x in v['C1']['findings']), v['C1'])
+
 def m2(*steps):
     """A one-at-a-time history with healthy points: ('healthy', bool) is a
     healthy observation, ('obs', volume, result) a volume observation, any

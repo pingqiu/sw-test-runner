@@ -512,6 +512,32 @@ class Red(unittest.TestCase):
         self.assertUnknown(judge(twin_run(cuts=[dict(outcome='ok'), dict(code='cut_stalled'), dict(outcome='ok'), dict(outcome='ok')]),
                                  mode='none'), 'the twin')
 
+    def test_red_handles_full_inside_the_bound_fails(self):
+        # cut-4 at 90 s: the first cut (answered at 20 s) let its handle go
+        # at 85 s, so three cuts hold one: the product refused inside its bound
+        busy = dict(code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})
+        self.assertFails(judge(twin_run(cuts=[dict(outcome='ok')] * 3 + [busy]), mode='none'), 'cut_handles_bound')
+
+    def test_handles_full_with_four_live_handles_is_unknown_the_cell_paced_wrong(self):
+        busy = dict(code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})
+
+        def extra(s):
+            s.cut(80 * S, **busy)  # the first cut's handle is held to 85 s
+        out = judge(twin_run(cuts=[dict(outcome='ok')] * 3, extra=extra), mode='none')
+        self.assertUnknown(out, 'paced its cuts wrong')
+
+    def test_a_cut_of_the_last_incarnation_holds_no_handle(self):
+        busy = dict(code='cut_busy', result={'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})
+        out = judge(twin_run(next_cut=busy), mode='none')
+        self.assertEqual(x5.live_handles(twin_run(next_cut=busy), VOL, x5._ops(twin_run(next_cut=busy), 'cut', VOL),
+                                         [i for i, c in x5._ops(twin_run(next_cut=busy), 'cut', VOL)][-1]), [])
+        self.assertNotEqual(out['verdict'], 'PASS', out)
+
+    def test_an_ok_cut_with_dur_judging_nothing_is_unknown(self):
+        out = judge(fill_run(cuts=[dict(), dict(outcome='ok'), dict(), dict()]),
+                    checks=dict(CHECKS_PASS, DUR={'verdict': 'FAIL', 'fail_kind': 'coverage', 'findings': ['no block read after any kill']}))
+        self.assertUnknown(out, 'DUR judged nothing')
+
     def test_red_the_twin_with_a_cut_with_no_code_fails(self):
         self.assertFails(judge(twin_run(cuts=[dict(outcome='ok'), dict(code=None), dict(outcome='ok'), dict(outcome='ok')]), mode='none'),
                          'untyped_cut')
@@ -527,6 +553,8 @@ CONTROLS = {
     'other_exit': lambda: judge(fill_run(branch='exit', restart={'outcome': 'unknown', 'result': {'pid': '5001', 'exit_status': 78}},
                                          exit_rec={'exit_status': 78}, relaunches=[])),
     'restart_loop': lambda: judge(fill_run(branch='exit', relaunches=[dict()] * 9)),
+    'cut_handles_bound': lambda: judge(twin_run(cuts=[dict(outcome='ok')] * 3 + [dict(code='cut_busy', result={
+        'code': 'cut_busy', 'detail': 'cut_busy: storage: cut_busy: handles_full ()'})]), mode='none'),
 }
 
 
