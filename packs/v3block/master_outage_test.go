@@ -170,11 +170,94 @@ func TestRealizedOutageMarksAnAnsweredRestartOverTheBound(t *testing.T) {
 	actx, historyPath, _ := faultSetup(t)
 	ctx := declared.WithOp(t.Context(), declared.OpRef{History: actx.History, Seq: 12})
 	killAt := actx.History.Now() - int64(time.Duration(genOutage.maxSeconds+1)*time.Second)
-	if err := recordMasterOutage(ctx, actx.History, 4, killAt, actx.History.Now(), tr.OutcomeOK, nil); err != nil {
+	if err := recordMasterOutage(ctx, actx.History, 4, killAt, masterAnswer{answered: actx.History.Now()}, tr.OutcomeOK, nil); err != nil {
 		t.Fatal(err)
 	}
 	recs := closeRecords(t, actx, historyPath)
 	if len(recs) != 2 || recs[1].Verb != "realized_outage" || recs[1].Result["exceeds_max_seconds"] != true {
 		t.Fatalf("expected over-bound outage, got %+v", recs)
+	}
+}
+
+func TestMasterOutageSurvivesRefusalBeforeSpawn(t *testing.T) {
+	for _, paired := range []bool{false, true} {
+		name := "without a recorded kill"
+		if paired {
+			name = "paired confirmed kill"
+		}
+		t.Run(name, func(t *testing.T) {
+			actx, historyPath, e := faultSetup(t)
+			unreadable := fakeAnswer{code: 3, errOut: "unreadable process state"}
+			node := (&fakeNode{}).
+				on("kill -KILL", ok("sent "+cmdline(masterArgv)+"\n")).
+				on("/proc/77", ok("absent\n"), unreadable).
+				on("cat /w/owned", ok(masterLedger))
+			if paired {
+				out, err := e.kill(t.Context(), actx, node, "blockmaster", time.Second)
+				if err != nil || out["value"] != tr.OutcomeOK {
+					t.Fatalf("kill: %v %v", out, err)
+				}
+			} else {
+				masterKilled(actx)
+				node.rules[1].answers = []fakeAnswer{unreadable}
+			}
+			out, err := e.restartMasterOp(t.Context(), actx, node, "blockmaster", time.Second, 0, "")
+			if err != nil || out["value"] != tr.OutcomeRefused || node.issued("/own.sh spawn") {
+				t.Fatalf("restart: %v %v", out, err)
+			}
+			var outages []tr.HistoryRecord
+			recs := closeRecords(t, actx, historyPath)
+			for _, r := range recs {
+				if r.Verb == "realized_outage" {
+					outages = append(outages, r)
+				}
+				if r.Verb == "master_answering" {
+					t.Fatalf("a refused restart recorded an answer: %+v", r)
+				}
+			}
+			if !paired && len(outages) != 0 {
+				t.Fatalf("invented an outage: %+v", outages)
+			}
+			if paired && (len(outages) != 1 || outages[0].Result["status"] != "unknown" ||
+				outages[0].Result["kill_mono_ns"] != float64(recs[0].MonoNs) ||
+				outages[0].Result["kill_seq"] != float64(recs[0].Seq) ||
+				outages[0].Result["reason"] != "master_answering_unconfirmed" ||
+				outages[0].Result["answering_mono_ns"] != nil || outages[0].Result["duration_ns"] != nil) {
+				t.Fatalf("missing or invalid paired outage: %+v", recs)
+			}
+		})
+	}
+}
+
+func TestMasterAnsweringRefusesAnIdentityChangeDuringTheRPC(t *testing.T) {
+	actx, historyPath, e := faultSetup(t)
+	node := (&fakeNode{}).
+		on("kill -KILL", ok("sent "+cmdline(masterArgv)+"\n")).
+		on("/proc/77", ok("absent\n")).
+		on("cat /w/owned", ok(masterLedger), ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+		on("/own.sh spawn", ok("88\n")).
+		on("/proc/88", ok("start 800\n"), ok("start 801\n")).
+		on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+	if out, err := e.kill(t.Context(), actx, node, "blockmaster", time.Second); err != nil || out["value"] != tr.OutcomeOK {
+		t.Fatalf("kill: %v %v", out, err)
+	}
+	out, err := e.restartMasterOp(t.Context(), actx, node, "blockmaster", time.Second, 0, "")
+	if err != nil || out["value"] != tr.OutcomeUnknown || !node.issued("v3ctl resolve") {
+		t.Fatalf("restart: %v %v, calls %v", out, err, node.calls)
+	}
+	var outage, completion tr.HistoryRecord
+	for _, r := range closeRecords(t, actx, historyPath) {
+		switch {
+		case r.Verb == "master_answering":
+			t.Fatalf("attributed the answer to a replaced master: %+v", r)
+		case r.Verb == "realized_outage":
+			outage = r
+		case r.Verb == "restart" && r.Kind == tr.HistoryComplete:
+			completion = r
+		}
+	}
+	if outage.Result["status"] != "unknown" || outage.Result["answering_mono_ns"] != nil ||
+		completion.Result["code"] != "master_answering_unconfirmed" {
+		t.Fatalf("outage or restart not unconfirmed: %+v %+v", outage, completion)
 	}
 }
