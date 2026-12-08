@@ -41,12 +41,25 @@ func TestNetCutCausesMatchTheCensus(t *testing.T) {
 		t.Skip("PRODUCT_SRC is NOT SET: net_cut's HEAD-write causes are NOT compared with the product's census at causes_read_at. " +
 			"Set PRODUCT_SRC to a seaweed-block checkout that has net_cut.causes_read_at (CI does).")
 	}
+	// The pin names its repository: the standalone seaweed-block (PRODUCT_SRC)
+	// or the seaweedfs monorepo (PRODUCT_MONO_SRC), whose module root is
+	// seaweed-block/.
+	prefix := ""
 	pin, ok := strings.CutPrefix(nc.ReadAt, "seaweed-block ")
+	if !ok {
+		if pin, ok = strings.CutPrefix(nc.ReadAt, "seaweedfs "); ok {
+			if src = os.Getenv("PRODUCT_MONO_SRC"); src == "" {
+				t.Skip("PRODUCT_MONO_SRC is NOT SET: net_cut's HEAD-write causes are NOT compared with the product's census at causes_read_at. " +
+					"Set PRODUCT_MONO_SRC to a seaweedfs checkout that has net_cut.causes_read_at (CI does).")
+			}
+			prefix = "seaweed-block/"
+		}
+	}
 	if !ok || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(pin) {
-		t.Fatalf("net_cut.causes_read_at %q is not \"seaweed-block <40-hex commit>\"", nc.ReadAt)
+		t.Fatalf("net_cut.causes_read_at %q is not \"seaweed-block <40-hex commit>\" or \"seaweedfs <40-hex commit>\"", nc.ReadAt)
 	}
 	show := func(path string) []byte {
-		b, err := exec.Command("git", "-C", src, "show", pin+":"+path).Output()
+		b, err := exec.Command("git", "-C", src, "show", pin+":"+prefix+path).Output()
 		if err != nil {
 			t.Fatalf("%s at %s (PRODUCT_SRC %s): %v", path, pin[:12], src, err)
 		}
