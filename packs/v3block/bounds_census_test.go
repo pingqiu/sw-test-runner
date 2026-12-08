@@ -848,6 +848,8 @@ var checkerConsts = []struct{ file, name string }{
 	{"soak_verdict.py", "MASTER_EXIT_SLACK_S"},
 	// The same after the master's answering probe (provisional).
 	{"soak_verdict.py", "MASTER_ANSWERING_SLACK_S"},
+	// The upper-bound error of a holder exit time read by the unit (provisional).
+	{"soak_verdict.py", "EXIT_TS_UNCERTAINTY_S"},
 }
 
 // checkerBounds lists checkerConsts' values, as "<n>s", by file and name; a

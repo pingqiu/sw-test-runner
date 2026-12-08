@@ -424,13 +424,19 @@ class V4Teardown(unittest.TestCase):
         self.assertEqual(v['conditions']['V4']['status'], 'not shown')
 
 
-def restart(r, at, reason=None, status=75, exit_at=None, volume='v01'):
+def restart(r, at, reason=None, status=75, exit_at=None, volume='v01', **extra):
+    """A unit_restart as the producer writes it: with exit_at, a whole
+    launch-timing bundle (exit_ts on the history's clock); with a reason,
+    its last-exit record provenance. extra overrides any result field."""
     res = {'volume': volume, 'exit_status': status, 'exited_ms_before': 5000, 'old_pid': '1', 'new_pid': '2'}
-    if exit_at is not None:  # the producer's exit_ts, on the history's clock
-        res['exit_ts'] = r.base + int(exit_at * S)
+    if exit_at is not None:
+        ex, stamp = r.base + int(exit_at * S), r.base + int(at * S)
+        res.update(exit_ts=ex, due_ts=ex, launch_ts=ex, restart_sec=0, exited_ms_before=max(0, (stamp - ex) // 10 ** 6))
     if reason is not None:
-        res['reason'] = reason
-    r.obs('unit_restart', at, res, client='runner')
+        res.update(reason=reason, reason_source='last_exit_record',
+                   last_exit={'code': status, 'reason': reason, 'pid': 1, 'decided_at': '2026-12-08T00:00:00Z'})
+    res.update(extra)
+    return r.obs('unit_restart', at, res, client='runner')
 
 
 class V5Typed(unittest.TestCase):
@@ -560,7 +566,7 @@ class V5MasterWindow(unittest.TestCase):
         v = r.judge(untyped_share=1.0)
         # the history has the probe's records: no completion + slack fallback
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
-        self.assertIn('no realized_outage observed and master_answering', text(v))
+        self.assertIn('opened none', text(v))
 
     def test_red_a_master_answering_for_another_kill_does_not_end_the_window(self):
         r = Run()
@@ -726,6 +732,106 @@ class V5MasterWindow(unittest.TestCase):
         for case, want in self.JOIN:
             with self.subTest(case):
                 v = self.join_run(case)
+                self.assertEqual(v['verdict'], want, text(v))
+
+    # One input gate: every record a window reads is canonical, else
+    # UNKNOWN. One row per review group; each starts from a valid ok pair
+    # (kill 500, restart 510 -> 530; with probe: answering at 528.5) and an
+    # exit at 529 that the valid pair types PASS.
+    def gate_run(self, case):
+        r = Run()
+        probe = case.startswith('2')
+        r.kill_seq = r.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, 500, 500.01)
+        rs = r.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, 510, 530)
+        exit_at, kw = 529, {}
+        if probe:
+            r.answering(rs, 528.5, recorded_at=530)
+            r.outage(rs, 530, kill_mono_ns=r.base + 500 * S, answering_mono_ns=r.base + 528.5 * S)
+        if case == '1 two completions of the kill (ok, then refused)':
+            r.add({'kind': 'complete', 'of': r.kill_seq, 'client': 'c1', 'op': 'Env.Kill', 'verb': 'kill',
+                   'outcome': 'refused', 'result': {}}, 500.02)
+        elif case == '1 the kill completed after the restart completed':
+            kc = [x for x in r.recs if x.get('of') == r.kill_seq][0]
+            kc['mono_ns'] = r.base + 531 * S
+        elif case == '1 a completion before its invoke':
+            kc = [x for x in r.recs if x.get('of') == r.kill_seq][0]
+            kc['mono_ns'] = r.base + 499 * S
+        elif case == '1 a duplicate seq':
+            r.obs('note', 520, {}, seq_override=True)
+            r.recs[-1]['seq'] = rs
+        elif case == '2 kill_mono_ns earlier than the kill, pre-kill exit':
+            r.recs[-1]['result']['kill_mono_ns'] = r.base + 480 * S
+            exit_at = 490
+        elif case == '2 answering_mono_ns after the restart completion, later exit':
+            r.recs[-2]['result']['answering_mono_ns'] = r.base + 538 * S
+            r.recs[-1]['result']['answering_mono_ns'] = r.base + 538 * S
+            exit_at = 538.5
+        elif case == '2 a same-pair unknown added to the valid pair':
+            r.outage(rs, 530.5, status='unknown')
+        elif case == '2 answering stamps that disagree':
+            r.recs[-1]['result']['answering_mono_ns'] = r.base + 526 * S
+        elif case == '3 no exit_ts and no exited_ms_before':
+            exit_at, kw = None, {'exited_ms_before': None}
+        elif case == '3 a negative exited_ms_before':
+            exit_at, kw = None, {'exited_ms_before': -20000}
+        elif case == '3 an exit_ts after its record':
+            kw = {'exit_ts': r.base + 545 * S, 'due_ts': r.base + 545 * S, 'launch_ts': r.base + 545 * S}
+        elif case == '3 no exit status, a bare lease_expired':
+            kw = {'exit_status': None}
+        elif case == '3 an exit within the uncertainty after the kill':
+            exit_at = 500 + sv.EXIT_TS_UNCERTAINTY_S / 2
+        elif case == '4 a status 78 reason without its record':
+            restart(r, 540, exit_at=529, status=78, reason='moved', reason_source=None, last_exit=None)
+            return r.judge(untyped_share=1.0)
+        elif case == '4 a last-exit record for another pid':
+            kw = {'last_exit': {'code': 75, 'reason': 'lease_expired', 'pid': 99, 'decided_at': 'x'}}
+        elif case == '4 a last-exit record for another code':
+            kw = {'last_exit': {'code': 1, 'reason': 'lease_expired', 'pid': 1, 'decided_at': 'x'}}
+        elif case == '4 last-exit fields without a reason':
+            restart(r, 540, exit_at=529, reason_source='last_exit_record',
+                    last_exit={'code': 75, 'reason': 'lease_expired', 'pid': 1, 'decided_at': 'x'})
+            return r.judge(untyped_share=1.0)
+        elif case == '5 startup_probe_timeout in a master window':
+            restart(r, 540, exit_at=529, reason='startup_probe_timeout')
+            return r.judge(untyped_share=1.0)
+        elif case == '5 remote_unavailable in a master window':
+            restart(r, 540, exit_at=529, reason='remote_unavailable')
+            return r.judge(untyped_share=1.0)
+        elif case == '5 master_too_old in a master window':
+            restart(r, 540, exit_at=529, reason='master_too_old')
+            return r.judge(untyped_share=1.0)
+        restart(r, 540, exit_at=exit_at, reason='lease_expired', **kw)
+        return r.judge(untyped_share=1.0)
+
+    GATE = [
+        ('0 the valid pair', 'PASS'),
+        ('2 the valid pair with the probe records', 'PASS'),
+        ('1 two completions of the kill (ok, then refused)', 'UNKNOWN'),
+        ('1 the kill completed after the restart completed', 'UNKNOWN'),
+        ('1 a completion before its invoke', 'UNKNOWN'),
+        ('1 a duplicate seq', 'UNKNOWN'),
+        ('2 kill_mono_ns earlier than the kill, pre-kill exit', 'UNKNOWN'),
+        ('2 answering_mono_ns after the restart completion, later exit', 'UNKNOWN'),
+        ('2 a same-pair unknown added to the valid pair', 'UNKNOWN'),
+        ('2 answering stamps that disagree', 'UNKNOWN'),
+        ('3 no exit_ts and no exited_ms_before', 'UNKNOWN'),
+        ('3 a negative exited_ms_before', 'UNKNOWN'),
+        ('3 an exit_ts after its record', 'UNKNOWN'),
+        ('3 no exit status, a bare lease_expired', 'UNKNOWN'),
+        ('3 an exit within the uncertainty after the kill', 'UNKNOWN'),
+        ('4 a status 78 reason without its record', 'UNKNOWN'),
+        ('4 a last-exit record for another pid', 'UNKNOWN'),
+        ('4 a last-exit record for another code', 'UNKNOWN'),
+        ('4 last-exit fields without a reason', 'UNKNOWN'),
+        ('5 startup_probe_timeout in a master window', 'UNKNOWN'),
+        ('5 remote_unavailable in a master window', 'UNKNOWN'),
+        ('5 master_too_old in a master window', 'UNKNOWN'),
+    ]
+
+    def test_input_gate_table(self):
+        for case, want in self.GATE:
+            with self.subTest(case):
+                v = self.gate_run(case)
                 self.assertEqual(v['verdict'], want, text(v))
 
     def test_pairing_table_with_probe_records(self):
