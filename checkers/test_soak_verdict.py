@@ -406,8 +406,10 @@ class V4Teardown(unittest.TestCase):
         self.assertEqual(v['conditions']['V4']['status'], 'not shown')
 
 
-def restart(r, at, reason=None):
-    res = {'volume': 'v01', 'exit_status': 75, 'exited_ms_before': 5000, 'old_pid': '1', 'new_pid': '2'}
+def restart(r, at, reason=None, status=75, exit_at=None, volume='v01'):
+    res = {'volume': volume, 'exit_status': status, 'exited_ms_before': 5000, 'old_pid': '1', 'new_pid': '2'}
+    if exit_at is not None:  # the producer's exit_ts, on the history's clock
+        res['exit_ts'] = r.base + int(exit_at * S)
     if reason is not None:
         res['reason'] = reason
     r.obs('unit_restart', at, res, client='runner')
@@ -454,6 +456,60 @@ class V5Typed(unittest.TestCase):
         v = r.judge(untyped_share=0)
         self.assertEqual(v['verdict'], 'PASS', text(v))
         self.assertNotEqual(v['conditions']['V5']['lease_fence_attribution'], 'UNKNOWN')
+
+
+class V5MasterWindow(unittest.TestCase):
+    """A holder exit 75 inside a declared master-fault window (the runner's
+    kill of the blockmaster to its restart's completion + S) is attributed
+    to that fault; anything else untyped has no tolerance."""
+
+    def test_green_an_exit_75_inside_a_master_window_is_attributed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_attributed'], 1)
+        kill_seq = next(x['seq'] for x in r.recs if x.get('op') == 'Env.Kill' and x['kind'] == 'invoke')
+        self.assertIn('master fault seq %d' % kill_seq, text(v))
+
+    def test_red_an_exit_78_inside_a_master_window_is_unknown(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, status=78, exit_at=529)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+
+    def test_red_an_exit_past_the_window_and_its_slack_is_unknown(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 545, exit_at=530 + sv.MASTER_EXIT_SLACK_S + 1)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertEqual(v['conditions']['V5']['status'], 'not met')
+
+    def test_green_an_exit_at_the_slacks_edge_is_attributed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 545, exit_at=530 + sv.MASTER_EXIT_SLACK_S - 0.5)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_green_one_window_exiting_many_holders_attributes_all(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        for k in range(20):
+            restart(r, 540 + k, exit_at=531, volume='v%02d' % (k + 1))
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V5']['unit_restarts_attributed'], 20)
+
+    def test_red_an_exit_75_with_no_master_fault_is_unknown(self):
+        r = Run()
+        restart(r, 540, exit_at=531)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
 
 
 class Checkers(unittest.TestCase):
@@ -761,7 +817,7 @@ class V2EnvBounds(unittest.TestCase):
         r.op('snapshot_delete', 'v02', {}, 'ok', {}, 1200, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
         v = r.judge()
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
-        self.assertIn('cleared 700 s after', text(v))
+        self.assertIn('settled 700 s after', text(v))
 
     def test_red_queue_full_past_600_s_is_a_stuck_intent_unknown(self):
         r = Run()
