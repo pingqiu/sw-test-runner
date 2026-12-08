@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -576,5 +577,65 @@ func TestCapacityLoadRefusesBadParams(t *testing.T) {
 	bare := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
 	if _, err := h.Execute(context.Background(), bare, tr.Action{Params: capParams(base)}); err == nil {
 		t.Fatal("no history: accepted")
+	}
+}
+
+// supervise true: a pass of the load's unit relaunches a holder that exited
+// 75 and writes the new holder back to the run's vars (the steps after the
+// load see it); a holder that exited 78 is left alone. The context is
+// already over, so the loop runs exactly one pass.
+func TestCapacityLoadSuperviseRelaunchesBackIntoTheRun(t *testing.T) {
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, c := range map[string]struct {
+		status   int
+		wantPID  string
+		relaunch bool
+	}{
+		"exit 75 (fenced) is relaunched": {75, "5555", true},
+		"exit 78 is not":                 {78, "4242", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			actx, p, e := faultSetup(t)
+			exited(t, actx)
+			f := unitNode(exitAnswer(c.status, 10*time.Second))
+			l := &capLoad{actx: actx}
+			l.fail = make(chan struct{})
+			l.superviseLoop(done, f, e)
+			if l.failed() {
+				t.Fatalf("runner error %v", l.errs)
+			}
+			if v := vol1(t, actx); v.PID != c.wantPID {
+				t.Errorf("the run's vars hold pid %s, want %s", v.PID, c.wantPID)
+			}
+			if f.issued("setsid") != c.relaunch {
+				t.Errorf("relaunched %v, want %v: %v", f.issued("setsid"), c.relaunch, f.calls)
+			}
+			us := unitRecords(closeRecords(t, actx, p))
+			if c.relaunch && (len(us) != 1 || us[0].Result["exit_status"] != float64(75)) || !c.relaunch && len(us) != 0 {
+				t.Errorf("unit records %+v", us)
+			}
+		})
+	}
+}
+
+func TestCapacityLoadSuperviseParam(t *testing.T) {
+	base := map[string]string{"step": "1x", "volumes": "v1", "lbas": "0", "load_blocks": "8", "cut_every": "4", "duration": "10s", "inflight": "1"}
+	for raw, want := range map[string]any{"": false, "false": false, "true": true, "yes": "supervise \"yes\": true or false"} {
+		p := maps.Clone(base)
+		if raw != "" {
+			p["supervise"] = raw
+		}
+		c, err := capacityParse(tr.Action{Action: "v3_capacity_load", Params: p})
+		switch w := want.(type) {
+		case bool:
+			if err != nil || c.supervise != w {
+				t.Errorf("supervise %q: %v %v, want %v", raw, c.supervise, err, w)
+			}
+		case string:
+			if err == nil || !strings.Contains(err.Error(), w) {
+				t.Errorf("supervise %q: %v, want %q", raw, err, w)
+			}
+		}
 	}
 }

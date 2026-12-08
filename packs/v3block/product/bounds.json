@@ -700,6 +700,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "capacity_load.go: capacityPoll time.Second #2",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
     "value": "100ms",
     "basis": "unmeasured"

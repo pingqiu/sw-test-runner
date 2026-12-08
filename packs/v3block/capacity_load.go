@@ -50,6 +50,13 @@ package v3block
 // load after it run on full only); otherwise the achieved rate (the
 // baseline's save_as).
 //
+// supervise true plays the holder's unit (faults.go supervise) through the
+// window: every capacitySupervise one pass relaunches each held volume's
+// holder that exited by itself with a restartable status, RestartSec after
+// its exit, recorded as unit_restart. A load that runs through a holder net
+// cut and its heal needs it: in production the unit relaunches a holder the
+// cut made exit.
+//
 // A runner error of an operation stops new starts; the summary is still
 // written, then the error answered.
 
@@ -58,6 +65,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -72,6 +80,10 @@ const (
 	// capacityPoll is how often the until-full load reads the history for
 	// the first full answer: the hold starts at most this late.
 	capacityPoll = time.Second
+	// capacitySupervise is how often supervise true looks for an exited
+	// holder: a relaunch is due RestartSec after the exit, and a pass
+	// waits for it, so it starts at most this late.
+	capacitySupervise = time.Second
 	// capacityFullCode is the cut's answer on a full store (the overload
 	// judge's FULL_CODE).
 	capacityFullCode = "remote_full"
@@ -94,6 +106,7 @@ type capConfig struct {
 	until      bool
 	hold       time.Duration
 	fillMax    time.Duration
+	supervise  bool
 }
 
 func capacityParse(act tr.Action) (capConfig, error) {
@@ -136,6 +149,13 @@ func capacityParse(act tr.Action) (capConfig, error) {
 		if c.cutTimeout, err = strconv.Atoi(raw); err != nil || c.cutTimeout < 1 || c.cutTimeout > capacityCutTimeoutMax {
 			return c, fmt.Errorf("cut_timeout_seconds %q: 1..%d", raw, capacityCutTimeoutMax)
 		}
+	}
+	switch raw := get("supervise"); raw {
+	case "", "false":
+	case "true":
+		c.supervise = true
+	default:
+		return c, fmt.Errorf("supervise %q: true or false", raw)
 	}
 	switch raw := get("cut_first"); raw {
 	case "", "false":
@@ -226,9 +246,23 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	} else {
 		close(watched)
 	}
+	supervised := make(chan struct{})
+	if cfg.supervise {
+		node, e, err := opConfig(actx, act, "v3_capacity_load")
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer close(supervised)
+			c.superviseLoop(wctx, node, e)
+		}()
+	} else {
+		close(supervised)
+	}
 	c.run(wctx, cfg.churnConfig, window, c.next)
 	cancel()
 	<-watched
+	<-supervised
 	elapsed := time.Since(start)
 
 	ops, lerr := log.ops()
@@ -279,6 +313,41 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		return map[string]string{"value": "not_full"}, nil
 	}
 	return map[string]string{"value": achieved}, nil
+}
+
+// superviseLoop runs supervise every capacitySupervise until ctx ends. A
+// pass works on its own copy of the run's vars, as an operation does, and
+// writes back what it changed (a relaunched holder's volume, the unit
+// policy read once) under the load's lock, so the steps after the load
+// see the new holder. A pass is never cut off by the window's end: a
+// launch it started is always recorded. A pass's error is a runner error.
+func (c *capLoad) superviseLoop(ctx context.Context, node runner, e opEnv) {
+	tick := time.NewTicker(capacitySupervise)
+	defer tick.Stop()
+	for {
+		local := *c.actx
+		c.mu.Lock()
+		before := maps.Clone(c.actx.Vars)
+		c.mu.Unlock()
+		local.Vars = maps.Clone(before)
+		err := e.supervise(context.WithoutCancel(ctx), &local, node)
+		c.mu.Lock()
+		for k, v := range local.Vars {
+			if before[k] != v {
+				c.actx.Vars[k] = v
+			}
+		}
+		c.mu.Unlock()
+		if err != nil {
+			c.runnerError("supervise: " + err.Error())
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // watchFull reads the history every capacityPoll until the first full
