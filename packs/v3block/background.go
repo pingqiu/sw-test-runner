@@ -27,6 +27,10 @@ package v3block
 //     private worker entries after stop. An entry remains until its stop
 //     actually joins, so a failed join cannot authorize cleanup.
 //
+//   mode join: names (space separated), wait_seconds per worker. Attempt
+//     every stop, then return "joined" only after all workers settle without
+//     error. A caller can gate teardown and history sealing on that token.
+//
 // A name is one per history: two runs never share a series.
 
 import (
@@ -79,6 +83,9 @@ func v3Background(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 	}
 	if actx.History == nil {
 		return nil, errors.New("v3_background: no history (typed operations run only with a run bundle)")
+	}
+	if optionalParam(act, "mode") == "join" {
+		return joinBackground(ctx, actx, act)
 	}
 	name := optionalParam(act, "name")
 	if !backgroundName.MatchString(name) {
@@ -153,8 +160,31 @@ func v3Background(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 		actx.Log("  v3_background: %s stopped (%s): %s", name, run.action, run.out["value"])
 		return map[string]string{"value": run.out["value"]}, nil
 	default:
-		return nil, fmt.Errorf("v3_background: mode %q: start or stop", mode)
+		return nil, fmt.Errorf("v3_background: mode %q: start, stop, check_settled or join", mode)
 	}
+}
+
+// joinBackground stops every named series, even if an earlier stop fails.
+// Its success token is the teardown and history-seal precondition.
+func joinBackground(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	names := strings.Fields(optionalParam(act, "names"))
+	if len(names) == 0 {
+		return nil, errors.New("v3_background: join needs names")
+	}
+	var errs []error
+	for _, name := range names {
+		stop := tr.Action{Node: act.Node, Params: map[string]string{
+			"mode": "stop", "name": name, "if_started": "true",
+			"wait_seconds": optionalParam(act, "wait_seconds"),
+		}}
+		if _, err := v3Background(ctx, actx, stop); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return map[string]string{"value": "stuck"}, fmt.Errorf("v3_background: join did not settle cleanly, preserving the fixture: %w", err)
+	}
+	return map[string]string{"value": "joined"}, nil
 }
 
 func checkBackgroundSettled(history *tr.History, names []string) (map[string]string, error) {
