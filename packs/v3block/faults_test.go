@@ -340,7 +340,7 @@ func TestRestartMasterThroughTheOwnershipScript(t *testing.T) {
 		t.Errorf("master state %+v", m)
 	}
 	recs := closeRecords(t, actx, p)
-	if len(recs) != 3 || recs[1].Verb != "master_serving" || recs[1].Result["kill_seq"] != nil ||
+	if len(recs) != 3 || recs[1].Verb != "master_answering" || recs[1].Result["kill_seq"] != nil ||
 		recs[2].Outcome != tr.OutcomeOK || recs[2].Result["pid"] != "88" {
 		t.Errorf("want serving evidence without an outage when the kill was not recorded: %+v", recs)
 	}
@@ -1101,7 +1101,7 @@ func TestHealthyAndMasterRestartSupervise(t *testing.T) {
 		t.Fatalf("%v %v", out, err)
 	}
 	recs = closeRecords(t, actx, p)
-	if len(recs) != 4 || recs[1].Verb != "master_serving" || recs[2].Kind != tr.HistoryComplete ||
+	if len(recs) != 4 || recs[1].Verb != "master_answering" || recs[2].Kind != tr.HistoryComplete ||
 		recs[3].Verb != "unit_restart" {
 		t.Errorf("records %+v", recs)
 	}

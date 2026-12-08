@@ -65,7 +65,7 @@ func recordMasterOutage(ctx context.Context, history *tr.History, killSeq uint64
 		if killSeq != 0 {
 			serving["kill_seq"] = killSeq
 		}
-		if err := history.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "master_serving", Result: serving}); err != nil {
+		if err := history.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "master_answering", Result: serving}); err != nil {
 			return err
 		}
 	}

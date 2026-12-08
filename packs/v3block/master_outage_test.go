@@ -117,7 +117,7 @@ func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 				switch {
 				case r.Verb == "kill" && r.Kind == tr.HistoryInvoke:
 					kill = r
-				case r.Verb == "master_serving":
+				case r.Verb == "master_answering":
 					serving = r
 				case r.Verb == "realized_outage":
 					outage = r
