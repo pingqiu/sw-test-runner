@@ -511,6 +511,36 @@ class V5MasterWindow(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
 
+    # With the master's accepting probe in the history (an observe
+    # master_accepting after the restart's invoke), the window ends at it +
+    # MASTER_ACCEPTING_SLACK_S, not at the restart's completion + 5 s.
+    def test_green_with_master_accepting_an_exit_within_its_slack_is_attributed(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        r.obs('master_accepting', 520, {'master': '127.0.0.1:1'}, client='runner')
+        restart(r, 540, exit_at=520 + sv.MASTER_ACCEPTING_SLACK_S - 0.5, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_with_master_accepting_an_exit_past_its_slack_is_unknown(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        r.obs('master_accepting', 520, {'master': '127.0.0.1:1'}, client='runner')
+        # inside the completion + 5 s window, but past accepting + its slack
+        restart(r, 540, exit_at=520 + sv.MASTER_ACCEPTING_SLACK_S + 1, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('outside every master-fault window', text(v))
+
+    def test_red_a_master_accepting_before_the_restart_does_not_end_the_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        r.obs('master_accepting', 505, {'master': '127.0.0.1:1'}, client='runner')  # before the restart's invoke
+        r.recs.sort(key=lambda x: x['mono_ns'])
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))  # the completion + 5 s window holds
+
     # The restart table (one control per row).
     def test_green_row1_a_master_reason_record_inside_a_window_is_typed(self):
         r = Run()
