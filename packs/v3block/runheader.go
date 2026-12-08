@@ -51,6 +51,19 @@ var runHeaderGiven = []string{"upgrade_back"}
 // cannot be read, refuses the step. product_contains itself is no param.
 var runHeaderCommitFiles = map[string]string{"product_contains_file": "product_contains"}
 
+// pinnedGoEnvFile names the file the pinned product build prints its Go
+// configuration to ($WORK/product.go-env); the header records its content
+// as product_go_env only when it is the pinned configuration
+// (pinnedProductGoEnv, the serving master's build pin, exactly); no file:
+// the field absent; other content refuses the step. product_go_env itself
+// is no param.
+const pinnedGoEnvFile, pinnedGoEnvField = "product_go_env_file", "product_go_env"
+
+// pinnedProductGoEnv is the Go configuration of a build of record: no
+// inherited GOFLAGS (an -overlay leaves a clean vcs stamp on code the tree
+// does not hold), no go env file, no workspace.
+const pinnedProductGoEnv = "GOFLAGS= GOENV=off GOWORK=off"
+
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
 
@@ -145,6 +158,21 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			ids = append(ids, c)
 		}
 		res[field] = ids
+	}
+	if _, ok := act.Params[pinnedGoEnvField]; ok {
+		return nil, fmt.Errorf("v3_run_header: %s is not a param: it is read from %s, the pinned build's output", pinnedGoEnvField, pinnedGoEnvFile)
+	}
+	if path, ok := act.Params[pinnedGoEnvFile]; ok {
+		raw, err := os.ReadFile(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return nil, fmt.Errorf("v3_run_header: %s %s: %v", pinnedGoEnvFile, path, err)
+		case strings.TrimSuffix(string(raw), "\n") != pinnedProductGoEnv:
+			return nil, fmt.Errorf("v3_run_header: %s %s is %q, not the pinned Go configuration %q", pinnedGoEnvFile, path, string(raw), pinnedProductGoEnv)
+		default:
+			res[pinnedGoEnvField] = pinnedProductGoEnv
+		}
 	}
 	for _, k := range runHeaderGiven {
 		if v, ok := act.Params[k]; ok {

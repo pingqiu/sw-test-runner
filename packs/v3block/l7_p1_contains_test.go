@@ -107,6 +107,8 @@ out="$WORK/product-contains"
 rm -f "$out" "$out.tmp"
 built=$(cat "$WORK/product.sha") || refuse "no product.sha"
 printf '%s\n' "$built" | grep -Eqx '[0-9a-f]{40}' || refuse "product.sha '$built' is not a commit id"
+goenv=$(cat "$WORK/product.go-env") || refuse "no product.go-env: the build's Go configuration is unknown"
+[ "$goenv" = "GOFLAGS= GOENV=off GOWORK=off" ] || refuse "the build's Go configuration '$goenv' is not the pinned one"
 for b in blockmaster blockvolume sw-block; do
   m=$(go version -m "$WORK/bin/$b" 2>&1) || refuse "go version -m $b: $m"
   rev=$(printf '%s\n' "$m" | awk '$1 == "build" && $2 ~ /^vcs[.]revision=/ { sub(/^vcs[.]revision=/, "", $2); print $2 }')

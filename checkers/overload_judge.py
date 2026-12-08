@@ -259,7 +259,8 @@ Records the judge reads (observe records unless named):
                    L-7 scenario's build probe (git merge-base --is-ancestor
                    against the build's commit, its binaries' clean vcs
                    stamp); [] verified none in, the field absent not probed.
-                   Exactly one run header carries it.
+                   Exactly one run header carries it, with product_go_env
+                   PRODUCT_GO_ENV (the pinned Go configuration) beside it.
   weed_version     {declared, version, output}: the store's version
                    (capacity VERSION)
   fault_apply / fault_restore (invoke and complete) of fault_key CUT_KEY:
@@ -302,6 +303,11 @@ FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writab
 # seaweedfs). A build contains it when the run header's product_contains
 # names it (written on the box from the built checkout).
 P1_MERGE_COMMIT = '3fe7854066236441f5c720d9922743585a5a172d'
+# The Go configuration of a build of record (the serving master's build pin):
+# no inherited GOFLAGS (an -overlay leaves a clean vcs stamp on code the tree
+# does not hold), no go env file, no workspace. P1 is read in only from a
+# header recording it beside product_contains.
+PRODUCT_GO_ENV = 'GOFLAGS= GOENV=off GOWORK=off'
 BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
 LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind
@@ -643,6 +649,9 @@ def p1_in(recs):
         return False, 'the build\'s contents were not probed (no run header carries product_contains): P1 not known in'
     if len(heads) > 1:
         return False, '%d run headers carry product_contains: the build\'s contents are ambiguous, P1 not known in' % len(heads)
+    if heads[0]['result'].get('product_go_env') != PRODUCT_GO_ENV:
+        return False, "the build's Go environment is not the pinned %r (product_go_env %r): P1 not known in" % (
+            PRODUCT_GO_ENV, heads[0]['result'].get('product_go_env'))
     got = heads[0]['result']['product_contains']
     if isinstance(got, list) and P1_MERGE_COMMIT in got:
         return True, 'P1 merge commit %s in the build' % P1_MERGE_COMMIT
