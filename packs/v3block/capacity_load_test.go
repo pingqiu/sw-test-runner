@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // capFake stands in for the typed write and cut: each call records one
@@ -582,11 +583,9 @@ func TestCapacityLoadRefusesBadParams(t *testing.T) {
 
 // supervise true: a pass of the load's unit relaunches a holder that exited
 // 75 and writes the new holder back to the run's vars (the steps after the
-// load see it); a holder that exited 78 is left alone. The context is
-// already over, so the loop runs exactly one pass.
+// load see it); a holder that exited 78 is left alone. The loop runs until
+// the first pass has read the exit, then is cancelled and settles at once.
 func TestCapacityLoadSuperviseRelaunchesBackIntoTheRun(t *testing.T) {
-	done, cancel := context.WithCancel(context.Background())
-	cancel()
 	for name, c := range map[string]struct {
 		status   int
 		wantPID  string
@@ -601,7 +600,22 @@ func TestCapacityLoadSuperviseRelaunchesBackIntoTheRun(t *testing.T) {
 			f := unitNode(exitAnswer(c.status, 10*time.Second))
 			l := &capLoad{actx: actx}
 			l.fail = make(chan struct{})
-			l.superviseLoop(done, f, e)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); l.superviseLoop(ctx, f, e) }()
+			wctx, stop := testkit.Deadline(t, context.Background(), 5*time.Second)
+			defer stop()
+			if err := testkit.Poll(wctx, 20*time.Millisecond, func(context.Context) (bool, error) {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return c.relaunch && vol1(t, actx).PID == "5555" || !c.relaunch && f.issued(oldExit), nil
+			}); err != nil {
+				t.Fatalf("the first pass did not get there: %v", err)
+			}
+			cancel()
+			if !l.settleSupervise(done, 2*time.Second) {
+				t.Fatal("the loop did not settle after its cancel")
+			}
 			if l.failed() {
 				t.Fatalf("runner error %v", l.errs)
 			}
@@ -616,6 +630,146 @@ func TestCapacityLoadSuperviseRelaunchesBackIntoTheRun(t *testing.T) {
 				t.Errorf("unit records %+v", us)
 			}
 		})
+	}
+}
+
+// heldNode holds the first command containing match until release, or,
+// with honor, until its context ends: a remote command that hangs. life
+// (the test's deadline) ends a hold that ignores its context.
+type heldNode struct {
+	runner
+	match   string
+	honor   bool
+	life    context.Context
+	release chan struct{}
+	entered chan struct{}
+	once    sync.Once
+}
+
+func newHeldNode(life context.Context, inner runner, match string, honor bool) *heldNode {
+	return &heldNode{runner: inner, match: match, honor: honor, life: life, release: make(chan struct{}), entered: make(chan struct{})}
+}
+
+func (h *heldNode) hold(ctx context.Context, cmd string) error {
+	if !strings.Contains(cmd, h.match) {
+		return nil
+	}
+	h.once.Do(func() { close(h.entered) })
+	if !h.honor {
+		select {
+		case <-h.release:
+		case <-h.life.Done():
+		}
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.release:
+		return nil
+	}
+}
+
+func (h *heldNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if err := h.hold(ctx, cmd); err != nil {
+		return "", "", -1, err
+	}
+	return h.runner.Run(ctx, cmd)
+}
+
+func (h *heldNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	if err := h.hold(ctx, cmd); err != nil {
+		return "", "", -1, err
+	}
+	return h.runner.RunRoot(ctx, cmd)
+}
+
+// No pass starts once the load's window has ended.
+func TestCapacityLoadSuperviseStartsNoPassAfterTheWindow(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	exited(t, actx)
+	f := unitNode(exitAnswer(75, 10*time.Second))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l := &capLoad{actx: actx}
+	l.fail = make(chan struct{})
+	l.superviseLoop(ctx, f, e)
+	if len(f.calls) != 0 || vol1(t, actx).PID != "4242" {
+		t.Errorf("a pass ran after the cancel: %v", f.calls)
+	}
+}
+
+// A pass held in a remote command that honors its context ends with the
+// window: the load settles within its bound, not the command's.
+func TestCapacityLoadSuperviseHeldPassEndsOnTheWindow(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	exited(t, actx)
+	life, stop := testkit.Deadline(t, context.Background(), 10*time.Second)
+	defer stop()
+	h := newHeldNode(life, unitNode(exitAnswer(75, 10*time.Second)), "/proc/4242", true)
+	defer close(h.release)
+	l := &capLoad{actx: actx}
+	l.fail = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); l.superviseLoop(ctx, h, e) }()
+	select {
+	case <-h.entered:
+	case <-life.Done():
+		t.Fatal("the pass never reached the held command")
+	}
+	start := time.Now()
+	cancel()
+	if !l.settleSupervise(done, 2*time.Second) {
+		t.Fatal("a cancelled pass did not settle")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("settled %s after the cancel", took)
+	}
+	if l.failed() || vol1(t, actx).PID != "4242" {
+		t.Errorf("errors %v, pid %s", l.errs, vol1(t, actx).PID)
+	}
+}
+
+// A pass held in a command that ignores its context is stuck: the settle
+// answers false on its bound with a runner error, and the relaunch the pass
+// makes once released is not written back into the run's vars.
+func TestCapacityLoadSuperviseStuckPassIsNotWrittenBack(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	exited(t, actx)
+	inner := unitNode(exitAnswer(75, 10*time.Second))
+	life, stop := testkit.Deadline(t, context.Background(), 10*time.Second)
+	defer stop()
+	h := newHeldNode(life, inner, "/proc/4242", false)
+	l := &capLoad{actx: actx}
+	l.fail = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); l.superviseLoop(ctx, h, e) }()
+	select {
+	case <-h.entered:
+	case <-life.Done():
+		t.Fatal("the pass never reached the held command")
+	}
+	cancel()
+	start := time.Now()
+	if l.settleSupervise(done, 200*time.Millisecond) {
+		t.Fatal("a held pass settled")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("the settle took %s, its bound is 200ms", took)
+	}
+	if !l.failed() || !strings.Contains(strings.Join(l.errs, " "), "stuck") {
+		t.Errorf("errors %v, want a stuck runner error", l.errs)
+	}
+	close(h.release)
+	select {
+	case <-done:
+	case <-life.Done():
+		t.Fatal("the released pass did not end")
+	}
+	if pid := vol1(t, actx).PID; pid != "4242" {
+		t.Errorf("a stuck pass wrote pid %s back", pid)
 	}
 }
 
