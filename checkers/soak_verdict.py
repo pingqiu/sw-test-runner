@@ -1650,7 +1650,42 @@ def _unread_counts(node):
                 yield from _unread_counts(v)
 
 
-def judge_rg_short(checks):
+def rg_run_series(history, product=None):
+    """The series RG owes for this run, from the same source RG reads: the
+    product reader's RESOURCE_SAMPLE_VERB records and RESOURCE_SERIES, each
+    series one (name, owner) with history_check's _rg_owner, a numeric value
+    making a point. Returns (series names in the reader's order, the set of
+    (name, owner) the run's samples hold, the samples' recorded span in
+    seconds: first to last sample on the history's clock)."""
+    if hc.PRODUCT is None:
+        hc.load_product(product or hc.DEFAULT_PRODUCT)
+    prod = hc.PRODUCT
+    names = tuple(sp[2] for sp in prod.RESOURCE_SERIES)
+    series, lo, hi = set(), None, None
+    with open_history(history) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or r.get('kind') != 'observe' or r.get('verb') != prod.RESOURCE_SAMPLE_VERB:
+                continue
+            t = r.get('mono_ns')
+            if isinstance(t, int):
+                lo = t if lo is None else min(lo, t)
+                hi = t if hi is None else max(hi, t)
+            res = r.get('result') or {}
+            for kind, owner_f, name, field, _, _, _ in prod.RESOURCE_SERIES:
+                v = res.get(field)
+                if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    series.add((name, str(hc._rg_owner(res, owner_f))))
+    span = 0.0 if lo is None else (hi - lo) / 1e9
+    return names, series, span
+
+
+def judge_rg_short(checks, names, series):
     """The 1 h row's RG check: (accepted, [why not]). Accepted only when RG
     answered UNKNOWN, not blocked, every coverage finding is a series name's
     'no ... series with enough samples' and each name has at least one
@@ -1672,9 +1707,8 @@ def judge_rg_short(checks):
     findings = [str(x) for x in (v.get('findings') or [])]
     kinds = v.get('kinds') or []
     cov = v.get('coverage') if isinstance(v.get('coverage'), dict) else {}
-    names = sorted(k for k in cov if k not in RG_SHORT_COVERAGE_KEYS and isinstance(cov[k], dict) and 'judged' in cov[k])
-    if not names:
-        why.append('RG reports no series name in its coverage')
+    if not series:
+        why.append('the run holds no RG series: its samples carry no value RG reads')
     named = set()
     for i, x in enumerate(findings):
         kind = kinds[i] if i < len(kinds) else 'coverage'
@@ -1685,26 +1719,38 @@ def judge_rg_short(checks):
             named.add(m.group(1))
         else:
             why.append('RG %s finding other than the span: %s' % (kind, x[:160]))
+    owed = {}
+    for n, o in series:
+        owed[n] = owed.get(n, 0) + 1
     for n in names:
-        c = cov[n]
+        c = cov.get(n)
+        if not isinstance(c, dict):
+            why.append('RG reports no %s coverage: the run owes %d %s series' % (n, owed.get(n, 0), n))
+            continue
         if c.get('judged'):
             why.append('RG judged %d %s series' % (c['judged'], n))
-        if not c.get('not_judged'):
-            why.append('RG has no %s series at all (a missing series, not a short one)' % n)
+        if c.get('not_judged') != owed.get(n, 0):
+            why.append('RG counts %s %s series not judged, the run holds %d' % (c.get('not_judged'), n, owed.get(n, 0)))
         if n not in named:
             why.append('RG gives no span finding for %s' % n)
-    spans = 0
+    noted = []
     for x in findings:
         m = RG_SHORT_NOTE.match(x)
         if not m:
             continue
-        spans += 1
+        noted.append((m.group(1), m.group(2)))
         if float(m.group(4)) >= hc.RG_MIN_SPAN_H:
             why.append('RG series %s %s not judged with a span of %s h, not below %g h: short on points, not on span'
                        % (m.group(1), m.group(2), m.group(4), hc.RG_MIN_SPAN_H))
-    want = sum(int(cov[n].get('not_judged') or 0) for n in names)
-    if spans != want:
-        why.append('RG notes %d series not judged for the span, its coverage counts %d' % (spans, want))
+    dup = sorted({k for k in noted if noted.count(k) > 1})
+    if dup:
+        why.append('RG notes a series more than once: %s' % ', '.join('%s %s' % k for k in dup[:5]))
+    missing = sorted(set(series) - set(noted))
+    if missing:
+        why.append('RG gives no span note for the run\'s series %s' % ', '.join('%s %s' % k for k in missing[:5]))
+    extra = sorted(set(noted) - set(series))
+    if extra:
+        why.append('RG notes series the run does not hold: %s' % ', '.join('%s %s' % k for k in extra[:5]))
     for key in ('capped', 'uncovered'):
         if cov.get(key):
             why.append('RG %s: %s' % (key, '; '.join(str(x) for x in cov[key])[:200]))
@@ -1715,7 +1761,7 @@ def judge_rg_short(checks):
 
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
-          expectations=None, sampler_streams=None, session_volume=None, rg_short=False):
+          expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None):
     reasons = []
     rd = read(history)
     conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons,
@@ -1736,6 +1782,10 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         if window_s >= RG_SHORT_MAX_WINDOW_S:
             raise ValueError('rg_short: the window (%g s) is long enough for RG to judge (%g s): RG stays deciding'
                              % (window_s, RG_SHORT_MAX_WINDOW_S))
+        rg_names, rg_series, rg_span = rg_run_series(history, product)
+        if rg_span >= RG_SHORT_MAX_WINDOW_S:
+            raise ValueError('rg_short: the run\'s samples span %g s, long enough for RG to judge (%g s), whatever the '
+                             'window given (%g s): RG stays deciding' % (rg_span, RG_SHORT_MAX_WINDOW_S, window_s))
         names = [c for c in names if c != 'RG']
         required = tuple(c for c in REQUIRED_CHECKERS if c != 'RG')
     short = [c for c in required if c not in names]
@@ -1749,9 +1799,10 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
     table, fails, unknowns, findings = judge_checkers(checks, names, reasons)
     rg_row = None
     if rg_short:
-        ok, why = judge_rg_short(checks)
+        ok, why = judge_rg_short(checks, rg_names, rg_series)
         rg_row = {'line': RG_SHORT_LINE, 'accepted': ok, 'why': why, 'growth_evidence': False,
-                  'max_window_seconds': RG_SHORT_MAX_WINDOW_S}
+                  'max_window_seconds': RG_SHORT_MAX_WINDOW_S, 'recorded_span_seconds': rg_span,
+                  'series': sorted('%s %s' % k for k in rg_series)}
         if ok:
             table['RG'] = 'NOT_JUDGEABLE_1H'
             reasons.append(RG_SHORT_LINE)
@@ -1829,6 +1880,7 @@ def main(argv):
                    help='the sampler streams the scenario declares, space separated: kind, or kind@N for slots 0..N-1')
     p.add_argument('--session-volume', required=True,
                    help='the session\'s declared volume: the one volume whose product calls carry no expectation row')
+    p.add_argument('--product', help='the product directory RG read (history_check.py --product); default the runner\'s')
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row: RG reported, not deciding, and required to be UNKNOWN for the span alone '
                         '(refused on a window RG can judge)')
@@ -1836,7 +1888,8 @@ def main(argv):
     a = p.parse_args(argv)
     try:
         v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
-                  a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short)
+                  a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short,
+                  product=a.product)
     except ValueError as e:
         print('soak verdict: refused: %s' % e, file=sys.stderr)
         return 2

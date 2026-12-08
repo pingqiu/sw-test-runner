@@ -2003,7 +2003,9 @@ class RgShortRow(unittest.TestCase):
                            capture_output=True, check=False)
             with open(out, encoding='utf-8') as fh:
                 self.assertEqual(json.load(fh)['RG']['verdict'], 'UNKNOWN')
-            ok, why = sv.judge_rg_short(out)
+            names, series, span = sv.rg_run_series(hist)
+            self.assertEqual(len(series), 6)
+            ok, why = sv.judge_rg_short(out, names, series)
             self.assertTrue(ok, why)
         finally:
             shutil.rmtree(d)
