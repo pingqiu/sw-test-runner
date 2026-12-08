@@ -4406,11 +4406,11 @@
   },
   {
     "id": "soak_verdict.py: MASTER_EXIT_SLACK_S",
-    "value": "5s",
+    "value": "8s",
     "basis": "unmeasured"
   },
   {
-    "id": "soak_verdict.py: MASTER_ACCEPTING_SLACK_S",
+    "id": "soak_verdict.py: MASTER_ANSWERING_SLACK_S",
     "value": "1s",
     "basis": "unmeasured"
   },

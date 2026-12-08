@@ -102,16 +102,26 @@ class Run:
                   'outcome': outcome, 'result': result}, at + dt)
         return inv['seq']
 
-    def runner_op(self, opname, verb, args, at, done_at):
+    def runner_op(self, opname, verb, args, at, done_at, outcome='ok'):
         inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': opname, 'verb': verb, 'args': args}, at)
-        self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': opname, 'verb': verb, 'outcome': 'ok',
-                  'result': {}}, done_at)
+        if done_at is not None:
+            self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': opname, 'verb': verb, 'outcome': outcome,
+                      'result': {}}, done_at)
+        return inv['seq']
 
-    def master_fault(self, kill_at, restart_at, restarted_at):
+    def master_fault(self, kill_at, restart_at, restarted_at, kill='ok', restart='ok'):
         """A runner kill of the master and its restart: the master-fault
         window runs from the kill's invoke to the restart's completion."""
-        self.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, kill_at, kill_at + 0.01)
-        self.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, restart_at, restarted_at)
+        self.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, kill_at, kill_at + 0.01,
+                       outcome=kill)
+        return self.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, restart_at, restarted_at, outcome=restart)
+
+    def answering(self, restart_seq, at, recorded_at=None, **res):
+        """The master's answering probe record for the restart restart_seq:
+        the master answered an RPC at answering_mono_ns (at)."""
+        res = dict({'process': 'blockmaster', 'restart_seq': restart_seq, 'answering_mono_ns': self.base + int(at * S),
+                    'witness': 'rpc'}, **res)
+        return self.obs('master_answering', at if recorded_at is None else recorded_at, res, client='runner')
 
     def drop(self, lo, hi, pred=lambda r: True):
         """Remove the records in [lo, hi) seconds that pred selects."""
@@ -511,35 +521,98 @@ class V5MasterWindow(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
 
-    # With the master's accepting probe in the history (an observe
-    # master_accepting after the restart's invoke), the window ends at it +
-    # MASTER_ACCEPTING_SLACK_S, not at the restart's completion + 5 s.
-    def test_green_with_master_accepting_an_exit_within_its_slack_is_attributed(self):
+    # With the master's answering probe in the history (an observe
+    # master_answering after the restart's invoke), the window ends at it +
+    # MASTER_ANSWERING_SLACK_S, not at the restart's completion + its slack.
+    def test_green_with_master_answering_an_exit_within_its_slack_is_attributed(self):
         r = Run()
-        r.master_fault(500, 510, 530)
-        r.obs('master_accepting', 520, {'master': '127.0.0.1:1'}, client='runner')
-        restart(r, 540, exit_at=520 + sv.MASTER_ACCEPTING_SLACK_S - 0.5, reason='lease_expired')
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        restart(r, 540, exit_at=520 + sv.MASTER_ANSWERING_SLACK_S - 0.5, reason='lease_expired')
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
 
-    def test_red_with_master_accepting_an_exit_past_its_slack_is_unknown(self):
+    def test_red_with_master_answering_an_exit_past_its_slack_is_unknown(self):
         r = Run()
-        r.master_fault(500, 510, 530)
-        r.obs('master_accepting', 520, {'master': '127.0.0.1:1'}, client='runner')
-        # inside the completion + 5 s window, but past accepting + its slack
-        restart(r, 540, exit_at=520 + sv.MASTER_ACCEPTING_SLACK_S + 1, reason='lease_expired')
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        # inside the completion + slack window, but past answering + its slack
+        restart(r, 540, exit_at=520 + sv.MASTER_ANSWERING_SLACK_S + 1, reason='lease_expired')
         v = r.judge(untyped_share=1.0)
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('outside every master-fault window', text(v))
 
-    def test_red_a_master_accepting_before_the_restart_does_not_end_the_window(self):
+    def test_red_a_master_answering_for_another_restart_does_not_end_the_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs + 100, 520, recorded_at=531)  # names a restart this window does not hold
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))  # the completion + slack window holds
+
+    def test_red_a_master_answering_without_its_mono_ns_does_not_end_the_window(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        rec = r.answering(rs, 520, recorded_at=531)
+        del rec['result']['answering_mono_ns']
+        restart(r, 540, exit_at=533, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))  # the completion + slack window holds
+
+    # A window opens only for a kill and a restart that both answered ok.
+    def test_red_a_refused_kill_and_restart_open_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530, kill='refused', restart='refused')
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('lease_expired outside every master-fault window', text(v))
+
+    def test_red_a_refused_kill_opens_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530, kill='refused')
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_restart_with_an_unknown_answer_opens_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, 530, restart='unknown')
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_restart_never_answered_opens_no_window(self):
+        r = Run()
+        r.master_fault(500, 510, None)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_green_soak3s_latest_exit_after_a_completion_is_inside_its_slack(self):
         r = Run()
         r.master_fault(500, 510, 530)
-        restart(r, 540, exit_at=533, reason='lease_expired')
-        r.obs('master_accepting', 505, {'master': '127.0.0.1:1'}, client='runner')  # before the restart's invoke
-        r.recs.sort(key=lambda x: x['mono_ns'])
+        restart(r, 545, exit_at=530 + 7.141, reason='lease_expired')  # soak 3's latest
         v = r.judge()
-        self.assertEqual(v['verdict'], 'PASS', text(v))  # the completion + 5 s window holds
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    # The slack each attributed window used is printed.
+    def test_green_the_note_prints_the_completion_slack_used(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        restart(r, 540, exit_at=529, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('restart completion + %d s' % sv.MASTER_EXIT_SLACK_S, text(v))
+
+    def test_green_the_note_prints_the_answering_slack_used(self):
+        r = Run()
+        rs = r.master_fault(500, 510, 530)
+        r.answering(rs, 520, recorded_at=531)
+        restart(r, 540, exit_at=520.5, reason='lease_expired')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('master_answering + %d s' % sv.MASTER_ANSWERING_SLACK_S, text(v))
 
     # The restart table (one control per row).
     def test_green_row1_a_master_reason_record_inside_a_window_is_typed(self):

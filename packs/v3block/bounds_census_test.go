@@ -846,8 +846,8 @@ var checkerConsts = []struct{ file, name string }{
 	// The soak verdict's slack after a master restart's completion within
 	// which a holder's exit 75 is attributed to that master fault (V5).
 	{"soak_verdict.py", "MASTER_EXIT_SLACK_S"},
-	// The same after the master's accepting probe (provisional).
-	{"soak_verdict.py", "MASTER_ACCEPTING_SLACK_S"},
+	// The same after the master's answering probe (provisional).
+	{"soak_verdict.py", "MASTER_ANSWERING_SLACK_S"},
 }
 
 // checkerBounds lists checkerConsts' values, as "<n>s", by file and name; a

@@ -146,11 +146,14 @@ Validity conditions (the soak model's text, then how it is read here):
       The share is untyped / counted (0 when none). A unit_restart is
       typed by the restart table (attribute_restarts): its reason is the
       holder's last-exit record (the unit reads it, unit_restart.reason);
-      a master-fault window runs from the runner's kill of the blockmaster
-      to its master_accepting record (the master's accepting probe, after
-      the restart's invoke) + MASTER_ACCEPTING_SLACK_S (1 s, provisional),
-      or with no such record to its restart's completion +
-      MASTER_EXIT_SLACK_S (5 s, measured on soak 3), many to one. A reason outside the 75 class: typed by it. A
+      a master-fault window opens only for a kill and a restart of the
+      blockmaster that both answered ok in the history (a refused, failed
+      or unanswered one opens none); it runs from the kill's invoke to the
+      master_answering record for that restart (the master's answering
+      probe: restart_seq, answering_mono_ns) + MASTER_ANSWERING_SLACK_S (1
+      s, provisional), or with no such record to the restart's completion
+      + MASTER_EXIT_SLACK_S (8 s, unmeasured), many to one; the
+      slack each window used is printed. A reason outside the 75 class: typed by it. A
       master-explained reason (MASTER_REASONS) with exit 75 inside a
       window: typed. The same outside every window: UNKNOWN, named (the
       renewal signal). Another 75-class reason: UNKNOWN. No reason, exit
@@ -253,18 +256,21 @@ PREFLIGHT_VERB = 'capacity_preflight'
 UNIT_RESTART_VERB = 'unit_restart'
 # A holder's exit after a runner restart of the blockmaster: status 75 (the
 # holder's exit when its master connection is lost), within the master-fault
-# window or this many seconds after the master restart completed. Measured:
-# soak 3 (24 h, 323 master restarts), 968 of 1002 relaunched exits within 5 s
-# of a restart completion. A wider slack types more exits: it is never
-# doubled for margin.
-MASTER_EXIT_SLACK_S = 5
+# window or this many seconds after the master restart completed, used only
+# when no master_answering record ends the window. Unmeasured: soak 3 (24 h,
+# 323 master restarts) had 968 of 1002 relaunched exits within 5 s of a
+# restart completion and its latest at 7.141 s; 8 s covers that maximum, with
+# no margin derived from it. A wider slack types more exits: it is never
+# widened for margin.
+MASTER_EXIT_SLACK_S = 8
 MASTER_EXIT_STATUS = 75
-# With the master's accepting probe in the history (an observe
-# master_accepting after the master restart's invoke), a window ends at it +
-# this slack instead of the restart's completion + MASTER_EXIT_SLACK_S.
+# With the master's answering probe in the history (an observe
+# master_answering after the master restart's invoke: the master answered an
+# RPC at its mono_ns), a window ends at it + this slack instead of the
+# restart's completion + MASTER_EXIT_SLACK_S.
 # Provisional, to be measured on the first run with the probe.
-MASTER_ACCEPTING_SLACK_S = 1
-MASTER_ACCEPTING_VERB = 'master_accepting'
+MASTER_ANSWERING_SLACK_S = 1
+MASTER_ANSWERING_VERB = 'master_answering'
 # The holder's 75-class last-exit reasons a master fault explains (the
 # product's registry, cmd/blockvolume/last_exit.go): inside a master-fault
 # window they are typed by it; outside every window (lease_expired with the
@@ -365,7 +371,10 @@ class Reading:
         self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
         self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
-        self.master_faults = []       # [start ns, end ns or None, the kill's seq, master_accepting ns or None, restart invoked]
+        # [start ns, end ns or None, the kill's seq, answering_mono_ns or None, the restart's seq or None,
+        #  the kill answered ok, the restart answered ok]
+        self.master_faults = []
+        self._master_kills = set()    # seqs of master kill invokes (an ok answer lets the window open)
         self.unit_restarts = []       # (exit mono_ns, exit_status, seq, volume, reason) of each unit_restart
         self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
         self.header = {}              # the run_header fields (the later record wins)
@@ -456,17 +465,29 @@ class Reading:
         if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS and isinstance(t, int) \
                 and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
             if not self.master_faults or self.master_faults[-1][1] is not None:
-                self.master_faults.append([t, None, r.get('seq'), None, False])
+                self.master_faults.append([t, None, r.get('seq'), None, None, False, False])
+            if verb == 'kill':
+                self._master_kills.add(r.get('seq'))
             if verb == 'restart':
                 self._master_restarts.add(r.get('seq'))
-                self.master_faults[-1][4] = True
-        if kind == 'observe' and verb == MASTER_ACCEPTING_VERB and isinstance(t, int) and self.master_faults \
-                and self.master_faults[-1][4] and self.master_faults[-1][3] is None:
-            self.master_faults[-1][3] = t
+                self.master_faults[-1][4] = r.get('seq')
+        if kind == 'observe' and verb == MASTER_ANSWERING_VERB:
+            # The probe's record names the restart it answers for (restart_seq)
+            # and when the master answered (answering_mono_ns).
+            at = res.get('answering_mono_ns')
+            for f in self.master_faults:
+                if f[4] is not None and f[4] == res.get('restart_seq') and f[3] is None \
+                        and isinstance(at, int) and not isinstance(at, bool):
+                    f[3] = at
+        if kind == 'complete' and r.get('of') in self._master_kills:
+            self._master_kills.discard(r.get('of'))
+            if self.master_faults and r.get('outcome') == 'ok':
+                self.master_faults[-1][5] = True
         if kind == 'complete' and r.get('of') in self._master_restarts and isinstance(t, int):
             self._master_restarts.discard(r.get('of'))
             if self.master_faults and self.master_faults[-1][1] is None:
                 self.master_faults[-1][1] = t
+                self.master_faults[-1][6] = r.get('outcome') == 'ok'
         if kind == 'invoke' and r.get('op') and module not in RUNNER_MODULES:
             self.invokes += 1
             if isinstance(t, int):
@@ -1070,10 +1091,11 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
 
 def attribute_restarts(rd):
     """Types each unit_restart by the restart table. A master-fault window
-    runs from the runner's kill of the blockmaster to its master_accepting
-    record (after the restart's invoke) + MASTER_ACCEPTING_SLACK_S, or with
-    none to its restart's completion + MASTER_EXIT_SLACK_S (open with no
-    completion), many to one.
+    opens only for a kill and a restart of the blockmaster that both
+    answered ok; it runs from the kill's invoke to the master_answering
+    record for that restart (its answering_mono_ns) +
+    MASTER_ANSWERING_SLACK_S, or with none to the restart's completion +
+    MASTER_EXIT_SLACK_S, many to one. Records the slack used per window.
       - a reason (the holder's last-exit record) outside the 75 class:
         typed by it;
       - a MASTER_REASONS reason, exit status 75, inside a window: typed
@@ -1086,15 +1108,20 @@ def attribute_restarts(rd):
       - no reason otherwise: UNKNOWN.
     Sets rd.restarts_untyped (its list, and the renewal signals); returns
     {fault seq: [(restart seq, 'record' | 'window, no record')]}."""
-    by_fault, untyped, renewal = {}, [], []
+    by_fault, untyped, renewal, slack = {}, [], [], {}
     for ex, status, seq, vol, why in rd.unit_restarts:
         hit = None
         if status == MASTER_EXIT_STATUS and isinstance(ex, int):
-            for a, b, kseq, acc, _ in rd.master_faults:
-                end = acc + MASTER_ACCEPTING_SLACK_S * S if acc is not None else (
-                    b + MASTER_EXIT_SLACK_S * S if b is not None else None)
-                if a <= ex and (end is None or ex <= end):
+            for a, b, kseq, acc, _, kill_ok, restart_ok in rd.master_faults:
+                if not (kill_ok and restart_ok):
+                    continue  # a refused, failed or unanswered kill or restart opens no window
+                if acc is not None:
+                    end, used = acc + MASTER_ANSWERING_SLACK_S * S, '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S)
+                else:
+                    end, used = b + MASTER_EXIT_SLACK_S * S, 'restart completion + %d s' % MASTER_EXIT_SLACK_S
+                if a <= ex <= end:
                     hit = kseq
+                    slack[kseq] = used
                     break
         if why and status != MASTER_EXIT_STATUS:
             continue
@@ -1111,6 +1138,7 @@ def attribute_restarts(rd):
     rd.restarts_untyped = len(untyped)
     rd.restarts_untyped_list = untyped
     rd.renewal_signals = renewal
+    rd.fault_slack = slack
     return by_fault
 
 
@@ -1134,16 +1162,18 @@ def judge_v5(rd, share, reasons):
                unit_restarts_by_record=sum(1 for v in by_fault.values() for _, how in v if how == 'record'),
                unit_restarts_window_no_record=sum(1 for v in by_fault.values() for _, how in v if how != 'record'),
                renewal_signals=len(rd.renewal_signals),
-               master_exit_slack_seconds=MASTER_EXIT_SLACK_S)
+               master_exit_slack_seconds=MASTER_EXIT_SLACK_S,
+               master_answering_slack_seconds=MASTER_ANSWERING_SLACK_S,
+               window_slack_used={str(k): v for k, v in rd.fault_slack.items()})
     if by_fault:
         # Attributed, not acceptable in itself: the fault's seq is named so
         # the exits stay traceable to it, and how each was typed.
         reasons.append('V5 note: %d unit_restart(s) with exit %d attributed to master faults (inside the kill-to-restart '
-                       'window + %d s; %d by record, %d window, no record): %s'
-                       % (out['unit_restarts_attributed'], MASTER_EXIT_STATUS, MASTER_EXIT_SLACK_S,
+                       'window; %d by record, %d window, no record): %s'
+                       % (out['unit_restarts_attributed'], MASTER_EXIT_STATUS,
                           out['unit_restarts_by_record'], out['unit_restarts_window_no_record'],
-                          '; '.join('master fault seq %s: %d (unit_restart seq %s)'
-                                    % (k, len(v), ', '.join('%s %s' % x for x in v[:MAX_NAMED]) + (', ...' if len(v) > MAX_NAMED else ''))
+                          '; '.join('master fault seq %s (to %s): %d (unit_restart seq %s)'
+                                    % (k, rd.fault_slack[k], len(v), ', '.join('%s %s' % x for x in v[:MAX_NAMED]) + (', ...' if len(v) > MAX_NAMED else ''))
                                     for k, v in sorted(by_fault.items(), key=lambda kv: str(kv[0]))[:MAX_LISTED])))
     f = []
     if rd.restarts_untyped:
