@@ -18,13 +18,16 @@ import (
 // the resolve reply becomes available only at answerAt. No product runs.
 type masterWireNode struct {
 	*fakeNode
-	url string
+	url         string
+	now         func() int64
+	probeStarts *[]int64
 }
 
 func (n masterWireNode) Run(ctx context.Context, command string) (string, string, int, error) {
 	if !strings.Contains(command, "v3ctl resolve") {
 		return n.fakeNode.Run(ctx, command)
 	}
+	*n.probeStarts = append(*n.probeStarts, n.now())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, n.url, nil)
 	if err != nil {
 		return "", "", 3, err
@@ -93,13 +96,16 @@ func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 
 			actx, historyPath, e := faultSetup(t)
 			e.master = listener.Addr().String()
+			var probeStarts []int64
 			node := masterWireNode{fakeNode: (&fakeNode{}).
 				on("kill -KILL", ok("sent "+cmdline(masterArgv)+"\n")).
 				on("/proc/77", ok("absent\n")).
 				on("cat /w/owned", ok(masterLedger), ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
 				on("/own.sh spawn", ok("88\n")).
 				on("/proc/88", ok("start 800\n")),
-				url: "http://" + listener.Addr().String(),
+				url:         "http://" + listener.Addr().String(),
+				now:         actx.History.Now,
+				probeStarts: &probeStarts,
 			}
 			if out, err := e.kill(ctx, actx, node, "blockmaster", time.Second); err != nil || out["value"] != tr.OutcomeOK {
 				t.Fatalf("kill: %v %v", out, err)
@@ -135,6 +141,13 @@ func TestFaultRestartRecordsFirstMasterReplyOrTypedUnknown(t *testing.T) {
 					t.Fatalf("restart did not wait for the reply: out=%v serving=%+v", out, serving)
 				}
 				stamp, ok := serving.Result["answering_mono_ns"].(float64)
+				start, hasStart := serving.Result["probe_start_mono_ns"].(float64)
+				if !hasStart || len(probeStarts) < 2 ||
+					start <= float64(probeStarts[len(probeStarts)-2]) ||
+					start > float64(probeStarts[len(probeStarts)-1]) || start > stamp ||
+					outage.Result["probe_start_mono_ns"] != nil {
+					t.Fatalf("expected the successful probe's start on master_answering only: %+v %+v", serving, outage)
+				}
 				if !ok || stamp < float64(3*time.Second) ||
 					outage.Result["answering_mono_ns"] != stamp || outage.Result["duration_ns"] != stamp-float64(kill.MonoNs) ||
 					outage.Result["exceeds_max_seconds"] != false {
@@ -157,7 +170,7 @@ func TestRealizedOutageMarksAnAnsweredRestartOverTheBound(t *testing.T) {
 	actx, historyPath, _ := faultSetup(t)
 	ctx := declared.WithOp(t.Context(), declared.OpRef{History: actx.History, Seq: 12})
 	killAt := actx.History.Now() - int64(time.Duration(genOutage.maxSeconds+1)*time.Second)
-	if err := recordMasterOutage(ctx, actx.History, 4, killAt, tr.OutcomeOK, nil); err != nil {
+	if err := recordMasterOutage(ctx, actx.History, 4, killAt, actx.History.Now(), tr.OutcomeOK, nil); err != nil {
 		t.Fatal(err)
 	}
 	recs := closeRecords(t, actx, historyPath)

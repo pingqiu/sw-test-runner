@@ -232,8 +232,11 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 			return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 		}
 		killSeq, killMonoNs := p.KillSeq, p.KillMonoNs
-		outcome, result := e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, check)
-		if err := recordMasterOutage(ctx, actx.History, killSeq, killMonoNs, outcome, result); err != nil {
+		var probeStart int64
+		outcome, result := e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, func(start int64) {
+			probeStart = start
+		}, check)
+		if err := recordMasterOutage(ctx, actx.History, killSeq, killMonoNs, probeStart, outcome, result); err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 		}
 		return outcome, result
@@ -257,7 +260,7 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 // carries every goroutine's stack (the log stays in the run's bundle). A
 // stall file makes the restart unknown, the stall named and recorded as an
 // observation (verb stall), whatever spawn answered.
-func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, checkDir ...string) (string, map[string]any) {
+func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, onAnswer func(int64), checkDir ...string) (string, map[string]any) {
 	if e.ownScript == "" || e.work == "" || e.owner == "" {
 		return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
 	}
@@ -360,9 +363,13 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 		p.save(actx)
 	}
 	vol := firstOf(strings.Fields(actx.Vars[specOrderVar]))
-	if why := waitMasterServing(ctx, node, e, p, vol, bound); why != "" {
+	probeStart, why := waitMasterServing(ctx, node, e, p, vol, bound, actx.History.Now)
+	if why != "" {
 		res["detail"], res["code"] = why, "master_answering_unconfirmed"
 		return tr.OutcomeUnknown, res
+	}
+	if onAnswer != nil {
+		onAnswer(probeStart)
 	}
 	return tr.OutcomeOK, res
 }

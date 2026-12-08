@@ -353,7 +353,7 @@ func (e opEnv) restartFrozen(ctx context.Context, actx *tr.ActionContext, node r
 			p.save(actx)
 			return out, res
 		}
-		return e.restartMaster(ctx, actx, node, p, bound, 5, "") // the stall watch is the live one's (not frozen)
+		return e.restartMaster(ctx, actx, node, p, bound, 5, "", nil) // the stall watch is the live one's (not frozen)
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)

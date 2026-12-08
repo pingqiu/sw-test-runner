@@ -23,7 +23,7 @@ func (p *faultProc) markMasterKill(ctx context.Context) {
 
 // Like the startup serving wait, resolve must obtain an answer. Each call
 // uses at most ten seconds and is capped by the remaining readiness bound.
-func waitMasterServing(ctx context.Context, node runner, e opEnv, p *faultProc, volume string, bound time.Duration) string {
+func waitMasterServing(ctx context.Context, node runner, e opEnv, p *faultProc, volume string, bound time.Duration, now func() int64) (int64, string) {
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -32,7 +32,7 @@ func waitMasterServing(ctx context.Context, node runner, e opEnv, p *faultProc, 
 			if ctx.Err() != nil {
 				break
 			}
-			return "the restarted blockmaster is not running"
+			return 0, "the restarted blockmaster is not running"
 		}
 		call := min(10*time.Second, time.Until(deadline))
 		if call <= 0 {
@@ -40,26 +40,27 @@ func waitMasterServing(ctx context.Context, node runner, e opEnv, p *faultProc, 
 		}
 		probe, done := context.WithTimeout(ctx, call)
 		probeDeadline, _ := probe.Deadline()
+		start := now()
 		answered := masterResolveAnswers(probe, node, e, volume, call)
 		within := probe.Err() == nil && time.Now().Before(probeDeadline)
 		done()
 		if answered && within {
-			return ""
+			return start, ""
 		}
 		if !pause(ctx, 500*time.Millisecond) {
 			break
 		}
 	}
-	return fmt.Sprintf("the master did not answer within its readiness bound (%s)", bound)
+	return 0, fmt.Sprintf("the master did not answer within its readiness bound (%s)", bound)
 }
 
-func recordMasterOutage(ctx context.Context, history *tr.History, killSeq uint64, killMonoNs int64, outcome string, restart map[string]any) error {
+func recordMasterOutage(ctx context.Context, history *tr.History, killSeq uint64, killMonoNs, probeStart int64, outcome string, restart map[string]any) error {
 	stamp := history.Now()
 	op, _ := declared.OpOf(ctx)
 	if outcome == tr.OutcomeOK {
 		serving := map[string]any{
 			"process": "blockmaster", "restart_seq": op.Seq,
-			"answering_mono_ns": stamp, "witness": "v3ctl resolve",
+			"answering_mono_ns": stamp, "probe_start_mono_ns": probeStart, "witness": "v3ctl resolve",
 			"pid": restart["pid"], "pid_start": restart["pid_start"],
 		}
 		if killSeq != 0 {
