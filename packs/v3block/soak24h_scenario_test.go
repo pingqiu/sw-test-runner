@@ -11,6 +11,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 const soak24hScenario = "../../scenarios/v3block/soak-24h.yaml"
@@ -237,12 +238,12 @@ func TestSoak24hAlwaysPathLeavesTheVerdictItsBound(t *testing.T) {
 		if d, err := time.ParseDuration(a.Timeout); err == nil && d > 0 {
 			bound = d
 		}
-		// The step runs to its scaled bound on the engine's context: a
-		// context of its own ending then, never a raw sleep.
-		busy, cancel := context.WithTimeout(ctx, bound/alwaysScale)
-		<-busy.Done()
-		cancel()
-		if err := ctx.Err(); err != nil {
+		// The step runs to its scaled bound on the engine's context (a
+		// step the shared bound ends earlier answers its context's error).
+		begun := time.Now()
+		if err := testkit.Poll(ctx, time.Millisecond, func(context.Context) (bool, error) {
+			return time.Since(begun) >= bound/alwaysScale, nil
+		}); err != nil {
 			return nil, err
 		}
 		if name == "checkers" {
