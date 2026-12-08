@@ -1460,11 +1460,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: judge[4] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "unmeasured"
-  },
-  {
     "id": "l6-failover-storm.yaml: judge[5] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "unmeasured"
@@ -1476,6 +1471,11 @@
   },
   {
     "id": "l6-failover-storm.yaml: judge[7] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[8] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "unmeasured"
   },

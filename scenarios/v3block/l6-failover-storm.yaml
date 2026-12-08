@@ -555,16 +555,22 @@ phases:
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
-        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN" && touch "$WORK/teardown.certified"
 
   # The run's declared deviation in the history, the history closed, then
   # judged: the history checkers on the whole run, and the overload judge's
   # failover cell on baseline, 1x and 2x (each its own verdict file; exit 0
   # PASS, 1 FAIL, 3 UNKNOWN). The holder logs (WORK/vol, collected below
   # as volume-logs) feed observations.regrant_writer_busy_log only.
+  # First the gate: a run with a failed unit read or an uncertified
+  # teardown is not judged (v3_judgeable writes WORK/judgeable only when
+  # neither happened, else records not_judgeable); every checker and judge
+  # below then exits 3 (UNKNOWN) with no verdict file, while the history
+  # end and the collection still run.
   - name: judge
     always: true
     actions:
+      - {action: v3_judgeable, node: host}
       - action: v3_run_header
         node: host
         product_loop_interval: ""
@@ -586,7 +592,8 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         env.NA: "concurrent history: one-at-a-time precondition"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
+        env.WORK: "{{ work }}"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -595,7 +602,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-baseline.json"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$JUDGE" "$HIST" --step baseline --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-baseline.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -604,7 +611,7 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-1x.json"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$JUDGE" "$HIST" --step 1x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-1x.json"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
@@ -613,4 +620,4 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
         env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
-        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-2x.json"
+        cmd: test -e "$WORK/judgeable" || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; }; python3 -I "$JUDGE" "$HIST" --step 2x --cell failover --recovery-from fault_restore --budgets "$WORK/budgets.json" --product "$PRODUCT" --holder-logs "$WORK/vol" > "$OUT/overload-2x.json"

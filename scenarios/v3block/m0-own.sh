@@ -995,41 +995,50 @@ teardown)
   # systemd shows it carrying this run's tag (its Description,
   # "sw-test-runner TOKEN NAME"): a name another holds is never touched. One
   # whose state cannot be read, whose stop fails, or that is not inactive
-  # (or failed) after it, is not certified (rc=1).
-  units=""
+  # (or failed) after it, is not certified (rc=1). A holder is signalled
+  # below only once its unit is certified stopped (or gone): unit_ok holds
+  # those names, unit_names every unit's. With the admission not closed, or
+  # the units not read, no process is signalled at all (which are a unit's
+  # cannot be told), and the claim is kept.
+  units="" unit_ok=" " unit_names=" " units_known=1
   if ! { exec 8>> "$w/units.lock" && flock -w 30 8 && : > "$w/closing"; } 2> /dev/null; then
-    echo "m0-own: the unit admission of $w could not be closed: its units not certified" >&2; rc=1
+    echo "m0-own: the unit admission of $w could not be closed: its units not certified" >&2; rc=1; units_known=0
   fi
   exec 8>&-
   in_listing "$w" units
   case $? in
-    0) units=$(cat "$w/units") || { echo "m0-own: $w/units exists but cannot be read: not certified" >&2; rc=1; units=""; } ;;
+    0) units=$(cat "$w/units") || { echo "m0-own: $w/units exists but cannot be read: not certified" >&2; rc=1; units=""; units_known=0; } ;;
     1) units="" ;;
-    *) echo "m0-own: $w cannot be listed: its units not certified" >&2; rc=1; units="" ;;
+    *) echo "m0-own: $w cannot be listed: its units not certified" >&2; rc=1; units=""; units_known=0 ;;
   esac
   sctl=${OWN_SYSTEMCTL:-systemctl}
   while read -r u uname; do
     [ -n "$u" ] || continue
+    unit_names="$unit_names$uname "
     if ! load=$("$sctl" show -p LoadState --value "$u" 2> /dev/null) || ! desc=$("$sctl" show -p Description --value "$u" 2> /dev/null) || [ -z "$load" ]; then
       echo "m0-own: unit $u: its state cannot be read: not certified" >&2; rc=1; continue
     fi
     started=$(printf '%s\n' "$units" | awk -v u="$u" '$1 == "started" && $2 == u { f = 1 } END { print f + 0 }')
     if [ "$load" = not-found ]; then
-      echo "m0-own: unit $u already gone"; continue
+      echo "m0-own: unit $u already gone"; unit_ok="$unit_ok$uname "; continue
     fi
     if [ "$desc" != "sw-test-runner $tok $uname" ]; then
       if [ "$started" = 1 ]; then
         echo "m0-own: unit $u was started by this run but now carries \"$desc\": untouched, not certified" >&2; rc=1
       else
         echo "m0-own: unit $u is not this run's (\"$desc\"): untouched"
+        unit_ok="$unit_ok$uname "
       fi
       continue
     fi
     "$sctl" stop "$u" 2> /dev/null || { echo "m0-own: stop of unit $u failed: not certified" >&2; rc=1; continue; }
     "$sctl" reset-failed "$u" 2> /dev/null
-    case "$("$sctl" show -p ActiveState --value "$u" 2> /dev/null)" in
-      inactive|failed) echo "m0-own: stopped unit $u" ;;
-      *) echo "m0-own: unit $u not certified stopped" >&2; rc=1 ;;
+    if ! act=$("$sctl" show -p ActiveState --value "$u" 2> /dev/null); then
+      echo "m0-own: unit $u: its state after the stop cannot be read: not certified" >&2; rc=1; continue
+    fi
+    case "$act" in
+      inactive|failed) echo "m0-own: stopped unit $u"; unit_ok="$unit_ok$uname " ;;
+      *) echo "m0-own: unit $u not certified stopped ($act)" >&2; rc=1 ;;
     esac
   done <<< "$(printf '%s\n' "$units" | awk '$1 == "intent" && !seen[$2]++ { print $2, $3 }')"
   # Newest first: the run's own processes before the store they depend on.
@@ -1059,6 +1068,14 @@ teardown)
   while read -r pid st name; do
     [ -n "$pid" ] || continue
     [ "$name" = claim-holder ] && { holders+=("$pid $st"); continue; }
+    if [ "$units_known" = 0 ]; then
+      echo "m0-own: $name (pid $pid) not signalled: this run's units are not known, so its unit may start it again" >&2; rc=1; continue
+    fi
+    case "$unit_names" in *" $name "*)
+      case "$unit_ok" in *" $name "*) ;; *)
+        echo "m0-own: $name (pid $pid) not signalled: its unit is not certified stopped and would start it again" >&2; rc=1; continue ;;
+      esac ;;
+    esac
     stop_owned "$pid" "$st" "$name"
   done <<< "$list"
   # The kernel removes a deleted controller asynchronously: wait (bounded)

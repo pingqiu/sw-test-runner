@@ -243,8 +243,12 @@ Records the judge reads (observe records unless named):
                    an invoke and complete of verb write or read whose
                    invoke args carry "probe": true, of its volume
                    (v3_probe_series)
-  unit_restart     {volume, exit_status, ...}: the unit relaunched a holder
-                   that exited by itself (an exit and a relaunch)
+  unit_restart     {volume, exit_status, exit_ts, ...}: the unit relaunched a
+                   holder that exited by itself (an exit and a relaunch);
+                   a cut volume's is the cut's when exit_ts (the exit, on
+                   the history's clock) falls after the cut's invocation
+                   and by the heal (failover L2); no usable exit_ts is
+                   UNKNOWN
   holder_exit      {volume, exit_status, ...}: a holder's exit (an exit)
   kill (invoke)    a declared kill; its reach is the product's kill_scope
   attach / restart (invoke, completed ok): a launch of the volume's holder
@@ -1579,6 +1583,8 @@ def l2_failover(recs, lo, hi, budgets, interval, cut):
     fails, unknowns, notes = [], [], []
     vols = set(cut['volumes']) if cut else set()
     start = cut['inv']['mono_ns'] if cut else None
+    heal = (cut['heal_comp'] or cut['heal_inv']) if cut else None
+    end = heal['mono_ns'] if heal is not None else hi
     relaunched = {}
     for r in [r for r in recs if r['kind'] == 'observe' and r.get('verb') in EXIT_VERBS and lo <= r['mono_ns'] <= hi]:
         vol = exit_volume(r)
@@ -1587,7 +1593,15 @@ def l2_failover(recs, lo, hi, budgets, interval, cut):
         if last is not None and last[0] == 'kill':
             notes.append('exit of %s at seq %d after the declared kill seq %d' % (vol or '(no volume)', r['seq'], last[1]['seq']))
             continue
-        if vol in vols and r['verb'] == RELAUNCH_VERB and r['mono_ns'] > start:
+        # A relaunch is attributed by its exit's time (result.exit_ts, the
+        # history's clock), never by when it was observed: units are read
+        # in a batch just before the step's stop.
+        ets = (r.get('result') or {}).get('exit_ts')
+        if vol in vols and r['verb'] == RELAUNCH_VERB and (not isinstance(ets, int) or isinstance(ets, bool) or not lo <= ets <= hi):
+            unknowns.append('relaunch of cut volume %s at seq %d: exit_ts %r is not a time in the step, so the exit cannot be '
+                            'placed against the cut' % (vol, r['seq'], ets))
+            continue
+        if vol in vols and r['verb'] == RELAUNCH_VERB and start < ets <= end:
             if status != LEASE_EXPIRED_EXIT:
                 fails.append('cut volume %s relaunched at seq %d after exit status %r, not the lease-expired exit %d'
                              % (vol, r['seq'], status, LEASE_EXPIRED_EXIT))

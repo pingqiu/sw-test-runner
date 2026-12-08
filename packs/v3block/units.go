@@ -231,7 +231,14 @@ type unitRead struct {
 // restart (holder_exit), and moves the recorded holder to the latest start.
 // Every volume is read and checked before anything is recorded: a read
 // that fails leaves no partial record.
-func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runner) (int, error) {
+func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runner) (n int, err error) {
+	// A read that fails leaves the run's unit evidence incomplete: the mark
+	// stays for the judge phase (v3_judgeable), which then judges nothing.
+	defer func() {
+		if err != nil {
+			actx.Vars[unitEvidenceVar] = err.Error()
+		}
+	}()
 	pol, err := loadUnitPolicy(ctx, actx, node, e)
 	if err != nil {
 		return 0, err
@@ -273,7 +280,6 @@ func (e opEnv) readUnits(ctx context.Context, actx *tr.ActionContext, node runne
 		}
 		reads = append(reads, r)
 	}
-	n := 0
 	for _, r := range reads {
 		v, uv, unit, name := r.v, r.uv, r.unit, r.v.Name
 		at := func(ns int64) int64 { return r.hist - (uv.nowNs - ns) }
@@ -329,10 +335,50 @@ func v3UnitRestarts(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	return map[string]string{"value": tr.OutcomeOK, "restarts": strconv.Itoa(n)}, nil
 }
 
-// unitEvidenceVar marks a run with a failed unit read (red stub).
+// unitEvidenceVar holds the error of a unit read that failed (readUnits):
+// the run's unit evidence is incomplete.
 const unitEvidenceVar = "unit_evidence_incomplete"
 
-// judgeable is the judge phase's gate (red stub).
+// judgeable is the judge phase's gate (v3_judgeable): a run is judged only
+// when no unit read failed and the teardown certified its cleanup (the
+// teardown step writes WORK/teardown.certified only on exit 0). A stale
+// WORK/judgeable is removed first; it is written again only when both hold.
+// Otherwise one observe not_judgeable {reasons} is recorded and the action
+// fails: the judge phase's checkers and judges exit 3 (UNKNOWN) without
+// WORK/judgeable, while the history end and the collection still run.
 func (e opEnv) judgeable(ctx context.Context, actx *tr.ActionContext, node runner) (map[string]string, error) {
-	return nil, errors.New("v3_judgeable: not implemented")
+	w := shellQuote(e.work)
+	var reasons []string
+	out, stderr, code, err := node.Run(ctx, `w=`+w+`; rm -f "$w/judgeable" || exit 3; [ ! -e "$w/judgeable" ] || exit 3
+if [ -f "$w/teardown.certified" ]; then echo teardown=certified; fi
+exit 0`)
+	switch {
+	case err != nil || code != 0:
+		reasons = append(reasons, fmt.Sprintf("the run's marks cannot be checked (exit %d): %s", code, firstLine(stderr)))
+	case strings.TrimSpace(out) != "teardown=certified":
+		reasons = append(reasons, "the teardown did not certify its cleanup (no WORK/teardown.certified)")
+	}
+	if m := actx.Vars[unitEvidenceVar]; m != "" {
+		reasons = append(reasons, "a unit read failed: "+m)
+	}
+	if len(reasons) == 0 {
+		if _, stderr, code, err := node.Run(ctx, `: > `+w+`/judgeable`); err != nil || code != 0 {
+			reasons = append(reasons, fmt.Sprintf("WORK/judgeable cannot be written (exit %d): %s", code, firstLine(stderr)))
+		} else {
+			return map[string]string{"value": tr.OutcomeOK}, nil
+		}
+	}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "not_judgeable", Result: map[string]any{"reasons": reasons}}); err != nil {
+		return nil, fmt.Errorf("v3_judgeable: not judgeable (%s), and not recorded: %w", strings.Join(reasons, "; "), err)
+	}
+	return nil, fmt.Errorf("v3_judgeable: not judgeable: %s", strings.Join(reasons, "; "))
+}
+
+// v3_judgeable: the judge phase's gate (judgeable).
+func v3Judgeable(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, err := opConfig(actx, act, "v3_judgeable")
+	if err != nil {
+		return nil, err
+	}
+	return e.judgeable(ctx, actx, node)
 }
