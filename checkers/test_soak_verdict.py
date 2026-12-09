@@ -2420,7 +2420,7 @@ class CheckpointCoverage(unittest.TestCase):
     def test_red_one_gap_of_g_plus_a_minute_fails(self):
         # G = 60 + 30 = 90 s; ticks at 1 + 30k: no ok strictly between
         # the ok at tick 300 (9001 s) and 9001 + 150.
-        v = self.judge(self.run24(gap_from=9001 + 5, gap_s=150))
+        v = self.judge(self.run24(gap_from=9001, gap_s=150))
         cov = v.get('checkpoint_coverage', NO_COVERAGE)
         self.assertEqual(cov['status'], 'FAIL', cov)
         self.assertIn('150 s', ' '.join(cov['findings']))
@@ -2452,3 +2452,60 @@ class CheckpointCoverage(unittest.TestCase):
         v = Run().judge()
         self.assertEqual(v.get('checkpoint_coverage', NO_COVERAGE)['status'], 'not judged', v.get('checkpoint_coverage', NO_COVERAGE))
         self.assertEqual(v['verdict'], 'PASS', text(v))
+
+
+COMMIT = '0123456789abcdef0123456789abcdef01234567'
+
+
+class CheckpointCoverageWithoutTheField(unittest.TestCase):
+    """The definite failures need no G and are judged first (FAIL beats
+    UNKNOWN); a history recorded before cycle_bound_seconds existed is
+    judged only on an explicit supplied bound, printed with its commit."""
+
+    def run24(self, **kw):
+        return session_stream(Run(window=24 * H + 120, interval=600), recorded=False, **kw)
+
+    def test_red_no_bound_and_the_cap_run_fails(self):
+        v = self.run24(cap_from_h=18.7).judge(gap=900)
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'FAIL', cov)
+        self.assertIn('snapshot cap', ' '.join(cov['findings']))
+        self.assertIn('cycle_bound_seconds', ' '.join(cov['findings']))  # the spans not judged, said
+
+    def test_red_no_bound_and_an_early_stop_fails(self):
+        v = self.run24(stop_h=1.2, stopped_by='unknown').judge(gap=900)
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'FAIL', cov)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_red_no_field_with_the_supplied_bound_is_judged(self):
+        v = self.run24().judge(gap=900, ck_cycle_bound=(60, COMMIT))
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'PASS', cov)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(cov['reported'].get('cycle_bound'), {'seconds': 60, 'source': 'supplied', 'commit': COMMIT},
+                         cov['reported'])
+        self.assertIn('supplied', text(v))
+        self.assertIn(COMMIT, text(v))
+        # The same bound supplied, a gap of G plus a minute: FAIL.
+        v = self.run24(gap_from=9001, gap_s=150).judge(gap=900, ck_cycle_bound=(60, COMMIT))
+        self.assertEqual(v.get('checkpoint_coverage', NO_COVERAGE)['status'], 'FAIL')
+
+    def test_no_field_and_no_argument_stays_unknown(self):
+        v = self.run24().judge(gap=900)
+        self.assertEqual(v.get('checkpoint_coverage', NO_COVERAGE)['status'], 'UNKNOWN')
+
+    def test_a_recorded_bound_wins_over_a_supplied_one(self):
+        r = session_stream(Run(window=24 * H + 120, interval=600))
+        v = r.judge(gap=900, ck_cycle_bound=(999, COMMIT))
+        rep = v.get('checkpoint_coverage', NO_COVERAGE)['reported']
+        self.assertEqual(rep.get('cycle_bound'), {'seconds': 60, 'source': 'recorded'}, rep)
+
+    def test_the_cli_refuses_a_bound_without_its_commit(self):
+        r = self.run24()
+        for extra in (['--session-cycle-bound', '60'], ['--session-cycle-bound', '60', '--session-cycle-bound-commit', 'abc'],
+                      ['--session-cycle-bound-commit', COMMIT]):
+            with self.assertRaises((SystemExit, FileNotFoundError, ValueError), msg=extra):
+                r.cli(gap=900, extra=extra)
+        out = r.cli(gap=900, extra=['--session-cycle-bound', '60', '--session-cycle-bound-commit', COMMIT])
+        self.assertEqual(out['checkpoint_coverage']['status'], 'PASS', out['checkpoint_coverage'])
