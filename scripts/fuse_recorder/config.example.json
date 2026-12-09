@@ -1,13 +1,13 @@
 {
-  "_comment": "Two mounts, each in its own network namespace (its 'host'), reaching a filer at 10.200.0.1. cut drops all of the namespace's traffic but loopback; sub_cut touches only the filer's gRPC port (volume servers stay reachable). reset: new packets are rejected with a TCP reset and the open sockets are destroyed (ss -K needs CONFIG_INET_DIAG_DESTROY); drop: packets vanish both ways. Run as root.",
+  "_comment": "Two mounts, each in its own network namespace (its 'host'), reaching a filer at 10.200.0.1. cut drops all of the namespace's traffic but loopback; sub_cut touches only the filer's gRPC port (volume servers stay reachable). reset: new packets are rejected with a TCP reset and the open sockets are destroyed (ss -K needs CONFIG_INET_DIAG_DESTROY); drop: packets vanish both ways. Mounts enter only the network namespace (nsenter --net), so their FUSE mounts are seen by the agents; ip netns exec would hide them in a private mount namespace. Run as root.",
   "weed": "/usr/local/bin/weed",
   "filer": "10.200.0.1:8888",
   "filer_grpc_port": 18888,
-  "filer_path": "/fuse-judge",
+  "filer_path": "/",
   "mount_timeout_s": 60,
   "mounts": {
-    "A": {"dir": "/mnt/fuse-A", "host": "nsA", "wrap": ["ip", "netns", "exec", "nsA"]},
-    "B": {"dir": "/mnt/fuse-B", "host": "nsB", "wrap": ["ip", "netns", "exec", "nsB"]}
+    "A": {"dir": "/mnt/fuse-A", "host": "nsA", "wrap": ["nsenter", "--net=/run/netns/nsA", "--"]},
+    "B": {"dir": "/mnt/fuse-B", "host": "nsB", "wrap": ["nsenter", "--net=/run/netns/nsB", "--"]}
   },
   "faults": {
     "cut": ["ip", "netns", "exec", "{host}", "iptables", "-I", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],

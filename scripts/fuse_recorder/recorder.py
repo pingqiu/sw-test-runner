@@ -22,7 +22,10 @@ CONFIG (JSON):
   filer           host:port of the filer's HTTP (filer_get, filer_lookup)
   filer_path      the path every mount mounts
   mounts          {"A": {"dir": ..., "host": ..., "wrap": [argv prefix]}, ...}
-                  wrap runs the mount in its host (e.g. ip netns exec nsA)
+                  wrap runs the mount in its host's network namespace only
+                  (nsenter --net=/run/netns/nsA --): `ip netns exec` also
+                  makes a private mount namespace, and a FUSE mount made
+                  there is not seen by the agents
   Each row gets its own history, OUT_DIR/<row>/history.jsonl, to be
   judged by that row's checker (fuse_mounts.py --checkers <row>).
 
@@ -36,6 +39,7 @@ CONFIG (JSON):
                   config.example.json.
   filer_grpc_port the filer's gRPC port (default: HTTP port + 10000)
   mount_timeout_s how long a mount may take to appear in /proc/mounts (60)
+  fusermount      the unmount helper (default fusermount3, else fusermount)
   fake            a directory: no weed at all. Every mount is that
                   directory, the filer reads it too, faults run their
                   argv as given (tests use `true`).
@@ -43,6 +47,7 @@ CONFIG (JSON):
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -325,9 +330,10 @@ class Recorder:
             pass
         p.wait(timeout=30)
         d = self.cfg['mounts'][client]['dir']
-        r = subprocess.run(['fusermount', '-uz', d], capture_output=True, text=True)
+        fm = self.cfg.get('fusermount') or shutil.which('fusermount3') or 'fusermount'
+        r = subprocess.run([fm, '-uz', d], capture_output=True, text=True)
         if r.returncode != 0 and mounted(d):
-            return 'fusermount -uz %s: rc=%d %s' % (d, r.returncode, r.stderr[-200:])
+            return '%s -uz %s: rc=%d %s' % (fm, d, r.returncode, r.stderr[-200:])
         return None
 
     def kill(self, client):
