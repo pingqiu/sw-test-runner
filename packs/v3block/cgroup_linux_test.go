@@ -991,3 +991,58 @@ func TestCgroupToolOrphanAfterCancelOnTheKernel(t *testing.T) {
 		}
 	}
 }
+
+// A daemon a step starts through the ownership script (m0-own.sh spawn,
+// the store and master steps of a cgroup run) outlives the step: the step
+// runs in a tool leaf ended when its wait returns, and the daemon is not
+// in that leaf. It is in a live run leaf (the escape census passes), and
+// the always-run teardown still owns it by the ledger.
+func TestCgroupStepSpawnedDaemonOutlivesItsStepOnTheKernel(t *testing.T) {
+	h, d, tmp := kernelRunStarted(t)
+	own, err := filepath.Abs(ownScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &infra.Node{IsLocal: true}
+	work := tmp + "/work"
+	c := runNodeBounded(t, "claim", node, context.Background(), d, "bash "+own+" claim "+work, 30*time.Second)
+	if c.err != nil || c.code != 0 {
+		t.Fatalf("claim: code %d, error %v, %s", c.code, c.err, c.errOut)
+	}
+	tok := strings.TrimSpace(c.out)
+	if err := os.MkdirAll(work+"/log", 0o755); err != nil { // as the run's preflight makes it
+		t.Fatal(err)
+	}
+	s := runNodeBounded(t, "spawn", node, context.Background(), d, "bash "+own+" spawn "+work+" "+tok+" sleeper -- sleep 300", 30*time.Second)
+	if s.err != nil || s.code != 0 {
+		t.Fatalf("spawn: code %d, error %v, %s", s.code, s.err, s.errOut)
+	}
+	lines := strings.Fields(s.out)
+	if len(lines) == 0 {
+		t.Fatalf("spawn printed no pid: %q", s.out)
+	}
+	pid, err := strconv.Atoi(lines[len(lines)-1])
+	if err != nil {
+		t.Fatalf("spawn's last line %q: %v", lines[len(lines)-1], err)
+	}
+	pfd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		t.Fatalf("the spawned daemon %d is gone once its step returned: %v", pid, err)
+	}
+	defer unix.Close(pfd)
+	t.Cleanup(func() {
+		// The ledger's own end, as the run's teardown phase does.
+		_ = exec.Command("bash", own, "teardown", work, tok, "nqn.test.none").Run()
+		endLiveLeaves(t.Name(), d)
+	})
+	if pidfdExited(pfd, 2*time.Second) {
+		t.Fatalf("the spawned daemon %d died with its step's tool leaf", pid)
+	}
+	cg := h.Root() + procCgroup(pid)
+	if !cgroupIsLive(cg) {
+		t.Fatalf("the spawned daemon %d is in %q, not a live run leaf (live: %v)", pid, cg, cgroupLiveBelow(d))
+	}
+	if err := cgroupEscapes(h, d, nil); err != nil {
+		t.Fatalf("the census with the daemon running: %v", err)
+	}
+}
