@@ -488,7 +488,7 @@ class FC7(Case):
 
 
 # ---- FC-8 ----
-def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100), write=True, do_sync=None):
+def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100), write=True, do_sync=None, during_cut=None):
     h = H()
     h.mount('A', ['dlm'])
     h.mount('B', ['dlm'])
@@ -498,6 +498,8 @@ def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100), write=True, do_
     h.wait(cut_s / 2)
     h.open('B', '/m/k', 2)
     h.op('B', 'lock', handle=2, range=list(b_range))
+    if during_cut:
+        during_cut(h)
     h.wait(cut_s / 2)
     h.op('A', 'uncut')
     if write:
@@ -528,6 +530,17 @@ class FC8(Case):
 
     def test_cut_too_short(self):
         self.verdict(fc8_case(cut_s=20), 'FC8', 'UNKNOWN', 'not exercised')
+
+    def test_an_operation_on_the_handle_during_the_cut(self):
+        # a failure while the link is cut is the link's, not news of the lock: the precondition does not hold
+        self.verdict(fc8_case(during_cut=lambda h: h.op('A', 'fsync', 'fail', {'err': 'EIO'}, handle=1)),
+                     'FC8', 'UNKNOWN', 'between the cut and the uncut completion')
+
+    def test_an_operation_on_another_handle_during_the_cut_is_allowed(self):
+        def other(h):
+            h.open('A', '/m/other', 7, creat=True)
+            h.close('A', 7)
+        self.verdict(fc8_case(during_cut=other), 'FC8', 'FAIL', 'was never told')
 
     def test_another_range_is_not_fc8s(self):
         self.verdict(fc8_case(b_range=(200, 300)), 'FC8', 'UNKNOWN', 'not exercised')
@@ -611,6 +624,15 @@ class FC9(Case):
         self.verdict(fc9_case(changes=churn, names=('old',)), 'FC9', 'PASS')
         self.verdict(fc9_case(changes=churn, names=('old', 'x')), 'FC9', 'FAIL', "shows removed ['x']")
 
+    def test_rmdir_removes_a_name_mkdir_creates_one(self):
+        def dirs(h, d):
+            h.op('A', 'mkdir', path=d + '/sub', mode=0o755)
+            h.op('A', 'unlink', path=d + '/old')
+            h.op('A', 'rmdir', path=d + '/gone')
+        self.verdict(fc9_case(changes=dirs, names=('sub',)), 'FC9', 'PASS')
+        self.verdict(fc9_case(changes=dirs, names=('sub', 'gone')), 'FC9', 'FAIL', "shows removed ['gone']")
+        self.verdict(fc9_case(changes=dirs, names=()), 'FC9', 'FAIL', "misses created ['sub']")
+
     def test_B_running_an_operation_during_the_cut(self):
         self.verdict(fc9_case(b_during=lambda h: h.op('B', 'stat', result={'size': 0, 'mode': 0o644}, path='/d0/old')),
                      'FC9', 'UNKNOWN', 'ran between the cut and the restore')
@@ -680,6 +702,11 @@ class Reader(Case):
         h = self.base(); h.op('A', 'sub_cut', length_s=5); cases.append(('a sub_cut without its mechanism', h))
         h = self.base(); h.op('A', 'sub_cut', mechanism='slow', length_s=5); cases.append(('a sub_cut mechanism unknown', h))
         h = self.base(); h.op('A', 'rename', path='/m/a'); cases.append(('a rename without to', h))
+        h = self.base(); h.op('A', 'mkdir', path='/m/d'); cases.append(('a mkdir without its mode', h))
+        h = self.base(); h.op('A', 'chmod', path='/m/f'); cases.append(('a chmod without its mode', h))
+        h = self.base(); h.op('A', 'chmod', path='/m/f', mode='0644'); cases.append(('a mode that is not a number', h))
+        h = self.base(); h.op('A', 'rmdir'); cases.append(('an rmdir without its path', h))
+        h = self.base(); h.op('A', 'unlink'); cases.append(('an unlink without its path', h))
         h = self.base(); h.recs[0]['mono_ns'] = 10 ** 12; h.op('A', 'stat', path='/m/f'); cases.append(('clock backwards', h))
         for name, h in cases:
             out = fm.check(h.lines())
