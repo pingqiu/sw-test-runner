@@ -310,16 +310,27 @@ def fc1(h):
         tag = h.last_write_before(hd, c)
         if tag is None:
             continue
+        # (a) a create or truncate, and the handle's writes are one tag from offset 0: an append or a partial
+        # overwrite is not an FC1 case
+        ws = [o for o in hd['ops'] if o.verb == 'write' and o.t0 < c.t0]
+        if not set(hd['open'].args.get('flags') or ()) & {'creat', 'trunc'} or \
+                len({w.args['tag'] for w in ws}) != 1 or min(w.args['off'] for w in ws) != 0:
+            continue
         g = h.first_after('filer_get', path, c)
         if tag == 'unsure' or h.filer_unanswered(g):
             r.unknown('%r: %s' % (c, 'a write of the handle not acknowledged before the close' if tag == 'unsure'
                                   else 'no answered filer_get of %s after the close' % path))
             continue
         hi = g.t1
-        if any(o.client != c.client and (o.verb in ('close', 'unlink', 'rename')) and
-               (o.verb != 'close' or h.handle_of(o)['open'].path == path) and
-               (o.verb == 'close' or o.path == path or o.args.get('to') == path) and overlaps(o, c.t0, hi) for o in h.ops):
-            r.unknown('%r: another client closed, removed or renamed %s between the close and the filer read' % (c, path))
+        # (b) no other client's unlink or rename of the path from A's open to G
+        if any(o.client != c.client and o.verb in ('unlink', 'rename') and path in (o.path, o.args.get('to'))
+               and overlaps(o, hd['open'].t0, hi) for o in h.ops):
+            r.unknown('%r: another client removed or renamed %s between the open and the filer read' % (c, path))
+            continue
+        # (c) no close or fsync of the path through any other handle, A's own included, from C to G
+        if any(o.verb in ('close', 'fsync') and o.args['handle'] != c.args['handle']
+               and h.handle_of(o)['open'].path == path and overlaps(o, c.t0, hi) for o in h.ops):
+            r.unknown('%r: another handle closed or synced %s between the close and the filer read' % (c, path))
             continue
         if h.undeclared(c.t0, hi):
             r.unknown('%r: an undeclared fault overlaps the close and the filer read' % c)
@@ -503,17 +514,27 @@ def fc5(h):
         if not un:
             continue
         tag = h.last_write_before(hd, c)
-        g = h.first_after('filer_get', path, c)
-        if c.pending or tag in (None, 'unsure') or h.filer_unanswered(g):
-            r.unknown('FC5 %s: the close pending, a write not acknowledged, or no answered filer_get after the close' % path)
+        lk = h.first_after('filer_lookup', path, c)
+        if c.pending or tag in (None, 'unsure') or h.filer_unanswered(lk):
+            r.unknown('FC5 %s: the close pending, a write not acknowledged, or no answered filer_lookup after the close' % path)
             continue
-        if h.undeclared(ws[-1].t0, g.t1):
+        # A's reads through the handle between the unlink and the close
+        rds = [o for o in hd['ops'] if o.verb == 'read' and before(un[0], o) and o.t0 < c.t0]
+        if any(not before(o, c) for o in rds):
+            r.unknown('FC5 %s: a read through the handle pending or not ordered before the close' % path)
+            continue
+        if h.undeclared(ws[-1].t0, lk.t1):
             r.unknown('FC5 %s: an undeclared fault overlaps the case' % path)
             continue
         r.judged += 1
-        if c.ok and not h.whole(g, tag):
-            r.f.append('FC5 %s: %s\'s close answered ok after %s unlinked it (seq %d); the filer then answered %s: the data is gone'
-                       % (path, c.client, un[0].client, un[0].seq, content(h, g)))
+        if lk.ok:
+            r.f.append('FC5 %s: %s unlinked it (seq %d) while %s had it open; after %s\'s close (seq %d, %s) the name '
+                       'exists again (filer_lookup seq %d): a flush recreated it'
+                       % (path, un[0].client, un[0].seq, c.client, c.client, c.seq, 'ok' if c.ok else 'failed', lk.seq))
+        for rd in rds:
+            if not h.whole(rd, tag):
+                r.f.append('FC5 %s: %s read through its open handle after the unlink (seq %d): %s, want the whole of %s'
+                           % (path, c.client, rd.seq, content(h, rd), tag))
     return r.result('FC5')
 
 
@@ -592,8 +613,9 @@ def fc8(h):
     """The operations judged are those of A on the locked handle invoked
     after the uncut's completion (so after B's lock, which completed
     during the cut). A failure while the link is cut is a failure of the
-    link, not news of the lock. Preconditions: A invoked no operation on
-    that handle between the cut and the uncut's completion; after the
+    link, not news of the lock. Preconditions: A is idle on that handle
+    from before the cut to the uncut's completion (no operation invoked
+    in that span, none in flight when the cut is invoked); after the
     uncut A writes, syncs, then unlocks."""
     r = Row(h)
     for la in h.ops:
@@ -611,7 +633,8 @@ def fc8(h):
                   and 'dlm' in (h.flags(o.client, o) or ())]
             if not lb:
                 continue
-            during = [o for o in hd['ops'] if cut.t0 <= o.t0 <= uncut.t1]
+            # idle from before the cut to the uncut's completion: nothing invoked in that span, nothing in flight across the cut
+            during = [o for o in hd['ops'] if overlaps(o, cut.t0, uncut.t1)]
             if during:
                 r.unknown('FC8: %r on the locked handle was invoked between the cut and the uncut completion' % during[0])
                 continue

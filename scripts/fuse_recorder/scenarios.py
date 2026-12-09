@@ -146,8 +146,9 @@ def fc5(r):
             continue
         rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
         rec.do('B', 'unlink', path=path)
+        rec.do('A', 'read', handle=r.h(oa), off=0, len=SIZE)     # the open handle still reads A's own data
         rec.do('A', 'close', handle=r.h(oa))
-        rec.filer_get(path)
+        rec.filer_lookup(path)                                   # the name must stay gone
 
 
 def fc6(r):
