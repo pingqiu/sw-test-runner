@@ -25,6 +25,7 @@ import (
 	"github.com/pingqiu/sw-test-runner/childcg"
 	"github.com/pingqiu/sw-test-runner/declared"
 	"github.com/pingqiu/sw-test-runner/infra"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // Review round 3, red controls on the kernel: each needs a delegated
@@ -1268,7 +1269,7 @@ func TestCgroupDetachedDeclaredCommandReachesItsEndOnTheKernel(t *testing.T) {
 	node := &infra.Node{IsLocal: true}
 	marker := tmp + "/ran"
 	cmd := "sleep 1; echo ran > " + marker + "; echo answered; exit 7"
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := testkit.Deadline(t, context.Background(), 60*time.Second)
 	defer cancel()
 	out, errOut, code, err := declared.RunDetached(ctx, node, false, tmp+"/runner-io", cmd, 15*time.Second, 100*time.Millisecond)
 	if err != nil || code != 7 || strings.TrimSpace(out) != "answered" {

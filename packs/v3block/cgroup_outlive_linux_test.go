@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/pingqiu/sw-test-runner/declared"
 	"github.com/pingqiu/sw-test-runner/infra"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // The children a runner call starts that must outlive the call, each
@@ -81,7 +81,7 @@ func TestCgroupPauseHelperContinuesAfterItsCallOnTheKernel(t *testing.T) {
 	}
 	tok := strings.TrimSpace(c.out)
 	t.Cleanup(func() {
-		_ = exec.Command("bash", own, "teardown", work, tok, "nqn.test.none-").Run()
+		_ = runNodeBounded(t, "teardown", node, context.Background(), d, "bash "+own+" teardown "+work+" "+tok+" nqn.test.none-", 90*time.Second)
 		endLiveLeaves(t.Name(), d)
 	})
 	if err := os.MkdirAll(work+"/log", 0o755); err != nil {
@@ -103,9 +103,10 @@ func TestCgroupPauseHelperContinuesAfterItsCallOnTheKernel(t *testing.T) {
 	if p.err != nil || p.code != 0 || !strings.Contains(p.out, `"outcome":"ok"`) {
 		t.Fatalf("pause: code %d, error %v, %s %s", p.code, p.err, p.out, p.errOut)
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for pauseState(t, pid) == "T" && time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
+	{
+		ctx, cancel := testkit.Deadline(t, context.Background(), 8*time.Second)
+		_ = testkit.Poll(ctx, 100*time.Millisecond, func(context.Context) (bool, error) { return pauseState(t, pid) != "T", nil })
+		cancel()
 	}
 	if st := pauseState(t, pid); st == "T" {
 		_ = syscall.Kill(pid, syscall.SIGCONT)
@@ -133,7 +134,7 @@ func TestCgroupCutFailsafeOutlivesItsCallOnTheKernel(t *testing.T) {
 	nt := freeNet(t)
 	n := os.Getpid() % 100000
 	ns, vr, vn, table := fmt.Sprintf("cut-tco%d", n), fmt.Sprintf("cvo%dr", n), fmt.Sprintf("cvo%dn", n), fmt.Sprintf("cut-tco%d", n)
-	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+	if _, err := os.Stat("/sys/class/net/" + vr); nsExists(ns) || err == nil {
 		t.Skipf("%s or %s exists before the test: not this test's", ns, vr)
 	}
 	run := func(name, args string) nodeRun {
@@ -165,9 +166,11 @@ func TestCgroupCutFailsafeOutlivesItsCallOnTheKernel(t *testing.T) {
 		}
 	}()
 	port := fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
-	listed := func() bool {
-		return exec.Command("ip", "netns", "exec", ns, "nft", "list", "table", "inet", table).Run() == nil
+	nft := func(name, verb string) bool {
+		r := runNodeBounded(t, name, node, context.Background(), d, "ip netns exec "+ns+" nft "+verb+" table inet "+table, 10*time.Second)
+		return r.err == nil && r.code == 0
 	}
+	listed := func() bool { return nft("listed", "list") }
 	// A fail-safe of 20 s above a 2 s cut and a 1 s barrier.
 	c := run("cut", "cut "+w+" "+tok+" "+ns+" "+table+" "+nt+".1 20 2 1 "+port+" "+port+" ''")
 	a := lastJSON(t, c.out)
@@ -175,15 +178,16 @@ func TestCgroupCutFailsafeOutlivesItsCallOnTheKernel(t *testing.T) {
 		t.Fatalf("cut: code %d, error %v, %+v %s", c.code, c.err, a, c.errOut)
 	}
 	if syscall.Kill(a.FailsafePID, 0) != nil {
-		_ = exec.Command("ip", "netns", "exec", ns, "nft", "delete", "table", "inet", table).Run()
+		_ = nft("heal", "delete")
 		t.Fatalf("the cut's fail-safe (pid %d) died with its call: the cut cannot heal by itself", a.FailsafePID)
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	for listed() && time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
+	{
+		ctx, cancel := testkit.Deadline(t, context.Background(), 30*time.Second)
+		_ = testkit.Poll(ctx, 200*time.Millisecond, func(context.Context) (bool, error) { return !listed(), nil })
+		cancel()
 	}
 	if listed() {
-		_ = exec.Command("ip", "netns", "exec", ns, "nft", "delete", "table", "inet", table).Run()
+		_ = nft("heal", "delete")
 		t.Fatalf("the cut did not heal at its 20 s fail-safe bound")
 	}
 	if err := cgroupEscapes(h, d, nil); err != nil {

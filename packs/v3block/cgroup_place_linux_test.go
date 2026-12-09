@@ -17,6 +17,7 @@ import (
 
 	"github.com/pingqiu/sw-test-runner/declared"
 	"github.com/pingqiu/sw-test-runner/infra"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // The controls of the placements (the reds are cgroup_outlive_linux_test.go
@@ -78,6 +79,39 @@ func TestCgroupDetachedWaiterMovedLateStillReachesItsEndOnTheKernel(t *testing.T
 		if cgroupIsOpLeaf(l) {
 			t.Fatalf("an operation leaf left live: %s", l)
 		}
+	}
+}
+
+// Every successful operation's launch directory is gone with its answer:
+// the in-leaf word too, so a long soak leaves no directory per operation.
+// A failed move (rc OpMoveRC) leaves none either.
+func TestCgroupDetachedOpsLeaveNoLaunchDirsOnTheKernel(t *testing.T) {
+	_, d, tmp := kernelRunStarted(t)
+	t.Cleanup(func() { endLiveLeaves(t.Name(), d) })
+	ends := opEnds(t)
+	node := &infra.Node{IsLocal: true}
+	io := tmp + "/runner-io"
+	const n = 8
+	for i := 0; i < n; i++ {
+		if out, _, code, err := declared.RunDetached(context.Background(), node, false, io, "echo ok", 20*time.Second, 20*time.Millisecond); err != nil || code != 0 || strings.TrimSpace(out) != "ok" {
+			t.Fatalf("operation %d: out %q, code %d, error %v", i, out, code, err)
+		}
+	}
+	if got := ends(); len(got) != n {
+		t.Fatalf("%d op_leaf_end records for %d operations", len(got), n)
+	}
+	left, err := os.ReadDir(io)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range left {
+		names := []string{}
+		if es, err := os.ReadDir(filepath.Join(io, e.Name())); err == nil {
+			for _, f := range es {
+				names = append(names, f.Name())
+			}
+		}
+		t.Errorf("a launch directory left after its operation's answer: %s %v", e.Name(), names)
 	}
 }
 
@@ -217,9 +251,10 @@ func TestCgroupPauseHelperPlacedLateOrRefusedOnTheKernel(t *testing.T) {
 	if !strings.Contains(readFile(t, work+"/owned"), " pause-helper") {
 		t.Fatalf("the pause helper is not in the ledger:\n%s", readFile(t, work+"/owned"))
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for pauseState(t, pid) == "T" && time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
+	{
+		ctx, cancel := testkit.Deadline(t, context.Background(), 8*time.Second)
+		_ = testkit.Poll(ctx, 100*time.Millisecond, func(context.Context) (bool, error) { return pauseState(t, pid) != "T", nil })
+		cancel()
 	}
 	if pauseState(t, pid) == "T" {
 		t.Fatal("a late-placed pause helper did not continue the process at its bound")

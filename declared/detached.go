@@ -214,8 +214,8 @@ func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 		ended("launch")
 		return "", "", -1, none, fmt.Errorf("launch answered pid %q", pid)
 	}
-	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; rm -f %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
-		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/ns"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d))
+	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; rm -f %s %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
+		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/ns"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/in-leaf"), q(d))
 	for {
 		if o, _, c, err := short(fetch); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(o); ok && done {
