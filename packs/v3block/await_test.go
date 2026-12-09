@@ -83,8 +83,11 @@ func TestAwaitEndsWhenTheFieldChanges(t *testing.T) {
 // observation without the field (product main before the maintenance
 // status) answers unknown, and an observe action outside the two is refused.
 // awaitPassWithin is the bound of TestAwaitAMaintenancePass's completed
-// pass. That await ends at the third try, when the field moves.
-const awaitPassWithin = "1"
+// pass. That await ends at the third try, when the field moves, so a wide
+// bound costs nothing on a quiet host and leaves room for slow probes on a
+// loaded one (a 1 s bound failed under the full pack). The no-field case
+// keeps its 1 s bound: it waits the bound out by design.
+const awaitPassWithin = "30"
 
 func TestAwaitAMaintenancePass(t *testing.T) {
 	run := func(passes []any, observe string) (map[string]string, error) {
