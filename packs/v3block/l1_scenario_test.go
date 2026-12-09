@@ -62,6 +62,17 @@ func TestL1ScenarioJoinsBothLoadsBeforeRecovery(t *testing.T) {
 	}
 }
 
+func TestL1ScenarioRecordsHoldersInSamplerLedger(t *testing.T) {
+	s, err := tr.ParseFile(filepath.Join("..", "..", "scenarios", "v3block", "l1-hot-volume.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const launcher = "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+	if got := s.Env["own_script"]; got != launcher {
+		t.Fatalf("holder attach must use the resource sampler's ownership ledger: own_script = %q, want %q", got, launcher)
+	}
+}
+
 func TestL1FinalizersRequireBothWorkersJoined(t *testing.T) {
 	for _, stuck := range []bool{false, true} {
 		name := "joined"
