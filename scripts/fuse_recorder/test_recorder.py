@@ -78,7 +78,7 @@ class Recorder(unittest.TestCase):
 
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
         want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
-                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'RECORDED'}
+                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS'}
         out, every = {}, []
         for row in sc.ROWS:
             shutil.rmtree(self.root)
@@ -87,11 +87,13 @@ class Recorder(unittest.TestCase):
             every += [json.loads(x) for x in lines]
             out[row] = fm.check(lines, [row])[row]
         self.assertEqual({k: v['verdict'] for k, v in out.items()}, want, json.dumps(out, indent=1)[:4000])
-        for row in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9'):
+        for row in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9', 'FC10'):
             self.assertFalse(any('not exercised' in f or 'unreadable' in f for f in out[row]['findings']), (row, out[row]))
         self.assertIn('2 of the two closes ok', ' '.join(out['FC2']['findings']))
         self.assertGreater(out['FC4']['numbers']['new whole'], 0)
-        self.assertEqual([x[2] for x in out['FC10']['numbers']['final']['/fc10/f0']['segments']], ['A:1', 'A:2'])
+        self.assertEqual({k: v['verdict'] for k, v in out['FC10']['by_arm'].items()},
+                         {k: 'PASS' for k in ('before default', 'after default', 'before concurrentWriteMerge',
+                                              'after concurrentWriteMerge')})
         # FC8: on one local file B's lock waits for A's, so B is never granted: the row is not exercised
         self.assertTrue(any('not exercised' in f for f in out['FC8']['findings']), out['FC8'])
         # FC9: a no-cut control first, right at once on one local directory; after a restore B polls past 2.5 s
@@ -105,6 +107,7 @@ class Recorder(unittest.TestCase):
             self.assertEqual((first['kind'], first['row'], first['cases_planned']), ('row', row, sc.cases_planned(row, sc.P | FAST)))
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
+        self.assertEqual(out['FC10']['cases'], 4)
         self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']

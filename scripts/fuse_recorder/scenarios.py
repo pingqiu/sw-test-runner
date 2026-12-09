@@ -280,21 +280,38 @@ def fc9(r):
                 fc9_poll(r, d, r.p['fc9_after_s'])
 
 
+def fc10_chmod(r, path):
+    """B's chmod to 0600; EAGAIN is tried three times (a failed chmod is not a case)."""
+    for _ in range(3):
+        op = r.rec.do('B', 'chmod', path=path, mode=0o600)
+        if op.ok or op.result.get('err') != 'EAGAIN':
+            return
+
+
 def fc10(r):
-    r.mounts(('concurrentWriteMerge',))
-    r.mkdir('/fc10')
+    """FUSE-JUDGE r1 FC-10: in each mode (default, -concurrentWriteMerge) and
+    arm (B's chmod before A's close, or right after it): A creates the file,
+    opens it for append and writes one tag after the old content; B chmods;
+    A closes; then filer_get and filer_lookup."""
     rec = r.rec
-    for i in range(r.p['reps']['FC10']):
-        path = '/fc10/f%d' % i
-        r.create('A', path)
-        oa = r.open('A', path)
-        if not oa.ok:
-            continue
-        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=SIZE, len=SIZE)
-        rec.do('B', 'chmod', path=path, mode=0o600)
-        rec.do('A', 'close', handle=r.h(oa))
-        rec.filer_get(path)
-        rec.filer_lookup(path)
+    for mode in ((), ('concurrentWriteMerge',)):
+        r.mounts(mode)
+        r.mkdir('/fc10')
+        for arm in ('before', 'after'):
+            for i in range(r.p['reps']['FC10']):
+                path = '/fc10/%s-%s-%d' % ('merge' if mode else 'default', arm, i)
+                r.create('A', path)
+                oa = r.open('A', path, ('wr', 'append'))
+                if not oa.ok:
+                    continue
+                rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=SIZE, len=SIZE)
+                if arm == 'before':
+                    fc10_chmod(r, path)
+                rec.do('A', 'close', handle=r.h(oa))
+                if arm == 'after':
+                    fc10_chmod(r, path)
+                rec.filer_get(path)
+                rec.filer_lookup(path)
 
 
 DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
@@ -304,9 +321,10 @@ DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc
 def cases_planned(row, p):
     """How many cases the row's driver builds: FC3 one per repetition in
     each of its two arms, FC9 one per repetition of each cut case (the
-    control included), the others one per repetition."""
+    control included), FC10 one per repetition of each arm in each mode,
+    the others one per repetition."""
     n = p['reps'][row]
-    return n * 2 if row == 'FC3' else n * len(p['fc9_cuts']) if row == 'FC9' else n
+    return n * 2 if row == 'FC3' else n * len(p['fc9_cuts']) if row == 'FC9' else n * 4 if row == 'FC10' else n
 
 
 def run(rec, rows, params=None):
