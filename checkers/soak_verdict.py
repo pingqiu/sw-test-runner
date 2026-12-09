@@ -135,7 +135,12 @@ Validity conditions (the soak model's text, then how it is read here):
       is not shown. And the owned cgroup proof (cgroup_end): none is not
       shown; one whose outcome is not ok, with a live leaf, or with the
       run's subtree not read (subtree_unknown) is not met, whatever the
-      exit statuses say.
+      exit statuses say. And the daemon leaf's end (cgroup_daemons_end),
+      once the cgroup start names a daemon leaf or an end is recorded:
+      none is not shown; one not ok, with members left, or of a leaf
+      other than the one named is not met. A history whose start names
+      none and that records no end (a runner before the daemon leaf) says
+      so in V4's daemon_leaf field.
   V5  Typed observation. Every terminal state the run observes is typed;
       untyped terminal states above the declared share (--untyped-share)
       make the run UNKNOWN. The terminal states counted: every unit_restart
@@ -397,6 +402,10 @@ GEN_CLIENT = 'gen'
 # The sample fields a "kind:field" sampler stream keys its identities by.
 IDENT_FIELDS = ('holder', 'server', 'volume', 'name')
 CGROUP_END_VERB = 'cgroup_end'
+# The run's cgroup start (it names the run's daemon leaf, result.daemon_leaf)
+# and that leaf's end after the ownership teardown.
+CGROUP_START_VERB = 'cgroup_start'
+CGROUP_DAEMONS_END_VERB = 'cgroup_daemons_end'
 # The product's answer that the chunk store has no space (result.code), and
 # how long after the first one the run may go on: the filer's metadata path
 # stalls some 16 minutes after the store fills.
@@ -427,6 +436,8 @@ class Reading:
         self.series = {}              # sample kind -> the seconds of its readable samples
         self.slot_series = {}         # (sample kind, slot) -> the seconds of its readable samples
         self.cgroup_ends = []         # cgroup_end records (the owned cgroup proof)
+        self.cgroup_starts = []       # cgroup_start records (the daemon leaf they name)
+        self.daemons_ends = []        # cgroup_daemons_end records (the daemon leaf's end)
         self.ident_all = {}           # (sample kind, field, value) -> the seconds of every sample naming it (IDENT_FIELDS)
         self.ident_read = {}          # (sample kind, field, value) -> the seconds of its readable samples
         self.v2_targets = {}          # seq -> the target a product invoke names (args.name: the snapshot, for a delete)
@@ -498,6 +509,10 @@ class Reading:
                 self.start = sec
             if verb == CGROUP_END_VERB:
                 self.cgroup_ends.append(r)
+            if verb == CGROUP_START_VERB:
+                self.cgroup_starts.append(r)
+            if verb == CGROUP_DAEMONS_END_VERB:
+                self.daemons_ends.append(r)
             if verb == SAMPLE_VERB and sec is not None:
                 k = res.get('kind')
                 s = self.series.setdefault(k, set())
@@ -1141,6 +1156,40 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
                 failed = True
                 f.append('%s seq %s: %s: what the run owns is not shown cleared (the next run is INVALID until it is cleaned)'
                          % (CGROUP_END_VERB, r.get('seq'), '; '.join(why)))
+    # The daemon leaf (the processes the ownership script starts to outlive
+    # their step): once a cgroup start names one, or any end of one is
+    # recorded, its end must be shown: no cgroup_daemons_end is not shown;
+    # one not ok, with members left, or of a leaf other than the one
+    # named (or of none) is not met. A history whose start names none and
+    # that records no end is a runner's before the daemon leaf: said so.
+    daemon_leaf = None
+    if rd is not None and not rd.parse_error:
+        named = set()
+        for r in rd.cgroup_starts:
+            res = r.get('result') if isinstance(r.get('result'), dict) else {}
+            if res.get('daemon_leaf'):
+                named.add(res.get('daemon_leaf'))
+        if not named and not rd.daemons_ends:
+            daemon_leaf = ('legacy: the cgroup start names no daemon leaf and no %s is recorded (a runner before the '
+                           'daemon leaf); its end is not part of this history' % CGROUP_DAEMONS_END_VERB)
+        else:
+            daemon_leaf = 'named %s' % (', '.join(sorted(named)) or 'none')
+            if not rd.daemons_ends:
+                missing = True
+                f.append("no %s record: the run's daemon leaf %s is not shown ended" % (CGROUP_DAEMONS_END_VERB, ', '.join(sorted(named))))
+            for r in rd.daemons_ends:
+                res = r.get('result') if isinstance(r.get('result'), dict) else {}
+                why = []
+                if res.get('outcome') != 'ok':
+                    why.append('outcome %r%s' % (res.get('outcome'), (' (%s)' % res['reason']) if res.get('reason') else ''))
+                if res.get('left') not in (None, []):
+                    why.append('left %r' % (res.get('left'),))
+                if not res.get('leaf') or res.get('leaf') not in named:
+                    why.append('leaf %r is not the one the cgroup start named (%s)' % (res.get('leaf'), ', '.join(sorted(named)) or 'none'))
+                if why:
+                    failed = True
+                    f.append("%s seq %s: %s: the run's daemons are not shown cleared (the next run is INVALID until it is cleaned)"
+                             % (CGROUP_DAEMONS_END_VERB, r.get('seq'), '; '.join(why)))
     for role, files in (('start', start_rcs), ('teardown', teardown_rcs)):
         if not files:
             missing = True
@@ -1160,7 +1209,7 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
     status = 'not met' if failed else ('not shown' if missing else 'met')
     for x in f:
         reasons.append('V4: ' + x)
-    return cond(status, findings=f, steps=steps)
+    return cond(status, findings=f, steps=steps, daemon_leaf=daemon_leaf)
 
 
 _ABSENT = object()

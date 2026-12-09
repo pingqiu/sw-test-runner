@@ -17,6 +17,8 @@
 package v3block
 
 import (
+	"os"
+
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
@@ -25,6 +27,10 @@ import (
 // NOT registered here — they are registered by actions.RegisterCore() and
 // other tier-agnostic packs.
 func RegisterPack(r *tr.Registry) {
+	// A daemon leaf named in the runner's own environment (a shell under
+	// another run, a stale export) is never trusted: only this run's start
+	// check names one (cgroup.go).
+	os.Unsetenv(cgroupDaemonEnv)
 	// TierDevOps — daemon lifecycle (analogous to V2 start_weed_master)
 	r.RegisterFunc("v3_start_blockmaster", tr.TierDevOps, v3StartBlockmaster)
 	r.RegisterFunc("v3_start_blockvolume", tr.TierDevOps, v3StartBlockvolume)

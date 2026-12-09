@@ -478,7 +478,9 @@ class V4Teardown(unittest.TestCase):
         for res in ({'outcome': 'unknown', 'reason': 'the daemon leaf still holds 1 process(es)', 'left': ['4242 sleep 300']},
                     {'outcome': 'ok', 'left': ['4242 sleep 300']},
                     {'outcome': 'ok', 'leaf': '/sys/fs/cgroup/run/daemons-ffffffffffffffff'},
-                    {'outcome': 'unknown', 'leaf': '', 'reason': 'no daemon leaf'}):
+                    {'outcome': 'unknown', 'leaf': '', 'reason': 'no daemon leaf'},
+                    {'outcome': 'unknown', 'reason': 'its cgroup.kill write failed'},
+                    {'outcome': 'ok', 'leaf': ''}):
             r = Run()
             for x in r.recs:
                 if x.get('verb') == 'cgroup_daemons_end':

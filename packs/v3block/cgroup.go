@@ -69,7 +69,11 @@ import (
 //     it first, so the process is born there. It is ended after the
 //     run's ownership teardown (v3_cgroup_daemons_end): seen empty within
 //     the bound, else its members are named (a run stop) and the leaf's
-//     cgroup.kill ends them; then it is removed.
+//     cgroup.kill ends them; then it is removed. The variable is cleared
+//     when the pack registers, before any step: a leaf named by the
+//     runner's own parent is never used. A process a root guest moves
+//     into the daemon leaf passes every census until that end, where it
+//     is named: found, late.
 //   - Leftovers (a receipt not marked ended, a live leaf at the run's end,
 //     after a runner restart) are never opened for effects: a run stop
 //     naming each, for a human.

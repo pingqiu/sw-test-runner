@@ -22,6 +22,10 @@ func v3CgroupStart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	res := map[string]any{"outcome": tr.OutcomeOK, "subtree": d}
 	if err != nil {
 		res["outcome"], res["reason"] = tr.OutcomeRefused, err.Error()
+	} else {
+		// The run's daemon leaf: the soak verdict's V4 requires its end
+		// (cgroup_daemons_end) once a start names one.
+		res["daemon_leaf"] = cgroupDaemonPath()
 	}
 	if actx.History != nil {
 		if herr := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "cgroup_start", Result: res}); herr != nil {

@@ -502,7 +502,7 @@ claim)
     ack="$w/.claim.ack"
     # The holder is born in the run's daemon leaf (a cgroup run), not in
     # this step's; a failed move is the claim's refusal.
-    ( daemon_leaf > "$ack.why" || { printf 'refused %s\n' "$(cat "$ack.why")" > "$ack.tmp" && mv "$ack.tmp" "$ack"; exit 0; }
+    ( daemon_leaf > "$ack.why" || { why=$(cat "$ack.why"); rm -f "$ack.why"; printf 'refused %s\n' "$why" > "$ack.tmp" && mv "$ack.tmp" "$ack"; exit 0; }
       rm -f "$ack.why"
       exec setsid bash -c 'ld=$1 w=$2 excl=$3 ack=$4; shift 4
       say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
@@ -543,7 +543,7 @@ claim)
     abandon() {
       kill "$hp" 2> /dev/null
       wait "$hp" 2> /dev/null
-      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" && rmdir "$w"
+      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" "$w/.claim.ack.why" && rmdir "$w"
       die "$1: this run acquires nothing"
     }
     i=0
