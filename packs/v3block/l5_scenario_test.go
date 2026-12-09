@@ -113,6 +113,14 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	}
 }
 
+func TestL5ScenarioRecordsHoldersInSamplerLedger(t *testing.T) {
+	scenario, _ := l5Scenario(t)
+	const launcher = "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+	if got := scenario.Env["own_script"]; got != launcher {
+		t.Fatalf("holder attach and restart need the ownership ledger: own_script = %q, want %q", got, launcher)
+	}
+}
+
 func TestL5PreservesEachExitSnapshotBeforeTheNextFault(t *testing.T) {
 	scenario, phases := l5Scenario(t)
 	positions := make(map[string]int)

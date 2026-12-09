@@ -33,6 +33,7 @@ env:
   filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
   root: "{{ work }}/vol"
   client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
   baseline_duration: "1050s"
   hold_1x: "15s"
   hold_2x: "30s"
