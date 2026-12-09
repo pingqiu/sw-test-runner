@@ -331,14 +331,14 @@ class BListsBeforeTheCase(unittest.TestCase):
         ls = [x for x in r.log[:i] if x[0] == 'listdir']
         self.assertTrue(any(x[2] and sorted(x[3]) == ['old1', 'old2'] for x in ls), r.log)
 
-    def test_fc9_shows_the_stream_live_by_two_probes_before_the_cut(self):
-        # FUSE-JUDGE r2: the second probe after B showed the first, each within 1 s; a slow pair is made again
+    def test_fc9_shows_the_stream_live_by_three_probes_before_the_cut(self):
+        # FUSE-JUDGE r2: each probe after B showed the one before, each within 1 s, inside 10 s; a slow triple is made again
         r = LaggingB(lag=0, name_lag={'probe2': 12})
         sc.fc9(r)
         i = next(i for i, x in enumerate(r.log) if x[0] == 'sub_cut')
         made = [x[1]['path'].rsplit('/', 1)[1] for x in r.log[:i] if x[0] == 'mkdir' and 'probe' in x[1]['path']]
-        self.assertEqual(made, ['probe1', 'probe2', 'probe3', 'probe4'], r.log)
-        for n in ('probe3', 'probe4'):
+        self.assertEqual(made, ['probe%d' % k for k in range(1, 7)], r.log)
+        for n in ('probe4', 'probe5', 'probe6'):
             j = next(j for j, x in enumerate(r.log) if x[0] == 'mkdir' and x[1]['path'].endswith('/' + n))
             shown = next(x for x in r.log[j:] if x[0] == 'listdir' and n in (x[3] or []))
             self.assertLess(r.log.index(shown), i)

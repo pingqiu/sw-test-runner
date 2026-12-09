@@ -275,16 +275,17 @@ def fc9_poll(r, d, at_least_s):
 def fc9_live(r, d):
     """FUSE-JUDGE r2: show B's stream live before the cut. A makes a probe
     directory in d and B lists d every fc9_probe_poll_s until it shows it;
-    then a second one, after the first was shown. Both shown within 1 s of
-    A's mkdir is the proof (after a distrust B lists from the filer, so one
-    fresh listing proves nothing); otherwise a new pair, for up to
-    b_list_max_s. Returns whether a pair was shown."""
+    then the next, three in all, each after the one before was shown. All
+    three shown within 1 s of A's mkdir, inside 10 s, is the proof (a
+    distrust lists from the filer, and at most one falls among them);
+    otherwise a new triple, for up to b_list_max_s. Returns whether a
+    triple was shown."""
     rec = r.rec
     limit = rec.clock.now() + int(r.p['b_list_max_s'] * 1e9)
     k = 0
     while rec.clock.now() < limit:
-        fast = 0
-        for _ in range(2):
+        fast, t_first = 0, rec.clock.now()
+        for _ in range(3):
             k += 1
             name = 'probe%d' % k
             r.mkdir(d + '/' + name)
@@ -297,14 +298,14 @@ def fc9_live(r, d):
                 if rec.clock.now() >= limit:
                     return False
                 rec.sleep(r.p['fc9_probe_poll_s'])
-        if fast == 2:
+        if fast == 3 and rec.clock.now() - t_first <= 10e9:
             return True
     return False
 
 
 def fc9(r):
     """Each cut case of fc9_cuts (mechanism, length): B lists the
-    directory, two probes show B's stream live (fc9_live), B's subscription is cut while B runs nothing, A creates one
+    directory, three probes show B's stream live (fc9_live), B's subscription is cut while B runs nothing, A creates one
     name and removes another, the subscription is restored, B polls its
     listing until it is right and at least fc9_after_s has passed. The
     first case, mechanism none, is the control: the same steps, the cut

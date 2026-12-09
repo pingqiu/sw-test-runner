@@ -397,6 +397,16 @@ def fc3_case(reps, ttl_wait=0, delayed=(['ok'],), delay_from=None):
 
 
 class FC3(Case):
+    def test_mkdir_never_listed_gives_no_number(self):
+        h = H()
+        h.mount('A')
+        h.mount('B')
+        h.op('A', 'mkdir', path='/m/d', mode=0o755)
+        h.op('B', 'listdir', 'fail', {'err': 'ENOENT'}, path='/m/d')
+        h.op('B', 'listdir', path='/m/x', result={'names': []})
+        hist = fm.History(*fm.read_history(h.lines()))
+        self.assertIsNone(fm.mkdir_to_listed(hist, 'B', '/m/d', hist.ops[-1]))
+
     def test_mkdir_to_listed_recorded_per_arm(self):
         # FUSE-JUDGE r2: per arm, the time from A's mkdir to B's first ok listdir, and the ENOENT answers before it
         h = H()
@@ -751,23 +761,30 @@ def new_and_unlink_old(h, d):
 
 
 def fc9_probes(h, d, kind='live'):
-    """FUSE-JUDGE r2: A's two probe changes, each shown by B's listdir; kind
-    'live' (each within 1 s, the second after the first was shown), 'slow'
-    (the second shown 1.2 s after A's mkdir), 'early' (the second invoked
-    before B's listing showed the first), 'one' (a single probe), 'cut'
-    (another cut of B between the probes and the case's cut), 'hidden' (B's
-    listing after the second probe does not show it)."""
-    h.op('A', 'mkdir', path=d + '/p1', mode=0o755)
-    if kind == 'early':
-        h.op('A', 'mkdir', path=d + '/p2', mode=0o755)
-    h.op('B', 'listdir', result={'names': ['old', 'p1']}, path=d)
-    if kind == 'one':
-        return
-    if kind != 'early':
-        h.op('A', 'mkdir', path=d + '/p2', mode=0o755)
-    if kind == 'slow':
-        h.wait(1.2)
-    h.op('B', 'listdir', result={'names': ['old', 'p1'] if kind == 'hidden' else ['old', 'p1', 'p2']}, path=d)
+    """FUSE-JUDGE r2: A's three probe changes, each shown by B's listdir;
+    kind 'live' (each within 1 s, each made after B showed the one before,
+    all inside 10 s), 'two' (only two), 'slow' (the second shown 1.2 s after
+    A's mkdir), 'early' (the second made before B's listing showed the
+    first), 'cut' (another cut of B between the probes and the case's
+    cut), 'hidden' (B's listing after the third does not show it), 'spread'
+    (each fast, but the three over more than 10 s)."""
+    names = ['old']
+    for i in (1, 2, 3):
+        if kind == 'two' and i == 3:
+            return
+        if kind == 'early' and i == 2:
+            continue                       # made with the first, below
+        h.op('A', 'mkdir', path='%s/p%d' % (d, i), mode=0o755)
+        if kind == 'early' and i == 1:
+            h.op('A', 'mkdir', path=d + '/p2', mode=0o755)
+            names.append('p2')
+        if kind == 'slow' and i == 2:
+            h.wait(1.2)
+        if not (kind == 'hidden' and i == 3):
+            names.append('p%d' % i)
+        h.op('B', 'listdir', result={'names': sorted(names)}, path=d)
+        if kind == 'spread' and i < 3:
+            h.wait(5)
     if kind == 'cut':
         h.op('B', 'sub_cut', mechanism='none', length_s=1)
         h.op('B', 'sub_restore')
@@ -833,7 +850,7 @@ class FC9(Case):
 
     def test_a_cut_without_a_live_stream_is_not_a_case(self):
         # FUSE-JUDGE r2: two probe changes, the second after B showed the first, each shown within 1 s
-        for kind in (None, 'one', 'slow', 'early', 'cut', 'hidden'):
+        for kind in (None, 'two', 'slow', 'early', 'cut', 'hidden', 'spread'):
             v = fc9_case(probes=kind).check('FC9')
             x = v['by_mechanism']['reset']
             self.assertEqual((x['verdict'], x.get('cases')), ('UNKNOWN', 0), (kind, x))
@@ -850,12 +867,14 @@ class FC9(Case):
         h.op('A', 'mkdir', path='/d0/p1', mode=0o755)
         h.op('B', 'listdir', result={'names': ['old', 'p1']}, path='/d0')
         h.op('A', 'mkdir', path='/d0/p2', mode=0o755)
+        h.op('B', 'listdir', result={'names': ['old', 'p1', 'p2']}, path='/d0')
+        h.op('A', 'mkdir', path='/d0/p3', mode=0o755)
         h.op('B', 'sub_cut', mechanism='reset', length_s=0)
         new_and_unlink_old(h, '/d0')
         h.op('B', 'sub_restore')
-        h.op('B', 'listdir', result={'names': ['p1', 'p2', 'new']}, path='/d0')   # within 1 s of p2, but after the cut
+        h.op('B', 'listdir', result={'names': ['p1', 'p2', 'p3', 'new']}, path='/d0')   # within 1 s of p3, but after the cut
         h.wait(2.5)
-        h.op('B', 'listdir', result={'names': ['p1', 'p2', 'new']}, path='/d0')
+        h.op('B', 'listdir', result={'names': ['p1', 'p2', 'p3', 'new']}, path='/d0')
         x = h.check('FC9')['by_mechanism']['reset']
         self.assertEqual((x['verdict'], x.get('cases')), ('UNKNOWN', 0), x)
 

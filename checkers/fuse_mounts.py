@@ -483,7 +483,9 @@ def mkdir_to_listed(h, b, d, ls):
     if not mk:
         return None
     b_ls = [o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == d and before(mk[-1], o) and not o.pending]
-    first = next(o for o in b_ls if o.ok)
+    first = next((o for o in b_ls if o.ok), None)
+    if first is None:
+        return None
     return (first.t1 - mk[-1].t1) / 1e6, len([o for o in b_ls if before(o, first) and o.failed and o.err == 'ENOENT'])
 
 
@@ -774,10 +776,13 @@ def touches(o, d):
 
 
 def live_stream(h, b, d, cut):
-    """FUSE-JUDGE r2: B's stream was live when the cut began. Before the
-    cut, and with no other cut of B after them, A made two changes in d
-    (a mkdir each), the second invoked after B's listdir showed the first,
-    and B's listdir showed each within 1 s of A's completion."""
+    """FUSE-JUDGE r2 (exact at 83e90360): B's stream was live when the cut
+    began. Before the cut, and with no other cut of B after them, A made
+    three changes in d (a mkdir each), each invoked after B's listdir
+    showed the one before, B's listdir showed each within 1 s of A's
+    completion, and all three lie inside 10 s (from the first mkdir's
+    invoke to the third listing's completion): at most one distrust falls
+    among them, so one pair reached B by an event."""
     shown = []
     for p in h.ops:
         if p.verb != 'mkdir' or p.client == b or not p.ok or p.path.rsplit('/', 1)[0] != d or not before(p, cut):
@@ -789,7 +794,8 @@ def live_stream(h, b, d, cut):
                    and name in (o.res.get('names') or [])), None)
         if ls is not None and before(ls, cut) and ls.t1 - p.t1 <= S:
             shown.append((p, ls))
-    return any(before(l1, p2) for p1, l1 in shown for p2, _ in shown if p2 is not p1)
+    return any(before(l1, p2) and before(l2, p3) and l3.t1 - p1.t0 <= 10 * S
+               for p1, l1 in shown for p2, l2 in shown for p3, l3 in shown)
 
 
 def fc9_mechanism(h, mech):
