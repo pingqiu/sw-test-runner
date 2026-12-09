@@ -3,9 +3,8 @@ package v3block
 // Equivalence of the declared sequence actions (v3_op_stop, v3_op_move)
 // with the Go handlers they replaced (frozen_sequence_test.go), on the same
 // scripted answers, compared as the process actions are
-// (process_equiv_test.go). The waits whose bounds are the product's own
-// (the holder's exit within 40 s, the ACK within 30 s) are ended by the
-// operation's runner deadline instead, set short for both.
+// (process_equiv_test.go). The holder-exit and ACK cases hit the runner
+// deadline before their product bounds, using virtual time for both paths.
 
 import (
 	"context"
@@ -122,7 +121,9 @@ func TestDeclaredMoveEquivalent(t *testing.T) {
 // that does not exit after the revoke, one with no identity recorded, and
 // an ACK that never comes.
 func TestDeclaredHandOverWaitsEquivalent(t *testing.T) {
-	checkHandOverWaitsEquivalent(t, nil)
+	synctest.Test(t, func(t *testing.T) {
+		checkHandOverWaitsEquivalent(t, nil)
+	})
 }
 
 func TestDeclaredHandOverWaitsEquivalentUnderLoad(t *testing.T) {
@@ -145,7 +146,9 @@ func TestDeclaredHandOverWaitsEquivalentUnderLoad(t *testing.T) {
 func checkHandOverWaitsEquivalent(t *testing.T, afterCommand func(context.Context, string)) {
 	t.Helper()
 	defer func(d time.Duration) { exceptionDeadlineOverride = d }(exceptionDeadlineOverride)
-	exceptionDeadlineOverride = 700 * time.Millisecond
+	// Leave room for the delayed revoke reply while ending both paths
+	// at the runner deadline, before the 30 s ACK and 40 s holder bounds.
+	exceptionDeadlineOverride = 2 * time.Second
 	p := map[string]string{"volume": "v1"}
 	noID := heldVols()
 	noID[0].PIDStart = ""
