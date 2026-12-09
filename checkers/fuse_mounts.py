@@ -25,12 +25,17 @@ with ENOENT). An invocation with no completion is pending.
 - `stat`, `lookup`, `listdir`, `filer_lookup` complete with result.size and
   result.mode, or result.names. `filer_get` and `filer_lookup` ask the
   filer directly (no client).
+- `rename` names its source in args.path and its destination in args.to;
+  `mkdir` (args.path) is recorded and judged by no row except as a name
+  created in FC9.
 - Fault operations of a mount: cut, uncut, kill, sub_cut, sub_restore;
   below them the runner's own fault_apply / fault_restore (by fault_key).
-  A fault window runs from the fault's invoke to the completion of what
-  ends it: the uncut, the sub_restore, the mount that starts the killed
-  mount again, the runner's restore; the end of the history if nothing
-  does. A window that overlaps a judged step makes the row UNKNOWN unless
+  A fault window runs from the fault's invoke to the ok completion of
+  what ends it: the uncut, the sub_restore, the mount that starts the
+  killed mount again, the runner's restore; the end of the history if
+  nothing does (an ending operation that failed or is pending leaves the
+  window open). A sub_cut carries args.mechanism, "reset" or "drop", and
+  args.length_s, the cut's planned length. A window that overlaps a judged step makes the row UNKNOWN unless
   the row's precondition names that fault (rule 4): FC6 its kill, FC7 and
   FC8 their cut, FC9 its sub_cut.
 
@@ -48,7 +53,7 @@ import sys
 
 KINDS = {'invoke', 'complete', 'end'}
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
-               'chmod', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'}
+               'chmod', 'mkdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
 HANDLE_VERBS = {'read', 'write', 'fsync', 'close', 'lock', 'unlock'}
@@ -162,6 +167,10 @@ def validate(ops):
         if o.verb == 'write' and not (isinstance(a.get('tag'), str) and ':' in a['tag'] and isinstance(a.get('off'), int)
                                       and isinstance(a.get('len'), int)):
             raise Malformed('%s: a write needs tag, off and len' % where)
+        if o.verb == 'rename' and not (isinstance(a.get('path'), str) and isinstance(a.get('to'), str)):
+            raise Malformed('%s: a rename needs path and to' % where)
+        if o.verb == 'sub_cut' and not (a.get('mechanism') in ('reset', 'drop') and isinstance(a.get('length_s'), (int, float))):
+            raise Malformed('%s: a sub_cut needs mechanism (reset or drop) and length_s' % where)
         if o.verb in HANDLE_VERBS:
             h = handles.get(a.get('handle'))
             if h is None or h.client != o.client:
@@ -190,9 +199,8 @@ class History:
         open_ = {}   # (client or fault_key, ending verb) -> index in self.faults
         for o in ops:
             who = o.args.get('fault_key') if o.verb.startswith('fault_') else o.client
-            i = open_.pop((who, o.verb), None)
-            if i is not None:
-                self.faults[i][2] = o.t1 if o.t1 is not None else end
+            if o.ok and (who, o.verb) in open_:
+                self.faults[open_.pop((who, o.verb))][2] = o.t1
             if o.verb in ends:
                 open_[(who, ends[o.verb])] = len(self.faults)
                 self.faults.append([o.seq, o.t0, end])
@@ -234,6 +242,12 @@ class History:
 
     def whole(self, o, tag):
         return o.ok and o.res.get('segments') == [[0, self.acked_len.get(tag), tag]]
+
+    @staticmethod
+    def filer_unanswered(g):
+        """A filer read that is missing, pending, or failed with anything
+        but ENOENT: what the filer holds is not known."""
+        return g is None or g.pending or (g.failed and g.err != 'ENOENT')
 
     def undeclared(self, lo, hi, named=()):
         """A fault window not named by the row (by its first op's seq)
@@ -293,14 +307,14 @@ def fc1(h):
         if tag is None:
             continue
         g = h.first_after('filer_get', path, c)
-        if tag == 'unsure' or g is None or g.pending:
+        if tag == 'unsure' or h.filer_unanswered(g):
             r.unknown('%r: %s' % (c, 'a write of the handle not acknowledged before the close' if tag == 'unsure'
                                   else 'no answered filer_get of %s after the close' % path))
             continue
         hi = g.t1
         if any(o.client != c.client and (o.verb in ('close', 'unlink', 'rename')) and
                (o.verb != 'close' or h.handle_of(o)['open'].path == path) and
-               (o.verb == 'close' or o.path == path) and overlaps(o, c.t0, hi) for o in h.ops):
+               (o.verb == 'close' or o.path == path or o.args.get('to') == path) and overlaps(o, c.t0, hi) for o in h.ops):
             r.unknown('%r: another client closed, removed or renamed %s between the close and the filer read' % (c, path))
             continue
         if h.undeclared(c.t0, hi):
@@ -370,7 +384,7 @@ def fc2(h):
             r.unknown('FC2 %s: a close pending, or a writer did not write the whole file with an acknowledged write' % path)
             continue
         get = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path and before(ca, o) and before(cb, o)), None)
-        if get is None or get.pending:
+        if h.filer_unanswered(get):
             r.unknown('FC2 %s: no answered filer_get after both closes' % path)
             continue
         if h.undeclared(min(oa.t0, ob.t0), get.t1):
@@ -486,7 +500,7 @@ def fc5(h):
             continue
         tag = h.last_write_before(hd, c)
         g = h.first_after('filer_get', path, c)
-        if c.pending or tag in (None, 'unsure') or g is None or g.pending:
+        if c.pending or tag in (None, 'unsure') or h.filer_unanswered(g):
             r.unknown('FC5 %s: the close pending, a write not acknowledged, or no answered filer_get after the close' % path)
             continue
         if h.undeclared(ws[-1].t0, g.t1):
@@ -513,7 +527,7 @@ def fc6(h):
             continue
         tag = h.last_write_before(hd, c)
         g = h.first_after('filer_get', path, k)
-        if tag in (None, 'unsure') or g is None or g.pending:
+        if tag in (None, 'unsure') or h.filer_unanswered(g):
             # a pending kill has no completion, so no filer_get is after it
             r.unknown('FC6 %s: a write not acknowledged, or the kill pending or no answered filer_get after it' % path)
             continue
@@ -538,7 +552,7 @@ def cut_window(h, client, kind, at_least_s):
     out = []
     for o in h.ops:
         if o.verb == down and o.client == client and o.ok:
-            u = next((x for x in h.ops if x.verb == up and x.client == client and before(o, x)), None)
+            u = next((x for x in h.ops if x.verb == up and x.client == client and x.ok and before(o, x)), None)
             if u is not None and u.t0 - o.t1 >= at_least_s * S:
                 out.append((o, u))
     return out
@@ -560,7 +574,7 @@ def fc7(h):
                     r.unknown('FC7 %s: a close pending or not after the uncut, or a writer without a whole acknowledged write' % path)
                     continue
                 get = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path and before(ca, o) and before(cb, o)), None)
-                if get is None or get.pending:
+                if h.filer_unanswered(get):
                     r.unknown('FC7 %s: no answered filer_get after both closes' % path)
                     continue
                 if h.undeclared(oa.t0, get.t1, {cut.seq}):
@@ -571,6 +585,11 @@ def fc7(h):
 
 
 def fc8(h):
+    """The operations judged are those of A on the locked handle invoked
+    after the uncut and after B's lock was acknowledged. A failure during
+    the cut is not counted: a failure the cut link causes does not tell A
+    about the lock (reading put to the judge's author; r0 to say).
+    Precondition: after the uncut A writes, syncs, then unlocks."""
     r = Row(h)
     for la in h.ops:
         if la.verb != 'lock' or not la.ok:
@@ -588,8 +607,11 @@ def fc8(h):
             if not lb:
                 continue
             after = [o for o in hd['ops'] if before(uncut, o)]
-            if not any(o.verb == 'unlock' for o in after):
-                r.unknown('FC8: %s never unlocked after the uncut' % la.client)
+            verbs = [o.verb for o in after]
+            w = verbs.index('write') if 'write' in verbs else None
+            f = verbs.index('fsync', w) if w is not None and 'fsync' in verbs[w:] else None
+            if f is None or 'unlock' not in verbs[f:]:
+                r.unknown('FC8: after the uncut %s did not write, sync and then unlock on its handle' % la.client)
                 continue
             if any(o.pending for o in after):
                 r.unknown('FC8: an operation of %s after the uncut pending' % la.client)
@@ -606,35 +628,59 @@ def fc8(h):
     return r.result('FC8')
 
 
-def fc9(h):
+def dir_changes(h, b, d, cut, rest):
+    """Each name of directory d whose last acknowledged change by another
+    client inside (cut, rest) created or removed it: (created, removed).
+    A rename removes its source and creates its destination."""
+    last = []
+    for o in h.ops:
+        if o.client == b or not o.ok or not (before(cut, o) and before(o, rest)):
+            continue
+        ch = []
+        if o.verb == 'unlink':
+            ch = [(o.path, 'removed')]
+        elif o.verb == 'mkdir' or (o.verb == 'open' and 'creat' in (o.args.get('flags') or [])):
+            ch = [(o.path, 'created')]
+        elif o.verb == 'rename':
+            ch = [(o.path, 'removed'), (o.args['to'], 'created')]
+        for p, k in ch:
+            if p.rsplit('/', 1)[0] == d:
+                last.append((o.t1, p.rsplit('/', 1)[1], k))
+    final = {}
+    for _, n, k in sorted(last):
+        final[n] = k
+    return {n for n, k in final.items() if k == 'created'}, {n for n, k in final.items() if k == 'removed'}
+
+
+def touches(o, d):
+    return any((p or '').rsplit('/', 1)[0] == d for p in (o.path, o.args.get('to')))
+
+
+def fc9_mechanism(h, mech):
     r = Row(h)
     stale = []
     for b in sorted({o.client for o in h.ops if o.verb == 'sub_cut'}):
         for cut, rest in cut_window(h, b, 'sub', 0):
-            if rest.pending:
-                r.unknown('FC9: %s\'s subscription restore pending' % b)
+            if cut.args['mechanism'] != mech:
+                continue
+            busy = [o for o in h.ops if o.client == b and o.verb not in ('sub_cut', 'sub_restore') and overlaps(o, cut.t0, rest.t1)]
+            if busy:
+                r.unknown('FC9 %s: %r ran between the cut and the restore' % (mech, busy[0]))
                 continue
             for d in sorted({o.path for o in h.ops if o.verb == 'listdir' and o.client == b and o.ok and before(o, cut)}):
-                created, removed = set(), set()
-                for o in h.ops:
-                    if o.client == b or not o.ok or not (before(cut, o) and before(o, rest)):
-                        continue
-                    p = o.path if o.verb == 'unlink' else (o.path if o.verb == 'open' and 'creat' in (o.args.get('flags') or []) else None)
-                    if p is None or p.rsplit('/', 1)[0] != d:
-                        continue
-                    (removed if o.verb == 'unlink' else created).add(p.rsplit('/', 1)[1])
-                touched = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink') and (o.path or '').rsplit('/', 1)[0] == d
-                           and overlaps(o, cut.t1, rest.t0) and not (before(cut, o) and before(o, rest))]
-                if touched:
-                    r.unknown('FC9 %s: %r overlaps the cut\'s edges' % (d, touched[0]))
+                edge = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink', 'rename', 'mkdir') and touches(o, d)
+                        and overlaps(o, cut.t1, rest.t0) and not (before(cut, o) and before(o, rest))]
+                if edge:
+                    r.unknown('FC9 %s %s: %r overlaps the cut\'s edges' % (mech, d, edge[0]))
                     continue
+                created, removed = dir_changes(h, b, d, cut, rest)
                 if not created and not removed:
                     continue
                 for ls in h.ops:
                     if ls.verb != 'listdir' or ls.client != b or ls.path != d or not before(rest, ls):
                         continue
                     if ls.pending or not ls.ok:
-                        r.unknown('FC9 %s: %r %s' % (d, ls, 'pending' if ls.pending else 'failed: %s' % ls.err))
+                        r.unknown('FC9 %s %s: %r %s' % (mech, d, ls, 'pending' if ls.pending else 'failed: %s' % ls.err))
                         continue
                     names = set(ls.res.get('names') or [])
                     bad = sorted((removed & names) | (created - names))
@@ -644,15 +690,26 @@ def fc9(h):
                     if ls.t0 - rest.t1 < 2 * S:
                         continue
                     if h.undeclared(cut.t0, ls.t1, {cut.seq}):
-                        r.unknown('FC9 %s: an undeclared fault overlaps the case' % d)
+                        r.unknown('FC9 %s %s: an undeclared fault overlaps the case' % (mech, d))
                         continue
                     r.judged += 1
                     if bad:
-                        r.f.append('FC9 %s: %r, %.1f s after the restore, shows removed %s and misses created %s'
-                                   % (d, ls, age, sorted(removed & names), sorted(created - names)))
+                        r.f.append('FC9 %s %s: %r, %.1f s after the restore, shows removed %s and misses created %s'
+                                   % (mech, d, ls, age, sorted(removed & names), sorted(created - names)))
     if stale:
         r.numbers = {'stale_seen': stale}
-    return r.result('FC9')
+    return r.result('FC9 %s' % mech)
+
+
+def fc9(h):
+    """Judged once per mechanism (reset, drop). The row's verdict is the
+    worse of the two: FAIL, else UNKNOWN (a mechanism not run is UNKNOWN),
+    else PASS. With drop no result is expected: its FAIL is a finding
+    about a stalled subscription, and its ages are the result."""
+    by = {m: fc9_mechanism(h, m) for m in ('reset', 'drop')}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by}
 
 
 def fc10(h):
