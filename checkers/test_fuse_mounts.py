@@ -103,16 +103,20 @@ class Case(unittest.TestCase):
 
 
 # ---- FC-1 ----
-def fc1_case(flags=(), seen=None, err=None, get=True, between=None, write_pending=False):
+def fc1_case(flags=(), seen=None, err=None, get=True, between=None, write_pending=False, creat=True,
+             before_close=None, writes=(('A:2', 0),)):
     h = H()
     h.mount('A', flags)
     h.mount('B')
-    h.open('A', '/m/f', 1, creat=True)
-    h.write('A', 1, 'A:1')
+    h.open('A', '/m/f', 1, creat=creat)
+    for t, off in writes[:-1]:
+        h.write('A', 1, t, off=off)
+    if before_close:
+        before_close(h)
     if write_pending:
         h.inv('A', 'write', handle=1, tag='A:2', off=0, len=L)
     else:
-        h.write('A', 1, 'A:2')
+        h.write('A', 1, writes[-1][0], off=writes[-1][1])
     h.close('A', 1)
     if between:
         between(h)
@@ -126,7 +130,7 @@ class FC1(Case):
         self.verdict(fc1_case(), 'FC1', 'PASS')
 
     def test_planted_an_older_write(self):
-        self.verdict(fc1_case(seen=whole('A:1')), 'FC1', 'FAIL', 'whole A:1')
+        self.verdict(fc1_case(seen=whole('A:1')), 'FC1', 'FAIL', 'A:1')
 
     def test_planted_short(self):
         self.verdict(fc1_case(seen={'segments': [[0, 1024, 'A:2']]}), 'FC1', 'FAIL', 'short A:2')
@@ -142,6 +146,24 @@ class FC1(Case):
 
     def test_pending_write(self):
         self.verdict(fc1_case(write_pending=True), 'FC1', 'UNKNOWN', 'not acknowledged')
+
+    def test_an_append_or_two_tags_or_no_create_is_not_fc1s(self):
+        for kw in ({'writes': (('A:2', 4096),)}, {'writes': (('A:1', 0), ('A:2', 0))}, {'creat': False}):
+            self.verdict(fc1_case(**kw), 'FC1', 'UNKNOWN', 'not exercised')
+
+    def test_another_clients_unlink_while_A_has_it_open(self):
+        self.verdict(fc1_case(err='ENOENT', before_close=lambda h: h.op('B', 'unlink', path='/m/f')),
+                     'FC1', 'UNKNOWN', 'between the open and the filer read')
+
+    def test_another_handles_close_or_fsync_between(self):
+        def other(verb):
+            def f(h):
+                h.open('A', '/m/f', 5)
+                h.write('A', 5, 'A:9')
+                h.op('A', verb, handle=5)
+            return f
+        for verb in ('close', 'fsync'):
+            self.verdict(fc1_case(seen=whole('A:9'), between=other(verb)), 'FC1', 'UNKNOWN', 'another handle closed or synced')
 
     def test_writeback_cache_is_not_fc1s(self):
         self.verdict(fc1_case(flags=['writebackCache']), 'FC1', 'UNKNOWN', 'not exercised')
@@ -367,7 +389,10 @@ class FC4(Case):
 
 
 # ---- FC-5 ----
-def fc5_case(close='ok', seen=None, unlink_first=False, get=True):
+def fc5_case(close='ok', exists=False, unlink_first=False, lookup=True, read=None, lookup_err=None):
+    """A wrote A:1 and holds the handle; B unlinks; A may read through
+    its handle (read: 'whole', 'other' or 'fail'); A closes; the filer
+    is asked whether the name exists."""
     h = H()
     h.mount('A')
     h.mount('B')
@@ -377,24 +402,51 @@ def fc5_case(close='ok', seen=None, unlink_first=False, get=True):
     h.write('A', 1, 'A:1')
     if not unlink_first:
         h.op('B', 'unlink', path='/m/u')
+    if read == 'fail':
+        h.read('A', 1, outcome='fail')
+    elif read:
+        h.read('A', 1, whole('A:1') if read == 'whole' else {'segments': [[0, L, 'zeros']]})
     h.close('A', 1, close, 'ENOENT' if close == 'fail' else None)
-    if get:
-        h.get('/m/u', res=seen, err=None if seen else 'ENOENT')
+    if lookup:
+        if exists:
+            h.lookup('/m/u')
+        else:
+            h.op(None, 'filer_lookup', 'fail', {'err': lookup_err or 'ENOENT'}, path='/m/u')
     return h
 
 
 class FC5(Case):
-    def test_planted_close_ok_data_gone(self):
-        self.verdict(fc5_case(), 'FC5', 'FAIL', 'the data is gone')
-
-    def test_control_close_fails(self):
+    def test_control_the_name_stays_gone_whatever_the_close_said(self):
+        self.verdict(fc5_case(), 'FC5', 'PASS')
         self.verdict(fc5_case(close='fail'), 'FC5', 'PASS')
 
-    def test_control_file_there(self):
-        self.verdict(fc5_case(seen=whole('A:1')), 'FC5', 'PASS')
+    def test_planted_a_flush_recreated_the_name(self):
+        self.verdict(fc5_case(exists=True), 'FC5', 'FAIL', 'exists again')
 
-    def test_missing_filer_read(self):
-        self.verdict(fc5_case(get=False), 'FC5', 'UNKNOWN', 'no answered filer_get')
+    def test_control_a_read_through_the_handle_returns_As_tag(self):
+        self.verdict(fc5_case(read='whole'), 'FC5', 'PASS')
+
+    def test_planted_the_read_through_the_handle_fails_or_differs(self):
+        self.verdict(fc5_case(read='other'), 'FC5', 'FAIL', 'want the whole of A:1')
+        self.verdict(fc5_case(read='fail'), 'FC5', 'FAIL', 'want the whole of A:1')
+
+    def test_missing_or_failed_lookup(self):
+        self.verdict(fc5_case(lookup=False), 'FC5', 'UNKNOWN', 'no answered filer_lookup')
+        self.verdict(fc5_case(lookup_err='EIO'), 'FC5', 'UNKNOWN', 'no answered filer_lookup')
+
+    def test_a_read_through_the_handle_pending_or_overlapping_the_close(self):
+        h = H()
+        h.mount('A')
+        h.mount('B')
+        h.open('A', '/m/u', 1, creat=True)
+        h.write('A', 1, 'A:1')
+        h.op('B', 'unlink', path='/m/u')
+        rd = h.inv('A', 'read', handle=1, off=0, len=L)
+        h.close('A', 1)
+        h.op(None, 'filer_lookup', 'fail', {'err': 'ENOENT'}, path='/m/u')
+        self.verdict(h, 'FC5', 'UNKNOWN', 'pending or not ordered')
+        h.done(rd, segments=[[0, L, 'zeros']])      # answered after the close: still no order
+        self.verdict(h, 'FC5', 'UNKNOWN', 'pending or not ordered')
 
     def test_unlink_before_the_write_is_not_fc5s(self):
         self.verdict(fc5_case(unlink_first=True), 'FC5', 'UNKNOWN', 'not exercised')
@@ -535,6 +587,25 @@ class FC8(Case):
         # a failure while the link is cut is the link's, not news of the lock: the precondition does not hold
         self.verdict(fc8_case(during_cut=lambda h: h.op('A', 'fsync', 'fail', {'err': 'EIO'}, handle=1)),
                      'FC8', 'UNKNOWN', 'between the cut and the uncut completion')
+
+    def test_a_write_in_flight_across_the_cut(self):
+        h = H()
+        h.mount('A', ['dlm'])
+        h.mount('B', ['dlm'])
+        h.open('A', '/m/k', 1)
+        h.op('A', 'lock', handle=1, range=[0, 100])
+        w = h.inv('A', 'write', handle=1, tag='A:0', off=0, len=L)
+        h.op('A', 'cut')
+        h.done(w)                                   # completes after the cut was invoked
+        h.wait(16)
+        h.open('B', '/m/k', 2)
+        h.op('B', 'lock', handle=2, range=[0, 100])
+        h.wait(16)
+        h.op('A', 'uncut')
+        h.write('A', 1, 'A:1')
+        h.op('A', 'fsync', handle=1)
+        h.op('A', 'unlock', handle=1, range=[0, 100])
+        self.verdict(h, 'FC8', 'UNKNOWN', 'between the cut and the uncut completion')
 
     def test_an_operation_on_another_handle_during_the_cut_is_allowed(self):
         def other(h):
