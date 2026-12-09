@@ -175,6 +175,22 @@ owned() { # WORK TOKEN
   [ "$(cat "$1/.owner" 2>/dev/null)" = "$2" ]
 }
 
+# daemon_leaf: moves THIS shell ($BASHPID: call it directly, never in a
+# command substitution) into the run's daemon leaf, so what it starts next
+# is born there and outlives the step that started it (a cgroup run ends
+# each step's tool leaf with the step; the runner holds the daemon leaf and
+# ends it after the teardown). The leaf is SWT_DAEMON_CGROUP, set by the
+# runner's cgroup start check; without it (a run with no cgroup phase)
+# nothing moves. Fails, saying why on stdout, when the move is not proven
+# by /proc/self/cgroup.
+daemon_leaf() {
+  local cg=${SWT_DAEMON_CGROUP:-}
+  [ -n "$cg" ] || return 0
+  case "$cg" in /sys/fs/cgroup/*) ;; *) echo "the daemon leaf $cg is not below /sys/fs/cgroup"; return 1 ;; esac
+  echo "$BASHPID" 2> /dev/null > "$cg/cgroup.procs" || { echo "this shell cannot be moved into the daemon leaf $cg"; return 1; }
+  [ "$(sed -n 's/^0:://p' "/proc/$BASHPID/cgroup" 2> /dev/null)" = "${cg#/sys/fs/cgroup}" ] || { echo "this shell is not in the daemon leaf $cg after its move"; return 1; }
+}
+
 listening() { # PORT -> the pids holding a listener on it, or nothing; fails if ss cannot be read
   local out
   out=$(ss -Hltnp "sport = :$1") || return 2
@@ -484,7 +500,11 @@ claim)
     # WHY" whole (a rename).
     ld=${OWN_LOCK_DIR:-/run/lock/sw-test-runner}
     ack="$w/.claim.ack"
-    setsid bash -c 'ld=$1 w=$2 excl=$3 ack=$4; shift 4
+    # The holder is born in the run's daemon leaf (a cgroup run), not in
+    # this step's; a failed move is the claim's refusal.
+    ( daemon_leaf > "$ack.why" || { why=$(cat "$ack.why"); rm -f "$ack.why"; printf 'refused %s\n' "$why" > "$ack.tmp" && mv "$ack.tmp" "$ack"; exit 0; }
+      rm -f "$ack.why"
+      exec setsid bash -c 'ld=$1 w=$2 excl=$3 ack=$4; shift 4
       say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
       fix="(a run killed hard keeps its claim until its teardown: m0-own.sh teardown WORK TOKEN PREFIX of that work dir releases it)"
       # held_whos: who holds each slot lock that is HELD now (a who file of
@@ -515,7 +535,7 @@ claim)
         fd=$((fd + 1))
       done
       say "claimed"
-      exec sleep infinity' _ "$ld" "$w" "$excl" "$ack" $slots > /dev/null 2>&1 < /dev/null &
+      exec sleep infinity' _ "$ld" "$w" "$excl" "$ack" $slots ) > /dev/null 2>&1 < /dev/null &
     hp=$!
     # abandon WHY: stop and reap the holder this script launched (its own
     # child: no other process can hold that pid while it is unreaped), so
@@ -523,7 +543,7 @@ claim)
     abandon() {
       kill "$hp" 2> /dev/null
       wait "$hp" 2> /dev/null
-      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" && rmdir "$w"
+      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" "$w/.claim.ack.why" && rmdir "$w"
       die "$1: this run acquires nothing"
     }
     i=0
@@ -851,6 +871,9 @@ spawn)
   nonce=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
   pidf="$w/log/$name.$nonce.pid"
   (
+    # Born in the run's daemon leaf (a cgroup run), not in this step's.
+    if ! daemon_leaf > "$pidf.fail.tmp"; then mv "$pidf.fail.tmp" "$pidf.fail"; exit 0; fi
+    rm -f "$pidf.fail.tmp"
     setsid "$@" > "$log" 2>&1 < /dev/null &
     c=$!
     [ -n "${OWN_TEST_IDENTITY_DELAY:-}" ] && sleep "$OWN_TEST_IDENTITY_DELAY"

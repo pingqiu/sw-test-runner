@@ -138,5 +138,38 @@ func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 		if e.Action != "v3_cgroup_end" || !e.IgnoreError || e.Params["log_dir"] != session.Params["log_dir"] || e.Params["mount"] != session.Params["mount"] {
 			t.Errorf("%s: guest-leaves is not v3_cgroup_end over the session's log_dir and mount: %s %+v", file, e.Action, e.Params)
 		}
+		// The daemon leaf (the processes the ownership script starts to
+		// outlive their step) is ended last in the teardown, right after
+		// the ownership teardown that stops them; ignore_error, the run
+		// still FAILs on a stop.
+		tda := s.Phases[td].Actions
+		if n := len(tda); n < 2 || tda[n-1].Action != "v3_cgroup_daemons_end" || !tda[n-1].IgnoreError || tda[n-1].Node != "host" ||
+			tda[n-2].Action != "exec" || !strings.Contains(tda[n-2].Params["cmd"], `"$OWN" teardown`) {
+			t.Errorf("%s: the teardown does not end with v3_cgroup_daemons_end (ignore_error) right after the ownership teardown", file)
+		}
+	}
+}
+
+// The live soak's verdict requires the daemon leaf's proof
+// (--require-daemon-leaf): its runner makes one, so a history with no
+// proof of it is never judged as a runner's before the daemon leaf.
+func TestSoakVerdictRequiresTheDaemonLeaf(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if c := a.Params["cmd"]; strings.Contains(c, `"$VERDICT"`) {
+				n++
+				if !strings.Contains(c, "--require-daemon-leaf") {
+					t.Errorf("the soak verdict step does not pass --require-daemon-leaf: %s", c)
+				}
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d soak verdict steps, want 1", n)
 	}
 }

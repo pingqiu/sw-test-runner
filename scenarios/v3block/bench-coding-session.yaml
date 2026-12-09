@@ -433,6 +433,13 @@ phases:
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
         cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+      # The run's daemon leaf, after the ownership teardown above stopped
+      # its processes (v3_cgroup_daemons_end): seen empty within the
+      # bound, else what is left is named (a run stop) and ended by the
+      # leaf's cgroup.kill; then the leaf is removed.
+      - action: v3_cgroup_daemons_end
+        node: host
+        ignore_error: true
 
   - name: judge
     always: true

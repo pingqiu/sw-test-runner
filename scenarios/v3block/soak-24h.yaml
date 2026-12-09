@@ -75,7 +75,8 @@ name: v3block-soak-24h
 timeout: 28h
 # The always phases share one bound (the engine's cleanup context, from
 # the first always step): the guest leaves (v3_cgroup_end, reads only), the
-# teardown (2m + 3m), the history's end, the logs (2m) and their
+# teardown (2m + 3m, then the daemon leaf's end: 10 s to see it empty and
+# 10 s for its cgroup.kill), the history's end, the logs (2m) and their
 # collection, the checkers (10m) and the soak verdict (30m): 47m of
 # declared step bounds and the unbounded reads, so 60m leaves the verdict
 # its whole 30m even when every earlier step runs to its bound
@@ -694,6 +695,13 @@ phases:
           rc=0; bash "$OWN" teardown "$WORK" "$TOK" "$NQN" || rc=$?
           mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
           exit $rc
+      # The run's daemon leaf, after the ownership teardown above stopped
+      # its processes (v3_cgroup_daemons_end): seen empty within the
+      # bound, else what is left is named (a run stop) and ended by the
+      # leaf's cgroup.kill; then the leaf is removed.
+      - action: v3_cgroup_daemons_end
+        node: host
+        ignore_error: true
 
   - name: judge
     always: true
@@ -734,4 +742,4 @@ phases:
         env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
         env.RG_SHORT: "{{ rg_short }}"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc" --require-daemon-leaf             --json "$OUT"

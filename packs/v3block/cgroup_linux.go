@@ -103,6 +103,7 @@ func (linuxCgroups) Start(dir cgroupDir, argv []string, out string) (cgroupProc,
 	defer f.Close()
 	c := exec.Command(argv[0], argv[1:]...)
 	c.Stdout, c.Stderr = f, f
+	c.Env = cgroupGuestEnv()
 	c.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: d.fd}
 	if err := c.Start(); err != nil {
 		return nil, err
