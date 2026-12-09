@@ -2118,3 +2118,134 @@ func TestSessionResubmitReplaysOnlyBySameRequestID(t *testing.T) {
 		t.Fatalf("cp9's requests carried %v", ids)
 	}
 }
+
+// A fallback delete is placeable: the history checker (C6) places an
+// unknown snapshot_delete by a clean baseline, the latest observation of
+// its volume before its invoke with nothing that may change the volume in
+// between. The cycle's own checkpoint snapshot changes it, so every
+// fallback delete is preceded by a typed observation of its volume (its
+// snapshot listing read) after the cycle's snapshot and retention, and
+// before the delete's invoke. An observation that is not ok (an error, no
+// observation record, its listing unreadable: a master outage) sends no
+// delete this cycle: one checkpoint_retire record, delete-fallback,
+// outcome not_sent, saying why. Seen on a 24 h soak: a retention answered
+// unknown in a master outage, the fallback delete right after it answered
+// unknown, and C6 could never place it.
+func TestSessionFallbackDeleteIsPrecededByAnObservation(t *testing.T) {
+	baseline := func(t *testing.T, recs []tr.HistoryRecord) {
+		t.Helper()
+		lastSnapEnd, lastObs, deletes := uint64(0), uint64(0), 0
+		inv := map[uint64]tr.HistoryRecord{}
+		for _, r := range recs {
+			switch {
+			case r.Kind == "invoke":
+				inv[r.Seq] = r
+				if r.Verb == "snapshot_delete" {
+					deletes++
+					if lastObs == 0 || lastObs < lastSnapEnd {
+						t.Fatalf("snapshot_delete seq %d (%v): no observation of its volume after the cycle's snapshot (completed seq %d; last observation seq %d)", r.Seq, r.Args["name"], lastSnapEnd, lastObs)
+					}
+				}
+			case r.Kind == "complete" && inv[r.Of].Verb == "snapshot":
+				lastSnapEnd = r.Seq
+			case r.Kind == "complete" && inv[r.Of].Verb == "retain":
+				lastSnapEnd = max(lastSnapEnd, r.Seq)
+			case r.Kind == "observe" && r.Verb == "observe" && r.Result["snapshots"] != nil:
+				lastObs = r.Seq
+			}
+		}
+		if deletes == 0 {
+			t.Fatal("no fallback delete ran: the control judges nothing")
+		}
+	}
+	// Retention unknown (the outage), then refused, then ok leaving too many:
+	// each fallback delete has its observation.
+	f := &sessionFakes{retain: []string{tr.OutcomeUnknown, tr.OutcomeRefused, "noop"}, retire: map[string][]string{"cp1": {tr.OutcomeUnknown}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline(t, recs)
+	// The observation before the delete not ok (its listing unreadable):
+	// no delete is sent; the cycle records why.
+	f = &sessionFakes{retain: []string{tr.OutcomeUnknown}, observe: []string{"unreadable"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Kind == "invoke" && r.Verb == "snapshot_delete" {
+			t.Fatalf("a delete was sent after an observation that was not ok: seq %d", r.Seq)
+		}
+	}
+	if r := sessionLast(t, recs, "checkpoint_retire"); r["retirement_path"] != "delete-fallback" || r["outcome"] != "not_sent" ||
+		!strings.Contains(fmt.Sprint(r["why"]), "listing") {
+		t.Fatalf("retire %v", r)
+	}
+}
+
+// A checkpoint cycle ends inside its derived bound (sessionCycleBound) even
+// when every typed operation it sends takes its whole declared deadline:
+// the cycle's cost is the guest sync's term of the bound plus, for each
+// operation it sent between its sync step and its checkpoint_cycle record,
+// that action's runner deadline (each observation included). The cycles
+// here retire by fallback deletes, several in one cycle (a refused delete
+// holds the own checkpoints until it is answered ok), each with its
+// observation before it; the plan's slack is derived from this bound, so a
+// bound that trails what a cycle sends ends the session unknown where it
+// should stop as planned.
+func TestSessionCycleFitsItsBound(t *testing.T) {
+	params := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i", "rounds": "0", "keep_last": "2"})
+	f := &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {tr.OutcomeRefused, tr.OutcomeRefused, tr.OutcomeRefused, tr.OutcomeRefused, tr.OutcomeOK}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, &tr.ActionContext{Vars: map[string]string{"work": "/w", "runner_src": "/r"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, why, err := sessionCycleBound(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sync := c.syncBound + (sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond
+	deadline := func(action string) time.Duration {
+		d, err := runnerDeadline(action, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	action := map[string]string{"snapshot": "v3_op_snapshot", "retain": "v3_op_retain", "snapshot_delete": "v3_op_snapshot_delete"}
+	var open string
+	var cost time.Duration
+	most := 0
+	deletes := 0
+	for _, r := range recs {
+		switch {
+		case r.Verb == "session_step" && r.Result["kind"] == "sync":
+			open, cost, deletes = fmt.Sprint(r.Result["checkpoint"]), sync, 0
+		case open == "":
+		case r.Kind == "invoke":
+			a, ok := action[r.Verb]
+			if !ok {
+				t.Fatalf("a cycle sent %s, an operation this test does not price", r.Verb)
+			}
+			cost += deadline(a)
+			if r.Verb == "snapshot_delete" {
+				deletes++
+			}
+		case r.Kind == "observe" && r.Verb == "observe":
+			cost += deadline("v3_op_observe")
+		case r.Verb == "checkpoint_cycle":
+			if cost > bound {
+				t.Errorf("cycle %s: %d delete(s), every operation at its deadline costs %v, over its bound %v (%s)", open, deletes, cost, bound, why)
+			}
+			most, open = max(most, deletes), ""
+		}
+	}
+	if most < 2 {
+		t.Fatalf("no cycle ran two fallback deletes (most %d): the control judges nothing", most)
+	}
+}

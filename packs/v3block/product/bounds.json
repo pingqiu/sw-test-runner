@@ -2855,6 +2855,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "session.go: sessionCycleBound obs / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
     "id": "session.go: sessionCycleBound retain / time.Second",
     "value": "derived",
     "basis": "unmeasured"
@@ -2986,7 +2991,7 @@
   },
   {
     "id": "soak-24h.yaml: env sample_duration_seconds",
-    "value": "97200s",
+    "value": "98400s",
     "basis": "unmeasured"
   },
   {
@@ -2996,7 +3001,7 @@
   },
   {
     "id": "soak-24h.yaml: env session_seconds",
-    "value": "95400s",
+    "value": "97200s",
     "basis": "unmeasured"
   },
   {
@@ -3061,7 +3066,7 @@
   },
   {
     "id": "soak-24h.yaml: soak[1] v3_op_session timeout",
-    "value": "27h",
+    "value": "28h",
     "basis": "unmeasured"
   },
   {
@@ -3091,7 +3096,7 @@
   },
   {
     "id": "soak-24h.yaml: timeout",
-    "value": "28h",
+    "value": "29h",
     "basis": "unmeasured"
   },
   {
