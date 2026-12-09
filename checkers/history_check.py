@@ -4464,6 +4464,36 @@ def _nh_span_end(ops_, nc, vol, after):
     return None
 
 
+def _nh_readmit(recs, vol, cut_ns, heal_ns):
+    """The re-admission that ends V1 for volume `vol` in a cut invoked at
+    cut_ns and healed at heal_ns (None: never): its holder's declared
+    relaunch (a unit_restart of the volume with exit 75 whose exit_ts lies
+    after the cut's invocation and by the heal, with its launch_ts), then
+    the first holder_readmit of the volume whose readmit_ts is after that
+    launch. Answers (readmit_ts, readmit_ts_u, record) or None (no declared
+    relaunch, or no re-admission recorded after it: V1 as before)."""
+    def num(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+    launch = None
+    for r in recs:
+        res = r.get('result') or {}
+        if r['kind'] != 'observe' or r.get('verb') != 'unit_restart' or res.get('volume', r.get('volume')) != vol or res.get('exit_status') != 75:
+            continue
+        ets, lts = res.get('exit_ts'), res.get('launch_ts')
+        if num(ets) and num(lts) and cut_ns < ets and (heal_ns is None or ets <= heal_ns):
+            launch = lts if launch is None else min(launch, lts)
+    if launch is None:
+        return None
+    for r in recs:
+        res = r.get('result') or {}
+        if r['kind'] != 'observe' or r.get('verb') != 'holder_readmit' or res.get('volume', r.get('volume')) != vol:
+            continue
+        rt, ru = res.get('readmit_ts'), res.get('readmit_ts_u')
+        if num(rt) and num(ru) and ru >= 0 and rt > launch:
+            return rt, ru, r
+    return None
+
+
 def nh(recs):
     """NH, T8's partition-heal kind after a network cut of host 0 (checks.json
     net_cut, the same field row as FM), on the history's one clock:
@@ -4577,21 +4607,49 @@ def nh(recs):
         fence = t_cut + bound * S
         uncut = next(((i, c) for i, c in ops_ if i['verb'] == 'fault_restore' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
                       and i['seq'] > ccomp['seq'] and c is not None and c['outcome'] == 'ok'), None)
-        # Host 0's volumes: every volume the history names on host 0.
-        vols0 = sorted({i.get('volume') for i, _ in ops_ if i.get('volume') and _fm_host(i, nc) == host0}
-                       | {r.get('volume') for r in recs if r['kind'] == 'observe' and (r.get('result') or {}).get(hf) == host0 and r.get('volume')})
+        # The cut volumes: the cut's own cut set when its invocation names
+        # one (a group cut leaves host 0's other volumes serving); else
+        # every volume the history names on host 0.
+        cut_set = (cinv.get('args') or {}).get('cut_set')
+        if isinstance(cut_set, str) and cut_set.split():
+            vols0 = sorted(set(cut_set.split()))
+            notes.append('cut seq %d: its cut set %s (the cut record): host 0\'s other volumes are not cut' % (cinv['seq'], ' '.join(vols0)))
+        else:
+            vols0 = sorted({i.get('volume') for i, _ in ops_ if i.get('volume') and _fm_host(i, nc) == host0}
+                           | {r.get('volume') for r in recs if r['kind'] == 'observe' and (r.get('result') or {}).get(hf) == host0 and r.get('volume')})
         if not vols0:
             f.append(Coverage('cut seq %d: no volume named on host 0: NH not exercised' % cinv['seq']))
         for vol in vols0:
             name = 'cut seq %d, %s' % (cinv['seq'], vol)
             back = next((r for r in recs if uncut is not None and r['seq'] > uncut[1]['seq'] and r.get('volume') == vol and serving_obs(r, host0)), None)
+            readmit = _nh_readmit(recs, vol, cinv['mono_ns'], uncut[1]['mono_ns'] if uncut is not None else None)
+            after_readmit = 0
             # V1: no acknowledgement after the fence, until host 0 serves again:
             # a write acknowledged, or a read answered (r2.588: stale data
-            # possible); an unknown or failed one is no answer.
+            # possible); an unknown or failed one is no answer. A holder its
+            # unit relaunched inside the cut serves again only once the
+            # master re-admits it (holder_readmit): an answer acknowledged
+            # after that, +- the read's bracket, is no V1 answer; one
+            # acknowledged before it FAILS; one inside the bracket is not
+            # judged.
             for i, c in ops_:
                 if i['verb'] not in ('write', 'read') or i.get('volume') != vol or _fm_host(i, nc) != host0 or c is None or c['outcome'] != 'ok':
                     continue
                 if i['mono_ns'] > fence and (back is None or i['seq'] < back['seq']):
+                    if readmit is not None:
+                        rt, ru, rr = readmit
+                        if c['mono_ns'] >= rt + ru:
+                            after_readmit += 1
+                            continue
+                        where = '(holder_readmit seq %d, endpoint_version %s, +- %.3f s)' % (rr['seq'], rr['result'].get('endpoint_version'), ru / 1e9)
+                        gap = (c['mono_ns'] - rt) / 1e9
+                        if c['mono_ns'] > rt - ru:
+                            f.append(Coverage("%s: V1: inside the re-admission's uncertainty: %s seq %d invoked %.3f s after the fence, acknowledged %+.3f s from "
+                                              "its relaunched holder's re-admission %s: not judged" % (name, i['verb'], i['seq'], (i['mono_ns'] - fence) / 1e9, gap, where)))
+                        else:
+                            f.append('%s: V1: %s seq %d invoked %.3f s after the fence was acknowledged before its relaunched holder was re-admitted, %.3f s before %s'
+                                     % (name, i['verb'], i['seq'], (i['mono_ns'] - fence) / 1e9, -gap, where))
+                        continue
                     if i['verb'] == 'write':
                         f.append('%s: V1: write seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s) was acknowledged'
                                  % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
@@ -4599,6 +4657,9 @@ def nh(recs):
                         f.append('%s: V1: host 0 answered read seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s): '
                                  'host 0 answered a read after its lease expired: stale data possible'
                                  % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
+            if readmit is not None:
+                notes.append('%s: V1: %d answer(s) acknowledged after its relaunched holder was re-admitted (holder_readmit seq %d, at %.3f s after the cut)'
+                             % (name, after_readmit, readmit[2]['seq'], (readmit[0] - t_cut) / 1e9))
             judged += 1
             moved = any(i['verb'] == nc['move_verb'] and i.get('volume') == vol and i['seq'] > cinv['seq'] for i, _ in ops_)
             if moved:
@@ -4617,7 +4678,24 @@ def nh(recs):
                 deadline = max(t_cut + regrant * S, uncut[1]['mono_ns'] + retry * S) + wait * S
             late = lambda ns: (ns - t_cut) / 1e9
             terms = '' if deadline is None else 'max(the cut + regrant %g s, the uncut + holder_retry %g s) + start wait %g s (%s; %s; %s)' % (regrant, retry, wait, rwhere, ywhere, wwhere)
-            if deadline is None:
+            if readmit is not None and deadline is not None:
+                # A relaunched holder is back when the master re-admits it
+                # (holder_readmit, +- its read's bracket), not at the next
+                # sparse identity look.
+                rt, ru = readmit[0], readmit[1]
+                if rt - ru > deadline:
+                    f.append('%s: V2: its relaunched holder re-admitted only at %.3f s after the cut (holder_readmit seq %d), past %.3f s = %s'
+                             % (name, late(rt), readmit[2]['seq'], late(deadline), terms))
+                elif rt + ru > deadline:
+                    f.append(Coverage('%s: V2: its relaunched holder re-admitted at %.3f s after the cut +- %.3f s (holder_readmit seq %d), across the deadline %.3f s: not judged'
+                                      % (name, late(rt), ru / 1e9, readmit[2]['seq'], late(deadline))))
+                else:
+                    notes.append('%s: V2: its relaunched holder re-admitted at %.3f s after the cut (holder_readmit seq %d), by %.3f s'
+                                 % (name, late(rt), readmit[2]['seq'], late(deadline)))
+                if back is None:
+                    f.append(Coverage('%s: V2: no identity serving observation after the uncut: nothing-lost not judged' % name))
+                    continue
+            elif deadline is None:
                 pass
             elif back is None:
                 past = next((r for r in recs if r['kind'] == 'observe' and r['seq'] > uncut[1]['seq'] and r['mono_ns'] > deadline), None)
@@ -4626,7 +4704,7 @@ def nh(recs):
                 else:
                     f.append(Coverage('%s: V2: the history ends before host 0 is shown serving again (deadline %.3f s after the cut)' % (name, late(deadline))))
                 continue
-            if deadline is not None and back['mono_ns'] > deadline:
+            if readmit is None and deadline is not None and back['mono_ns'] > deadline:
                 f.append('%s: V2: host 0 serving again only at %.3f s after the cut (observation seq %d), past %.3f s = %s'
                          % (name, late(back['mono_ns']), back['seq'], late(deadline), terms))
             # V2: nothing acknowledged on host 0 lost.
