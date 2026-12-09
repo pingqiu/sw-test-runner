@@ -2890,7 +2890,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionLookBound resubmit / time.Second",
+    "id": "session.go: sessionLookBound why + fmt.Sprintf(\"; per pending name a resubmit of %ds\", int(resubmit / time.Second))",
     "value": "derived",
     "basis": "unmeasured"
   },

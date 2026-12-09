@@ -545,11 +545,12 @@ type sessionRun struct {
 	pending map[string]string
 	// rereadAt is when the last pending re-read began (zero: none yet).
 	rereadAt time.Time
-	// began is when the session began (its plan counts from it); look is
-	// the bound of one look at the cap (sessionLookBound): none starts
-	// unless it ends inside the plan.
-	began time.Time
-	look  time.Duration
+	// began is when the session began (its plan counts from it). A look at
+	// the cap costs at most lookBase plus lookPer for each pending name it
+	// resubmits (sessionLookBound); cycleBound is a cycle's bound.
+	began             time.Time
+	lookBase, lookPer time.Duration
+	cycleBound        time.Duration
 	// incomplete are the cycles that took no checkpoint (their sync not ok), by name: the sync's answer.
 	incomplete  map[string]string
 	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
@@ -844,9 +845,15 @@ func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) 
 	// look again can bring live under the cap, since no checkpoint, and so
 	// no retirement after one, starts at the cap).
 	over := s.c.keepLast > 0 && s.live-len(s.pending) > s.c.keepLast
-	// With a plan, none starts unless its bound ends inside the plan, so
-	// the plan's slack never holds a look.
-	fits := s.c.plan == 0 || sessionNow().Add(s.look).Sub(s.began) <= s.c.plan
+	// With a plan, a look starts when its bound (for what it will send: a
+	// resubmit per pending name) is at most a cycle's, or when it ends
+	// inside the plan. A look and a cycle never run together (it is due
+	// only with no cycle in flight, and none starts at the cap), and the
+	// plan's slack holds one cycle: a look no longer than a cycle stands
+	// where that cycle would. A longer one (three or more pending names at
+	// the soak's keep_last) does not start in the plan's last stretch.
+	look := s.lookBase + time.Duration(len(s.pending))*s.lookPer
+	fits := s.c.plan == 0 || look <= s.cycleBound || sessionNow().Add(look).Sub(s.began) <= s.c.plan
 	due := s.inFlight == "" && (len(s.pending) > 0 || over) && s.live+1 > sessionSnapshotCap && fits &&
 		(s.rereadAt.IsZero() || sessionNow().Sub(s.rereadAt) >= sessionPendingRereadSeconds*sessionSecond)
 	var before []string
@@ -1400,12 +1407,18 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	}
 	ctx, cancel := context.WithTimeout(sctx, s.c.sessionBound)
 	defer cancel()
-	look, _, err := sessionLookBound(s.c)
+	lookBase, lookPer, _, err := sessionLookBound(s.c)
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
+	cycleBound := time.Duration(0)
+	if s.c.mode != sessionNone {
+		if cycleBound, _, err = sessionCycleBound(s.c); err != nil {
+			return nil, fmt.Errorf("v3_op_session: %w", err)
+		}
+	}
 	s.mu.Lock()
-	s.began, s.look = sessionNow(), look
+	s.began, s.lookBase, s.lookPer, s.cycleBound = sessionNow(), lookBase, lookPer, cycleBound
 	s.mu.Unlock()
 	sessionDone, tickDone := make(chan struct{}), make(chan struct{})
 	if s.c.mode == sessionEvery {
@@ -1925,20 +1938,20 @@ func sessionPlanSlackWhy(c sessionConfig) (time.Duration, string, error) {
 	return n*step + cycle, why + fmt.Sprintf(", and the checkpoint cycle in flight, %ds (%s)", int(cycle/sessionSecond), cwhy), nil
 }
 
-// sessionLookBound is the longest one look at the cap (rereadPending) may
-// take, from the runner deadlines of what it sends: the observation, a
-// resubmit of each pending checkpoint (at most the cap's count, each with
-// the snapshot's declared attempts, pauses and replay), and, with
-// keep_last, a retention pass and the deletes from the cap to keep_last,
-// each after its observation.
-func sessionLookBound(c sessionConfig) (time.Duration, string, error) {
+// sessionLookBound is what one look at the cap (rereadPending) may take,
+// from the runner deadlines of what it sends: base, the observation and,
+// with keep_last, a retention pass and the deletes from the cap to
+// keep_last, each after its observation; plus per for each pending
+// checkpoint it resubmits (the snapshot's declared attempts, pauses and
+// replay).
+func sessionLookBound(c sessionConfig) (base, per time.Duration, why string, err error) {
 	obs, err := runnerDeadline("v3_op_observe", nil)
 	if err != nil {
-		return 0, "", err
+		return 0, 0, "", err
 	}
 	snap, err := runnerDeadline("v3_op_snapshot", nil)
 	if err != nil {
-		return 0, "", err
+		return 0, 0, "", err
 	}
 	attempts, every, replaySeconds := 1, 0, 0
 	for _, a := range blockActions.File.Actions {
@@ -1950,22 +1963,22 @@ func sessionLookBound(c sessionConfig) (time.Duration, string, error) {
 		}
 	}
 	resubmit := time.Duration(attempts)*snap + time.Duration((attempts-1)*every+replaySeconds)*time.Second
-	total := obs + sessionSnapshotCap*resubmit
-	why := fmt.Sprintf("an observation %ds and up to %d resubmit(s) of %ds", int(obs/time.Second), sessionSnapshotCap, int(resubmit/time.Second))
+	total := obs
+	why = fmt.Sprintf("an observation %ds", int(obs/time.Second))
 	if c.keepLast > 0 {
 		retain, err := runnerDeadline("v3_op_retain", nil)
 		if err != nil {
-			return 0, "", err
+			return 0, 0, "", err
 		}
 		del, err := runnerDeadline("v3_op_snapshot_delete", nil)
 		if err != nil {
-			return 0, "", err
+			return 0, 0, "", err
 		}
 		k := sessionSnapshotCap - c.keepLast
 		total += retain + time.Duration(k)*(obs+del)
 		why += fmt.Sprintf(", retention %ds and up to %d delete(s) of %ds, each after an observation of %ds", int(retain/time.Second), k, int(del/time.Second), int(obs/time.Second))
 	}
-	return total, why, nil
+	return total, resubmit, why + fmt.Sprintf("; per pending name a resubmit of %ds", int(resubmit/time.Second)), nil
 }
 
 // sessionCycleBound is the longest one checkpoint cycle may take, from the
