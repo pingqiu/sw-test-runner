@@ -86,6 +86,18 @@ class CoverageTest(unittest.TestCase):
         line = require_latency(oj.line(oj.PASS, []), recs, *STEP2X, (recs, BASE))
         self.assertEqual(line["verdict"], oj.PASS, line)
 
+    def test_missing_device_time_does_not_count_toward_required_coverage(self):
+        seed = Seed()
+        add_latency(seed, verbs=("write", "cut", "snapshot"))
+        for i in range(oj.MIN_BASELINE):
+            seed.op(BASE[0] + S + i * MS * 2, "read", "v001", MS)
+        seed.op(STEP2X[0] + S, "read", "v001", MS, result={"read_ns_unread": "missing clock"})
+        recs = seed.records()
+        result = require_latency(oj.line(oj.PASS, []), recs, *STEP2X, (recs, BASE))
+        self.assertEqual(result["verdict"], oj.UNKNOWN, result)
+        self.assertTrue(any("read: 100 usable baseline OK, 0 usable 2x OK" in f
+                            for f in result["findings"]), result)
+
     def test_required_cut_needs_both_latency_series(self):
         for base, rated, expected in ((100, 0, oj.UNKNOWN), (99, 1, oj.UNKNOWN), (100, 1, oj.PASS)):
             with self.subTest(base=base, rated=rated):
