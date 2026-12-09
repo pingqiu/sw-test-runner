@@ -18,8 +18,11 @@ P = {
     'fc3_limit_s': 75,      # give up on one repetition (ttl + margin)
     'fc7_cut_s': 20,        # rule: >= 15
     'fc8_cut_s': 36,        # rule: >= 30
-    'fc9_cut_s': 10,        # the subscription cut's planned length
+    'fc3_delay_ms': 200,    # the delayed arm: added on B's path to the filer's gRPC port
+    'fc9_cuts': [['none', 10], ['reset', 10], ['reset', 3], ['drop', 10]],   # [mechanism, length s], each reps times; none = control
     'fc9_after_s': 2.5,     # rule: >= 2
+    'fc9_poll_s': 0.25,     # B's listing interval after the restore (or, in the control, after A's changes)
+    'fc9_poll_max_s': 20,   # B stops listing a directory after this long
     'block_s': 30,          # longest wait for an operation expected to block (B's open/lock under -dlm)
 }
 
@@ -93,26 +96,33 @@ def fc2(r):
 
 
 def fc3(r):
+    """Two arms: plain, then delayed, every repetition of which runs under
+    one sub_delay window of B opened before its first listdir."""
     r.mounts()
     r.mkdir('/fc3')
     rec = r.rec
-    for i in range(r.p['reps']['FC3']):
-        d = '/fc3/d%d' % i
-        r.mkdir(d)
-        rec.do('B', 'listdir', path=d)
-        path = d + '/n'
-        r.create('A', path)
-        limit = rec.clock.now() + int(r.p['fc3_limit_s'] * 1e9)
-        good = 0
-        while good < 2 and rec.clock.now() < limit:
-            ob = r.open('B', path, ('rd',))
-            if ob.ok:
-                rd = rec.do('B', 'read', handle=r.h(ob), off=0, len=SIZE)
-                rec.do('B', 'close', handle=r.h(ob))
-                if rd.ok and rd.result['segments'] and rd.result['len'] == SIZE and len(rd.result['segments']) == 1:
-                    good += 1
-                    continue
-            rec.sleep(r.p['fc3_poll_s'])
+    for arm in ('plain', 'delayed'):
+        if arm == 'delayed' and not rec.fault('B', 'sub_delay', delay_ms=r.p['fc3_delay_ms']).ok:
+            continue
+        for i in range(r.p['reps']['FC3']):
+            d = '/fc3/%s%d' % (arm, i)
+            r.mkdir(d)
+            rec.do('B', 'listdir', path=d)
+            path = d + '/n'
+            r.create('A', path)
+            limit = rec.clock.now() + int(r.p['fc3_limit_s'] * 1e9)
+            good = 0
+            while good < 2 and rec.clock.now() < limit:
+                ob = r.open('B', path, ('rd',))
+                if ob.ok:
+                    rd = rec.do('B', 'read', handle=r.h(ob), off=0, len=SIZE)
+                    rec.do('B', 'close', handle=r.h(ob))
+                    if rd.ok and rd.result['segments'] and rd.result['len'] == SIZE and len(rd.result['segments']) == 1:
+                        good += 1
+                        continue
+                rec.sleep(r.p['fc3_poll_s'])
+        if arm == 'delayed':
+            rec.fault('B', 'sub_restore')
 
 
 def fc4(r):
@@ -226,34 +236,48 @@ def fc8(r):
         rec.fresh_agents()             # a lock still waiting must not hold the next repetition
 
 
+def fc9_poll(r, d, at_least_s):
+    """B lists d every fc9_poll_s until a listing shows A's changes and
+    at_least_s has passed, or for fc9_poll_max_s."""
+    rec = r.rec
+    t0 = rec.clock.now()
+    while True:
+        ls = rec.do('B', 'listdir', path=d)
+        age = (rec.clock.now() - t0) / 1e9
+        if ls.ok and sorted(ls.result.get('names') or []) == ['new1', 'old2'] and age >= at_least_s:
+            return
+        if age + r.p['fc9_poll_s'] > r.p['fc9_poll_max_s']:
+            return
+        rec.sleep(r.p['fc9_poll_s'])
+
+
 def fc9(r):
-    """Per mechanism (reset, drop), B lists the directory, then B's
-    subscription is cut while B runs nothing; A creates one name and
-    removes another; the subscription is restored; B lists 2.5 s and
-    7.5 s later."""
+    """Each cut case of fc9_cuts (mechanism, length): B lists the
+    directory, B's subscription is cut while B runs nothing, A creates one
+    name and removes another, the subscription is restored, B polls its
+    listing until it is right and at least fc9_after_s has passed. The
+    first case, mechanism none, is the control: the same steps, the cut
+    applies nothing (the plain event lag)."""
     r.mounts()
     r.mkdir('/fc9')
     rec = r.rec
-    for mech in ('reset', 'drop'):
+    for mech, length in r.p['fc9_cuts']:
         for i in range(r.p['reps']['FC9']):
-            d = '/fc9/%s%d' % (mech, i)
+            d = '/fc9/%s%s-%d' % (mech, length, i)
             r.mkdir(d)
             r.create('A', d + '/old1')
             r.create('A', d + '/old2')
             rec.do('B', 'listdir', path=d)
             t0 = rec.clock.now()
-            if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=r.p['fc9_cut_s']).ok:
+            if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=length).ok:
                 continue
             r.create('A', d + '/new1')
             rec.do('A', 'unlink', path=d + '/old1')
-            rest = r.p['fc9_cut_s'] - (rec.clock.now() - t0) / 1e9
+            rest = length - (rec.clock.now() - t0) / 1e9
             if rest > 0:
                 rec.sleep(rest)
-            rec.fault('B', 'sub_restore')
-            rec.sleep(r.p['fc9_after_s'])
-            rec.do('B', 'listdir', path=d)
-            rec.sleep(5)
-            rec.do('B', 'listdir', path=d)
+            if rec.fault('B', 'sub_restore').ok:
+                fc9_poll(r, d, r.p['fc9_after_s'])
 
 
 def fc10(r):
@@ -277,10 +301,19 @@ DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc
            'FC10': fc10}
 
 
+def cases_planned(row, p):
+    """How many cases the row's driver builds: FC3 one per repetition in
+    each of its two arms, FC9 one per repetition of each cut case (the
+    control included), the others one per repetition."""
+    n = p['reps'][row]
+    return n * 2 if row == 'FC3' else n * len(p['fc9_cuts']) if row == 'FC9' else n
+
+
 def run(rec, rows, params=None):
     r = Run(rec, params)
     for row in rows:
         rec.note('row %s' % row)
+        rec.hist.row(row, cases_planned(row, r.p))
         DRIVERS[row](r)
     for c in sorted(r.mounted):
         rec.kill(c)

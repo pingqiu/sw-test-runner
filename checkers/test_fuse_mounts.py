@@ -58,7 +58,7 @@ class H:
         return s
 
     def mount(self, c, flags=(), ttl=60):
-        return self.op(c, 'mount', flags=list(flags), weed_commit='abc123', cache_meta_ttl_sec=ttl, host='h-' + c)
+        return self.op(c, 'mount', flags=list(flags), weed_commit='e9261c42cc7a', cache_meta_ttl_sec=ttl, host='h-' + c)
 
     def open(self, c, path, handle, creat=False, outcome='ok', err=None):
         flags = ['wr', 'creat'] if creat else ['wr']
@@ -83,23 +83,68 @@ class H:
     def lookup(self, path):
         return self.op(None, 'filer_lookup', result={'size': L, 'mode': 0o644}, path=path)
 
-    def lines(self, end=True):
+    def lines(self, end=True, row=None, planned=None):
         recs = list(self.recs)
+        if row is not None:   # the recorder writes it first; the reader takes it anywhere
+            recs.append({'kind': 'row', 'seq': len(recs) + 1, 'mono_ns': self.t, 'row': row, 'cases_planned': planned})
         if end:
             recs.append({'kind': 'end', 'seq': len(recs) + 1, 'mono_ns': self.t + 1000000})
         return [json.dumps(r) for r in recs]
 
-    def check(self, row):
-        return fm.check(self.lines(), [row])[row]
+    def check(self, row, planned=1):
+        """planned=None: no row record at all."""
+        return fm.check(self.lines(row=None if planned is None else row, planned=planned), [row])[row]
 
 
 class Case(unittest.TestCase):
-    def verdict(self, h, row, want, has=None):
-        v = h.check(row)
+    def verdict(self, h, row, want, has=None, planned=1):
+        v = h.check(row, planned)
         self.assertEqual(v['verdict'], want, v)
         if has:
             self.assertTrue(any(has in f for f in v['findings']), (has, v))
         return v
+
+
+# ---- rule 3a: cases and cases_planned; the mount record's commit (FUSE-JUDGE r1) ----
+class Cases(Case):
+    def test_control_as_many_cases_as_planned(self):
+        self.assertEqual(self.verdict(fc1_case(), 'FC1', 'PASS')['cases'], 1)
+
+    def test_no_cases_planned_is_unknown(self):
+        self.verdict(fc1_case(), 'FC1', 'UNKNOWN', 'no cases_planned', planned=None)
+
+    def test_fewer_cases_than_planned_is_unknown(self):
+        self.verdict(fc1_case(), 'FC1', 'UNKNOWN', '1 of 2 planned cases', planned=2)
+
+    def test_a_fail_with_fewer_cases_than_planned_stays_a_fail(self):
+        # rule 3a as made exact: a short row cannot PASS, but a red does not turn grey because a case is missing
+        v = self.verdict(fc1_case(seen=whole('B:1')), 'FC1', 'FAIL', 'the filer then answered short B:1', planned=2)
+        self.assertIn('FC1: 1 of 2 planned cases', v['findings'])
+        self.verdict(fc1_case(seen=whole('B:1')), 'FC1', 'FAIL', 'no cases_planned', planned=None)
+
+    def test_a_fail_with_a_version_string_for_its_commit_is_unknown(self):
+        h = fc1_case(seen=whole('B:1'))
+        h.recs[0]['args']['weed_commit'] = '30GB 4.57'
+        self.verdict(h, 'FC1', 'UNKNOWN', 'not a commit hash')
+
+    def test_a_pair_missing_the_precondition_is_not_counted(self):
+        v = self.verdict(fc2_case(setup=True), 'FC2', 'UNKNOWN', '1 of 2 planned cases', planned=2)
+        self.assertEqual(v['cases'], 1)
+
+    def test_a_recorded_row_needs_no_plan(self):
+        h = H()
+        h.mount('A', ['concurrentWriteMerge'])
+        self.verdict(h, 'FC10', 'RECORDED', planned=None)
+
+    def test_a_version_string_is_no_commit(self):
+        h = fc1_case()
+        h.recs[0]['args']['weed_commit'] = '30GB 4.57'
+        self.verdict(h, 'FC1', 'UNKNOWN', 'not a commit hash')
+
+    def test_a_row_record_needs_a_count(self):
+        h = fc1_case()
+        lines = h.lines(row='FC1', planned='five')
+        self.assertIn('unreadable', fm.check(lines, ['FC1'])['FC1']['findings'][0])
 
 
 # ---- FC-1 ----
@@ -226,10 +271,15 @@ class FC1(Case):
 
 
 # ---- FC-2 ----
-def fc2_case(a='ok', b='fail', final='A:1', flags=(), exists=True, late_open=False, between=None, b_close_pending=False):
+def fc2_case(a='ok', b='fail', final='A:1', flags=(), exists=True, late_open=False, between=None, b_close_pending=False,
+             setup=False):
     h = H()
     h.mount('A', flags)
     h.mount('B', flags)
+    if setup:  # as the recorder does: A creates the file through a handle closed before the pair opens
+        h.open('A', '/m/g', 9, creat=True)
+        h.write('A', 9, 'A:0')
+        h.close('A', 9)
     if exists:
         h.lookup('/m/g')
     h.open('A', '/m/g', 1)
@@ -288,15 +338,23 @@ class FC2(Case):
     def test_a_pending_close(self):
         self.verdict(fc2_case(b_close_pending=True), 'FC2', 'UNKNOWN', 'pending')
 
+    def test_a_handle_closed_before_the_other_opens_is_not_a_case(self):
+        # Rehearsal r0: the setup handle that created the file was paired
+        # with B's handle and its missing precondition made the row UNKNOWN.
+        v = self.verdict(fc2_case(setup=True), 'FC2', 'PASS')
+        self.assertFalse(any('not shown to exist' in f for f in v['findings']), v)
+
     def test_a_kill_of_A_is_undeclared(self):
         self.verdict(fc2_case(between=lambda h: h.op('A', 'kill')), 'FC2', 'UNKNOWN', 'undeclared')
 
 
 # ---- FC-3 ----
-def fc3_rep(h, i, b_opens, ttl_wait=0):
+def fc3_rep(h, i, b_opens, ttl_wait=0, after_listdir=None):
     """b_opens: 'ok', 'enoent' or 'old' for each of B's opens after A's close."""
     d, path = '/m/d%d' % i, '/m/d%d/n' % i
     h.op('B', 'listdir', result={'names': []}, path=d)
+    if after_listdir:
+        after_listdir(h)
     h.wait(ttl_wait)
     h.open('A', path, 100 * i, creat=True)
     h.write('A', 100 * i, 'A:%d' % i)
@@ -312,12 +370,21 @@ def fc3_rep(h, i, b_opens, ttl_wait=0):
         h.close('B', hd)
 
 
-def fc3_case(reps, ttl_wait=0):
+def fc3_case(reps, ttl_wait=0, delayed=(['ok'],), delay_from=None):
+    """reps: the plain arm; delayed: the delayed arm's repetitions, under
+    one sub_delay window of B (opened before the first of them, or by
+    delay_from(h) inside it)."""
     h = H()
     h.mount('A')
     h.mount('B', ttl=60)
     for i, opens in enumerate(reps, 1):
         fc3_rep(h, i, opens, ttl_wait)
+    if delayed:
+        if not delay_from:
+            h.op('B', 'sub_delay', delay_ms=200)
+        for i, opens in enumerate(delayed, 501):
+            fc3_rep(h, i, opens, ttl_wait, delay_from if i == 501 else None)
+        h.op('B', 'sub_restore')
     return h
 
 
@@ -327,31 +394,62 @@ class FC3(Case):
 
     def test_planted_not_found_after_the_close(self):
         v = self.verdict(fc3_case([['enoent', 'ok']]), 'FC3', 'FAIL', 'not found')
-        self.assertEqual(v['numbers']['not_found'], 1)
+        self.assertEqual(v['by_arm']['plain']['numbers']['not_found'], 1)
 
     def test_planted_old_content(self):
         v = self.verdict(fc3_case([['old', 'ok']]), 'FC3', 'FAIL', 'zeros')
-        self.assertEqual(v['numbers']['other_content'], 1)
+        self.assertEqual(v['by_arm']['plain']['numbers']['other_content'], 1)
 
     def test_directory_not_cached_within_the_ttl(self):
-        self.verdict(fc3_case([['enoent', 'ok']], ttl_wait=61), 'FC3', 'UNKNOWN', 'not exercised')
+        self.verdict(fc3_case([['enoent', 'ok']], ttl_wait=61, delayed=()), 'FC3', 'UNKNOWN', 'not exercised')
 
     def test_an_open_without_its_read(self):
-        h = fc3_case([['ok']])
+        h = fc3_case([['ok']], delayed=())
         h.open('B', '/m/d1/n', 99)
         self.verdict(h, 'FC3', 'UNKNOWN', 'no answered read')
 
     def test_distribution_over_30_repetitions(self):
         v = self.verdict(fc3_case([['enoent', 'ok']] * 30), 'FC3', 'FAIL')
-        n = v['numbers']
+        n = v['by_arm']['plain']['numbers']
         self.assertEqual((n['repetitions'], n['not_found']), (30, 30))
         self.assertEqual(n['delay_ms_p50'], n['delay_ms_max'])
         self.assertTrue(100 <= n['delay_ms_p50'] < 110, n)
 
     def test_fewer_than_30_gives_no_distribution(self):
         v = self.verdict(fc3_case([['ok']] * 29), 'FC3', 'PASS')
-        self.assertNotIn('delay_ms_p50', v['numbers'])
+        self.assertNotIn('delay_ms_p50', v['by_arm']['plain']['numbers'])
         self.assertTrue(any('at least 30' in f for f in v['findings']))
+
+    def test_arms_are_judged_apart(self):
+        v = self.verdict(fc3_case([['ok']], delayed=[['enoent', 'ok']]), 'FC3', 'FAIL', 'FC3 delayed /m/d501/n')
+        self.assertEqual({a: x['verdict'] for a, x in v['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'FAIL'})
+        self.assertEqual(v['by_arm']['delayed']['numbers']['not_found'], 1)
+        self.assertEqual(v['cases'], 2)
+
+    def test_the_plain_arm_alone_is_unknown(self):
+        v = self.verdict(fc3_case([['ok']], delayed=()), 'FC3', 'UNKNOWN', 'FC3 delayed not exercised')
+        self.assertEqual(v['by_arm']['plain']['verdict'], 'PASS')
+
+    def test_a_delay_begun_after_the_listdir_is_undeclared(self):
+        v = self.verdict(fc3_case([['ok']], delay_from=lambda h: h.op('B', 'sub_delay', delay_ms=200)), 'FC3', 'UNKNOWN')
+        self.assertTrue(any('undeclared' in f for f in v['by_arm']['plain']['findings']), v)
+
+    def test_a_restored_delay_ends_its_window(self):
+        def earlier(h):
+            h.op('A', 'sub_delay', delay_ms=200)
+            h.op('A', 'sub_restore')
+        h = H()
+        h.mount('A')
+        earlier(h)
+        h.open('A', '/m/f', 1, creat=True)
+        h.write('A', 1, 'A:2')
+        h.close('A', 1)
+        h.get('/m/f', 'A:2')
+        self.verdict(h, 'FC1', 'PASS')
+
+    def test_a_delay_is_an_undeclared_fault_for_another_row(self):
+        self.verdict(fc1_case(between=lambda h: (h.op('A', 'sub_delay', delay_ms=200), h.op('A', 'sub_restore'))),
+                     'FC1', 'UNKNOWN', 'undeclared')
 
 
 # ---- FC-4 ----
@@ -471,8 +569,10 @@ def fc6_case(flags=('writebackCache',), seen=None, kill_pending=False, extra=Non
 
 class FC6(Case):
     def test_planted_lost_on_kill(self):
-        v = self.verdict(fc6_case(), 'FC6', 'FAIL', 'was killed')
-        self.assertEqual(v['numbers'], {'repetitions': 1, 'lost': 1})
+        v = self.verdict(fc6_case(extra=lambda h: h.wait(2)), 'FC6', 'FAIL', 'was killed')
+        self.assertEqual({k: v['numbers'][k] for k in ('repetitions', 'lost')}, {'repetitions': 1, 'lost': 1})
+        # the close's completion to the kill's invoke: 2 s and one record
+        self.assertEqual(v['numbers']['close_to_kill_ms'], [['/m/w', 2001.0]])
 
     def test_control_the_named_kill_is_declared(self):
         self.verdict(fc6_case(seen=whole('A:1')), 'FC6', 'PASS')
@@ -644,9 +744,9 @@ def fc9_rep(h, d, mech, names=('new',), after_s=2.5, changes=new_and_unlink_old,
         h.op('B', 'listdir', result={'names': list(names)}, path=d)
 
 
-def fc9_case(mechs=('reset', 'drop'), **kw):
+def fc9_case(mechs=('reset', 'drop', 'none'), **kw):
     """One repetition per mechanism, each in its own directory; kw shapes
-    the first (reset) one, the second is a clean control."""
+    the first (reset) one, the others are clean controls."""
     h = H()
     h.mount('A')
     h.mount('B')
@@ -658,7 +758,7 @@ def fc9_case(mechs=('reset', 'drop'), **kw):
 class FC9(Case):
     def test_control_fresh_listing_both_mechanisms(self):
         v = self.verdict(fc9_case(), 'FC9', 'PASS')
-        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()}, {'reset': 'PASS', 'drop': 'PASS'})
+        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()}, {'reset': 'PASS', 'drop': 'PASS', 'none': 'PASS'})
 
     def test_planted_removed_name_shown(self):
         v = self.verdict(fc9_case(names=('new', 'old')), 'FC9', 'FAIL', "shows removed ['old']")
@@ -677,7 +777,7 @@ class FC9(Case):
         self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
 
     def test_one_mechanism_only_is_unknown(self):
-        v = self.verdict(fc9_case(mechs=('reset',)), 'FC9', 'UNKNOWN', 'FC9 drop not exercised')
+        v = self.verdict(fc9_case(mechs=('reset', 'none')), 'FC9', 'UNKNOWN', 'FC9 drop not exercised')
         self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
 
     def test_planted_rename_away_still_shown(self):
@@ -717,6 +817,26 @@ class FC9(Case):
 
     def test_a_link_cut_of_B_is_undeclared(self):
         self.verdict(fc9_case(extra=lambda h: (h.op('B', 'cut'), h.op('B', 'uncut'))), 'FC9', 'UNKNOWN', 'undeclared')
+
+    def test_polled_listings_one_finding_per_case_and_its_ages(self):
+        def polls(h):
+            for t, names in ((0.5, ['new', 'old']), (2.0, ['new', 'old']), (0.5, ['new', 'old']), (0.25, ['new'])):
+                h.wait(t)
+                h.op('B', 'listdir', result={'names': names}, path='/d0')
+        v = self.verdict(fc9_case(extra=polls), 'FC9', 'FAIL', 'FC9 reset /d0')
+        self.assertEqual(len([f for f in v['findings'] if f.startswith('FC9 reset /d0')]), 1, v)
+        (d, length, stale, fresh, from_cut), = v['by_mechanism']['reset']['numbers']['ages']
+        self.assertEqual((d, length), ('/d0', 10))
+        self.assertAlmostEqual(stale, 3.0, delta=0.02)
+        self.assertAlmostEqual(fresh, 3.25, delta=0.02)
+        self.assertTrue(0 < from_cut - fresh < 0.05, (from_cut, fresh))   # from the cut's completion: a few records more
+
+    def test_the_control_is_a_third_mechanism(self):
+        # FUSE-JUDGE r1: the control is a sub_cut with mechanism none that applies nothing, judged like the others
+        v = self.verdict(fc9_case(mechs=('none', 'reset', 'drop'), names=('new', 'old')), 'FC9', 'FAIL', 'FC9 none /d0')
+        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()},
+                         {'none': 'FAIL', 'reset': 'PASS', 'drop': 'PASS'})
+        self.verdict(fc9_case(mechs=('reset', 'drop')), 'FC9', 'UNKNOWN', 'FC9 none not exercised')
 
     def test_a_failed_restore_is_no_restore(self):
         h = H()
@@ -772,6 +892,12 @@ class Reader(Case):
         h = self.base(); s = h.inv('A', 'stat', path='/m/f'); h.done(s); h.done(s); cases.append(('completed twice', h))
         h = self.base(); h.op('A', 'sub_cut', length_s=5); cases.append(('a sub_cut without its mechanism', h))
         h = self.base(); h.op('A', 'sub_cut', mechanism='slow', length_s=5); cases.append(('a sub_cut mechanism unknown', h))
+        h = self.base(); h.op('A', 'sub_delay'); cases.append(('a sub_delay without its delay', h))
+        h = self.base(); h.op('A', 'listdir', path='/m'); cases.append(('an ok listdir without names', h))
+        h = self.base(); h.op('A', 'stat', result={'size': 1}, path='/m/x'); cases.append(('an ok stat without mode', h))
+        h = self.base(); h.op(None, 'filer_lookup', result={'mode': 1}, path='/m/x'); cases.append(('an ok filer_lookup without size', h))
+        h = self.base(); h.open('A', '/m/x', 77, creat=True); h.write('A', 77, 'A:9'); h.write('A', 77, 'A:9')
+        cases.append(('a write tag used twice', h))
         h = self.base(); h.op('A', 'rename', path='/m/a'); cases.append(('a rename without to', h))
         h = self.base(); h.op('A', 'mkdir', path='/m/d'); cases.append(('a mkdir without its mode', h))
         h = self.base(); h.op('A', 'chmod', path='/m/f'); cases.append(('a chmod without its mode', h))
@@ -806,7 +932,7 @@ class Reader(Case):
         d = tempfile.mkdtemp()
         p = os.path.join(d, 'h.jsonl')
         with open(p, 'w') as f:
-            f.write('\n'.join(fc1_case().lines()) + '\n')
+            f.write('\n'.join(fc1_case().lines(row='FC1', planned=1)) + '\n')
         run = lambda *a: subprocess.run([sys.executable, '-I', os.path.join(HERE, 'fuse_mounts.py'), p] + list(a),
                                         capture_output=True, text=True)
         self.assertEqual(run('--checkers', 'FC1,FC4').returncode, 0)

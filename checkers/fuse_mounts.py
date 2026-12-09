@@ -1,5 +1,5 @@
-"""Checkers of a many-mount FUSE history, judged by FUSE-JUDGE r0 (rows FC-1
-to FC-10 of FUSE-CONTRACT r0).
+"""Checkers of a many-mount FUSE history, judged by FUSE-JUDGE r1 (rows FC-1
+to FC-10 of FUSE-CONTRACT r0.2).
 
 python3 -I fuse_mounts.py HISTORY.jsonl [--json OUT] [--checkers FC1,FC2]
 
@@ -9,6 +9,10 @@ the recorder's own clock), an end record last. A completion has outcome ok
 or fail; a failure carries result.err, the errno name ("not found" is fail
 with ENOENT). An invocation with no completion is pending.
 
+- A `row` record (row, cases_planned) opens each row's part of the
+  history: how many cases its driver built (rule 3a). A judged row with
+  no cases_planned, or with fewer cases than planned, is UNKNOWN; a
+  precondition miss is not a case and is not counted.
 - `client` names the mount (A, B, ...). Each mount has a `mount` operation
   before its first other operation: args.flags (a list: dlm,
   writebackCache, concurrentWriteMerge), args.weed_commit,
@@ -29,16 +33,21 @@ with ENOENT). An invocation with no completion is pending.
   `mkdir` (args.path, args.mode), `rename` (args.path, args.to), `chmod`
   (args.path, args.mode). In FC9 a mkdir creates a name and an rmdir
   removes one.
-- Fault operations of a mount: cut, uncut, kill, sub_cut, sub_restore;
+- Fault operations of a mount: cut, uncut, kill, sub_cut, sub_restore,
+  sub_delay (args.delay_ms each way on the mount's path to the filer's
+  gRPC port; sub_restore ends it too);
   below them the runner's own fault_apply / fault_restore (by fault_key).
   A fault window runs from the fault's invoke to the ok completion of
   what ends it: the uncut, the sub_restore, the mount that starts the
   killed mount again, the runner's restore; the end of the history if
   nothing does (an ending operation that failed or is pending leaves the
   window open). A sub_cut carries args.mechanism, "reset" or "drop", and
-  args.length_s, the cut's planned length. A window that overlaps a judged step makes the row UNKNOWN unless
+  args.length_s, the cut's planned length; "none" is FC9's control,
+  which applies nothing and is judged as a third mechanism. A window that overlaps a judged step makes the row UNKNOWN unless
   the row's precondition names that fault (rule 4): FC6 its kill, FC7 and
-  FC8 their cut, FC9 its sub_cut.
+  FC8 their cut, FC9 its sub_cut, FC3's delayed arm its sub_delay.
+- A mount record's weed_commit must be a commit hash (7 to 40 hex); a
+  version string names no commit and is a missing record: UNKNOWN.
 
 Rules for every row (section 2): X is before Y only when X completed
 before Y was invoked; an overlap orders nothing. A row that depends on a
@@ -50,11 +59,13 @@ FC10) gives numbers and the verdict RECORDED.
 """
 import argparse
 import json
+import re
 import sys
 
-KINDS = {'invoke', 'complete', 'end'}
+KINDS = {'invoke', 'complete', 'end', 'row'}
+COMMIT = re.compile(r'^[0-9a-f]{7,40}$')
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
-               'chmod', 'mkdir', 'rmdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'}
+               'chmod', 'mkdir', 'rmdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore', 'sub_delay'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
 HANDLE_VERBS = {'read', 'write', 'fsync', 'close', 'lock', 'unlock'}
@@ -132,6 +143,10 @@ def read_history(lines):
         if r['kind'] == 'end':
             end = last
             continue
+        if r['kind'] == 'row':
+            if not isinstance(r.get('row'), str) or not isinstance(r.get('cases_planned'), int)                     or isinstance(r['cases_planned'], bool) or r['cases_planned'] < 0:
+                raise Malformed('record %d: a row record needs row and cases_planned (a count)' % n)
+            continue
         if r['kind'] == 'invoke':
             v = r.get('verb')
             if v not in MOUNT_VERBS | FILER_VERBS | RUNNER_FAULTS:
@@ -157,7 +172,7 @@ def read_history(lines):
 
 
 def validate(ops):
-    handles, mounted = {}, set()
+    handles, mounted, tags = {}, set(), set()
     for o in ops:
         a, where = o.args, 'seq %d (%s)' % (o.seq, o.verb)
         if o.verb == 'mount':
@@ -173,8 +188,21 @@ def validate(ops):
         need = NAME_OPS.get(o.verb, ())
         if any(not isinstance(a.get(k), str if k != 'mode' else int) for k in need):
             raise Malformed('%s: a %s needs %s' % (where, o.verb, ' and '.join(need)))
-        if o.verb == 'sub_cut' and not (a.get('mechanism') in ('reset', 'drop') and isinstance(a.get('length_s'), (int, float))):
-            raise Malformed('%s: a sub_cut needs mechanism (reset or drop) and length_s' % where)
+        if o.verb == 'sub_cut' and not (a.get('mechanism') in ('reset', 'drop', 'none') and isinstance(a.get('length_s'), (int, float))):
+            raise Malformed('%s: a sub_cut needs mechanism (reset, drop or none) and length_s' % where)
+        # rule 3b: an ok completion carries its verb's fields; a write tag is used once
+        if o.ok and o.verb == 'listdir' and not (isinstance(o.res.get('names'), list)
+                                                and all(isinstance(n, str) for n in o.res['names'])):
+            raise Malformed('%s: an ok listdir without a names list' % where)
+        if o.ok and o.verb in ('stat', 'lookup', 'filer_lookup') and not all(
+                isinstance(o.res.get(k), int) and not isinstance(o.res.get(k), bool) for k in ('size', 'mode')):
+            raise Malformed('%s: an ok %s without size and mode' % (where, o.verb))
+        if o.verb == 'write':
+            if a['tag'] in tags:
+                raise Malformed('%s: write tag %s used twice' % (where, a['tag']))
+            tags.add(a['tag'])
+        if o.verb == 'sub_delay' and not (isinstance(a.get('delay_ms'), int) and a['delay_ms'] > 0):
+            raise Malformed('%s: a sub_delay needs delay_ms' % where)
         if o.verb in HANDLE_VERBS:
             h = handles.get(a.get('handle'))
             if h is None or h.client != o.client:
@@ -199,7 +227,9 @@ class History:
                 self.handles[o.args['handle']]['ops'].append(o)
         # fault windows: [first op's seq, lo, hi]
         self.faults = []
-        ends = {'cut': 'uncut', 'sub_cut': 'sub_restore', 'kill': 'mount', 'fault_apply': 'fault_restore'}
+        ends = {'cut': 'uncut', 'sub_cut': 'sub_restore', 'sub_delay': 'sub_restore', 'kill': 'mount',
+                'fault_apply': 'fault_restore'}
+        self.by_seq = {o.seq: o for o in ops}
         open_ = {}   # (client or fault_key, ending verb) -> index in self.faults
         for o in ops:
             who = o.args.get('fault_key') if o.verb.startswith('fault_') else o.client
@@ -273,9 +303,16 @@ def content(h, o):
 class Row:
     def __init__(self, hist):
         self.h, self.f, self.unk, self.notes, self.judged, self.numbers = hist, [], [], [], 0, {}
+        self.cases = set()
 
     def unknown(self, msg):
         self.unk.append(msg)
+
+    def judge(self, key):
+        """One judged step of the case named by key (rule 3a counts cases,
+        not steps)."""
+        self.judged += 1
+        self.cases.add(key)
 
     def result(self, name, recorded=False):
         if recorded:
@@ -288,7 +325,7 @@ class Row:
             v = 'PASS'
         if not self.judged and not self.f and not self.unk:
             self.unk.append('%s not exercised: no case meets its precondition' % name)
-        out = {'verdict': v, 'findings': self.f + self.unk + self.notes}
+        out = {'verdict': v, 'findings': self.f + self.unk + self.notes, 'cases': len(self.cases)}
         if self.numbers:
             out['numbers'] = self.numbers
         return out
@@ -335,7 +372,7 @@ def fc1(h):
         if h.undeclared(c.t0, hi):
             r.unknown('%r: an undeclared fault overlaps the close and the filer read' % c)
             continue
-        r.judged += 1
+        r.judge(c.seq)
         if not h.whole(g, tag):
             r.f.append('FC1: %s closed %s ok (close seq %d, last write %s); the filer then answered %s (filer_get seq %d)'
                        % (c.client, path, c.seq, tag, content(h, g), g.seq))
@@ -373,7 +410,7 @@ def judge_one_winner(r, h, name, path, a, b, get):
     failed = [x[0] for x in ((ca, ta), (cb, tb)) if x[0].failed]
     for c in failed:
         r.notes.append('%s: %s %s close failed with %s' % (name, path, c.client, c.err))
-    r.judged += 1
+    r.judge((name, ca.seq, cb.seq))
     if len(oks) != 1:
         r.f.append('%s: %s: %d of the two closes ok (%s ok=%s, %s ok=%s), want exactly one'
                    % (name, path, len(oks), ca.client, ca.ok, cb.client, cb.ok))
@@ -391,6 +428,8 @@ def fc2(h):
         if fa is None or fb is None or (fa | fb) & {'dlm', 'concurrentWriteMerge'}:
             continue
         oa, ob = ha['open'], hb['open']
+        if before(ca, ob) or before(cb, oa):  # one handle closed before the other opened: not concurrent, not a case
+            continue
         exists = any(o.verb in FILER_VERBS and o.path == path and o.ok and before(o, oa) and before(o, ob) for o in h.ops)
         if not exists or not (before(oa, ca) and before(oa, cb) and before(ob, ca) and before(ob, cb)):
             r.unknown('FC2 %s: the file not shown to exist before the opens, or an open not before both closes' % path)
@@ -414,7 +453,29 @@ def pct(xs, p):
     return xs[min(len(xs) - 1, int(round(p / 100.0 * (len(xs) - 1))))]
 
 
+def delay_window(h, b, lo, hi):
+    """The seq of B's sub_delay window that covers [lo, hi]; None when no
+    such window overlaps it; False when one overlaps it but does not cover it."""
+    ws = [(s, a, z) for s, a, z in h.faults if h.by_seq[s].verb == 'sub_delay' and h.by_seq[s].client == b
+          and a <= hi and z >= lo]
+    if not ws:
+        return None
+    s, a, z = ws[0]
+    return s if len(ws) == 1 and a < lo and z >= hi else False
+
+
 def fc3(h):
+    """Two arms judged apart (FUSE-JUDGE r1): plain, and delayed (B's path
+    to the filer's gRPC port delayed by a declared sub_delay window from
+    before B's listdir to the end of the case). The row's verdict is the
+    worse of the two; an arm with no case is UNKNOWN."""
+    by = {a: fc3_arm(h, a) for a in ('plain', 'delayed')}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
+
+
+def fc3_arm(h, arm):
     r = Row(h)
     delays, enoent, old = [], 0, 0
     for c in closes(h):
@@ -430,24 +491,28 @@ def fc3(h):
             ls = [o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == parent and o.ok and before(o, cr)]
             if fl is None or not ls or (cr.t0 - ls[-1].t1) >= fl.args['cache_meta_ttl_sec'] * S:
                 continue
+            opens = [o for o in h.ops if o.verb == 'open' and o.client == b and o.path == path and before(c, o)]
+            hi = max([o.t1 if o.t1 is not None else h.end for o in opens] + [c.t1])
+            win = delay_window(h, b, ls[-1].t0, hi)
+            if (arm == 'delayed') != bool(win):
+                continue
+            named = {win} if win else set()
             if tag in (None, 'unsure'):
-                r.unknown('FC3 %s: A\'s write not acknowledged before its close' % path)
+                r.unknown('FC3 %s %s: A\'s write not acknowledged before its close' % (arm, path))
                 continue
             first_good = None
-            for o in h.ops:
-                if o.verb != 'open' or o.client != b or o.path != path or not before(c, o):
-                    continue
+            for o in opens:
                 if o.pending:
-                    r.unknown('FC3 %s: %r pending' % (path, o))
+                    r.unknown('FC3 %s %s: %r pending' % (arm, path, o))
                     continue
-                if h.undeclared(c.t0, o.t1):
-                    r.unknown('FC3 %s: an undeclared fault overlaps %r' % (path, o))
+                if h.undeclared(ls[-1].t0, o.t1, named):
+                    r.unknown('FC3 %s %s: an undeclared fault overlaps %r' % (arm, path, o))
                     continue
                 rd = [x for x in h.handles[o.res['handle']]['ops'] if x.verb == 'read'] if o.ok else []
                 if o.ok and (not rd or rd[0].pending):
-                    r.unknown('FC3 %s: %r has no answered read' % (path, o))
+                    r.unknown('FC3 %s %s: %r has no answered read' % (arm, path, o))
                     continue
-                r.judged += 1
+                r.judge((c.seq, b))
                 if o.ok and h.whole(rd[0], tag):
                     if first_good is None:
                         first_good = o
@@ -456,7 +521,7 @@ def fc3(h):
                     enoent += 1
                 else:
                     old += 1
-                r.f.append('FC3 %s: %r after A\'s close (seq %d): %s' % (path, o, c.seq, 'not found' if o.failed and o.err == 'ENOENT'
+                r.f.append('FC3 %s %s: %r after A\'s close (seq %d): %s' % (arm, path, o, c.seq, 'not found' if o.failed and o.err == 'ENOENT'
                                                                          else (o.err if o.failed else content(h, rd[0]))))
             if first_good is not None:
                 delays.append((first_good.t0 - c.t1) / 1e6)
@@ -464,8 +529,8 @@ def fc3(h):
     if len(delays) >= 30:
         r.numbers.update({'delay_ms_p50': pct(delays, 50), 'delay_ms_p99': pct(delays, 99), 'delay_ms_max': max(delays)})
     elif delays:
-        r.notes.append('FC3: %d repetitions; the delay distribution needs at least 30' % len(delays))
-    return r.result('FC3')
+        r.notes.append('FC3 %s: %d repetitions; the delay distribution needs at least 30' % (arm, len(delays)))
+    return r.result('FC3 %s' % arm)
 
 
 def fc4(h):
@@ -526,7 +591,7 @@ def fc5(h):
         if h.undeclared(ws[-1].t0, lk.t1):
             r.unknown('FC5 %s: an undeclared fault overlaps the case' % path)
             continue
-        r.judged += 1
+        r.judge(c.seq)
         if lk.ok:
             r.f.append('FC5 %s: %s unlinked it (seq %d) while %s had it open; after %s\'s close (seq %d, %s) the name '
                        'exists again (filer_lookup seq %d): a flush recreated it'
@@ -541,6 +606,7 @@ def fc5(h):
 def fc6(h):
     r = Row(h)
     lost = n = 0
+    gaps = []   # per case: the close's completion to the kill's invoke, ms (FUSE-JUDGE r1)
     for c in closes(h):
         fl = h.flags(c.client, c)
         if not c.ok or fl is None or 'writebackCache' not in fl:
@@ -559,14 +625,15 @@ def fc6(h):
         if h.undeclared(c.t0, g.t1, {k.seq}):
             r.unknown('FC6 %s: an undeclared fault overlaps the case' % path)
             continue
-        r.judged += 1
+        r.judge(c.seq)
         n += 1
+        gaps.append([path, (k.t0 - c.t1) / 1e6])
         if not h.whole(g, tag):
             lost += 1
             r.f.append('FC6 %s: %s closed ok (seq %d) and was killed (seq %d); the filer then answered %s'
                        % (path, c.client, c.seq, k.seq, content(h, g)))
     if n:
-        r.numbers = {'repetitions': n, 'lost': lost}
+        r.numbers = {'repetitions': n, 'lost': lost, 'close_to_kill_ms': gaps}
     return r.result('FC6')
 
 
@@ -636,7 +703,7 @@ def fc8(h):
             # idle from before the cut to the uncut's completion: nothing invoked in that span, nothing in flight across the cut
             during = [o for o in hd['ops'] if overlaps(o, cut.t0, uncut.t1)]
             if during:
-                r.unknown('FC8: %r on the locked handle was invoked between the cut and the uncut completion' % during[0])
+                r.unknown('FC8: %r on the locked handle was invoked or in flight between the cut and the uncut completion' % during[0])
                 continue
             after = [o for o in hd['ops'] if before(uncut, o)]
             verbs = [o.verb for o in after]
@@ -651,7 +718,7 @@ def fc8(h):
             if h.undeclared(la.t0, max(o.t1 for o in after), {cut.seq}):
                 r.unknown('FC8: an undeclared fault overlaps the case')
                 continue
-            r.judged += 1
+            r.judge((la.seq, cut.seq))
             told = [o for o in after if before(lb[0], o) and o.failed]
             if not told:
                 r.f.append('FC8: %s held the lock (seq %d), was cut %.1f s, %s took it (seq %d); every later operation of %s '
@@ -690,7 +757,7 @@ def touches(o, d):
 
 def fc9_mechanism(h, mech):
     r = Row(h)
-    stale = []
+    stale, ages = [], []
     for b in sorted({o.client for o in h.ops if o.verb == 'sub_cut'}):
         for cut, rest in cut_window(h, b, 'sub', 0):
             if cut.args['mechanism'] != mech:
@@ -708,6 +775,7 @@ def fc9_mechanism(h, mech):
                 created, removed = dir_changes(h, b, d, cut, rest)
                 if not created and not removed:
                     continue
+                seen, failed = [], False
                 for ls in h.ops:
                     if ls.verb != 'listdir' or ls.client != b or ls.path != d or not before(rest, ls):
                         continue
@@ -719,26 +787,43 @@ def fc9_mechanism(h, mech):
                     age = (ls.t0 - rest.t1) / 1e9
                     for n in bad:
                         stale.append([d + '/' + n, age])
+                    seen.append((age, bool(bad)))
                     if ls.t0 - rest.t1 < 2 * S:
                         continue
                     if h.undeclared(cut.t0, ls.t1, {cut.seq}):
                         r.unknown('FC9 %s %s: an undeclared fault overlaps the case' % (mech, d))
                         continue
-                    r.judged += 1
-                    if bad:
+                    r.judge((cut.seq, d))
+                    if bad and not failed:
+                        failed = True
                         r.f.append('FC9 %s %s: %r, %.1f s after the restore, shows removed %s and misses created %s'
                                    % (mech, d, ls, age, sorted(removed & names), sorted(created - names)))
+                if seen:   # [dir, cut length, last stale and first right from the restore's completion, first right from the cut's]
+                    last, fresh = stale_ages(seen)
+                    ages.append([d, cut.args['length_s'], last, fresh,
+                                 None if fresh is None else fresh + (rest.t1 - cut.t1) / 1e9])
     if stale:
-        r.numbers = {'stale_seen': stale}
+        r.numbers['stale_seen'] = stale
+    if ages:
+        r.numbers['ages'] = ages
     return r.result('FC9 %s' % mech)
 
 
+def stale_ages(seen):
+    """[the age of the last stale listing, the age of the first right one
+    after it]; None where there is none."""
+    last = max((a for a, bad in seen if bad), default=None)
+    fresh = min((a for a, bad in seen if not bad and (last is None or a > last)), default=None)
+    return [last, fresh]
+
+
 def fc9(h):
-    """Judged once per mechanism (reset, drop). The row's verdict is the
-    worse of the two: FAIL, else UNKNOWN (a mechanism not run is UNKNOWN),
-    else PASS. With drop no result is expected: its FAIL is a finding
-    about a stalled subscription, and its ages are the result."""
-    by = {m: fc9_mechanism(h, m) for m in ('reset', 'drop')}
+    """Judged once per mechanism: reset, drop, and none (the control: a
+    sub_cut that applies nothing, FUSE-JUDGE r1). The row's verdict is the
+    worst: FAIL, else UNKNOWN (a mechanism not run is UNKNOWN), else PASS.
+    With drop no result is expected: its FAIL is a finding about a stalled
+    subscription, and its ages are the result."""
+    by = {m: fc9_mechanism(h, m) for m in ('reset', 'drop', 'none')}
     vs = [v['verdict'] for v in by.values()]
     verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
     return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by}
@@ -760,13 +845,47 @@ CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': f
             'FC10': fc10}
 
 
+def planned(lines):
+    """Each row record's cases_planned, by row (read_history has checked them)."""
+    out = {}
+    for raw in lines:
+        r = json.loads(raw) if raw.strip() else None
+        if r and r.get('kind') == 'row':
+            out.setdefault(r['row'], r['cases_planned'])
+    return out
+
+
+def counted(name, v, plan, bad_mounts):
+    """Rule 3a: a judged row with no cases_planned, or fewer cases than
+    planned, cannot PASS (UNKNOWN); a FAIL stays a FAIL. A mount record
+    without a commit hash is a missing record: UNKNOWN. Findings stay."""
+    if v['verdict'] == 'RECORDED':
+        return v
+    bad = ['%s: mount record seq %d: weed_commit %r is not a commit hash' % (name, o.seq, o.args['weed_commit'])
+           for o in bad_mounts]
+    cases = v.get('cases', sum(x.get('cases', 0) for x in v.get('by_mechanism', v.get('by_arm', {})).values()))
+    v['cases'] = cases
+    short = []
+    if plan is None:
+        short.append('%s: no cases_planned: the recorder did not say how many cases it built' % name)
+    elif cases < plan:
+        short.append('%s: %d of %d planned cases' % (name, cases, plan))
+    if bad or (short and v['verdict'] == 'PASS'):
+        v['verdict'] = 'UNKNOWN'
+    v['findings'] = bad + short + v['findings']
+    return v
+
+
 def check(lines, names=None):
     names = names or list(CHECKERS)
+    lines = list(lines)
     try:
         hist = History(*read_history(lines))
     except Malformed as e:
         return {n: {'verdict': 'UNKNOWN', 'findings': ['history unreadable: %s' % e]} for n in names}
-    return {n: CHECKERS[n](hist) for n in names}
+    plan = planned(lines)
+    bad = [o for o in hist.ops if o.verb == 'mount' and not COMMIT.match(str(o.args['weed_commit']))]
+    return {n: counted(n, CHECKERS[n](hist), plan.get(n), bad) for n in names}
 
 
 def main(argv):
