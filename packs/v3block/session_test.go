@@ -172,6 +172,12 @@ type sessionFakes struct {
 	initial       []string
 	noObservation bool
 	observe       []string // per re-read: ok (HEAD's listing) or unreadable
+	// passRetires: names the holder's own maintenance pass retires just
+	// before the nth re-read (behind the session's back). A delete outcome
+	// "raced" is the holder's pass retiring the name while the delete is in
+	// flight: the name leaves HEAD and the delete answers unknown (the
+	// holder's not_found).
+	passRetires map[int][]string
 	// HEAD's generation advances with each change to its snapshots; a
 	// re-read sees gen plus regen (a later transition the test stands in,
 	// such as a cleaning pass) and activity (its open activity kind, idle
@@ -271,7 +277,13 @@ func (f *sessionFakes) install(t *testing.T) {
 	// or its listing unreadable.
 	sessionObserve = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		res := map[string]any{"snapshots_error": "chunk show: HEAD unreadable"}
-		if sessionPick(f.observe, f.nth("observe")) != "unreadable" {
+		k := f.nth("observe")
+		f.mu.Lock()
+		for _, gone := range f.passRetires[k] {
+			f.head = slices.DeleteFunc(f.head, func(n string) bool { return n == gone })
+		}
+		f.mu.Unlock()
+		if sessionPick(f.observe, k) != "unreadable" {
 			f.mu.Lock()
 			snaps := []any{}
 			for _, n := range f.head {
@@ -339,6 +351,12 @@ func (f *sessionFakes) install(t *testing.T) {
 		name := act.Params["name"]
 		return f.record(actx, "snapshot_delete", act, map[string]any{"name": name}, func() (string, map[string]any) {
 			o := sessionPick(f.retire[name], f.nth("delete "+name))
+			if o == "raced" {
+				f.mu.Lock()
+				f.head = slices.DeleteFunc(f.head, func(n string) bool { return n == name })
+				f.mu.Unlock()
+				return tr.OutcomeUnknown, nil
+			}
 			if o == tr.OutcomeOK {
 				f.mu.Lock()
 				for i, n := range f.head {
@@ -1307,10 +1325,12 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 			lines = append(lines, l)
 		}
 	}
-	// At step 12 the cap is met with cp9 pending: the re-read's complete
-	// listing does not name cp9 (not landed), so its slot is freed; the 10
-	// known live are over keep_last, and the retirements it then tries are
-	// refused: still 10, the checkpoint not taken.
+	// cp9 lands behind cp11's refused retention; the observation before
+	// cp11's fallback delete lists it, which settles it live (a pending name
+	// a listing shows is settled). At step 12 the cap is met with nothing
+	// pending but more own checkpoints than keep_last: the look at the cap
+	// retries the retirements (retention refused, the delete refused
+	// again), still 10, the checkpoint not taken.
 	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9",
 		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10",
 		"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
@@ -2353,5 +2373,129 @@ func TestSessionCapRecoversAfterATransientOutage(t *testing.T) {
 	}
 	if end := sessionLast(t, recs, "session_end"); end["skipped_snapshot_cap"] != float64(2) {
 		t.Fatalf("end %v", end)
+	}
+}
+
+// The observation before each fallback delete reconciles the session's
+// books: with the holder's maintenance pass on, the holder retires
+// checkpoints behind the session, so a name of own[] the listing does not
+// show is dropped (no delete is sent for it) and the live count is the
+// listing's, never arithmetic.
+func TestSessionFallbackObservationSettlesWhatTheHolderRetired(t *testing.T) {
+	f := &sessionFakes{retain: []string{tr.OutcomeRefused}, passRetires: map[int][]string{0: {"cp1"}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Kind == "invoke" && r.Verb == "snapshot_delete" && r.Args["name"] == "cp1" {
+			t.Fatalf("a delete was sent for cp1, which the holder had retired and the listing before it did not show: seq %d", r.Seq)
+		}
+	}
+	settled := false
+	for _, r := range recs {
+		if r.Verb != "checkpoint_retire" || r.Result["retirement_path"] != "delete-fallback" {
+			continue
+		}
+		if fmt.Sprint(r.Result["listing_dropped"]) == "[cp1]" {
+			settled = true
+			if fmt.Sprint(r.Result["live_after"]) != "2" {
+				t.Errorf("live_after %v after the listing showed 2: the count is the listing's", r.Result["live_after"])
+			}
+		}
+	}
+	if !settled {
+		t.Fatalf("no fallback record names cp1 as dropped by the listing: %v", sessionLast(t, recs, "checkpoint_retire"))
+	}
+}
+
+// A delete that answers unknown (the holder's not_found: its pass retired
+// the name while the delete was in flight) is recorded and decrements
+// nothing; the next observation settles it: gone, it is dropped and never
+// deleted again; still shown, the delete is sent again.
+func TestSessionFallbackNotFoundIsSettledByTheNextObservation(t *testing.T) {
+	deletes := func(recs []tr.HistoryRecord, name string) int {
+		n := 0
+		for _, r := range recs {
+			if r.Kind == "invoke" && r.Verb == "snapshot_delete" && r.Args["name"] == name {
+				n++
+			}
+		}
+		return n
+	}
+	f := &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {"raced"}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first map[string]any
+	for _, r := range recs {
+		if r.Verb == "checkpoint_retire" && r.Result["name"] == "cp1" && r.Result["outcome"] == tr.OutcomeUnknown {
+			first = r.Result
+			break
+		}
+	}
+	if first == nil {
+		t.Fatal("the raced delete of cp1 is not recorded unknown")
+	}
+	if fmt.Sprint(first["live_after"]) != "3" {
+		t.Errorf("live_after %v after an unknown delete: nothing is decremented (3 live before it)", first["live_after"])
+	}
+	if n := deletes(recs, "cp1"); n != 1 {
+		t.Fatalf("cp1 deleted %d times: the next listing did not show it, so it is dropped, not deleted again", n)
+	}
+	// Control: the delete answers unknown and the name stays; the next
+	// listing shows it, so the delete is sent again.
+	f = &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {tr.OutcomeUnknown, tr.OutcomeOK}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := deletes(recs, "cp1"); n != 2 {
+		t.Fatalf("cp1 deleted %d times: still listed after an unknown answer, it is deleted again", n)
+	}
+}
+
+// A session in mode every records its own cycle bound (cycle_bound_seconds,
+// sessionCycleBound rounded up to the second) in its first record
+// (session_isolation) and in session_end, beside plan_slack_seconds: the
+// soak verdict's checkpoint-coverage line allows a gap of that bound plus
+// one interval, and never judges against a number of its own. Mode
+// per_step records none (null in session_end, with its reason).
+func TestSessionRecordsItsCycleBound(t *testing.T) {
+	params := sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "10", "setup_steps": "clone", "rounds": "0"})
+	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, &tr.ActionContext{Vars: map[string]string{"work": "/w", "runner_src": "/r"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, _, err := sessionCycleBound(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64((bound + sessionSecond - 1) / sessionSecond)
+	release := make(chan struct{})
+	l := sessionStart(t, &sessionNode{block: map[string]chan struct{}{"clone": release}}, nil, params)
+	l.period()
+	l.tick()
+	l.expect("started 1")
+	l.expect("done cp1")
+	close(release)
+	r := l.wait()
+	for _, verb := range []string{"session_isolation", "session_end"} {
+		rec := sessionLast(t, r.recs, verb)
+		if rec["cycle_bound_seconds"] != want {
+			t.Errorf("%s cycle_bound_seconds %v, want %v (the session's cycle bound)", verb, rec["cycle_bound_seconds"], want)
+		}
+		if rec["interval_seconds"] != float64(10) || rec["checkpoint"] != "every" {
+			t.Errorf("%s: interval_seconds %v, checkpoint %v", verb, rec["interval_seconds"], rec["checkpoint"])
+		}
+	}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sessionLast(t, recs, "session_end")
+	if v, ok := end["cycle_bound_seconds"]; !ok || v != nil {
+		t.Errorf("per_step: session_end cycle_bound_seconds %v (present %v), want null", v, ok)
 	}
 }
