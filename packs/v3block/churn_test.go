@@ -7,16 +7,17 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
-	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // churnFake stands in for the typed snapshot create and delete: each call
@@ -225,65 +226,67 @@ func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
 		answers []eqAnswer
 		want    string
 	}{
-		{"settled", []eqAnswer{noProgress, {out: `{}`}}, tr.OutcomeOK},
-		{"exhausted", []eqAnswer{noProgress, noProgress, noProgress}, "unknown/no_progress"},
+		{"settled", append(slices.Repeat([]eqAnswer{noProgress}, 7), eqAnswer{out: `{}`}), tr.OutcomeOK},
+		{"exhausted", slices.Repeat([]eqAnswer{noProgress}, 30), "unknown/no_progress"},
 		{"different_unknown", []eqAnswer{noProgress, otherUnknown}, "unknown/outcome_unknown"},
 		{"generic_unknown", []eqAnswer{otherUnknown}, "unknown/outcome_unknown"},
 		{"text_only", []eqAnswer{{out: "no_progress: snapshot stalled", code: 1}}, tr.OutcomeUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := testkit.Deadline(t, context.Background(), 8*time.Second)
-			defer cancel()
-			run := runEq(t, func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-				return v3SnapshotChurn(ctx, actx, act)
-			}, eqCase{
-				params: map[string]string{"step": "2x", "volumes": "v1", "source": "snapshot",
-					"duration": "10ms", "rate": "1", "max_inflight": "1"},
-				rules: []eqRule{{match: "ops chunk snapshot ", answers: tc.answers}},
-			}, true)
-			if run.err != nil {
-				t.Fatal(run.err)
-			}
-			var calls []string
-			for _, cmd := range run.calls {
-				if strings.Contains(cmd, "ops chunk snapshot ") {
-					calls = append(calls, cmd)
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				run := runEq(t, v3SnapshotChurn, eqCase{
+					params: map[string]string{"step": "2x", "volumes": "v1", "source": "snapshot",
+						"duration": "10ms", "rate": "1", "max_inflight": "1"},
+					rules: []eqRule{{match: "ops chunk snapshot ", answers: tc.answers}},
+				}, true)
+				if run.err != nil {
+					t.Fatal(run.err)
 				}
-			}
-			if len(calls) != len(tc.answers) || !strings.Contains(calls[0], "--request-id v1-churn-") {
-				t.Fatalf("want %d calls with a wire request ID, got %q", len(tc.answers), calls)
-			}
-			for _, command := range calls[1:] {
-				if command != calls[0] {
-					t.Fatalf("replay changed the wire request: %q", calls)
-				}
-			}
-			var request any
-			attempts := 0
-			for _, rec := range run.records {
-				if rec.Kind == tr.HistoryInvoke && rec.Verb == "snapshot" {
-					attempts++
-					if attempts == 1 {
-						request = rec.Args["request"]
-					}
-					if request == nil || rec.Args["request"] != request || rec.Args["attempt"] != float64(attempts) {
-						t.Fatalf("unbound snapshot attempt %d: %+v", attempts, rec)
+				var calls []string
+				for _, cmd := range run.calls {
+					if strings.Contains(cmd, "ops chunk snapshot ") {
+						calls = append(calls, cmd)
 					}
 				}
-				if rec.Verb == "load_summary" && rec.Kind == tr.HistoryObserve {
-					if rec.Result["started"] != float64(1) || rec.Result["completed"] != float64(1) {
-						t.Fatalf("replays must not inflate the load: %v", rec.Result)
+				if len(calls) != len(tc.answers) || !strings.Contains(calls[0], "--request-id v1-churn-") {
+					t.Fatalf("want %d calls with a wire request ID, got %q", len(tc.answers), calls)
+				}
+				for _, command := range calls[1:] {
+					if command != calls[0] {
+						t.Fatalf("replay changed the wire request: %q", calls)
 					}
+				}
+				var request any
+				attempts := 0
+				for _, rec := range run.records {
+					if rec.Kind == tr.HistoryInvoke && rec.Verb == "snapshot" {
+						attempts++
+						if attempts == 1 {
+							request = rec.Args["request"]
+						}
+						if request == nil || rec.Args["request"] != request || rec.Args["attempt"] != float64(attempts) {
+							t.Fatalf("unbound snapshot attempt %d: %+v", attempts, rec)
+						}
+					}
+					if rec.Verb == "load_summary" && rec.Kind == tr.HistoryObserve {
+						if rec.Result["started"] != float64(1) || rec.Result["completed"] != float64(1) {
+							t.Fatalf("replays must not inflate the load: %v", rec.Result)
+						}
 
-					snapshot := rec.Result["by_outcome"].(map[string]any)["snapshot"].(map[string]any)
-					if snapshot[tc.want] != float64(1) || len(snapshot) != 1 {
-						t.Fatalf("wanted settled summary %s, got %v", tc.want, snapshot)
+						snapshot := rec.Result["by_outcome"].(map[string]any)["snapshot"].(map[string]any)
+						if snapshot[tc.want] != float64(1) || len(snapshot) != 1 {
+							t.Fatalf("wanted settled summary %s, got %v", tc.want, snapshot)
+						}
 					}
 				}
-			}
-			if attempts != len(tc.answers) {
-				t.Fatalf("want %d attempts in history, got %d", len(tc.answers), attempts)
-			}
+				if attempts != len(tc.answers) {
+					t.Fatalf("want %d attempts in history, got %d", len(tc.answers), attempts)
+				}
+				if elapsed := time.Since(start); tc.name == "exhausted" && elapsed != 5*time.Minute {
+					t.Fatalf("replay stopped after %v, want 5m", elapsed)
+				}
+			})
 		})
 	}
 }

@@ -118,6 +118,19 @@ class SnapshotSettlement(unittest.TestCase):
                 self.assertEqual(self.judge(retry, answer)['verdict'], expected)
 
 
+    def test_snapshot_settles_after_the_plateau_stop(self):
+        retry = dict(L1_NO_PROGRESS_INVOKE, seq=451960, mono_ns=11379000000000,
+                     args={**L1_NO_PROGRESS_INVOKE['args'], 'attempt': 2})
+        answer = dict(L1_NO_PROGRESS_ANSWER, seq=451961, of=451960, mono_ns=11380000000000,
+                      outcome='ok', result={})
+        self.assertEqual(self.judge(retry, answer)['verdict'], 'PASS')
+        ops = oj.product_ops([L1_NO_PROGRESS_INVOKE, L1_NO_PROGRESS_ANSWER, retry, answer])
+        lo, hi = 11372000000000, 11378000000000
+        settled = oj.settle_snapshot_replays(ops, lo, hi)
+        self.assertEqual(oj.ok_latencies(settled, lo, hi),
+                         {'snapshot': [answer['mono_ns'] - L1_NO_PROGRESS_INVOKE['mono_ns']]})
+
+
 def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok', fail_from=STEP2X[1]):
     """The green run: a baseline step (load at 2 ms) and a 2x step (load at
     lat2x), each 300 s, on two volumes. A probe series (one read, one write
