@@ -6362,9 +6362,14 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
         if r.get('volume') != vol or r.get('verb') not in cons['receipt_verbs']:
             continue
         if r['kind'] == 'invoke':
-            invokes.append((r['mono_ns'], r['verb']))
+            invokes.append((r['mono_ns'], r['verb'], r['seq']))
         elif r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in by_seq:
             ok_done.append((by_seq[r['of']]['mono_ns'], r['mono_ns'], r['verb']))
+    # The receipt trim: from the volume's receipt_trim-th receipt request on,
+    # the product may delete an old receipt, so a fall or a shortfall is no
+    # evidence.
+    trim_at = invokes[cons['receipt_trim'] - 1] if len(invokes) >= cons['receipt_trim'] else None
+    trimmed = []
     f, skipped, excess_total, first_excess = [], [], 0, None
     windows = 0
     # The leak side is judged per run of consecutive judged windows (a
@@ -6373,14 +6378,16 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
     segs, seg = [], None
     for (am, aw, av, aseq), (bm, bw, bv, bseq) in zip(pts, pts[1:]):
         grew = bv - av
-        if grew < 0:
+        if trim_at is not None and bm >= trim_at[0]:
+            trimmed.append(bseq)
+        elif grew < 0:
             f.append('REMOVAL: objects %s: listed %d at seq %d, %d at seq %d: fell by %d on a volume whose maintenance pass is off '
                      '(nothing removes an object)' % (vol, av, aseq, bv, bseq, -grew))
             continue
-        # At least one receipt per request answered ok wholly inside the
+        # At least one receipt per snapshot answered ok wholly inside the
         # window: invoked after a's listing, done before b's could begin.
-        floor = sum(1 for im, cm, _ in ok_done if im > am and cm <= bm - budget_ns)
-        if grew < floor:
+        floor = sum(1 for im, cm, verb in ok_done if verb in cons['floor_verbs'] and im > am and cm <= bm - budget_ns)
+        if (not trimmed or trimmed[-1] != bseq) and grew < floor:
             f.append('SHORTFALL: objects %s: grew %d between seq %d and %d, below the %d receipt(s) of requests answered ok in it '
                      '(a receipt is never a reused name)' % (vol, grew, aseq, bseq, floor))
         if any(am - budget_ns < cm <= bm and verb in cons['intent_verbs'] for _, cm, verb in ok_done):
@@ -6395,7 +6402,7 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
     for (am, aw, av, aseq), (bm, bw, bv, bseq) in segs:
         grew = bv - av
         allow_w = sum(n for w, n in logged if aw - budget_ns - 10**9 < w <= bw + 10**9)
-        allow_r = sum(1 for m, _ in invokes if am - budget_ns < m <= bm)
+        allow_r = sum(1 for m, _, _ in invokes if am - budget_ns < m <= bm)
         if grew > allow_w + allow_r:
             excess_total += grew - allow_w - allow_r
             if first_excess is None:
@@ -6405,7 +6412,14 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
         f.append('LEAK: objects %s: %d object(s) beyond the logged writes and receipts over the run (fixed records allow %d); '
                  'first in the judged windows from seq %d to %d: grew %d, %d logged + %d receipt(s)'
                  % (vol, excess_total, cons['fixed'], aseq, bseq, grew, allow_w, allow_r))
-    notes = []
+    notes, trim_why = [], None
+    if trimmed:
+        # That span is not vouched for: the volume is UNKNOWN unless it FAILs.
+        trim_why = ('objects %s: the receipt trim: its %dth receipt request is seq %d, after which the product may delete an old '
+                    'receipt: REMOVAL and SHORTFALL not judged in %d window(s) from seq %d'
+                    % (vol, cons['receipt_trim'], trim_at[2], len(trimmed), trimmed[0]))
+        if f:
+            notes.append(trim_why)
     if skipped:
         notes.append('objects %s: %d window(s) holding a completed %s not judged for a leak (its intent pages are logged '
                      'nowhere), first ending seq %d' % (vol, len(skipped), '/'.join(cons['intent_verbs']), skipped[0]))
@@ -6413,7 +6427,7 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
         notes.append('objects %s: conserved over %d window(s): never fell, never below its receipts, %d beyond the logged '
                      'writes and receipts (fixed records allow %d); listed %d -> %d'
                      % (vol, windows, excess_total, cons['fixed'], pts[0][2], pts[-1][2]))
-    return f, notes, None
+    return f, notes, (trim_why if not f else None)
 
 
 def rg(recs):

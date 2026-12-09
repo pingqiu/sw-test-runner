@@ -1646,19 +1646,27 @@ RESOURCE_SERIES = (
 #   - LEAK: growth above what the holder logged as written (its cut-phase
 #     lines' uploaded + root_writes + segment_writes, chunk_layer.go:1664;
 #     upper bounds: EnsureObject counts a reused content-named entry too,
-#     layout/objects.go:51-56), plus one operation receipt per request of the
-#     receipt verbs (snapshot_operation_index.go:60-68), plus the fixed
-#     records' constant over the run;
+#     layout/objects.go:51-56), plus one operation receipt per snapshot or
+#     snapshot_delete request invoked (snapshot_operation_index.go:60-68; a
+#     retain is a HEAD transition and writes none, retain_b.go:163), plus the
+#     fixed records' constant over the run;
 #   - REMOVAL: the count below the window's start (nothing removes an object
-#     with the pass off; the receipt trim at 4096 held is unreached in 24 h);
-#   - SHORTFALL: growth below one per receipt-verb request that answered ok
-#     inside the window (a receipt is never a reused name).
+#     with the pass off);
+#   - SHORTFALL: growth below one per snapshot request answered ok inside the
+#     window (its receipt is never a reused name; a delete on the older name
+#     route writes none, chunk_control.go:1155-1158).
+# The product deletes an old receipt once it holds receipt_trim of them
+# (core/host/volume/snapshot_operation.go:17 snapshotOperationQueueLimit):
+# from the volume's receipt_trim-th receipt request on, a fall or a
+# shortfall is no evidence, and REMOVAL and SHORTFALL are not judged.
 # A window holding a completed delete is not judged on the leak side: its
 # intent pages are logged nowhere.
 RESOURCE_CONSERVED = {
     'series': 'objects',
     'attach_verb': 'attach', 'attach_arg': 'chunk_maintenance_interval', 'attach_off': '0',
-    'receipt_verbs': ('snapshot', 'snapshot_delete', 'retain'),
+    'receipt_verbs': ('snapshot', 'snapshot_delete'),
+    'floor_verbs': ('snapshot',),
+    'receipt_trim': 4096,
     'intent_verbs': ('snapshot_delete',),
     'log_line': r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? .*storage: cut phases .*\bvolume="([^"]*)"',
     'log_counts': ('uploaded', 'root_writes', 'segment_writes'),
