@@ -56,6 +56,7 @@ const sessionDev = "/dev/nvme7n1 259:7"
 
 type umountRig struct {
 	work, state, bin, tok, mnt, mountinfo string
+	env                                   []string // more of the script's environment (SOAK_UMOUNT_CHECK)
 }
 
 func newUmountRig(t *testing.T) umountRig {
@@ -138,6 +139,7 @@ func (r umountRig) run(t *testing.T, mnt, mountinfo, bound string) (int, string,
 	defer cancel()
 	c := exec.CommandContext(ctx, "bash", script, r.work, r.tok, mnt, r.work+"/session-mount.record", bound)
 	c.Env = append(os.Environ(), "PATH="+r.bin+":"+os.Getenv("PATH"), "STATE="+r.state, "MOUNTINFO="+mountinfo, "MNTESC="+r.mnt)
+	c.Env = append(c.Env, r.env...)
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	c.WaitDelay = 5 * time.Second
@@ -324,6 +326,44 @@ func TestSoakUmountReadsAPaddedRecord(t *testing.T) {
 		code, out, _ := r.run(t, r.mnt, r.mountinfo, "5")
 		if calls := r.umountCalls(); code != 0 || len(calls) != 1 || !strings.Contains(out, "unmounted") {
 			t.Errorf("%s (%q): exit %d, umount calls %q: %s", name, rec, code, calls, out)
+		}
+	}
+}
+
+// Check-only mode (SOAK_UMOUNT_CHECK=1), run by the soak right after the
+// session's mount record is written: the teardown's identity checks and
+// its compare (the record against the mount table), and nothing unmounted,
+// so a teardown that would refuse at hour 24 fails at minute 1. The
+// recorded device, padded or not, passes (exit 0); another device, no
+// mount at MNT, no record, or a WORK this run did not acquire fails (exit
+// 2). No umount call in any case.
+func TestSoakUmountCheckOnlyComparesAndTouchesNothing(t *testing.T) {
+	check := func(prep func(r *umountRig)) (int, string, []string) {
+		t.Helper()
+		r := newUmountRig(t)
+		r.env = []string{"SOAK_UMOUNT_CHECK=1"}
+		prep(&r)
+		code, out, _ := r.run(t, r.mnt, r.mountinfo, "3")
+		return code, out, r.umountCalls()
+	}
+	for name, c := range map[string]struct {
+		prep func(r *umountRig)
+		code int
+		want string
+	}{
+		"the recorded device": {func(r *umountRig) { r.mounted(t, sessionDev) }, 0, "holds the session's"},
+		"a padded record": {func(r *umountRig) {
+			r.write(t, r.work+"/session-mount.record", sessionDev+"  \n")
+			r.mounted(t, sessionDev)
+		}, 0, "holds the session's"},
+		"another device":      {func(r *umountRig) { r.mounted(t, "/dev/nvme7n1 8:17") }, 2, "not the session"},
+		"not mounted":         {func(r *umountRig) {}, 2, "not mounted"},
+		"no record":           {func(r *umountRig) { r.mounted(t, sessionDev); r.write(t, r.work+"/session-mount.record", "") }, 2, "no mount record"},
+		"a WORK not acquired": {func(r *umountRig) { r.mounted(t, sessionDev); r.tok = strings.Repeat("cd", 16) }, 2, "acquired no WORK"},
+	} {
+		code, out, calls := check(c.prep)
+		if code != c.code || len(calls) != 0 || !strings.Contains(out, c.want) {
+			t.Errorf("%s: exit %d (want %d), umount calls %q: %s", name, code, c.code, calls, out)
 		}
 	}
 }
