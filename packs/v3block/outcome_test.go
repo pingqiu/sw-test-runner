@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -779,6 +780,20 @@ func TestAuditedAnswersDoNotTriggerAnImplicitResend(t *testing.T) {
 				return
 			}
 			t.Fatal("action missing from the declaration")
+		})
+	}
+}
+
+func TestRefusedOutcomeRowsCiteTheProductCommit(t *testing.T) {
+	productCommit := regexp.MustCompile(`(?i)\bproduct(?: commit)?(?: seaweedfs)? [0-9a-f]{7,40}\b`)
+	for _, row := range outcomes.Rows {
+		if row.Outcome != tr.OutcomeRefused && row.Outcome != tr.OutcomeRefusedEffect {
+			continue
+		}
+		t.Run(row.Action+"/"+row.Path+"/"+row.Code, func(t *testing.T) {
+			if !productCommit.MatchString(row.Cite) {
+				t.Fatalf("citation must name the product commit read: %q", row.Cite)
+			}
 		})
 	}
 }
