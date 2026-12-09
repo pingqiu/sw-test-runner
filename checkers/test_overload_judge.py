@@ -1947,6 +1947,12 @@ class L3DeviceCommandLatency(unittest.TestCase):
         self.assertEqual(out['verdict'], 'UNKNOWN', out)
         self.assertTrue(any('6 of 100' in f for f in out['findings']), out)
 
+    def test_more_than_five_percent_missing_at_baseline_is_unknown(self):
+        out = self.load(baseline_missing=6)
+        self.assertEqual(out['verdict'], 'UNKNOWN', out)
+        self.assertTrue(any('over 5% missing' in f and 'read_ns: baseline 6 of 100, 2x 0 of 100' in f
+                            for f in out['findings']), out)
+
     def test_few_missing_are_excluded_and_counted(self):
         out = self.load(missing=3)
         self.assertEqual(out['verdict'], 'PASS', out)
