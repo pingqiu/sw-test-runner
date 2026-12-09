@@ -1842,6 +1842,15 @@ func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
 		}
 		total += d
 	}
+	if o.Action == "v3_op_delete" && o.Negative == "" {
+		// Snapshot deletes and negative probes already budget a preflight
+		// observation in stepBound. A volume delete may now need one too.
+		observe, err := runnerDeadline("v3_op_observe", nil)
+		if err != nil || observe <= 0 {
+			return 0, false
+		}
+		total += observe
+	}
 	return total, total > 0
 }
 

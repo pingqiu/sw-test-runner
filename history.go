@@ -88,6 +88,24 @@ type History struct {
 	// tokens are the named one-holder tokens a driver keeps on this
 	// history (Token): owned by it, they end with it.
 	tokens map[string]chan struct{}
+	// Index recorded evidence by (volume, verb) so a driver need not reread
+	// the whole history before an operation.
+	unknowns     map[[2]string]int64
+	observations map[[2]string]int64
+}
+
+// UnknownSinceObservation reports whether any of the named verbs completed
+// unknown after the last observation began for this volume.
+func (h *History) UnknownSinceObservation(volume, observer string, verbs ...string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	observedAt := h.observations[[2]string{volume, observer}]
+	for _, verb := range verbs {
+		if h.unknowns[[2]string{volume, verb}] > observedAt {
+			return true
+		}
+	}
+	return false
 }
 
 // Guard is the history's own flag of that name, created on first use: a
@@ -287,5 +305,24 @@ func (h *History) appendLocked(r *HistoryRecord) error {
 		return fmt.Errorf("history: %w", h.broken)
 	}
 	h.next++
+	if r.Volume != "" {
+		key := [2]string{r.Volume, r.Verb}
+		switch {
+		case r.Kind == HistoryComplete && r.Outcome == OutcomeUnknown:
+			if h.unknowns == nil {
+				h.unknowns = make(map[[2]string]int64)
+			}
+			h.unknowns[key] = r.MonoNs
+		case r.Kind == HistoryObserve:
+			if h.observations == nil {
+				h.observations = make(map[[2]string]int64)
+			}
+			started := r.FromNs
+			if started == 0 {
+				started = r.MonoNs
+			}
+			h.observations[key] = max(h.observations[key], started)
+		}
+	}
 	return nil
 }
