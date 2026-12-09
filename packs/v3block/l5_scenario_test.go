@@ -113,6 +113,37 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	}
 }
 
+func TestL5PreservesEachExitSnapshotBeforeTheNextFault(t *testing.T) {
+	scenario, phases := l5Scenario(t)
+	positions := make(map[string]int)
+	for i, phase := range scenario.Phases {
+		positions[phase.Name] = i + 1
+	}
+	for _, tc := range []struct {
+		step, before string
+	}{
+		{"baseline", "step-1x"},
+		{"1x", "step-2x"},
+		{"2x", "teardown"},
+	} {
+		name := "save-exits-" + tc.step
+		pos := positions[name]
+		if pos <= positions["step-"+tc.step] || pos >= positions[tc.before] {
+			t.Errorf("%s must follow step-%s and precede %s", name, tc.step, tc.before)
+			continue
+		}
+		actions := phases[name].Actions
+		if len(actions) != 1 || actions[0].Action != "exec" || actions[0].Params["env.STEP"] != tc.step {
+			t.Errorf("%s must preserve its own snapshot", name)
+		}
+	}
+	for _, action := range phases["teardown"].Actions {
+		if action.Action == "exec" && action.Params["env.OWN"] != "{{ runner_src }}/scenarios/v3block/m0-own.sh" {
+			t.Errorf("teardown must expand the runner source in the action, got %q", action.Params["env.OWN"])
+		}
+	}
+}
+
 func TestL5EarlyHealthyCannotAdvanceTheNextFault(t *testing.T) {
 	scenario, phases := l5Scenario(t)
 	scenario.Phases = []tr.Phase{phases["step-1x"], phases["step-2x"]}

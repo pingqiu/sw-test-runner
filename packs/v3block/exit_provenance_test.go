@@ -25,6 +25,31 @@ func holderExitJSON(wall int64) string {
 		time.Unix(0, wall).UTC().Format(time.RFC3339Nano))
 }
 
+func TestExitRecordLookupFollowsTheLaunchedLayout(t *testing.T) {
+	const root = "/w/vol/a-v001"
+	const volume = "v001"
+	const layout = "373eed9efb9b1eabbedd4aea8b21018b"
+	const file = "/.last-exit-bc432d47ed4cd919c82699b1bf936e13.json"
+	for _, tc := range []struct {
+		name   string
+		layout []string
+		want   string
+	}{
+		{"flat", nil, root + file},
+		{"layout", []string{"--layout-id", layout}, root + "/v001-373eed9e" + file},
+		{"equals syntax", []string{"--layout-id=" + layout}, root + "/v001-373eed9e" + file},
+		{"malformed layout", []string{"--layout-id", "../../bad"}, ""},
+		{"zero layout", []string{"--layout-id", strings.Repeat("0", 32)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := append([]string{"blockvolume", "--durable-root", root, "--volume-id", volume}, tc.layout...)
+			if got := lastExitFile(argv); got != tc.want {
+				t.Fatalf("lookup path %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	const first = int64(1_999_999_900_000_000_000)
 	good := holderExitJSON(first + int64(time.Second))

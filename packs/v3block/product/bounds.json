@@ -5025,6 +5025,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l5-restart-storm.yaml: save-exits-1x[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-2x[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-baseline[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "l5-restart-storm.yaml: step-1x[2] v3_op_stop_master timeout",
     "value": "45s",
     "basis": "unmeasured"
