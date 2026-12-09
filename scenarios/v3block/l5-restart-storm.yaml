@@ -258,6 +258,9 @@ phases:
         volumes: "{{ live_volumes }}"
         master: "{{ master }}"
         weed_master: "127.0.0.1:{{ weed_master_port }}"
+        # Holders leave --chunk-replication empty (swfs_flags.go:13), so chunk
+        # assigns use the Weed master default configured above (-defaultReplication=000).
+        store_replication: "000"
         store_dir: "{{ work }}/weed/v"
         interval_seconds: "{{ sample_seconds }}"
         duration_seconds: "{{ series_cap_seconds }}"
