@@ -504,7 +504,7 @@ func (c *churner) do(ctx context.Context, op churnOp) {
 	}
 	out, err := h(ctx, &local, tr.Action{Action: action, Node: c.node, Params: map[string]string{"volume": op.vol.name, "name": op.snap.name}})
 	code := ""
-	if err == nil && out["value"] != tr.OutcomeOK && op.delete {
+	if err == nil && out["value"] != tr.OutcomeOK && out["outcome"] != "not_sent" && op.delete {
 		code, err = c.log.code(verb, op.snap.name)
 	}
 	c.mu.Lock()

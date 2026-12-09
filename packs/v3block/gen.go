@@ -1842,9 +1842,9 @@ func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
 		}
 		total += d
 	}
-	if o.Action == "v3_op_delete" && o.Negative == "" {
-		// Snapshot deletes and negative probes already budget a preflight
-		// observation in stepBound. A volume delete may now need one too.
+	if o.Action == "v3_op_delete" || o.Action == "v3_op_snapshot_delete" {
+		// Budget one preflight read even if stepBound already budgets a
+		// pre-delete observation: that read can have an unusable listing.
 		observe, err := runnerDeadline("v3_op_observe", nil)
 		if err != nil || observe <= 0 {
 			return 0, false

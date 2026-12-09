@@ -76,6 +76,40 @@ func (m *blockModel) Place(action string, params map[string]string, before, afte
 
 var _ randomrun.Rerunner = (*blockModel)(nil)
 
+var volumeBaselineUnchanged = func() []string {
+	var checks struct {
+		Baseline struct {
+			Unchanged []string `json:"nonchanging_verbs"`
+		} `json:"volume_baseline"`
+	}
+	if err := json.Unmarshal(checksJSON, &checks); err != nil {
+		panic(fmt.Sprintf("v3block: invalid checks.json: %v", err))
+	}
+	if len(checks.Baseline.Unchanged) == 0 {
+		panic("v3block: missing volume_baseline.nonchanging_verbs in checks.json")
+	}
+	return checks.Baseline.Unchanged
+}()
+
+func deleteBaselineProblem(h *tr.History, volume string) string {
+	r, ok := h.BaselineObservation(volume, "observe", volumeBaselineUnchanged)
+	if !ok {
+		return "no current observation of the volume"
+	}
+	if problem := r.Result["snapshots_error"]; problem != nil {
+		return fmt.Sprint("snapshot listing is unreadable: ", problem)
+	}
+	switch names := r.Result["snapshots"].(type) {
+	case []string:
+		return ""
+	case []any:
+		if _, ok := sessionNames(names); ok {
+			return ""
+		}
+	}
+	return "observation has no readable snapshot listing"
+}
+
 func blockOperationHandler(name string) tr.ActionHandlerFunc {
 	handle := blockActions.Handler(name)
 	if name != "v3_op_delete" && name != "v3_op_snapshot_delete" {
@@ -84,10 +118,22 @@ func blockOperationHandler(name string) tr.ActionHandlerFunc {
 	observe := blockActions.Handler("v3_op_observe")
 	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		volume := opParam(act, actx, "volume")
-		if h := actx.History; h != nil && h.UnknownSinceObservation(volume, "observe", "delete", "snapshot", "snapshot_delete") {
+		if h := actx.History; h != nil && volume != "" && deleteBaselineProblem(h, volume) != "" {
 			observation := tr.Action{Action: "v3_op_observe", Node: act.Node, Params: map[string]string{"volume": volume}}
-			if _, err := observe(ctx, actx, observation); err != nil {
-				return nil, fmt.Errorf("observe %s before %s: %w", volume, name, err)
+			out, err := observe(ctx, actx, observation)
+			var why string
+			switch {
+			case err != nil:
+				why = err.Error()
+			case out["value"] != "observed":
+				why = fmt.Sprintf("observation answered %q", out["value"])
+			default:
+				why = deleteBaselineProblem(h, volume)
+			}
+			if why != "" {
+				err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "delete_preflight", Volume: volume,
+					Result: map[string]any{"action": name, "name": opParam(act, actx, "name"), "outcome": "not_sent", "reason": why}})
+				return map[string]string{"value": tr.OutcomeUnknown, "outcome": "not_sent", "reason": why}, err
 			}
 		}
 		return handle(ctx, actx, act)

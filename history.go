@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,22 +91,35 @@ type History struct {
 	tokens map[string]chan struct{}
 	// Index recorded evidence by (volume, verb) so a driver need not reread
 	// the whole history before an operation.
-	unknowns     map[[2]string]int64
-	observations map[[2]string]int64
+	completed    map[string]map[string]int64
+	observations map[[2]string]HistoryRecord
 }
 
-// UnknownSinceObservation reports whether any of the named verbs completed
-// unknown after the last observation began for this volume.
-func (h *History) UnknownSinceObservation(volume, observer string, verbs ...string) bool {
+// BaselineObservation returns the latest observation, if no operation on
+// the volume may have changed it since the read began. The caller declares
+// which verbs do not change what this observation measures.
+func (h *History) BaselineObservation(volume, observer string, unchanged []string) (HistoryRecord, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	observedAt := h.observations[[2]string{volume, observer}]
-	for _, verb := range verbs {
-		if h.unknowns[[2]string{volume, verb}] > observedAt {
-			return true
+	read, ok := h.observations[[2]string{volume, observer}]
+	if !ok {
+		return HistoryRecord{}, false
+	}
+	started := read.FromNs
+	if started == 0 {
+		started = read.MonoNs
+	}
+	for verb, completedAt := range h.completed[volume] {
+		if completedAt >= started && !slices.Contains(unchanged, verb) {
+			return HistoryRecord{}, false
 		}
 	}
-	return false
+	for _, inv := range h.open {
+		if inv.Volume == volume && !slices.Contains(unchanged, inv.Verb) {
+			return HistoryRecord{}, false
+		}
+	}
+	return read, true
 }
 
 // Guard is the history's own flag of that name, created on first use: a
@@ -308,20 +322,19 @@ func (h *History) appendLocked(r *HistoryRecord) error {
 	if r.Volume != "" {
 		key := [2]string{r.Volume, r.Verb}
 		switch {
-		case r.Kind == HistoryComplete && r.Outcome == OutcomeUnknown:
-			if h.unknowns == nil {
-				h.unknowns = make(map[[2]string]int64)
+		case r.Kind == HistoryComplete && r.Outcome != OutcomeRefused:
+			if h.completed == nil {
+				h.completed = make(map[string]map[string]int64)
 			}
-			h.unknowns[key] = r.MonoNs
+			if h.completed[r.Volume] == nil {
+				h.completed[r.Volume] = make(map[string]int64)
+			}
+			h.completed[r.Volume][r.Verb] = r.MonoNs
 		case r.Kind == HistoryObserve:
 			if h.observations == nil {
-				h.observations = make(map[[2]string]int64)
+				h.observations = make(map[[2]string]HistoryRecord)
 			}
-			started := r.FromNs
-			if started == 0 {
-				started = r.MonoNs
-			}
-			h.observations[key] = max(h.observations[key], started)
+			h.observations[key] = *r
 		}
 	}
 	return nil

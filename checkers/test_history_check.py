@@ -7597,6 +7597,16 @@ class SnapshotDeletePlacement(unittest.TestCase):
         self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
         self.assertIn('snapshot_delete v1 placed did not', self.text(v))
 
+    def test_ok_snapshot_requires_a_new_baseline_to_place_the_next_delete(self):
+        before = ('obs', 'v1', dict(live(), snapshots=['s0']))
+        create = ('snapshot', 'v1', {'name': 's1'}, 'ok', {})
+        after = ('obs', 'v1', dict(live(), snapshots=['s0', 's1']))
+        stale = hc.check(dump(m2(before, create, self.BUSY, after)))
+        self.assertNotIn('snapshot_delete v1 placed did not', self.text(stale))
+        current = hc.check(dump(m2(before, create, after, self.BUSY, after)))
+        self.assertEqual(current['C6']['verdict'], 'PASS', current['C6'])
+        self.assertIn('snapshot_delete v1 placed did not', self.text(current))
+
     def test_gone_without_retention_evidence_is_not_resolved(self):
         # the automatic-retention twin: the same names before and after whether this request took effect
         # or the holder's retention retired s1; nothing recorded excludes retention: not resolved
