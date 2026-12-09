@@ -286,7 +286,8 @@ def fc8(r):
 def fc11(r):
     """FUSE-JUDGE r3 FC-11, no fault: for each W of fc11_w, reps times: A
     locks, holds fc11_hold_s (> 6 s), unlocks; W s after the unlock A locks
-    again; B tries a non-blocking lock every fc11_try_poll_s for fc11_try_s
+    again; B, on a read-only handle, tries a non-blocking shared lock every
+    fc11_try_poll_s for fc11_try_s
     (stopping at a grant); A unlocks; the filer's log is read for its
     "lost to another session" lines."""
     r.mounts(('dlm',))
@@ -299,7 +300,8 @@ def fc11(r):
         for i in range(r.p['reps']['FC11']):
             path = '/fc11/w%s-%d' % (w, i)
             r.create('A', path)
-            oa, ob = r.open('A', path), r.open('B', path)
+            # r4: B's handle read-only (with -dlm a write open holds a whole-file lock until close)
+            oa, ob = r.open('A', path), r.open('B', path, ('rd',), timeout_s=r.p['block_s'])
             if not (oa.ok and ob.ok) or not rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
                 continue
             rec.sleep(r.p['fc11_hold_s'])
@@ -309,7 +311,7 @@ def fc11(r):
             if rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
                 end, got = rec.clock.now() + int(r.p['fc11_try_s'] * 1e9), False
                 while rec.clock.now() < end and not got:
-                    got = rec.do('B', 'trylock', handle=r.h(ob), range=rng).ok
+                    got = rec.do('B', 'trylock', handle=r.h(ob), range=rng, shared=True).ok
                     if not got:
                         rec.sleep(r.p['fc11_try_poll_s'])
                 rec.do('A', 'unlock', handle=r.h(oa), range=rng)

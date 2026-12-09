@@ -67,6 +67,8 @@ class Agent:
         if verb in ('lock', 'trylock', 'unlock'):
             start, ln = a['range']
             how = {'lock': fcntl.LOCK_EX, 'trylock': fcntl.LOCK_EX | fcntl.LOCK_NB, 'unlock': fcntl.LOCK_UN}[verb]
+            if verb == 'trylock' and a.get('shared'):
+                how = fcntl.LOCK_SH | fcntl.LOCK_NB   # a read lock: needs only a read-only handle
             fcntl.lockf(self.fd(a), how, ln, start)   # trylock: EAGAIN or EACCES while another holds it
             return {}
         if verb == 'listdir':
