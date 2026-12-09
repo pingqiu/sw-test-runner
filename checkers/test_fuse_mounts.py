@@ -376,7 +376,7 @@ def fc3_case(reps, ttl_wait=0, delayed=(['ok'],), delay_from=None):
             h.op('B', 'sub_delay', delay_ms=200)
         for i, opens in enumerate(delayed, 501):
             fc3_rep(h, i, opens, ttl_wait, delay_from if i == 501 else None)
-        h.op('B', 'sub_undelay')
+        h.op('B', 'sub_restore')
     return h
 
 
@@ -426,8 +426,21 @@ class FC3(Case):
         v = self.verdict(fc3_case([['ok']], delay_from=lambda h: h.op('B', 'sub_delay', delay_ms=200)), 'FC3', 'UNKNOWN')
         self.assertTrue(any('undeclared' in f for f in v['by_arm']['plain']['findings']), v)
 
+    def test_a_restored_delay_ends_its_window(self):
+        def earlier(h):
+            h.op('A', 'sub_delay', delay_ms=200)
+            h.op('A', 'sub_restore')
+        h = H()
+        h.mount('A')
+        earlier(h)
+        h.open('A', '/m/f', 1, creat=True)
+        h.write('A', 1, 'A:2')
+        h.close('A', 1)
+        h.get('/m/f', 'A:2')
+        self.verdict(h, 'FC1', 'PASS')
+
     def test_a_delay_is_an_undeclared_fault_for_another_row(self):
-        self.verdict(fc1_case(between=lambda h: (h.op('A', 'sub_delay', delay_ms=200), h.op('A', 'sub_undelay'))),
+        self.verdict(fc1_case(between=lambda h: (h.op('A', 'sub_delay', delay_ms=200), h.op('A', 'sub_restore'))),
                      'FC1', 'UNKNOWN', 'undeclared')
 
 
@@ -548,8 +561,10 @@ def fc6_case(flags=('writebackCache',), seen=None, kill_pending=False, extra=Non
 
 class FC6(Case):
     def test_planted_lost_on_kill(self):
-        v = self.verdict(fc6_case(), 'FC6', 'FAIL', 'was killed')
-        self.assertEqual(v['numbers'], {'repetitions': 1, 'lost': 1})
+        v = self.verdict(fc6_case(extra=lambda h: h.wait(2)), 'FC6', 'FAIL', 'was killed')
+        self.assertEqual({k: v['numbers'][k] for k in ('repetitions', 'lost')}, {'repetitions': 1, 'lost': 1})
+        # the close's completion to the kill's invoke: 2 s and one record
+        self.assertEqual(v['numbers']['close_to_kill_ms'], [['/m/w', 2001.0]])
 
     def test_control_the_named_kill_is_declared(self):
         self.verdict(fc6_case(seen=whole('A:1')), 'FC6', 'PASS')
@@ -721,9 +736,9 @@ def fc9_rep(h, d, mech, names=('new',), after_s=2.5, changes=new_and_unlink_old,
         h.op('B', 'listdir', result={'names': list(names)}, path=d)
 
 
-def fc9_case(mechs=('reset', 'drop'), **kw):
+def fc9_case(mechs=('reset', 'drop', 'none'), **kw):
     """One repetition per mechanism, each in its own directory; kw shapes
-    the first (reset) one, the second is a clean control."""
+    the first (reset) one, the others are clean controls."""
     h = H()
     h.mount('A')
     h.mount('B')
@@ -735,7 +750,7 @@ def fc9_case(mechs=('reset', 'drop'), **kw):
 class FC9(Case):
     def test_control_fresh_listing_both_mechanisms(self):
         v = self.verdict(fc9_case(), 'FC9', 'PASS')
-        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()}, {'reset': 'PASS', 'drop': 'PASS'})
+        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()}, {'reset': 'PASS', 'drop': 'PASS', 'none': 'PASS'})
 
     def test_planted_removed_name_shown(self):
         v = self.verdict(fc9_case(names=('new', 'old')), 'FC9', 'FAIL', "shows removed ['old']")
@@ -754,7 +769,7 @@ class FC9(Case):
         self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
 
     def test_one_mechanism_only_is_unknown(self):
-        v = self.verdict(fc9_case(mechs=('reset',)), 'FC9', 'UNKNOWN', 'FC9 drop not exercised')
+        v = self.verdict(fc9_case(mechs=('reset', 'none')), 'FC9', 'UNKNOWN', 'FC9 drop not exercised')
         self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
 
     def test_planted_rename_away_still_shown(self):
@@ -806,29 +821,14 @@ class FC9(Case):
         self.assertEqual((d, length), ('/d0', 10))
         self.assertAlmostEqual(stale, 3.0, delta=0.02)
         self.assertAlmostEqual(fresh, 3.25, delta=0.02)
-        self.assertTrue(0 < from_cut - fresh < 0.05, (from_cut, fresh))   # plus the cut's span, a few records here
+        self.assertTrue(0 < from_cut - fresh < 0.05, (from_cut, fresh))   # from the cut's completion: a few records more
 
-    def test_no_cut_control_ages_recorded_not_judged(self):
-        h = fc9_case()
-        hd = h.hid()
-        h.open('A', '/c0/old', hd, creat=True)
-        h.close('A', hd)
-        h.op('B', 'listdir', result={'names': ['old']}, path='/c0')
-        new_and_unlink_old(h, '/c0')
-        h.wait(0.25)
-        h.op('B', 'listdir', result={'names': ['old']}, path='/c0')
-        h.wait(0.25)
-        h.op('B', 'listdir', result={'names': ['new']}, path='/c0')
-        v = self.verdict(h, 'FC9', 'PASS')
-        (d, stale, fresh), = v['control']['ages']
-        self.assertEqual(d, '/c0')
-        self.assertAlmostEqual(stale, 0.25, delta=0.02)
-        self.assertAlmostEqual(fresh, 0.5, delta=0.02)
-        self.assertEqual([a[0] for a in v['by_mechanism']['reset']['numbers']['ages']], ['/d0'])
-
-    def test_a_case_inside_a_cut_is_no_control(self):
-        v = self.verdict(fc9_case(), 'FC9', 'PASS')
-        self.assertEqual(v['control']['ages'], [])
+    def test_the_control_is_a_third_mechanism(self):
+        # FUSE-JUDGE r1: the control is a sub_cut with mechanism none that applies nothing, judged like the others
+        v = self.verdict(fc9_case(mechs=('none', 'reset', 'drop'), names=('new', 'old')), 'FC9', 'FAIL', 'FC9 none /d0')
+        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()},
+                         {'none': 'FAIL', 'reset': 'PASS', 'drop': 'PASS'})
+        self.verdict(fc9_case(mechs=('reset', 'drop')), 'FC9', 'UNKNOWN', 'FC9 none not exercised')
 
     def test_a_failed_restore_is_no_restore(self):
         h = H()
@@ -885,6 +885,11 @@ class Reader(Case):
         h = self.base(); h.op('A', 'sub_cut', length_s=5); cases.append(('a sub_cut without its mechanism', h))
         h = self.base(); h.op('A', 'sub_cut', mechanism='slow', length_s=5); cases.append(('a sub_cut mechanism unknown', h))
         h = self.base(); h.op('A', 'sub_delay'); cases.append(('a sub_delay without its delay', h))
+        h = self.base(); h.op('A', 'listdir', path='/m'); cases.append(('an ok listdir without names', h))
+        h = self.base(); h.op('A', 'stat', result={'size': 1}, path='/m/x'); cases.append(('an ok stat without mode', h))
+        h = self.base(); h.op(None, 'filer_lookup', result={'mode': 1}, path='/m/x'); cases.append(('an ok filer_lookup without size', h))
+        h = self.base(); h.open('A', '/m/x', 77, creat=True); h.write('A', 77, 'A:9'); h.write('A', 77, 'A:9')
+        cases.append(('a write tag used twice', h))
         h = self.base(); h.op('A', 'rename', path='/m/a'); cases.append(('a rename without to', h))
         h = self.base(); h.op('A', 'mkdir', path='/m/d'); cases.append(('a mkdir without its mode', h))
         h = self.base(); h.op('A', 'chmod', path='/m/f'); cases.append(('a chmod without its mode', h))

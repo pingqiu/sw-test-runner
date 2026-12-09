@@ -34,15 +34,16 @@ with ENOENT). An invocation with no completion is pending.
   (args.path, args.mode). In FC9 a mkdir creates a name and an rmdir
   removes one.
 - Fault operations of a mount: cut, uncut, kill, sub_cut, sub_restore,
-  sub_delay (args.delay_ms on the mount's path to the filer's gRPC port),
-  sub_undelay;
+  sub_delay (args.delay_ms each way on the mount's path to the filer's
+  gRPC port; sub_restore ends it too);
   below them the runner's own fault_apply / fault_restore (by fault_key).
   A fault window runs from the fault's invoke to the ok completion of
   what ends it: the uncut, the sub_restore, the mount that starts the
   killed mount again, the runner's restore; the end of the history if
   nothing does (an ending operation that failed or is pending leaves the
   window open). A sub_cut carries args.mechanism, "reset" or "drop", and
-  args.length_s, the cut's planned length. A window that overlaps a judged step makes the row UNKNOWN unless
+  args.length_s, the cut's planned length; "none" is FC9's control,
+  which applies nothing and is judged as a third mechanism. A window that overlaps a judged step makes the row UNKNOWN unless
   the row's precondition names that fault (rule 4): FC6 its kill, FC7 and
   FC8 their cut, FC9 its sub_cut, FC3's delayed arm its sub_delay.
 - A mount record's weed_commit must be a commit hash (7 to 40 hex); a
@@ -64,7 +65,7 @@ import sys
 KINDS = {'invoke', 'complete', 'end', 'row'}
 COMMIT = re.compile(r'^[0-9a-f]{7,40}$')
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
-               'chmod', 'mkdir', 'rmdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore', 'sub_delay', 'sub_undelay'}
+               'chmod', 'mkdir', 'rmdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore', 'sub_delay'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
 HANDLE_VERBS = {'read', 'write', 'fsync', 'close', 'lock', 'unlock'}
@@ -171,7 +172,7 @@ def read_history(lines):
 
 
 def validate(ops):
-    handles, mounted = {}, set()
+    handles, mounted, tags = {}, set(), set()
     for o in ops:
         a, where = o.args, 'seq %d (%s)' % (o.seq, o.verb)
         if o.verb == 'mount':
@@ -187,8 +188,19 @@ def validate(ops):
         need = NAME_OPS.get(o.verb, ())
         if any(not isinstance(a.get(k), str if k != 'mode' else int) for k in need):
             raise Malformed('%s: a %s needs %s' % (where, o.verb, ' and '.join(need)))
-        if o.verb == 'sub_cut' and not (a.get('mechanism') in ('reset', 'drop') and isinstance(a.get('length_s'), (int, float))):
-            raise Malformed('%s: a sub_cut needs mechanism (reset or drop) and length_s' % where)
+        if o.verb == 'sub_cut' and not (a.get('mechanism') in ('reset', 'drop', 'none') and isinstance(a.get('length_s'), (int, float))):
+            raise Malformed('%s: a sub_cut needs mechanism (reset, drop or none) and length_s' % where)
+        # rule 3b: an ok completion carries its verb's fields; a write tag is used once
+        if o.ok and o.verb == 'listdir' and not (isinstance(o.res.get('names'), list)
+                                                and all(isinstance(n, str) for n in o.res['names'])):
+            raise Malformed('%s: an ok listdir without a names list' % where)
+        if o.ok and o.verb in ('stat', 'lookup', 'filer_lookup') and not all(
+                isinstance(o.res.get(k), int) and not isinstance(o.res.get(k), bool) for k in ('size', 'mode')):
+            raise Malformed('%s: an ok %s without size and mode' % (where, o.verb))
+        if o.verb == 'write':
+            if a['tag'] in tags:
+                raise Malformed('%s: write tag %s used twice' % (where, a['tag']))
+            tags.add(a['tag'])
         if o.verb == 'sub_delay' and not (isinstance(a.get('delay_ms'), int) and a['delay_ms'] > 0):
             raise Malformed('%s: a sub_delay needs delay_ms' % where)
         if o.verb in HANDLE_VERBS:
@@ -215,7 +227,7 @@ class History:
                 self.handles[o.args['handle']]['ops'].append(o)
         # fault windows: [first op's seq, lo, hi]
         self.faults = []
-        ends = {'cut': 'uncut', 'sub_cut': 'sub_restore', 'sub_delay': 'sub_undelay', 'kill': 'mount',
+        ends = {'cut': 'uncut', 'sub_cut': 'sub_restore', 'sub_delay': 'sub_restore', 'kill': 'mount',
                 'fault_apply': 'fault_restore'}
         self.by_seq = {o.seq: o for o in ops}
         open_ = {}   # (client or fault_key, ending verb) -> index in self.faults
@@ -594,6 +606,7 @@ def fc5(h):
 def fc6(h):
     r = Row(h)
     lost = n = 0
+    gaps = []   # per case: the close's completion to the kill's invoke, ms (FUSE-JUDGE r1)
     for c in closes(h):
         fl = h.flags(c.client, c)
         if not c.ok or fl is None or 'writebackCache' not in fl:
@@ -614,12 +627,13 @@ def fc6(h):
             continue
         r.judge(c.seq)
         n += 1
+        gaps.append([path, (k.t0 - c.t1) / 1e6])
         if not h.whole(g, tag):
             lost += 1
             r.f.append('FC6 %s: %s closed ok (seq %d) and was killed (seq %d); the filer then answered %s'
                        % (path, c.client, c.seq, k.seq, content(h, g)))
     if n:
-        r.numbers = {'repetitions': n, 'lost': lost}
+        r.numbers = {'repetitions': n, 'lost': lost, 'close_to_kill_ms': gaps}
     return r.result('FC6')
 
 
@@ -784,10 +798,10 @@ def fc9_mechanism(h, mech):
                         failed = True
                         r.f.append('FC9 %s %s: %r, %.1f s after the restore, shows removed %s and misses created %s'
                                    % (mech, d, ls, age, sorted(removed & names), sorted(created - names)))
-                if seen:   # [dir, cut length, last stale and first right from the restore, first right from the cut]
+                if seen:   # [dir, cut length, last stale and first right from the restore's completion, first right from the cut's]
                     last, fresh = stale_ages(seen)
                     ages.append([d, cut.args['length_s'], last, fresh,
-                                 None if fresh is None else fresh + (rest.t1 - cut.t0) / 1e9])
+                                 None if fresh is None else fresh + (rest.t1 - cut.t1) / 1e9])
     if stale:
         r.numbers['stale_seen'] = stale
     if ages:
@@ -803,43 +817,16 @@ def stale_ages(seen):
     return [last, fresh]
 
 
-def fc9_control(h):
-    """Directories B listed, then another client changed with no fault of
-    B's anywhere from that listing to B's last listing of it: the plain
-    event lag, ages from the last change's answer. Recorded, not judged."""
-    ages = []
-    for b in sorted({o.client for o in h.ops if o.verb == 'sub_cut'}):
-        faults = [o for o in h.ops if (o.client == b and o.verb in ('cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'))
-                  or o.verb in RUNNER_FAULTS]
-        for d in sorted({o.path for o in h.ops if o.verb == 'listdir' and o.client == b and o.ok}):
-            lss = [o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == d and not o.pending]
-            first = lss[0]
-            changes = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink', 'rmdir', 'rename', 'mkdir')
-                       and touches(o, d) and before(first, o)]
-            if not first.ok or not changes or any(overlaps(f, first.t0, lss[-1].t1) for f in faults):
-                continue
-            if any(o.pending or not o.ok for o in changes):
-                continue
-            last = max(changes, key=lambda o: o.t1)
-            created, removed = dir_changes(h, b, d, first, lss[-1])
-            seen = [((ls.t0 - last.t1) / 1e9, bool((removed & set(ls.res.get('names') or [])) |
-                                                     (created - set(ls.res.get('names') or []))))
-                    for ls in lss if before(last, ls) and ls.ok]
-            if seen and (created or removed):
-                ages.append([d] + stale_ages(seen))
-    return {'ages': ages}
-
-
 def fc9(h):
-    """Judged once per mechanism (reset, drop). The row's verdict is the
-    worse of the two: FAIL, else UNKNOWN (a mechanism not run is UNKNOWN),
-    else PASS. With drop no result is expected: its FAIL is a finding
-    about a stalled subscription, and its ages are the result."""
-    by = {m: fc9_mechanism(h, m) for m in ('reset', 'drop')}
+    """Judged once per mechanism: reset, drop, and none (the control: a
+    sub_cut that applies nothing, FUSE-JUDGE r1). The row's verdict is the
+    worst: FAIL, else UNKNOWN (a mechanism not run is UNKNOWN), else PASS.
+    With drop no result is expected: its FAIL is a finding about a stalled
+    subscription, and its ages are the result."""
+    by = {m: fc9_mechanism(h, m) for m in ('reset', 'drop', 'none')}
     vs = [v['verdict'] for v in by.values()]
     verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
-    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by,
-            'control': fc9_control(h)}
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by}
 
 
 def fc10(h):

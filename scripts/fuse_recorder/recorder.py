@@ -35,10 +35,12 @@ CONFIG (JSON):
                   to the filer's gRPC port only (the volume servers stay
                   reachable): reset = connections reset (e.g. REJECT with
                   tcp-reset), drop = packets dropped in silence. sub_restore
-                  runs the command of the mechanism its cut used.
-                  "sub_delay" / "sub_undelay" ({delay_ms} substituted too) add
-                  and remove a fixed delay on the mount's path to the filer's
-                  gRPC port (FC3's delayed arm). See config.example.json.
+                  runs the command of the mechanism its cut used; a sub_cut
+                  with mechanism none (FC9's control) runs nothing.
+                  "sub_delay" / "sub_restore_delay" ({delay_ms} substituted
+                  too) add and remove a fixed delay, both ways, on the
+                  mount's path to the filer's gRPC port (FC3's delayed arm;
+                  sub_restore ends it). See config.example.json.
                   Fault completions carry wall_ns (the host clock) so the
                   mounts' log lines between two faults can be found.
   filer_grpc_port the filer's gRPC port (default: HTTP port + 10000)
@@ -66,7 +68,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore', 'sub_delay', 'sub_undelay')
+FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore', 'sub_delay')
 COMMIT = re.compile(r'\b[0-9a-f]{7,40}\b')
 HANDLE_VERBS = ('read', 'write', 'fsync', 'close', 'lock', 'unlock')
 
@@ -354,16 +356,19 @@ class Recorder:
         return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', {})
 
     def fault(self, client, verb, mechanism=None, length_s=None, delay_ms=None):
-        """cut, uncut, sub_restore, sub_undelay; sub_cut with its mechanism
-        (reset or drop) and planned length; sub_delay with its delay."""
+        """cut, uncut; sub_cut with its mechanism (reset, drop, or none: the
+        control, which applies nothing) and planned length; sub_delay with
+        its delay; sub_restore ends either, running the command of what it
+        ends."""
         assert verb in FAULTS
         m = self.cfg['mounts'][client]
         args, key = {}, verb
         if verb == 'sub_delay':
             assert isinstance(delay_ms, int) and delay_ms > 0
             args = {'delay_ms': delay_ms}
+            self.sub_mech[client] = 'delay'
         elif verb == 'sub_cut':
-            assert mechanism in ('reset', 'drop') and length_s is not None
+            assert mechanism in ('reset', 'drop', 'none') and length_s is not None
             args, key = {'mechanism': mechanism, 'length_s': length_s}, 'sub_cut_' + mechanism
             self.sub_mech[client] = mechanism
         elif verb == 'sub_restore':
@@ -371,6 +376,8 @@ class Recorder:
                 raise RecorderBug('sub_restore of %s with no sub_cut before it' % client)
             key = 'sub_restore_' + self.sub_mech.pop(client)
         seq = self.hist.invoke(verb, client, args)
+        if key in ('sub_cut_none', 'sub_restore_none'):
+            return self._done(seq, 'ok', {'wall_ns': time.time_ns()})
         host, _, port = self.cfg.get('filer', ':8888').partition(':')
         sub = {'mount': client, 'host': m.get('host', client), 'filer_host': host,
                'filer_grpc_port': str(self.cfg.get('filer_grpc_port', int(port or 8888) + 10000)),

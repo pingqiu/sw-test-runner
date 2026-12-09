@@ -19,7 +19,7 @@ P = {
     'fc7_cut_s': 20,        # rule: >= 15
     'fc8_cut_s': 36,        # rule: >= 30
     'fc3_delay_ms': 200,    # the delayed arm: added on B's path to the filer's gRPC port
-    'fc9_cuts': [['reset', 10], ['reset', 3], ['drop', 10]],   # [mechanism, length s]: the cut cases, each reps times
+    'fc9_cuts': [['none', 10], ['reset', 10], ['reset', 3], ['drop', 10]],   # [mechanism, length s], each reps times; none = control
     'fc9_after_s': 2.5,     # rule: >= 2
     'fc9_poll_s': 0.25,     # B's listing interval after the restore (or, in the control, after A's changes)
     'fc9_poll_max_s': 20,   # B stops listing a directory after this long
@@ -122,7 +122,7 @@ def fc3(r):
                         continue
                 rec.sleep(r.p['fc3_poll_s'])
         if arm == 'delayed':
-            rec.fault('B', 'sub_undelay')
+            rec.fault('B', 'sub_restore')
 
 
 def fc4(r):
@@ -252,27 +252,22 @@ def fc9_poll(r, d, at_least_s):
 
 
 def fc9(r):
-    """First a control without a cut (the plain event lag): B lists the
-    directory, A creates one name and removes another, B polls its
-    listing. Then each cut case of fc9_cuts (mechanism, length) the same
-    with B's subscription cut while B runs nothing, A's changes inside
-    the cut, and B polling after the restore until it is right and at
-    least fc9_after_s has passed."""
+    """Each cut case of fc9_cuts (mechanism, length): B lists the
+    directory, B's subscription is cut while B runs nothing, A creates one
+    name and removes another, the subscription is restored, B polls its
+    listing until it is right and at least fc9_after_s has passed. The
+    first case, mechanism none, is the control: the same steps, the cut
+    applies nothing (the plain event lag)."""
     r.mounts()
     r.mkdir('/fc9')
     rec = r.rec
-    for mech, length in [['none', 0]] + r.p['fc9_cuts']:
+    for mech, length in r.p['fc9_cuts']:
         for i in range(r.p['reps']['FC9']):
             d = '/fc9/%s%s-%d' % (mech, length, i)
             r.mkdir(d)
             r.create('A', d + '/old1')
             r.create('A', d + '/old2')
             rec.do('B', 'listdir', path=d)
-            if mech == 'none':
-                r.create('A', d + '/new1')
-                rec.do('A', 'unlink', path=d + '/old1')
-                fc9_poll(r, d, 0)
-                continue
             t0 = rec.clock.now()
             if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=length).ok:
                 continue
@@ -308,8 +303,8 @@ DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc
 
 def cases_planned(row, p):
     """How many cases the row's driver builds: FC3 one per repetition in
-    each of its two arms, FC9 one per repetition of each cut case (its
-    control is recorded, not a case), the others one per repetition."""
+    each of its two arms, FC9 one per repetition of each cut case (the
+    control included), the others one per repetition."""
     n = p['reps'][row]
     return n * 2 if row == 'FC3' else n * len(p['fc9_cuts']) if row == 'FC9' else n
 

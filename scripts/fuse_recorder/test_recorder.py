@@ -31,7 +31,7 @@ FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC
 
 
 FAULT_KEYS = ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop', 'sub_delay',
-              'sub_undelay')
+              'sub_restore_delay')
 
 
 def config(root, faults=None):
@@ -95,20 +95,20 @@ class Recorder(unittest.TestCase):
         # FC8: on one local file B's lock waits for A's, so B is never granted: the row is not exercised
         self.assertTrue(any('not exercised' in f for f in out['FC8']['findings']), out['FC8'])
         # FC9: a no-cut control first, right at once on one local directory; after a restore B polls past 2.5 s
-        self.assertEqual(out['FC9']['control']['ages'], [['/fc9/none0-0', None, out['FC9']['control']['ages'][0][2]]])
-        ages = out['FC9']['by_mechanism']['reset']['numbers']['ages'] + out['FC9']['by_mechanism']['drop']['numbers']['ages']
+        ages = [a for m in ('none', 'reset', 'drop') for a in out['FC9']['by_mechanism'][m]['numbers']['ages']]
         self.assertEqual(sorted((a[0], a[1], a[2]) for a in ages),
-                         [('/fc9/drop10-0', 10, None), ('/fc9/reset10-0', 10, None), ('/fc9/reset3-0', 3, None)])
+                         [('/fc9/drop10-0', 10, None), ('/fc9/none10-0', 10, None), ('/fc9/reset10-0', 10, None),
+                          ('/fc9/reset3-0', 3, None)])
         # rule 3a: each row's first record says how many cases its driver builds; every judged row has them all
         for row in sc.ROWS:
             first = json.loads(open(os.path.join(self.out, row, 'history.jsonl')).readline())
             self.assertEqual((first['kind'], first['row'], first['cases_planned']), ('row', row, sc.cases_planned(row, sc.P | FAST)))
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
-                         {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 3})
+                         {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
-        self.assertEqual(sorted((a['mechanism'], a['length_s']) for a in subs), [('drop', 10), ('reset', 3), ('reset', 10)])
+        self.assertEqual(sorted((a['mechanism'], a['length_s']) for a in subs), [('drop', 10), ('none', 10), ('reset', 3), ('reset', 10)])
         self.assertEqual([r['args'] for r in recs if r.get('verb') == 'sub_delay'], [{'delay_ms': 200}])
         walls = [r for r in recs if r.get('kind') == 'complete' and 'wall_ns' in r['result']]
         self.assertEqual(len(walls), len([r for r in recs if r.get('verb') in rc.FAULTS]))

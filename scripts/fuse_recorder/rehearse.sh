@@ -159,9 +159,12 @@ for m in reset drop; do
     fault "sub_cut_$m"; expect "sub_cut_$m" 18888 no; expect "sub_cut_$m" 8888 yes; expect "sub_cut_$m" 8080 yes
     fault "sub_restore_$m"; expect "sub_restore_$m" 18888 yes
 done
-fault sub_delay; expect_ms sub_delay 18888 180 400; expect_ms sub_delay 8888 0 50; expect_ms sub_delay 8080 0 50
-fault sub_undelay; expect_ms sub_undelay 18888 0 50
-if ip netns exec nsA tc qdisc show dev vA | grep -q netem; then echo "preflight FAILED: netem left in nsA"; exit 1; fi
+# 200 ms each way: a connect to the gRPC port waits for both (SYN out, SYN-ACK back)
+fault sub_delay; expect_ms sub_delay 18888 380 700; expect_ms sub_delay 8888 0 50; expect_ms sub_delay 8080 0 50
+fault sub_restore_delay; expect_ms sub_restore_delay 18888 0 50
+if ip netns exec nsA tc qdisc show dev vA | grep -q netem || tc qdisc show dev vAp | grep -q netem; then
+    echo "preflight FAILED: netem left on nsA's path"; exit 1
+fi
 if ip netns exec nsA iptables -S | grep -q -- '-j \(DROP\|REJECT\)'; then echo "preflight FAILED: rules left in nsA"; exit 1; fi
 
 step "record rows $ROWS (deadline ${DEADLINE_S}s)"
