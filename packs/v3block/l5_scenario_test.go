@@ -113,6 +113,64 @@ func TestL5ScenarioWiresRestartEvidence(t *testing.T) {
 	}
 }
 
+func TestL5ScenarioRecordsHoldersInSamplerLedger(t *testing.T) {
+	scenario, _ := l5Scenario(t)
+	const launcher = "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+	if got := scenario.Env["own_script"]; got != launcher {
+		t.Fatalf("holder attach and restart need the ownership ledger: own_script = %q, want %q", got, launcher)
+	}
+}
+
+func TestL5PreservesEachExitSnapshotBeforeTheNextFault(t *testing.T) {
+	scenario, phases := l5Scenario(t)
+	positions := make(map[string]int)
+	for i, phase := range scenario.Phases {
+		positions[phase.Name] = i + 1
+	}
+	for _, tc := range []struct {
+		step, before string
+	}{
+		{"baseline", "step-1x"},
+		{"1x", "step-2x"},
+		{"2x", "teardown"},
+	} {
+		name := "save-exits-" + tc.step
+		pos := positions[name]
+		if pos <= positions["step-"+tc.step] || pos >= positions[tc.before] {
+			t.Errorf("%s must follow step-%s and precede %s", name, tc.step, tc.before)
+			continue
+		}
+		actions := phases[name].Actions
+		if len(actions) != 1 || actions[0].Action != "exec" || actions[0].Params["env.STEP"] != tc.step {
+			t.Errorf("%s must preserve its own snapshot", name)
+		}
+	}
+	for _, action := range phases["teardown"].Actions {
+		if action.Action == "exec" && action.Params["env.OWN"] != "{{ runner_src }}/scenarios/v3block/m0-own.sh" {
+			t.Errorf("teardown must expand the runner source in the action, got %q", action.Params["env.OWN"])
+		}
+	}
+}
+
+func TestL5ObservesHolderIncarnationsAfterEachStop(t *testing.T) {
+	_, phases := l5Scenario(t)
+	for _, step := range []string{"1x", "2x"} {
+		actions := phases["step-"+step].Actions
+		observed := false
+		for i := 0; i+2 < len(actions); i++ {
+			stop, sample, hold := actions[i], actions[i+1], actions[i+2]
+			if stop.Action == "v3_op_stop_master" && sample.Action == "v3_op_holder_liveness" &&
+				sample.Node == stop.Node && sample.Params["volumes"] == "{{ live_volumes }}" &&
+				hold.Action == "sleep" && hold.Params["duration"] == "{{ hold_"+step+" }}" {
+				observed = true
+			}
+		}
+		if !observed {
+			t.Errorf("%s must observe all live holders after stopping the master and before sleeping", step)
+		}
+	}
+}
+
 func TestL5EarlyHealthyCannotAdvanceTheNextFault(t *testing.T) {
 	scenario, phases := l5Scenario(t)
 	scenario.Phases = []tr.Phase{phases["step-1x"], phases["step-2x"]}
@@ -120,7 +178,7 @@ func TestL5EarlyHealthyCannotAdvanceTheNextFault(t *testing.T) {
 	healthyCalls, stops := 0, 0
 	var elapsed time.Duration
 	// The fake never emits a write witness, and healthy always answers early.
-	for _, name := range []string{"v3_load_step", "v3_op_healthy", "v3_op_stop_master", "v3_op_restart", "sleep"} {
+	for _, name := range []string{"v3_load_step", "v3_op_healthy", "v3_op_stop_master", "v3_op_holder_liveness", "v3_op_restart", "sleep"} {
 		registry.RegisterFunc(name, tr.TierBlock, func(_ context.Context, _ *tr.ActionContext, action tr.Action) (map[string]string, error) {
 			switch action.Action {
 			case "v3_op_healthy":

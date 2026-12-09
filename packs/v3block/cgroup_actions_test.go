@@ -3,6 +3,8 @@ package v3block
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -63,5 +65,88 @@ func TestCgroupEndSettlesLeftoverLeavesAndCensus(t *testing.T) {
 	f.readE["/w/log/groups/0002-test.leaf"] = errors.New("input/output error")
 	if _, err := v3CgroupEnd(context.Background(), actx, act); !errors.As(err, &stop) {
 		t.Fatalf("an unreadable receipt: %v", err)
+	}
+}
+
+// The run's daemon leaf is live through v3_cgroup_end (the guest leaves'
+// end, before the teardown): it is not a leftover there, and its members
+// are not escapes. v3_cgroup_daemons_end ends it after the teardown (empty:
+// ok, the leaf removed and no longer named); a second end finds none, a
+// run stop. A guest command's environment never names it.
+func TestCgroupDaemonLeafLivesThroughTheGuestLeavesEnd(t *testing.T) {
+	f, d := newFakeCgroupsStarted()
+	useFakeCgroups(t, f)
+	t.Cleanup(cgroupDaemonsForget)
+	dl, err := cgroupNewLeaf(f, d, "daemons-tok", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgroupDaemons.Lock()
+	cgroupDaemons.l = dl
+	cgroupDaemons.Unlock()
+	t.Setenv(cgroupDaemonEnv, dl.path)
+	for _, kv := range cgroupGuestEnv() {
+		if strings.HasPrefix(kv, cgroupDaemonEnv+"=") {
+			t.Fatalf("a guest's environment names the daemon leaf: %s", kv)
+		}
+	}
+	f.member(dl.path, 4242)
+	act := tr.Action{Action: "v3_cgroup_end", Node: "host", Params: map[string]string{"log_dir": "/w/log", "mount": "/mnt/bench"}}
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	if _, err := v3CgroupEnd(context.Background(), actx, act); err != nil {
+		t.Fatalf("the guest leaves' end with the daemon leaf live and a daemon in it: %v", err)
+	}
+	f.byPath[dl.path].pids = map[int]bool{} // the ownership teardown stopped it
+	end := tr.Action{Action: "v3_cgroup_daemons_end", Node: "host"}
+	if _, err := v3CgroupDaemonsEnd(context.Background(), actx, end); err != nil {
+		t.Fatalf("the daemon leaf's end, empty: %v", err)
+	}
+	if cgroupIsLive(dl.path) || cgroupDaemonPath() != "" || os.Getenv(cgroupDaemonEnv) != "" {
+		t.Fatalf("the daemon leaf is still live or named after its end")
+	}
+	var stop *tr.RunStopError
+	if _, err := v3CgroupDaemonsEnd(context.Background(), actx, end); !errors.As(err, &stop) || !strings.Contains(err.Error(), "no daemon leaf") {
+		t.Fatalf("a second end: %v, want a run stop", err)
+	}
+}
+
+// The start check's cgroup_start record names the run's daemon leaf: the
+// soak verdict's V4 then requires that leaf's end (cgroup_daemons_end) ok,
+// empty and of that leaf, and reads a history whose start names none as a
+// runner before the daemon leaf.
+func TestCgroupStartRecordNamesTheDaemonLeaf(t *testing.T) {
+	f := newFakeCgroups()
+	useFakeCgroups(t, f)
+	t.Cleanup(cgroupDaemonsForget)
+	p := filepath.Join(t.TempDir(), "h.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	if _, err := v3CgroupStart(context.Background(), actx, tr.Action{Action: "v3_cgroup_start", Node: "host"}); err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	var named string
+	for _, r := range records(t, p) {
+		if r.Verb == "cgroup_start" {
+			named, _ = r.Result["daemon_leaf"].(string)
+		}
+	}
+	if dl := cgroupDaemonPath(); named == "" || named != dl {
+		t.Fatalf("cgroup_start names the daemon leaf %q, the run holds %q", named, dl)
+	}
+}
+
+// A runner started from an environment that already names a daemon leaf
+// (a shell under another run, a stale export) trusts none of it: the pack's
+// registration, before any step, clears the variable; only the run's own
+// start check sets it.
+func TestRegisterPackClearsAnInheritedDaemonLeaf(t *testing.T) {
+	t.Setenv(cgroupDaemonEnv, "/sys/fs/cgroup/other.scope/r-x/daemons-0123456789abcdef")
+	RegisterPack(tr.NewRegistry())
+	if v, ok := os.LookupEnv(cgroupDaemonEnv); ok {
+		t.Fatalf("an inherited %s survives the pack's registration: %q", cgroupDaemonEnv, v)
 	}
 }

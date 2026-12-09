@@ -12,7 +12,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// samplesWithoutLayout names each v3_sample_resources step that samples the
+func isStoreSample(a tr.Action) bool {
+	return a.Params["weed_master"] != "" && (a.Action == "v3_sample_resources" ||
+		(a.Action == "v3_background" && a.Params["run"] == "v3_sample_resources"))
+}
+
+// samplesWithoutLayout names each direct or background sampler that samples the
 // store (weed_master set) but names no store_replication: the sampler
 // refuses it at run time (sample_resources.go: the layout the product's
 // chunk assign asks for), so the scenario stops at its first sample.
@@ -20,7 +25,7 @@ func samplesWithoutLayout(phases []tr.Phase) []string {
 	var bad []string
 	for _, p := range phases {
 		for i, a := range p.Actions {
-			if a.Action == "v3_sample_resources" && a.Params["weed_master"] != "" && a.Params["store_replication"] == "" {
+			if isStoreSample(a) && a.Params["store_replication"] == "" {
 				bad = append(bad, p.Name+"#"+strconv.Itoa(i))
 			}
 		}
@@ -46,7 +51,7 @@ func TestEveryStoreSampleNamesTheLayout(t *testing.T) {
 		}
 		for _, p := range sc.Phases {
 			for _, a := range p.Actions {
-				if a.Action == "v3_sample_resources" && a.Params["weed_master"] != "" {
+				if isStoreSample(a) {
 					samples++
 				}
 			}

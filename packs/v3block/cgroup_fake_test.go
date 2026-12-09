@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -105,6 +106,20 @@ func cgroupLiveClear(d string) {
 			delete(cgroupLive.m, p)
 		}
 	}
+}
+
+// cgroupDaemonsForget drops a test run's daemon leaf (its held fd closed)
+// and its name from the environment, so no later test's child is pointed
+// at it. Registered before each cgroupStart of a test.
+func cgroupDaemonsForget() {
+	cgroupDaemons.Lock()
+	if cgroupDaemons.l != nil {
+		cgroupDaemons.l.dir.Close()
+		cgroupLiveSet(cgroupDaemons.l.path, false)
+		cgroupDaemons.l = nil
+	}
+	cgroupDaemons.Unlock()
+	os.Unsetenv(cgroupDaemonEnv)
 }
 
 // leafFault is one leaf's injected fault.

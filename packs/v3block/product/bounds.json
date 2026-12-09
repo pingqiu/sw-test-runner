@@ -700,6 +700,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "cgroup.go: cgroupDaemonsEnd 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
     "value": "100ms",
     "basis": "unmeasured"
@@ -1845,7 +1850,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots \u003e /dev/null 2\u003e\u00261 \u003c /dev/null \u0026",
+    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots ) \u003e /dev/null 2\u003e\u00261 \u003c /dev/null \u0026",
     "value": "2,1",
     "basis": "unmeasured"
   },
@@ -5025,12 +5030,32 @@
     "basis": "unmeasured"
   },
   {
+    "id": "l5-restart-storm.yaml: save-exits-1x[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-2x[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-baseline[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "l5-restart-storm.yaml: step-1x[2] v3_op_stop_master timeout",
     "value": "45s",
     "basis": "unmeasured"
   },
   {
-    "id": "l5-restart-storm.yaml: step-1x[4] v3_op_restart timeout",
+    "id": "l5-restart-storm.yaml: step-1x[3] v3_op_holder_liveness timeout",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[5] v3_op_restart timeout",
     "value": "5m",
     "basis": "unmeasured"
   },
@@ -5040,7 +5065,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l5-restart-storm.yaml: step-2x[4] v3_op_restart timeout",
+    "id": "l5-restart-storm.yaml: step-2x[3] v3_op_holder_liveness timeout",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[5] v3_op_restart timeout",
     "value": "5m",
     "basis": "unmeasured"
   },

@@ -17,6 +17,8 @@
 package v3block
 
 import (
+	"os"
+
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
@@ -25,6 +27,10 @@ import (
 // NOT registered here — they are registered by actions.RegisterCore() and
 // other tier-agnostic packs.
 func RegisterPack(r *tr.Registry) {
+	// A daemon leaf named in the runner's own environment (a shell under
+	// another run, a stale export) is never trusted: only this run's start
+	// check names one (cgroup.go).
+	os.Unsetenv(cgroupDaemonEnv)
 	// TierDevOps — daemon lifecycle (analogous to V2 start_weed_master)
 	r.RegisterFunc("v3_start_blockmaster", tr.TierDevOps, v3StartBlockmaster)
 	r.RegisterFunc("v3_start_blockvolume", tr.TierDevOps, v3StartBlockvolume)
@@ -85,6 +91,7 @@ func RegisterPack(r *tr.Registry) {
 	// check first, and the always-run end of the guest leaves first in the teardown.
 	r.RegisterFunc("v3_cgroup_start", tr.TierDevOps, v3CgroupStart)
 	r.RegisterFunc("v3_cgroup_end", tr.TierDevOps, v3CgroupEnd)
+	r.RegisterFunc("v3_cgroup_daemons_end", tr.TierDevOps, v3CgroupDaemonsEnd)
 	// The soak's capacity preflight (capacity.go): refuses a run whose capacities are below its declared budgets.
 	r.RegisterFunc("v3_capacity_preflight", tr.TierDevOps, v3CapacityPreflight)
 	// The overload judge's producers: the step window (loadstep.go), the probe
@@ -111,7 +118,8 @@ func RegisterPack(r *tr.Registry) {
 		// Process faults (faults.go): kill and restart by recorded identity, and the healthy observation.
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_await_maintenance": v3OpAwaitMaintenance, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
 		// The exit of a volume's current holder after a start: its code and the product's reason (holderexit.go).
-		"v3_op_holder_exit": v3OpHolderExit,
+		"v3_op_holder_exit":     v3OpHolderExit,
+		"v3_op_holder_liveness": v3OpHolderLiveness,
 		// The restarts of holders run as systemd units (units.go): read, never made.
 		"v3_unit_restarts": v3UnitRestarts,
 		"v3_judgeable":     v3Judgeable,
