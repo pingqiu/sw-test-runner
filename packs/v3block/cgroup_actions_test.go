@@ -138,3 +138,15 @@ func TestCgroupStartRecordNamesTheDaemonLeaf(t *testing.T) {
 		t.Fatalf("cgroup_start names the daemon leaf %q, the run holds %q", named, dl)
 	}
 }
+
+// A runner started from an environment that already names a daemon leaf
+// (a shell under another run, a stale export) trusts none of it: the pack's
+// registration, before any step, clears the variable; only the run's own
+// start check sets it.
+func TestRegisterPackClearsAnInheritedDaemonLeaf(t *testing.T) {
+	t.Setenv(cgroupDaemonEnv, "/sys/fs/cgroup/other.scope/r-x/daemons-0123456789abcdef")
+	RegisterPack(tr.NewRegistry())
+	if v, ok := os.LookupEnv(cgroupDaemonEnv); ok {
+		t.Fatalf("an inherited %s survives the pack's registration: %q", cgroupDaemonEnv, v)
+	}
+}

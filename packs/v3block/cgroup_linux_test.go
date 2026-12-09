@@ -1180,3 +1180,54 @@ func toolLeavesLive(d string) []string {
 	}
 	return out
 }
+
+// The ownership script's refusals of the daemon leaf (no cgroup run
+// needed): a named leaf that is not below /sys/fs/cgroup, or one the shell
+// cannot be moved into, starts nothing. A refused claim leaves nothing in
+// WORK (it is removed, so the same WORK is claimed again); a refused spawn
+// records nothing in the ledger.
+func TestOwnDaemonLeafRefusalsStartNothing(t *testing.T) {
+	own, err := filepath.Abs(ownScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	locks := tmp + "/locks"
+	run := func(env []string, args ...string) (string, string, error) {
+		c := exec.Command("bash", append([]string{own}, args...)...)
+		c.Env = append(append(cgroupGuestEnv(), "OWN_LOCK_DIR="+locks), env...)
+		var o, e strings.Builder
+		c.Stdout, c.Stderr = &o, &e
+		err := c.Run()
+		return o.String(), e.String(), err
+	}
+	gone := "/sys/fs/cgroup/claude-test-none-" + cgroupToken() // never made: the move fails
+	for _, c := range []struct{ leaf, why string }{{"/tmp/not-a-cgroup", "not below /sys/fs/cgroup"}, {gone, "cannot be moved into the daemon leaf"}} {
+		work := tmp + "/w-" + cgroupToken()
+		_, errOut, err := run([]string{cgroupDaemonEnv + "=" + c.leaf}, "claim", work, "7", "false")
+		if err == nil || !strings.Contains(errOut, c.why) {
+			t.Fatalf("claim with the daemon leaf %s: %v, %q; want refused (%s)", c.leaf, err, errOut, c.why)
+		}
+		if _, err := os.Stat(work); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a refused claim left %s: %v", work, err)
+		}
+		out, errOut, err := run(nil, "claim", work, "7", "false")
+		if err != nil {
+			t.Fatalf("the same WORK claimed again: %v, %s", err, errOut)
+		}
+		tok := strings.TrimSpace(out)
+		if err := os.MkdirAll(work+"/log", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, errOut, err = run([]string{cgroupDaemonEnv + "=" + c.leaf}, "spawn", work, tok, "sleeper", "--", "sleep", "300")
+		if err == nil || !strings.Contains(errOut, c.why) {
+			t.Fatalf("spawn with the daemon leaf %s: %v, %q; want not started (%s)", c.leaf, err, errOut, c.why)
+		}
+		if b, _ := os.ReadFile(work + "/owned"); strings.Contains(string(b), "sleeper") {
+			t.Fatalf("a refused spawn recorded a process: %q", b)
+		}
+		if _, errOut, err := run(nil, "teardown", work, tok, "nqn.test.none-"); err != nil {
+			t.Fatalf("teardown: %v, %s", err, errOut)
+		}
+	}
+}
