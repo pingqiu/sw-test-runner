@@ -189,6 +189,12 @@ func v3OpHolderLiveness(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("v3_op_holder_liveness: volumes are required")
 	}
+	deadline, err := runnerDeadline("v3_op_holder_liveness", act.Params)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
 	node, err := opNode(actx, act.Node)
 	if err != nil {
 		return nil, err
