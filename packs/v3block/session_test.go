@@ -2289,31 +2289,54 @@ func TestSessionCapRecoversAfterATransientOutage(t *testing.T) {
 		t.Fatalf("the look at the cap: %v", r)
 	}
 
-	// A plan whose end comes before a look could end: no look starts (the
-	// plan's slack never holds one), the cap holds.
-	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, &tr.ActionContext{Vars: map[string]string{"work": "/w", "runner_src": "/r"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	look, _, err := sessionLookBound(c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Near the plan's end (30 min left, less than the look's bound): a look
+	// with no pending name sends no resubmit, its bound is at most a
+	// cycle's, and a look and a cycle never run together (no cycle in flight,
+	// none starts at the cap), so it stands where the cycle would, inside
+	// the slack's one cycle: it still runs, and the session recovers.
 	planned := map[string]string{}
 	for k, v := range params {
 		planned[k] = v
 	}
-	planned["plan_seconds"] = strconv.Itoa(int(look/time.Second) - 1)
-	planned["session_seconds"] = "60000"
+	planned["plan_seconds"], planned["session_seconds"] = "1800", "60000"
 	f = &sessionFakes{retain: []string{tr.OutcomeUnknown, tr.OutcomeUnknown, tr.OutcomeOK}, observe: []string{"unreadable", "unreadable", "ok"}}
 	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, planned)
 	if err != nil {
 		t.Fatal(err)
 	}
+	took := false
 	for _, r := range recs {
-		if r.Verb == "checkpoint_pending_reread" || (r.Kind == "invoke" && r.Verb == "snapshot" && r.Args["name"] == "cp11") {
-			t.Fatalf("a look at the cap past the plan: %s %v", r.Verb, r.Result)
+		took = took || (r.Kind == "invoke" && r.Verb == "snapshot" && r.Args["name"] == "cp11")
+	}
+	if !took {
+		t.Fatal("30 min before the plan's end, a look with no pending name did not run: no checkpoint after the cap")
+	}
+
+	// Three pending names (each a resubmit), less than their look's bound
+	// left in the plan, and that bound above a cycle's: no look starts (the
+	// plan's slack holds one cycle, not this look), the cap holds.
+	pend := map[string]string{"setup_steps": "a b c d e f g h i j k l", "rounds": "0", "keep_last": "7", "plan_seconds": "1800", "session_seconds": "60000"}
+	for k, v := range sessionParams(nil) {
+		if _, set := pend[k]; !set {
+			pend[k] = v
 		}
+	}
+	f = &sessionFakes{snap: map[string][]string{"cp8": {tr.OutcomeUnknown}, "cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, pend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capped := 0
+	for _, r := range recs {
+		if r.Verb == "checkpoint_pending_reread" {
+			t.Fatalf("a look with three pending names past the plan's room: %v", r.Result)
+		}
+		if r.Verb == "checkpoint_skipped" && r.Result["reason"] == "snapshot cap" {
+			capped++
+		}
+	}
+	if capped == 0 {
+		t.Fatal("three pending names did not reach the cap: the control judges nothing")
 	}
 
 	// Red control: the master stays down (retention unknown, every
