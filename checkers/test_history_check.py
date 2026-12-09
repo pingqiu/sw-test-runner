@@ -1443,9 +1443,34 @@ class C5(unittest.TestCase):
         self.assertTrue(v['findings'][0].startswith('negative not refused: seq 7 delete v1'), v)
         self.assertTrue(v['findings'][0].endswith('answered ok'), v)
 
-    def test_a_negative_answered_unknown_is_a_note(self):
-        v = self.c5(('obs', 'v1', 4, FILES), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES), ('delete', 'v1', NEG, 'unknown'))
+    def negative_snapshot(self, listed):
+        names = ['snap-%d' % i for i in range(10)]
+        recs = history(*(BASE + (
+            ('obs', 'v1', 4, FILES, dict(WS, snapshots=names)),
+            ('snapshot', 'v1', {'expect': 'refused', 'name': 'eleventh'}, 'unknown'),
+            ('obs', 'v1', 5 if listed else 4, FILES,
+             dict(WS, snapshots=names + (['eleventh'] if listed else []))),
+        )))
+        i = next(i for i, r in enumerate(recs) if r['kind'] == 'invoke')
+        recs.insert(i, {'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'gen_step',
+                        'volume': 'v1', 'mono_ns': recs[i - 1]['mono_ns'],
+                        'result': {'negative': 'an eleventh snapshot'}})
+        return hc.check(dump(renumber(recs)))['C5']
+
+    def test_negative_snapshot_placed_took_effect_fails(self):
+        v = self.negative_snapshot(listed=True)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('an eleventh snapshot' in x and 'took effect' in x for x in v['findings']), v)
+
+    def test_negative_snapshot_placed_did_not_counts_as_refusal(self):
+        v = self.negative_snapshot(listed=False)
         self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['judged'], 1, v)
+        self.assertIn('limit an eleventh snapshot: 1 of 1 refusal(s) judged', v['findings'])
+
+    def test_an_unplaced_negative_stays_unknown(self):
+        v = self.c5(('obs', 'v1', 4, FILES), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES), ('delete', 'v1', NEG, 'unknown'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue(any(x.startswith('negative not refused: seq 7 delete v1') and x.endswith('answered unknown') for x in v['findings']), v)
 
     def test_red_a_required_part_recorded_by_no_observation_allows_no_pass(self):
@@ -2281,8 +2306,9 @@ class RestoreReplay(unittest.TestCase):
 
     def test_red_the_replay_after_an_unknown_attempt_is_not_judged_a_refusal(self):
         v = self.check(earlier=('v2', 'unknown'))
-        self.assertEqual(v['C5']['verdict'], 'FAIL', v['C5'])
-        self.assertIn('no refused operation in the history', v['C5']['findings'][0])
+        self.assertEqual(v['C5']['verdict'], 'UNKNOWN', v['C5'])
+        self.assertIn('limit ordinary restore: 1 of 1 refusal(s) judged', v['C5']['findings'])
+        self.assertTrue(any(x.startswith('negative not refused: seq 7 restore v2') for x in v['C5']['findings']), v['C5'])
         # read as unknown and placed by the observation, with the earlier attempt
         self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
         self.assertIn('unknowns resolved: 2', v['C6']['findings'])
@@ -2291,7 +2317,7 @@ class RestoreReplay(unittest.TestCase):
     def test_a_refusal_after_an_earlier_refusal_or_another_target_stays_a_refusal(self):
         for earlier in (('v2', 'refused'), ('v3', 'unknown')):
             v = self.check(earlier=earlier)
-            self.assertEqual(v['C5']['verdict'], 'PASS', (earlier, v['C5']))
+            self.assertEqual(v['C5']['verdict'], 'UNKNOWN' if earlier[1] == 'unknown' else 'PASS', (earlier, v['C5']))
             self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), (earlier, v['C5']))
 
     def test_another_refusal_text_after_an_unknown_attempt_is_not_reread(self):
@@ -3395,7 +3421,7 @@ class C0Resolved(unittest.TestCase):
     def test_c0_and_c6_call_one_resolution(self):
         # A mutant resolution that resolves nothing: C0 and C6 both stop
         # resolving the placed unknown (they cannot disagree).
-        with mock.patch.object(hc, 'resolve_unknown', lambda recs, ops_, inv, comp, points, earlier: ('n', 'unresolved', ['x'], [], 0)):
+        with mock.patch.object(hc, 'resolve_unknown', lambda recs, ops_, inv, comp, points, earlier: ('n', 'unresolved', ['x'], [], 0, None)):
             v = self.snapshot([], [['s1']], ['unknown'])
         self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
