@@ -2249,3 +2249,54 @@ func TestSessionCycleFitsItsBound(t *testing.T) {
 		t.Fatalf("no cycle ran two fallback deletes (most %d): the control judges nothing", most)
 	}
 }
+
+// A transient outage that fills the cap does not end the session's
+// checkpoints. Two cycles in a row meet a master that does not answer:
+// retention answers unknown and the observation before the fallback delete
+// is unreadable, so nothing is retired and the live count reaches the cap
+// (seen in a 24 h soak: checkpoints stopped at 4.3 h for the rest of the
+// session). At the cap, with no cycle in flight and more own checkpoints
+// than keep_last, the step looks again (an observation of the volume, then
+// the retirements, as after a checkpoint), at most once a re-read period.
+// The master back, live returns under the cap and the next step
+// checkpoints. Red control: the master still down, the cap holds (nothing
+// is deleted without its observation, nothing taken past the cap).
+func TestSessionCapRecoversAfterATransientOutage(t *testing.T) {
+	params := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l", "rounds": "0", "keep_last": "8"})
+	f := &sessionFakes{retain: []string{tr.OutcomeUnknown, tr.OutcomeUnknown, tr.OutcomeOK}, observe: []string{"unreadable", "unreadable", "ok"}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trace []string
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "skip") || strings.HasPrefix(l, "snapshot cp1") {
+			trace = append(trace, l)
+		}
+	}
+	if !slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("no checkpoint after the outage filled the cap: %v", trace)
+	}
+	if f.maxHead > sessionSnapshotCap {
+		t.Fatalf("the cap was passed: %d live", f.maxHead)
+	}
+	if r := sessionLast(t, recs, "checkpoint_pending_reread"); r["listing_complete"] != true {
+		t.Fatalf("the look at the cap: %v", r)
+	}
+
+	// Red control: the master stays down (retention unknown, every
+	// observation unreadable): no delete is sent, the cap holds.
+	f = &sessionFakes{retain: []string{tr.OutcomeUnknown}, observe: []string{"unreadable"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Kind == "invoke" && (r.Verb == "snapshot_delete" || (r.Verb == "snapshot" && r.Args["name"] == "cp11")) {
+			t.Fatalf("the master down: %s %v sent", r.Verb, r.Args["name"])
+		}
+	}
+	if end := sessionLast(t, recs, "session_end"); end["skipped_snapshot_cap"] != float64(2) {
+		t.Fatalf("end %v", end)
+	}
+}
