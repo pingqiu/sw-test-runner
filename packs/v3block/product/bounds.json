@@ -325,6 +325,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_snapshot/retry/replay/every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot/retry/replay/within_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_snapshot/retry/every_seconds",
     "value": "1s",
     "basis": "unmeasured"
@@ -1092,6 +1102,11 @@
   {
     "id": "gen.go: (*blockModel).CutLook cutLookSeconds * time.Second",
     "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: (*blockModel).OpBound time.Duration(a.Retry.Replay.WithinSeconds) * time.Second",
+    "value": "derived",
     "basis": "unmeasured"
   },
   {
@@ -2850,7 +2865,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration(attempts - 1) * time.Duration(every) * time.Second + 2 * obs",
+    "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration((attempts - 1) * every + replaySeconds) * time.Second + 2 * obs",
     "value": "derived",
     "basis": "unmeasured"
   },
@@ -2981,7 +2996,7 @@
   },
   {
     "id": "soak-24h.yaml: env session_seconds",
-    "value": "94800s",
+    "value": "95400s",
     "basis": "unmeasured"
   },
   {

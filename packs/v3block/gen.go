@@ -1837,6 +1837,9 @@ func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
 			n := time.Duration(a.Retry.MaxAttempts)
 			d = d*n + time.Duration(a.Retry.EverySeconds)*time.Second*(n-1)
 		}
+		if a != nil && a.Retry != nil && a.Retry.Replay != nil {
+			d += time.Duration(a.Retry.Replay.WithinSeconds) * time.Second
+		}
 		total += d
 	}
 	return total, total > 0

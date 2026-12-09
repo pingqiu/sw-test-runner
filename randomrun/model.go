@@ -250,6 +250,12 @@ type Rerunner interface {
 	Place(action string, params map[string]string, before, after map[string]any) (outcome, why string, ok bool)
 }
 
+// ReplayRerunner is the optional timed replay of a typed answer for an
+// admitted request. The whole replay uses one budget from the first such answer.
+type ReplayRerunner interface {
+	Replay(action string, params, out map[string]string) (budget, spacing time.Duration)
+}
+
 // Model is the product's side of proposing: its state, preconditions and
 // effects, and its coverage cells.
 type Model interface {

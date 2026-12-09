@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -36,6 +37,37 @@ func (rerunDriver) Rerun(action string, _ map[string]string, n int, _ time.Durat
 		return false, 0, "max_attempts"
 	}
 	return true, time.Millisecond, ""
+}
+
+type replayDriver struct{ rerunDriver }
+
+func (replayDriver) Replay(_ string, _ map[string]string, out map[string]string) (time.Duration, time.Duration) {
+	if out["code"] == "no_progress" {
+		return 5 * time.Minute, 10 * time.Second
+	}
+	return 0, 0
+}
+
+func TestReplayBudgetAlsoCancelsAnInFlightAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		h := func(ctx context.Context, _ *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			if act.Params[AttemptParam] == "3" {
+				if d, ok := ctx.Deadline(); !ok || !d.Equal(start.Add(5*time.Minute)) {
+					t.Fatalf("attempt 3 deadline = %v, want %v", d, start.Add(5*time.Minute))
+				}
+				select {
+				case <-ctx.Done():
+					return map[string]string{"value": tr.OutcomeUnknown, "transport": "true"}, nil
+				}
+			}
+			return map[string]string{"value": tr.OutcomeUnknown, "code": "no_progress"}, nil
+		}
+		out, n, err := Attempts(context.Background(), &tr.ActionContext{}, h, tr.Action{Action: "delete"}, replayDriver{}, "v1", nil)
+		if err != nil || n != 3 || out["transport"] != "true" || time.Since(start) != 5*time.Minute {
+			t.Fatalf("in-flight settlement at %v: attempt %d, out %v, err %v", time.Since(start), n, out, err)
+		}
+	})
 }
 
 // rerunRunner is a Runner whose "delete" answers the scripted outcomes in

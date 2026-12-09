@@ -64,6 +64,10 @@ func (m *blockModel) Rerun(action string, params map[string]string, n int, since
 	return blockActions.Rerun(action, params, n, since, out)
 }
 
+func (m *blockModel) Replay(action string, params, out map[string]string) (time.Duration, time.Duration) {
+	return blockActions.Replay(action, params, out)
+}
+
 func (m *blockModel) Placeable(action string) bool { return blockActions.Placeable(action) }
 
 func (m *blockModel) Place(action string, params map[string]string, before, after map[string]any) (string, string, bool) {

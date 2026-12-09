@@ -25,6 +25,9 @@
      "cite": "core/frontend/chunkstore/control_types.go:47",
      "why": "no product code at the pinned commit emits it (only defined there), so there is no path to show it changes nothing"},
 
+    {"action": "snapshot", "path": "ops chunk snapshot", "code": "no_progress", "outcome": "unknown",
+     "cite": "read at product commit seaweedfs 8ac17a9205fa8b7881f4553e544bf770954eeb07 (seaweed-block/): core/host/volume/chunk_control.go:1040-1065; cmd/sw-block/snapshot_operation.go:123-124",
+     "why": "the admitted snapshot reported stalled and the CLI tells the caller to repeat with the same request ID. Its outcome remains unknown until that request returns a terminal answer"},
     {"action": "snapshot", "path": "ops chunk snapshot", "code": "internal", "outcome": "unknown",
      "cite": "core/frontend/durable/provider_layout_snapshot.go:70-80",
      "why": "the name rides on a cut that commits first, unnamed, and advances HEAD (the eleventh snapshot is refused before it: the snapshot_limit row)"},

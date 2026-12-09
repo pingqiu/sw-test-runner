@@ -38,7 +38,7 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	for k, want := range map[string]string{"gen_ops": "72000", "gen_seconds": "86400", "faults": "0.030", "fault_master_outage": "0.0112", "fault_during": "v3_op_write v3_op_snapshot",
 		"fault_store": "weed-filer", "checkers": "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG", "exclusive": "true", "commit": "97657445e888403b358df98025b940e16b27cfe9",
 		"edit_file": "src/shared/util.js", "checkpoint": "every", "interval_seconds": "30", "keep_last": "8", "sample_interval_seconds": "60",
-		"plan_seconds": "86400", "session_seconds": "94800"} {
+		"plan_seconds": "86400", "session_seconds": "95400"} {
 		if s.Env[k] != want {
 			t.Errorf("env %s = %q, want %q", k, s.Env[k], want)
 		}

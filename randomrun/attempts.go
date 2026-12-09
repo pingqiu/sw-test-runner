@@ -4,8 +4,8 @@ package randomrun
 // page tells the operator to run the same command again for an answer) is
 // RE-ISSUED by the driver, never looped inside the action. Each attempt is
 // its own handler call and its own operation in the history (an invoke and a
-// complete with "attempt": n). Only a REFUSED attempt is re-issued, never
-// an unknown, and the subject is then observed twice: right after it (the
+// complete with "attempt": n). Refused reruns and typed same-request replays
+// have separate rules. A refusal is observed twice: right after it (the
 // "after" of attempt n) and right before attempt n+1, after the pause (its
 // "before"). The checkers judge every refused attempt as they judge any
 // refusal, and the two observations are a baseline pair across the pause.
@@ -33,8 +33,8 @@ const VerbRerunGuard = "rerun_guard"
 // rr declares a rerun of act.Action (RequestArg not ""), attempt 1 and,
 // while rr says so, attempt n+1 after its pause, each with AttemptParam
 // set. observe records an observation of the subject and returns its
-// record's result (nil observe: nothing is observed, and an unknown is never
-// re-issued). The observations:
+// record's result. With nil observe, an unknown can only be re-issued on a
+// declared same-request replay answer. The observations:
 //   - a refused attempt that is re-issued: right after it, and again right
 //     before the next attempt, after the pause (a baseline pair);
 //   - an action whose unknown can be placed (rr.Placeable): one before the
@@ -70,6 +70,8 @@ func Attempts(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandlerFun
 		before = b
 	}
 	start := time.Now()
+	replay, _ := rr.(ReplayRerunner)
+	var replaying bool
 	for n := 1; ; n++ {
 		p := make(map[string]string, len(act.Params)+1)
 		for k, v := range act.Params {
@@ -81,6 +83,24 @@ func Attempts(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandlerFun
 		out, err := h(ctx, actx, call)
 		if err != nil {
 			return nil, n, err
+		}
+		if replay != nil {
+			budget, spacing := replay.Replay(act.Action, act.Params, out)
+			if budget > 0 {
+				if !replaying {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, budget)
+					defer cancel()
+					replaying = true
+				}
+				if !waitToReplay(ctx, spacing) {
+					return out, n, nil
+				}
+				continue
+			}
+			if replaying {
+				return out, n, nil // the original request answered or became ambiguous in another way
+			}
 		}
 		elapsed := time.Since(start)
 		again, pause, why := rr.Rerun(act.Action, act.Params, n, elapsed, out)
@@ -142,6 +162,24 @@ func Attempts(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandlerFun
 			}
 			before = b
 		}
+	}
+}
+
+// waitToReplay will not dispatch at the deadline, even if the wait timer
+// and the deadline both become ready together.
+func waitToReplay(ctx context.Context, spacing time.Duration) bool {
+	end, _ := ctx.Deadline()
+	if time.Until(end) <= spacing {
+		<-ctx.Done()
+		return false
+	}
+	timer := time.NewTimer(spacing)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil && time.Now().Before(end)
 	}
 }
 

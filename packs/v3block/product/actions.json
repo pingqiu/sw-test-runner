@@ -195,7 +195,9 @@
       "retry": {"answers": [{"code": "head_conflict"}, {"code": "internal", "message_contains": "is not in HEAD after its commit"}],
         "max_attempts": 3, "every_seconds": 1, "request_arg": "request",
         "page_cite": "docs/operator-guide.md:411-416 (a snapshot can answer head_conflict: retry it with the same name; if that retry answers internal ... is not in HEAD after its commit, retry once more; the name exists only after a request for it succeeds)",
-        "note": "the COUNT is the bound, from the page: the first request, its retry after head_conflict, and one more retry after internal ... is not in HEAD after its commit (docs/operator-guide.md:412-413): 3 attempts. The page gives no period: every_seconds 1 is the runner's, and no wall-clock guard is declared (3 attempts each under the variant's runner deadline). ONLY a refused attempt is re-issued, never an unknown (it may have changed the volume, and the next attempt would have no before): both page answers decode unknown today (outcomes.json, the page does not say what they leave), so no snapshot attempt is re-issued until one decodes refused. The driver re-issues each attempt as its own operation (request, attempt), counted in answer_counts: the head_conflict ratio counts every attempt, a rerun never hides a conflict"}
+        "replay": {"code": "no_progress", "within_seconds": 300, "every_seconds": 10,
+          "page_cite": "docs/operations-manual.md:1125 (same request ID can take several minutes to settle; :948 describes about a minute for one case, product 8ac17a92). Allow five minutes and poll every ten seconds."},
+        "note": "Refusals and placed attempts retain their three-attempt rule. A typed no_progress authorizes replay of the admitted request with the same ID for up to five minutes from the first such answer. This budget also caps any replay in flight. Each attempt remains its own history operation and answer_counts entry."}
     },
     {
       "action": "v3_op_snapshot_delete", "verb": "snapshot_delete", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",

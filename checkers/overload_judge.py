@@ -824,7 +824,59 @@ def ok_latencies(ops_, lo, hi):
     return out
 
 
-def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=None):
+def snapshot_replay_budget(product_dir):
+    with open(os.path.join(product_dir, 'actions.json'), encoding='utf-8') as f:
+        action = next((a for a in json.load(f)['actions'] if a['action'] == 'v3_op_snapshot'), {})
+    replay = action.get('retry', {}).get('replay', {})
+    return replay.get('within_seconds', 0) * 1_000_000_000
+
+
+def settled_latencies(ops, lo, hi, product_dir=DEFAULT_PRODUCT):
+    return ok_latencies(settle_snapshot_replays(ops, lo, hi, product_dir), lo, hi)
+
+
+def settle_snapshot_replays(ops, lo, hi, product_dir=DEFAULT_PRODUCT):
+    """Judge a snapshot by the terminal answer of its same-request replay.
+
+    Start chains inside the plateau and follow them past its stop. Preserve
+    the first invocation for end-to-end latency. Leave incomplete or
+    ambiguous chains visible so their no_progress still fails.
+    """
+    budget = snapshot_replay_budget(product_dir)
+    if not budget:
+        return ops  # an older product description did not authorize this replay
+    pending, settled, replaced = {}, {}, set()
+    for inv, comp in ops:
+        if inv['verb'] != 'snapshot':
+            continue
+        args = dict(inv.get('args') or {})
+        request = args.get('request')
+        attempt = args.pop('attempt', None)
+        if not isinstance(request, str) or not request or type(attempt) is not int:
+            continue
+        key = (inv.get('client'), inv.get('op'), inv.get('volume'), json.dumps(args, sort_keys=True))
+        no_progress = comp is not None and comp['outcome'] == 'unknown' and code_of(comp) == 'no_progress'
+        chain = pending.pop(key, None)
+        if chain is None:
+            if (attempt >= 1 and no_progress and in_window(inv, lo, hi)
+                    and comp['mono_ns'] >= inv['mono_ns']):
+                pending[key] = ([inv['seq']], attempt, comp['mono_ns'], comp['mono_ns'] + budget)
+            continue
+        seqs, previous, previous_end, expires = chain
+        if (attempt != previous + 1 or inv['mono_ns'] < previous_end or comp is None
+                or not inv['mono_ns'] <= comp['mono_ns'] <= expires):
+            continue
+        if no_progress:
+            pending[key] = (seqs + [inv['seq']], attempt, comp['mono_ns'], expires)
+        elif comp['outcome'] in ('ok', 'refused', 'refused_effect'):
+            settled[seqs[0]] = comp
+            replaced.update(seqs[1:])
+            replaced.add(inv['seq'])
+    return [(inv, settled.get(inv['seq'], comp)) for inv, comp in ops if inv['seq'] not in replaced]
+
+
+def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=None,
+       product_dir=DEFAULT_PRODUCT):
     """known: a list (the failover cell) that collects the seqs of untyped
     answers whose result.detail is exactly REGRANT_BUSY, counted, not failed."""
     fails, unknowns, notes = [], [], []
@@ -835,6 +887,7 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         notes.append('%d operations of the cut volumes inside the cut and before their recovery judged by FENCE and L4, not here'
                      % sum(1 for i, _ in ops_ if in_window(i, lo, hi) and skip(i)))
         ops_ = left
+    ops_ = settle_snapshot_replays(ops_, lo, hi, product_dir)
     typed = {}
     for i, c in ops_:
         if not in_window(i, lo, hi):
@@ -856,6 +909,8 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         if not found:
             fails.append('%s %s seq %d: code %s is not in the outcomes table for %s' % (i['verb'], i['volume'], c['seq'], code, i['verb']))
         else:
+            if i['verb'] == 'snapshot' and code == 'no_progress':
+                fails.append('snapshot %s seq %d: no_progress request unsettled' % (i['volume'], c['seq']))
             # A row marked no_emitter names the resource, so the answer is
             # typed; seeing it proves the table's reading of the product
             # wrong: a separate named finding the report carries, and the
@@ -874,7 +929,7 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         if baseline is None:
             unknowns.append('latency: no baseline step to compare to')
         else:
-            base = ok_latencies(product_ops(baseline[0]), *baseline[1])
+            base = settled_latencies(product_ops(baseline[0]), *baseline[1], product_dir)
             for kind, lats in sorted(ok_latencies(ops_, lo, hi).items()):
                 if kind in RATIO_EXEMPT:
                     notes.append('latency of %s not bound by the baseline ratio: %s' % (kind, RATIO_EXEMPT[kind]))
@@ -1758,7 +1813,8 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
             out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
         known = [] if cell == 'failover' else None
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'],
-                                fence_skip(recs, cut) if cell == 'failover' and applies else None, known)
+                                fence_skip(recs, cut) if cell == 'failover' and applies else None, known,
+                                product_dir=product_dir)
         if known is not None:
             out['known_issues'] = {'regrant_writer_busy': {'count': len(known), 'seqs': known}}
         if cell == 'renewal':

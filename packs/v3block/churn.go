@@ -35,8 +35,9 @@ package v3block
 // BUSY_CODES) is re-issued as that volume's next delete, the same name,
 // until it answers ok or has answered busy churnBusyBudget times (the
 // judge's BUSY_BUDGET): then it is left, counted as delete_budget_spent.
-// Any other answer is not re-issued. An operation's code is read from its
-// complete record in the history.
+// A snapshot answering no_progress is replayed with the same request ID.
+// Its final answer counts once towards the load, while all attempts remain
+// in the history. An operation's code is read from its complete record.
 //
 // At the end (the window over and every operation in flight answered: each
 // runs to its own runner deadline), one observe record load_summary, from
@@ -45,7 +46,7 @@ package v3block
 //   rate (the same base), rate_factor, max_inflight), target_rate (base x
 //   rate_factor; null in the closed loop), duration_seconds, volumes,
 //   name_prefix,
-//   started / completed (operations invoked / completed),
+//   started / completed (operations invoked / completed, snapshot replays counted once),
 //   achieved_rate (completed / duration_seconds),
 //   by_outcome {verb: {outcome[/code]: count}}, shed,
 //   delete_budget_spent, busy_clear_s_max.
@@ -77,7 +78,10 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
+
+const churnSnapshotNoProgress = "no_progress"
 
 const (
 	// churnBusyBudget is the overload judge's BUSY_BUDGET: busy answers of
@@ -291,7 +295,7 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	})
 
 	ops, lerr := log.ops()
-	res := churnSummary(cfg, prefix, ops)
+	res := churnSummary(cfg, prefix, churnLogicalOps(ops))
 	if cfg.snapshotOnly {
 		res["load"] = "snapshot"
 	}
@@ -528,6 +532,8 @@ func (c *churner) do(ctx context.Context, op churnOp) {
 // churnOpRec is one operation of this churn as the history holds it.
 type churnOpRec struct {
 	verb, volume, name string
+	request            string
+	attempt            int
 	invNs, compNs      int64
 	done               bool
 	outcome, code      string
@@ -628,7 +634,9 @@ func (l *churnLog) catchUp() error {
 			if (r.Verb != "snapshot" && r.Verb != "snapshot_delete") || !strings.HasPrefix(name, l.prefix) {
 				continue
 			}
-			l.recs[r.Seq] = &churnOpRec{verb: r.Verb, volume: r.Volume, name: name, invNs: r.MonoNs}
+			request, _ := r.Args["request"].(string)
+			attempt, _ := r.Args[declared.AttemptParam].(float64)
+			l.recs[r.Seq] = &churnOpRec{verb: r.Verb, volume: r.Volume, name: name, request: request, attempt: int(attempt), invNs: r.MonoNs}
 			l.order = append(l.order, r.Seq)
 			l.latest[r.Verb+" "+name] = r.Seq
 		case tr.HistoryComplete:
@@ -665,6 +673,29 @@ func (l *churnLog) ops() ([]churnOpRec, error) {
 		out = append(out, *l.recs[s])
 	}
 	return out, err
+}
+
+// churnLogicalOps counts a replay as part of its original load slot. The
+// history still has every attempt, and the drain still reads those records.
+func churnLogicalOps(attempts []churnOpRec) []churnOpRec {
+	type snapshotKey struct{ volume, name, request string }
+	open := make(map[snapshotKey]int)
+	logical := make([]churnOpRec, 0, len(attempts))
+	for _, op := range attempts {
+		if op.verb == "snapshot" && op.request != "" {
+			key := snapshotKey{op.volume, op.name, op.request}
+			if i, ok := open[key]; ok && logical[i].attempt+1 == op.attempt && logical[i].done &&
+				logical[i].outcome == tr.OutcomeUnknown && logical[i].code == churnSnapshotNoProgress &&
+				logical[i].compNs <= op.invNs {
+				op.invNs = logical[i].invNs
+				logical[i] = op
+				continue
+			}
+			open[key] = len(logical)
+		}
+		logical = append(logical, op)
+	}
+	return logical
 }
 
 // churnSummary is the load_summary's fields from the churn's operations.
