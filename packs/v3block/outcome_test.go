@@ -93,6 +93,7 @@ func TestChunkOutcomePerOperation(t *testing.T) {
 		"target_exists":           {chunkRestore: "create volume: t is bound to another restore request"},
 		"target_live":             {chunkRelease: "layout: the dependent's target is live"},
 		"not_admitted":            {chunkVolumeDelete: beforeReservation},
+		"restore_source_not_own":  {chunkRestore: foreignRefused},
 		"snapshot_exists":         {},
 		"snapshot_deleting":       {},
 		"internal":                {},
@@ -376,23 +377,25 @@ func mutant(t *testing.T, f func(*outcomeTable)) []byte {
 
 // restoreRefusals is the behaviour a table must give: restore's
 // not_admitted (the forms after the target's record write) is unknown,
-// including a typed foreign-source answer after successful rollback.
+// whatever its text; the typed foreign-source refusal, restore_source_not_own,
+// is refused by its code alone.
 func restoreRefusals(tab outcomeTable) (notAdmitted, typed string) {
 	notAdmitted, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"not_admitted","message":"rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"s1\"","retryable":false}`, 1)
 	typed, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"restore_source_not_own","message":"x","retryable":false}`, 1)
 	return notAdmitted, typed
 }
 
-// Red control: neither answer proves that execution never started.
+// Red control: a table that refuses restore's not_admitted (by any text)
+// fails, and so does one that keeps restore_source_not_own unknown.
 func TestOutcomeTableRedControlRestoreRefusal(t *testing.T) {
-	if a, f := restoreRefusals(outcomes); a != tr.OutcomeUnknown || f != tr.OutcomeUnknown {
-		t.Fatalf("the embedded table: restore not_admitted %s (want unknown), restore_source_not_own %s (want unknown)", a, f)
+	if a, f := restoreRefusals(outcomes); a != tr.OutcomeUnknown || f != tr.OutcomeRefused {
+		t.Fatalf("the embedded table: restore not_admitted %s (want unknown), restore_source_not_own %s (want refused)", a, f)
 	}
 	for name, change := range map[string]func(*outcomeTable){
-		"the rolled-back answer treated as pre-execution": func(tab *outcomeTable) {
+		"the typed refusal kept unknown": func(tab *outcomeTable) {
 			for i, r := range tab.Rows {
 				if r.Action == "restore" && r.Code == "restore_source_not_own" {
-					tab.Rows[i].Outcome = tr.OutcomeRefused
+					tab.Rows[i].Outcome = tr.OutcomeUnknown
 				}
 			}
 		},
@@ -404,7 +407,7 @@ func TestOutcomeTableRedControlRestoreRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: the changed table should load (its rules hold) and fail on behaviour: %v", name, err)
 		}
-		if a, f := restoreRefusals(tab); a == tr.OutcomeUnknown && f == tr.OutcomeUnknown {
+		if a, f := restoreRefusals(tab); a == tr.OutcomeUnknown && f == tr.OutcomeRefused {
 			t.Fatalf("%s: the mutant table passes the restore refusal check", name)
 		}
 	}
@@ -711,7 +714,6 @@ func TestProductPostExecutionAnswersAreNotRefusals(t *testing.T) {
 		{"delete", "ops chunk volume-delete", "bad_request"},
 		{"snapshot_delete", "ops chunk snapshot-delete", "snapshot_has_dependents"},
 		{"snapshot_delete", "ops chunk snapshot-delete", "volume_deleting"},
-		{"restore", "ops chunk restore", "restore_source_not_own"},
 		{"snapshot_delete", "POST /chunk/snapshot/delete", "layout_busy"},
 		{"snapshot_delete", "ops chunk snapshot-delete", "layout_busy"},
 		{"snapshot", "ops chunk snapshot", "head_conflict"},
@@ -721,6 +723,62 @@ func TestProductPostExecutionAnswersAreNotRefusals(t *testing.T) {
 			if got := outcomes.lookup(opPath{tc.action, tc.path}, tc.code, ""); got != tr.OutcomeUnknown {
 				t.Fatalf("decoded %s, want unknown", got)
 			}
+		})
+	}
+}
+
+func TestAuditedAnswersDoNotTriggerAnImplicitResend(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		path   opPath
+		code   string
+		exit   int
+	}{
+		{"v3_op_cut", opPath{"cut", "ops chunk cut"}, "cut_busy", 4},
+		{"v3_op_snapshot", chunkSnapshot, "snapshot_limit", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelHolder, "layout_busy", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelStore, "layout_busy", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelHolder, "not_found", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelStore, "snapshot_has_dependents", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelStore, "volume_deleting", 1},
+		{"v3_op_stop", chunkDetach, "detach_aborted", 1},
+		{"v3_op_restore", chunkRestore, "restore_source_not_own", 1},
+		{"v3_op_retain_policy", opPath{"retain_policy", "ops chunk retain"}, "volume_not_found", 1},
+		{"v3_op_release", chunkRelease, "target_live", 1},
+		{"v3_op_delete", chunkVolumeDelete, "bad_request", 1},
+		{"v3_op_create", opPath{"create", "v3ctl create"}, "AlreadyExists", 1},
+	} {
+		t.Run(tc.action+"/"+tc.path.path+"/"+tc.code, func(t *testing.T) {
+			cls, _ := outcomes.lookupFunc()(tc.path.action, tc.path.path, tc.code, "diagnostic", tc.exit)
+			answer := map[string]string{"value": cls, "code": tc.code, "detail": tc.code + ": diagnostic"}
+			resends := func(x *declared.Executor) bool {
+				again, _, why := x.Rerun(tc.action, nil, 1, 0, answer)
+				budget, _ := x.Replay(tc.action, nil, answer)
+				return again || why == "place" || budget > 0
+			}
+			if resends(blockActions) {
+				t.Fatal("the audited answer can trigger another attempt")
+			}
+			for _, action := range blockActions.File.Actions {
+				if action.Action != tc.action {
+					continue
+				}
+				// A seeded policy that authorizes this answer must fail the
+				// same check. Keep it out of the production declaration.
+				action.Retry = &declared.Retry{
+					WhileCode: tc.code, MaxAttempts: 2,
+					Replay: &declared.SameRequestReplay{Code: tc.code, WithinSeconds: 30, EverySeconds: 1},
+				}
+				file := *blockActions.File
+				file.Actions = []declared.Action{action}
+				executor := *blockActions
+				executor.File = &file
+				if !resends(&executor) {
+					t.Fatal("seeded resend escaped detection")
+				}
+				return
+			}
+			t.Fatal("action missing from the declaration")
 		})
 	}
 }
