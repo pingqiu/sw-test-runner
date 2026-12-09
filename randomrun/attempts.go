@@ -33,8 +33,8 @@ const VerbRerunGuard = "rerun_guard"
 // rr declares a rerun of act.Action (RequestArg not ""), attempt 1 and,
 // while rr says so, attempt n+1 after its pause, each with AttemptParam
 // set. observe records an observation of the subject and returns its
-// record's result (nil observe: nothing is observed, and an unknown is never
-// re-issued). The observations:
+// record's result. With nil observe, an unknown can only be re-issued on a
+// declared same-request replay answer. The observations:
 //   - a refused attempt that is re-issued: right after it, and again right
 //     before the next attempt, after the pause (a baseline pair);
 //   - an action whose unknown can be placed (rr.Placeable): one before the
@@ -120,7 +120,8 @@ func Attempts(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandlerFun
 			}
 			return out, n, nil
 		}
-		// A refused attempt is re-issued (Rerun). Observe right after it (its
+		// A refused attempt or an explicitly replayable request is
+		// re-issued (Rerun). Observe right after it (its
 		// "after") and again right before the next attempt, after the pause
 		// (the next one's "before"): the two are a baseline pair, so work the
 		// product does in the background during the pause shows as a

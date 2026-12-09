@@ -824,6 +824,43 @@ def ok_latencies(ops_, lo, hi):
     return out
 
 
+def settle_snapshot_replays(ops, lo, hi):
+    """Judge a snapshot by the terminal answer of its same-request replay.
+
+    Preserve the first invocation for its end-to-end latency. Keep an
+    incomplete or ambiguous chain visible so each no_progress still fails.
+    """
+    pending, settled, replaced = {}, {}, set()
+    for inv, comp in ops:
+        if inv['verb'] != 'snapshot' or not in_window(inv, lo, hi):
+            continue
+        args = dict(inv.get('args') or {})
+        request = args.get('request')
+        attempt = args.pop('attempt', None)
+        if not isinstance(request, str) or not request or type(attempt) is not int:
+            continue
+        key = (inv.get('client'), inv.get('op'), inv.get('volume'), json.dumps(args, sort_keys=True))
+        no_progress = comp is not None and comp['outcome'] == 'unknown' and code_of(comp) == 'no_progress'
+        if attempt == 1:
+            pending.pop(key, None)
+            if no_progress:
+                pending[key] = ([inv['seq']], attempt, comp['mono_ns'])
+            continue
+        chain = pending.pop(key, None)
+        if chain is None:
+            continue
+        seqs, previous, previous_end = chain
+        if attempt != previous + 1 or inv['mono_ns'] < previous_end or comp is None or not inv['mono_ns'] <= comp['mono_ns'] <= hi:
+            continue
+        if no_progress:
+            pending[key] = (seqs + [inv['seq']], attempt, comp['mono_ns'])
+        elif comp['outcome'] in ('ok', 'refused', 'refused_effect'):
+            settled[seqs[0]] = comp
+            replaced.update(seqs[1:])
+            replaced.add(inv['seq'])
+    return [(inv, settled.get(inv['seq'], comp)) for inv, comp in ops if inv['seq'] not in replaced]
+
+
 def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=None):
     """known: a list (the failover cell) that collects the seqs of untyped
     answers whose result.detail is exactly REGRANT_BUSY, counted, not failed."""
@@ -835,6 +872,7 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         notes.append('%d operations of the cut volumes inside the cut and before their recovery judged by FENCE and L4, not here'
                      % sum(1 for i, _ in ops_ if in_window(i, lo, hi) and skip(i)))
         ops_ = left
+    ops_ = settle_snapshot_replays(ops_, lo, hi)
     typed = {}
     for i, c in ops_:
         if not in_window(i, lo, hi):
@@ -856,6 +894,8 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         if not found:
             fails.append('%s %s seq %d: code %s is not in the outcomes table for %s' % (i['verb'], i['volume'], c['seq'], code, i['verb']))
         else:
+            if i['verb'] == 'snapshot' and code == 'no_progress':
+                fails.append('snapshot %s seq %d: no_progress request unsettled' % (i['volume'], c['seq']))
             # A row marked no_emitter names the resource, so the answer is
             # typed; seeing it proves the table's reading of the product
             # wrong: a separate named finding the report carries, and the
@@ -874,7 +914,7 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         if baseline is None:
             unknowns.append('latency: no baseline step to compare to')
         else:
-            base = ok_latencies(product_ops(baseline[0]), *baseline[1])
+            base = ok_latencies(settle_snapshot_replays(product_ops(baseline[0]), *baseline[1]), *baseline[1])
             for kind, lats in sorted(ok_latencies(ops_, lo, hi).items()):
                 if kind in RATIO_EXEMPT:
                     notes.append('latency of %s not bound by the baseline ratio: %s' % (kind, RATIO_EXEMPT[kind]))

@@ -447,7 +447,8 @@ type Decode struct {
 // answer in the product marked "retryable" is not one. The rerun is for the
 // answer whose error code is WhileCode and whose message contains
 // WhileMessageContains (the page's answer), and only when that answer
-// decodes refused: an unknown is never re-issued. The executor runs ONE attempt
+// decodes refused, unless an answer explicitly authorizes replay of the
+// same request ID. The executor runs ONE attempt
 // per call and never loops: the DRIVER re-issues the action (Rerun says
 // when), so every attempt is its OWN operation in the history: an invoke
 // and a complete, its args carrying the request id (RequestArg, one of the
@@ -477,6 +478,7 @@ type Retry struct {
 type RerunAnswer struct {
 	Code            string `json:"code"`
 	MessageContains string `json:"message_contains,omitempty"`
+	SameRequest     bool   `json:"same_request,omitempty"` // a typed answer that explicitly authorizes replay
 }
 
 // scriptRefs lists the paths every {"script": path} word of a description
@@ -513,7 +515,7 @@ func scriptRefs(b []byte) []string {
 func (r *Retry) answers() []RerunAnswer {
 	var out []RerunAnswer
 	if r.WhileCode != "" {
-		out = append(out, RerunAnswer{r.WhileCode, r.WhileMessageContains})
+		out = append(out, RerunAnswer{Code: r.WhileCode, MessageContains: r.WhileMessageContains})
 	}
 	return append(out, r.Answers...)
 }
@@ -522,7 +524,19 @@ func (r *Retry) answers() []RerunAnswer {
 // names.
 func (r *Retry) matches(detail string) bool {
 	for _, a := range r.answers() {
-		if strings.HasPrefix(detail, a.Code+":") && strings.Contains(detail, a.MessageContains) {
+		if !a.SameRequest && strings.HasPrefix(detail, a.Code+":") && strings.Contains(detail, a.MessageContains) {
+			return true
+		}
+	}
+	return false
+}
+
+// replays matches a typed answer that authorizes replay of the original
+// admitted request. A textual error, transport loss or generic unknown is
+// never evidence for this branch.
+func (r *Retry) replays(code string) bool {
+	for _, a := range r.Answers {
+		if a.SameRequest && a.Code == code {
 			return true
 		}
 	}
@@ -960,6 +974,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 		for _, an := range r.answers() {
 			if an.Code == "" {
 				return errors.New("retry: an answer without its code")
+			}
+			if an.SameRequest && an.MessageContains != "" {
+				return errors.New("retry: a same-request replay must use the typed code alone")
 			}
 		}
 		if r.WithinParam != "" && !ints[r.WithinParam] {
@@ -1558,6 +1575,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		// What the driver matches against the declared rerun answers
 		// (Rerun), so it never reads the history to decide.
 		out["detail"], _ = result["detail"].(string)
+		if code, _ := result["code"].(string); a.Retry.replays(code) {
+			out["code"] = code
+		}
 		if transport {
 			out["transport"] = "true"
 		}
@@ -1583,11 +1603,12 @@ func (x *Executor) RequestArg(name string) string {
 
 // Rerun is action name's declared rerun, read by the DRIVER, which
 // re-issues the action: whether attempt n+1 follows attempt n, which
-// answered out (the handler's value, detail and transport) since the
+// answered out (the handler's value, detail, code and transport) since the
 // first attempt began, and after what pause. An attempt that answered
 // refused, with an answer the operator page names (Retry.matches), is
-// re-issued (again). An UNKNOWN is never re-issued as it stands: one with a
-// page-named answer, of a verb with a placement row (Placements), answers
+// re-issued (again). A typed same-request replay answer bypasses placement
+// because it asks to observe or resume the existing request. An unknown with
+// a page-named answer, of a verb with a placement row (Placements), answers
 // why "place": the driver observes the subject, places the attempt
 // (Place), and re-issues only when it did not take effect (did_not), with
 // that observation as the next attempt's "before". Any other unknown, a
@@ -1603,8 +1624,11 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		return false, 0, ""
 	}
 	r := a.Retry
-	place := out["value"] == tr.OutcomeUnknown && x.Placements[a.Verb] != nil
-	if out["transport"] != "" || (out["value"] != tr.OutcomeRefused && !place) || !r.matches(out["detail"]) {
+	unknown := out["value"] == tr.OutcomeUnknown
+	replay := unknown && r.replays(out["code"])
+	place := !replay && unknown && x.Placements[a.Verb] != nil
+	namedAnswer := (out["value"] == tr.OutcomeRefused || place) && r.matches(out["detail"])
+	if out["transport"] != "" || (!replay && !namedAnswer) {
 		return false, 0, ""
 	}
 	if params["expect"] == tr.OutcomeRefused {

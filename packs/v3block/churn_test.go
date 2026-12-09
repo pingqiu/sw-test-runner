@@ -218,15 +218,18 @@ func stalled(t *testing.T, wall, window time.Duration) bool {
 // rate_factor scales the given rate inside the action (the 2x step passes
 // the baseline's rate and factor 2: no arithmetic in the scenario).
 func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
-	noProgress := eqAnswer{out: `{"code":"no_progress","message":"snapshot stalled; repeat with the same request id","retryable":true}`, code: 75}
+	noProgress := eqAnswer{out: `{"code":"no_progress","message":"snapshot stalled; repeat with the same request id","retryable":true}`, code: 1}
+	otherUnknown := chunkErr("outcome_unknown", "lost")
 	for _, tc := range []struct {
-		name string
-		last eqAnswer
-		want string
+		name    string
+		answers []eqAnswer
+		want    string
 	}{
-		{"settled", eqAnswer{out: `{}`}, tr.OutcomeOK},
-		{"exhausted", noProgress, tr.OutcomeUnknown},
-		{"different_unknown", chunkErr("outcome_unknown", "lost"), tr.OutcomeUnknown},
+		{"settled", []eqAnswer{noProgress, {out: `{}`}}, tr.OutcomeOK},
+		{"exhausted", []eqAnswer{noProgress, noProgress, noProgress}, "unknown/no_progress"},
+		{"different_unknown", []eqAnswer{noProgress, otherUnknown}, "unknown/outcome_unknown"},
+		{"generic_unknown", []eqAnswer{otherUnknown}, "unknown/outcome_unknown"},
+		{"text_only", []eqAnswer{{out: "no_progress: snapshot stalled", code: 1}}, tr.OutcomeUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := testkit.Deadline(t, context.Background(), 8*time.Second)
@@ -236,7 +239,7 @@ func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
 			}, eqCase{
 				params: map[string]string{"step": "2x", "volumes": "v1", "source": "snapshot",
 					"duration": "10ms", "rate": "1", "max_inflight": "1"},
-				rules: []eqRule{{match: "ops chunk snapshot ", answers: []eqAnswer{noProgress, noProgress, tc.last}}},
+				rules: []eqRule{{match: "ops chunk snapshot ", answers: tc.answers}},
 			}, true)
 			if run.err != nil {
 				t.Fatal(run.err)
@@ -247,9 +250,13 @@ func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
 					calls = append(calls, cmd)
 				}
 			}
-			if len(calls) != 3 || !strings.Contains(calls[0], "--request-id v1-churn-") ||
-				calls[1] != calls[0] || calls[2] != calls[0] {
-				t.Fatalf("want exactly three calls with one wire request ID, got %q", calls)
+			if len(calls) != len(tc.answers) || !strings.Contains(calls[0], "--request-id v1-churn-") {
+				t.Fatalf("want %d calls with a wire request ID, got %q", len(tc.answers), calls)
+			}
+			for _, command := range calls[1:] {
+				if command != calls[0] {
+					t.Fatalf("replay changed the wire request: %q", calls)
+				}
 			}
 			var request any
 			attempts := 0
@@ -267,20 +274,15 @@ func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
 					if rec.Result["started"] != float64(1) || rec.Result["completed"] != float64(1) {
 						t.Fatalf("replays must not inflate the load: %v", rec.Result)
 					}
-					key := tc.want
-					if tc.name == "exhausted" {
-						key += "/no_progress"
-					} else if tc.name == "different_unknown" {
-						key += "/outcome_unknown"
-					}
+
 					snapshot := rec.Result["by_outcome"].(map[string]any)["snapshot"].(map[string]any)
-					if snapshot[key] != float64(1) || len(snapshot) != 1 {
-						t.Fatalf("wanted settled summary %s, got %v", key, snapshot)
+					if snapshot[tc.want] != float64(1) || len(snapshot) != 1 {
+						t.Fatalf("wanted settled summary %s, got %v", tc.want, snapshot)
 					}
 				}
 			}
-			if attempts != 3 {
-				t.Fatalf("want all three attempts in history, got %d", attempts)
+			if attempts != len(tc.answers) {
+				t.Fatalf("want %d attempts in history, got %d", len(tc.answers), attempts)
 			}
 		})
 	}
