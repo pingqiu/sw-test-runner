@@ -33,7 +33,15 @@
 # command line, and, only while the mount is still the recorded device, a
 # lazy unmount (umount -l, bounded) lets the teardown go on; exit 1 either
 # way.
+#
+# Check-only (SOAK_UMOUNT_CHECK=1, run by the soak right after the record is
+# written): every identity check above and the compare of the record
+# against the mount table, then exit; nothing unmounted, nothing listed.
+# The recorded device at MNT: exit 0. Anything else fails (exit 2): another
+# device, no mount at MNT, no record, a WORK this run did not acquire. So a
+# teardown that would refuse at the run's end fails at its start.
 set -u
+check=${SOAK_UMOUNT_CHECK:-0}
 PROC=${PROC:-/proc}
 MOUNTINFO=${MOUNTINFO:-/proc/self/mountinfo}
 work=${1:-} tok=${2:-} mnt=${3:-} rec=${4:-} bound=${5:-30}
@@ -49,13 +57,19 @@ owned() { # WORK TOKEN (as m0-own.sh)
 
 [ -n "$work" ] && [ -n "$mnt" ] && [ -n "$rec" ] || die "usage: soak-umount.sh WORK TOKEN MNT RECORD [BOUND_SECONDS]"
 case "$bound" in ''|*[!0-9]*) die "BOUND_SECONDS $bound is not a whole number" ;; esac
-if ! owned "$work" "$tok"; then say "this run acquired no WORK ($work): nothing touched"; exit 0; fi
+if ! owned "$work" "$tok"; then
+  [ "$check" = 1 ] && die "check: this run acquired no WORK ($work): its teardown would unmount nothing"
+  say "this run acquired no WORK ($work): nothing touched"; exit 0
+fi
 case "/$mnt/" in */../*) die "$mnt holds a '..' component: refused" ;; esac
 cwork=$(realpath -e -- "$work" 2> /dev/null) || die "WORK $work cannot be resolved"
 cmnt=$(realpath -e -- "$mnt" 2> /dev/null) || die "$mnt cannot be resolved"
 case "$cmnt" in "$cwork"/*) ;; *) die "$mnt resolves to $cmnt, outside WORK ($cwork): refused" ;; esac
 case "$cmnt" in *$'\n'*|*$'\t'*) die "$mnt holds a newline or a tab: refused" ;; esac
-want=$(head -n1 -- "$rec" 2> /dev/null | tr -s ' ') || true
+# The record's first line, its fields joined by one blank: findmnt pads its
+# columns (a short MAJ:MIN gets trailing blanks) and may separate them by a
+# tab; the device is compared, never the padding.
+want=$(head -n1 -- "$rec" 2> /dev/null | awk '{$1 = $1; print}') || true
 case "$want" in /*' '[0-9]*:[0-9]*) ;; *) die "no mount record of the session in $rec ('$want'): the mount's identity is unknown, nothing touched" ;; esac
 
 end=$(( $(date +%s) + bound ))
@@ -94,12 +108,14 @@ current() {
 
 now=$(current); rc=$?
 case $rc in
-  1) say "$cmnt not mounted: nothing to do"; exit 0 ;;
+  1) [ "$check" = 1 ] && die "check: $cmnt not mounted: the session's mount is not there"
+     say "$cmnt not mounted: nothing to do"; exit 0 ;;
   2) die "the mount table ($MOUNTINFO) cannot be read: the mount at $cmnt unknown, nothing touched" ;;
   3) die "the mount table ($MOUNTINFO) is empty: the mount at $cmnt unknown, nothing touched" ;;
   4) die "the mount table ($MOUNTINFO) is malformed ($now): the mount at $cmnt unknown, nothing touched" ;;
 esac
 [ "$now" = "$want" ] || die "$cmnt holds $now, not the session's $want (its record): not the session's mount, nothing touched"
+if [ "$check" = 1 ]; then say "check: $cmnt holds the session's $want (its record): the teardown's unmount will match"; exit 0; fi
 while :; do
   if timeout -k 1 "$(left)" umount -- "$cmnt" 2> /dev/null; then say "unmounted $cmnt ($want)"; exit 0; fi
   [ "$(date +%s)" -ge "$end" ] && break

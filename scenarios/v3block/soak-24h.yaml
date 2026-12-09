@@ -563,13 +563,20 @@ phases:
         env.DEV: "{{ dev }}"
         env.MNT: "{{ work }}/mnt"
         env.REC: "{{ work }}/session-mount.record"
+        env.UMOUNT: "{{ runner_src }}/scenarios/v3block/soak-umount.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
         cmd: |
           set -eu
           mkfs.ext4 -F -q -E lazy_itable_init=0,lazy_journal_init=0 "$DEV"
           mkdir -p "$MNT"
           mount "$DEV" "$MNT"
-          # The run's own mount record: the device the teardown may unmount.
-          findmnt -n -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"
+          # The run's own mount record: the device the teardown may unmount
+          # (raw: no column padding).
+          findmnt -rn -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"
+          # The teardown's identity checks and compare, check-only, now: a
+          # teardown that would refuse at the end fails at the start.
+          SOAK_UMOUNT_CHECK=1 bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC"
           sync -f "$MNT"
       - {action: v3_op_cut, node: host, volume: "{{ session_volume }}"}
       - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
