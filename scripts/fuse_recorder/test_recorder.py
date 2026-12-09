@@ -66,6 +66,20 @@ class RehearseScript(unittest.TestCase):
         for ln in calls:
             self.assertIn('-o DPkg::Lock::Timeout=', ln, ln)
 
+    def test_every_apt_get_update_is_inside_the_lists_lock_wait(self):
+        # DPkg::Lock::Timeout covers only the dpkg lock; update takes /var/lib/apt/lists/lock without waiting
+        with open(os.path.join(HERE, 'rehearse.sh')) as f:
+            text = f.read()
+        start = text.index('apt_update() {')
+        body = text[start:text.index('\n}\n', start)]
+        rest = text.replace(body, '')
+        self.assertEqual(text.count(' update -qq'), 1)
+        self.assertIn('apt-get -o DPkg::Lock::Timeout=600 update -qq', body)
+        self.assertIn('Could not get lock /var/lib/apt/lists/lock', body)
+        self.assertIn('SECONDS + 600', body)
+        self.assertNotIn(' update', rest.replace('apt_update', ''))
+        self.assertIn('\napt_update\n', rest)
+
 
 @unittest.skipUnless(LINUX, 'the agent needs fcntl and a Linux file system')
 class Recorder(unittest.TestCase):

@@ -63,8 +63,24 @@ trap cleanup EXIT
 step host
 hostname; uname -r; . /etc/os-release; echo "$PRETTY_NAME"; python3 --version; nproc; free -g | head -2
 
+# The package-list refresh takes /var/lib/apt/lists/lock without waiting (DPkg::Lock::Timeout covers only the dpkg
+# lock), and a fresh box runs its own first-boot apt: retry while that lock is held, up to 600 s, then fail loudly.
+apt_update() {
+    local end=$((SECONDS + 600)) out
+    while :; do
+        out=$(DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq 2>&1) && return 0
+        if ! grep -q -E 'Could not get lock /var/lib/apt/lists/lock|Unable to lock directory /var/lib/apt/lists/' <<<"$out"; then
+            echo "$out"; return 1
+        fi
+        if [ $SECONDS -ge $end ]; then
+            echo "$out"; echo "packages: /var/lib/apt/lists/lock still held after 600 s"; return 1
+        fi
+        sleep 5
+    done
+}
+
 step packages
-DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq
+apt_update
 DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq fuse3 git iptables iproute2 >/dev/null
 command -v fusermount3 nsenter iptables ss tc
 # FC3's delayed arm needs netem; the cloud kernels keep it in the extra modules
