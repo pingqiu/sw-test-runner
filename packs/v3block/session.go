@@ -774,7 +774,20 @@ func (s *sessionRun) isolation(ctx context.Context) error {
 		outcome = "not_isolated"
 	}
 	res := map[string]any{"network": "isolated", "by": strings.Join(sessionIsolated, " "), "probe": s.c.probeHost + ":" + s.c.probePort,
-		"outside": outside, "inside": inside, "outcome": outcome}
+		"outside": outside, "inside": inside, "outcome": outcome, "checkpoint": s.c.mode}
+	// The session's first record carries what a reader of its checkpoints
+	// needs before session_end: in mode every, its interval and its own
+	// cycle bound (the soak verdict's checkpoint-coverage line allows a gap
+	// of that bound plus one interval).
+	if s.c.mode == sessionEvery {
+		res["interval_seconds"] = int(s.c.interval / sessionSecond)
+		if b, err := sessionCycleBoundSeconds(s.c); err == nil {
+			res["cycle_bound_seconds"] = b
+		}
+	}
+	if s.c.plan > 0 {
+		res["plan_seconds"] = int(s.c.plan / sessionSecond)
+	}
 	if err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_isolation", Volume: s.c.volume, Result: res}); err != nil {
 		return err
 	}
@@ -1554,7 +1567,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	s.mu.Lock()
 	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "not_run_count": len(s.c.steps) - ran,
 		"stopped_by": stoppedBy, "rounds_run": roundsRun, "plan_seconds": int(s.c.plan / sessionSecond), "checkpoint": s.c.mode,
-		"plan_slack_seconds": int(s.c.planSlack / sessionSecond), "interval_seconds": int(s.c.interval / sessionSecond), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
+		"plan_slack_seconds": int(s.c.planSlack / sessionSecond), "cycle_bound_seconds": nil, "interval_seconds": int(s.c.interval / sessionSecond), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
 		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": maps.Clone(s.pending), "tree_outcome": tree,
@@ -1589,7 +1602,11 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		null("keep_last 0: no retention policy stored", "retention_policy")
 	}
 	if s.c.mode != sessionEvery {
-		null("checkpoint "+s.c.mode+": no interval", "interval_seconds")
+		null("checkpoint "+s.c.mode+": no interval", "interval_seconds", "cycle_bound_seconds")
+	} else if b, err := sessionCycleBoundSeconds(s.c); err != nil {
+		null("the cycle bound: "+err.Error(), "cycle_bound_seconds")
+	} else {
+		res["cycle_bound_seconds"] = b
 	}
 	if s.c.plan == 0 {
 		null("no planned duration (plan_seconds not given)", "plan_seconds", "plan_slack_seconds")
@@ -1949,6 +1966,16 @@ func sessionPlanSlackWhy(c sessionConfig) (time.Duration, string, error) {
 // between them) and the driver's observation before and after, and, with
 // keep_last, a retention pass and at most the deletes that bring the live
 // count from the product's cap back to keep_last.
+// sessionCycleBoundSeconds is sessionCycleBound rounded up to the second,
+// as the session records it (cycle_bound_seconds).
+func sessionCycleBoundSeconds(c sessionConfig) (int, error) {
+	b, _, err := sessionCycleBound(c)
+	if err != nil {
+		return 0, err
+	}
+	return int((b + sessionSecond - 1) / sessionSecond), nil
+}
+
 func sessionCycleBound(c sessionConfig) (time.Duration, string, error) {
 	sync := c.syncBound + (sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond
 	snap, err := runnerDeadline("v3_op_snapshot", nil)
