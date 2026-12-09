@@ -57,6 +57,16 @@ class ExampleConfig(unittest.TestCase):
             self.assertIn(k, cfg)
 
 
+class RehearseScript(unittest.TestCase):
+    def test_every_apt_get_waits_for_the_dpkg_lock(self):
+        # a fresh box runs its own first-boot apt-get; without a wait the packages step fails at once
+        with open(os.path.join(HERE, 'rehearse.sh')) as f:
+            calls = [ln for ln in f if 'apt-get ' in ln]
+        self.assertTrue(calls)
+        for ln in calls:
+            self.assertIn('-o DPkg::Lock::Timeout=', ln, ln)
+
+
 @unittest.skipUnless(LINUX, 'the agent needs fcntl and a Linux file system')
 class Recorder(unittest.TestCase):
     def setUp(self):

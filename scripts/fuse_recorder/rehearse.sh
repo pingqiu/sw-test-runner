@@ -64,11 +64,11 @@ step host
 hostname; uname -r; . /etc/os-release; echo "$PRETTY_NAME"; python3 --version; nproc; free -g | head -2
 
 step packages
-DEBIAN_FRONTEND=noninteractive apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 git iptables iproute2 >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq fuse3 git iptables iproute2 >/dev/null
 command -v fusermount3 nsenter iptables ss tc
 # FC3's delayed arm needs netem; the cloud kernels keep it in the extra modules
-modprobe sch_netem 2>/dev/null || { DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null && modprobe sch_netem; }
+modprobe sch_netem 2>/dev/null || { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null && modprobe sch_netem; }
 
 step "go $GO_VER (sha256 pinned)"
 curl -fsSL -o "$WORK/go.tgz" "https://go.dev/dl/go$GO_VER.linux-amd64.tar.gz"
