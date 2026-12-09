@@ -3,9 +3,12 @@
 #
 # Setup: M2's (SeaweedFS, blockmaster, the name pool and its spares declared
 # up front) plus one session volume sv, outside the pool and the fault
-# targets: created, attached with the holder's periodic cut, scheduled
-# snapshots and maintenance pass off, ext4 (inode tables and journal written
-# at mkfs), mounted, cut once.
+# targets: created, attached with the holder's periodic cut and scheduled
+# snapshots off and its maintenance pass on (1 h: its cleaning removes what
+# retired checkpoints alone referenced, and consumes its fallback deletes'
+# intents; with the pass off the objects grew for the whole run and the live
+# checkpoints reached the cap), ext4 (inode tables and journal written at
+# mkfs), mounted, cut once.
 #
 # Capacity: every bounded resource the run consumes has a declared budget
 # (its projection x 1.5, in env below), and phase capacity refuses the run
@@ -541,7 +544,7 @@ phases:
       - {action: v3_op_create, node: host, volume: "{{ session_volume }}", size_bytes: "{{ session_size_bytes }}"}
       - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
       - {action: v3_op_attach, node: host, volume: "{{ session_volume }}", durable_blocks: "{{ session_durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
-         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "0"}
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "1h"}
       - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
       - action: exec
         node: host
@@ -735,7 +738,7 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --holder-logs "{{ work }}/log/holders" --checkers "{{ checkers }}"
       # The soak verdict: the run's class from the history, the checkers'
       # output above, the owned steps' exit statuses (a status file
       # missing is V4 not shown: INVALID) and the expectation table each

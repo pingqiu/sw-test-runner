@@ -774,7 +774,20 @@ func (s *sessionRun) isolation(ctx context.Context) error {
 		outcome = "not_isolated"
 	}
 	res := map[string]any{"network": "isolated", "by": strings.Join(sessionIsolated, " "), "probe": s.c.probeHost + ":" + s.c.probePort,
-		"outside": outside, "inside": inside, "outcome": outcome}
+		"outside": outside, "inside": inside, "outcome": outcome, "checkpoint": s.c.mode}
+	// The session's first record carries what a reader of its checkpoints
+	// needs before session_end: in mode every, its interval and its own
+	// cycle bound (the soak verdict's checkpoint-coverage line allows a gap
+	// of that bound plus one interval).
+	if s.c.mode == sessionEvery {
+		res["interval_seconds"] = int(s.c.interval / sessionSecond)
+		if b, err := sessionCycleBoundSeconds(s.c); err == nil {
+			res["cycle_bound_seconds"] = b
+		}
+	}
+	if s.c.plan > 0 {
+		res["plan_seconds"] = int(s.c.plan / sessionSecond)
+	}
 	if err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_isolation", Volume: s.c.volume, Result: res}); err != nil {
 		return err
 	}
@@ -1160,7 +1173,15 @@ func (s *sessionRun) setLive(inventory, names []string) {
 // stored, or it leaves more than keep_last. Before each fallback delete, a
 // typed observation of the volume (its baseline, so an unknown delete stays
 // placeable); one not ok sends no delete, recorded outcome not_sent with
-// why, and ends the cycle's retirements. Each retirement is one observe
+// why, and ends the cycle's retirements. An ok one settles the books first:
+// with the holder's maintenance pass on, the holder retires checkpoints
+// behind the session, so a name of own the listing does not show is dropped
+// (recorded listing_dropped; no delete is sent for it) and the live count
+// is the listing's; when that leaves no more than keep_last the cycle's
+// retirements end, recorded outcome settled. A delete is sent only for a
+// name the listing shows; one answering unknown (the holder's not_found, a
+// race with its pass) decrements nothing and the next observation settles
+// it. Each retirement is one observe
 // record checkpoint_retire with its retirement_path (retention or
 // delete-fallback); one that is not ok ends the retirements of this cycle
 // (never retried silently; a delete that answered unknown frees no slot).
@@ -1227,12 +1248,23 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 		// The delete's baseline: a typed observation of the volume after the
 		// cycle's snapshot and retention, so an unknown delete stays
 		// placeable (C6). Not ok: no delete this cycle.
-		if why, err := s.observeBeforeDelete(ctx); err != nil {
+		names, why, err := s.observeBeforeDelete(ctx)
+		if err != nil {
 			return done, err
 		} else if why != "" {
 			return done, record(map[string]any{"retirement_path": "delete-fallback", "reason": reason, "name": oldest, "outcome": "not_sent",
 				"why": "the observation before the delete: " + why})
 		}
+		// The listing settles the books: own names it does not show are
+		// gone (the holder's pass retired them), and the live count is its.
+		dropped := s.settleFromListing(names)
+		s.mu.Lock()
+		if len(s.own) == 0 || !(s.live-len(s.pending) > s.c.keepLast) {
+			s.mu.Unlock()
+			return done, record(map[string]any{"retirement_path": "delete-fallback", "reason": reason, "outcome": "settled", "listing_dropped": dropped})
+		}
+		oldest = s.own[0]
+		s.mu.Unlock()
 		out, err := sessionRetire(ctx, s.actx, tr.Action{Action: "v3_op_snapshot_delete", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": oldest}})
 		if err != nil {
 			return done, fmt.Errorf("delete %s: %w", oldest, err)
@@ -1244,7 +1276,11 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 			s.own = s.own[1:]
 			s.mu.Unlock()
 		}
-		if err := record(map[string]any{"retirement_path": "delete-fallback", "reason": reason, "name": oldest, "outcome": o}); err != nil {
+		r := map[string]any{"retirement_path": "delete-fallback", "reason": reason, "name": oldest, "outcome": o}
+		if len(dropped) > 0 {
+			r["listing_dropped"] = dropped
+		}
+		if err := record(r); err != nil {
 			return done, err
 		}
 		if o != tr.OutcomeOK {
@@ -1255,35 +1291,58 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 }
 
 // observeBeforeDelete takes the typed observation of the volume a fallback
-// delete is placed against (v3_op_observe): "" when it answered ok and its
-// record of the volume holds a readable snapshot listing, else why not. An
-// error is the history's (the step stops).
-func (s *sessionRun) observeBeforeDelete(ctx context.Context) (string, error) {
+// delete is placed against (v3_op_observe): its snapshot listing and "" when
+// it answered ok and its record of the volume holds a readable listing, else
+// why not. An error is the history's (the step stops).
+func (s *sessionRun) observeBeforeDelete(ctx context.Context) ([]string, string, error) {
 	h := s.actx.History
 	from := h.NextSeq()
 	out, err := sessionObserve(ctx, s.actx, tr.Action{Action: "v3_op_observe", Node: s.c.node, Params: map[string]string{"volume": s.c.volume}})
 	to := h.NextSeq()
 	if err != nil {
-		return err.Error(), nil
+		return nil, err.Error(), nil
 	}
 	if o := out["value"]; o != tr.OutcomeOK {
-		return "it answered " + sessionOutcomeOf(out), nil
+		return nil, "it answered " + sessionOutcomeOf(out), nil
 	}
 	rs, rerr := randomrun.ObservedWithin(h, randomrun.VerbObserve, s.c.volume, from, to)
 	switch {
 	case rerr != nil:
-		return "", fmt.Errorf("the observation before a delete: %w", rerr)
+		return nil, "", fmt.Errorf("the observation before a delete: %w", rerr)
 	case len(rs) == 0:
-		return "no observation record", nil
+		return nil, "no observation record", nil
 	}
 	r := rs[len(rs)-1].Result
 	if e, bad := r["snapshots_error"]; bad && e != nil {
-		return fmt.Sprint("its snapshot listing is unreadable: ", e), nil
+		return nil, fmt.Sprint("its snapshot listing is unreadable: ", e), nil
 	}
-	if _, ok := sessionNames(r["snapshots"]); !ok {
-		return "it holds no snapshot listing", nil
+	names, ok := sessionNames(r["snapshots"])
+	if !ok {
+		return nil, "it holds no snapshot listing", nil
 	}
-	return "", nil
+	return names, "", nil
+}
+
+// settleFromListing settles the session's books from a snapshot listing of
+// its volume: an own name the listing does not show is dropped (returned,
+// oldest first), and the live count is the listing's plus the creates still
+// unknown (each may hold a slot). A pending name the listing shows is
+// settled; one it does not show stays pending (it may still land).
+func (s *sessionRun) settleFromListing(names []string) []string {
+	s.mu.Lock()
+	listed := map[string]bool{}
+	for _, n := range names {
+		listed[n] = true
+	}
+	dropped := []string{}
+	for _, n := range s.own {
+		if !listed[n] {
+			dropped = append(dropped, n)
+		}
+	}
+	s.mu.Unlock()
+	s.setLive(nil, names)
+	return dropped
 }
 
 // cycle is one checkpoint: the guest sync, the snapshot, the retirements,
@@ -1508,7 +1567,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	s.mu.Lock()
 	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "not_run_count": len(s.c.steps) - ran,
 		"stopped_by": stoppedBy, "rounds_run": roundsRun, "plan_seconds": int(s.c.plan / sessionSecond), "checkpoint": s.c.mode,
-		"plan_slack_seconds": int(s.c.planSlack / sessionSecond), "interval_seconds": int(s.c.interval / sessionSecond), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
+		"plan_slack_seconds": int(s.c.planSlack / sessionSecond), "cycle_bound_seconds": nil, "interval_seconds": int(s.c.interval / sessionSecond), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
 		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": maps.Clone(s.pending), "tree_outcome": tree,
@@ -1543,7 +1602,11 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		null("keep_last 0: no retention policy stored", "retention_policy")
 	}
 	if s.c.mode != sessionEvery {
-		null("checkpoint "+s.c.mode+": no interval", "interval_seconds")
+		null("checkpoint "+s.c.mode+": no interval", "interval_seconds", "cycle_bound_seconds")
+	} else if b, err := sessionCycleBoundSeconds(s.c); err != nil {
+		null("the cycle bound: "+err.Error(), "cycle_bound_seconds")
+	} else {
+		res["cycle_bound_seconds"] = b
 	}
 	if s.c.plan == 0 {
 		null("no planned duration (plan_seconds not given)", "plan_seconds", "plan_slack_seconds")
@@ -1903,6 +1966,16 @@ func sessionPlanSlackWhy(c sessionConfig) (time.Duration, string, error) {
 // between them) and the driver's observation before and after, and, with
 // keep_last, a retention pass and at most the deletes that bring the live
 // count from the product's cap back to keep_last.
+// sessionCycleBoundSeconds is sessionCycleBound rounded up to the second,
+// as the session records it (cycle_bound_seconds).
+func sessionCycleBoundSeconds(c sessionConfig) (int, error) {
+	b, _, err := sessionCycleBound(c)
+	if err != nil {
+		return 0, err
+	}
+	return int((b + sessionSecond - 1) / sessionSecond), nil
+}
+
 func sessionCycleBound(c sessionConfig) (time.Duration, string, error) {
 	sync := c.syncBound + (sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond
 	snap, err := runnerDeadline("v3_op_snapshot", nil)

@@ -3050,6 +3050,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-24h.yaml: session-volume[2] v3_op_attach chunk_maintenance_interval unclassified 1h",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "soak-24h.yaml: session-volume[4] exec cmd poll for i in $(seq 1 60); do",
     "value": "30s",
     "basis": "unmeasured"
