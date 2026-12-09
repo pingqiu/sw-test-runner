@@ -1157,7 +1157,10 @@ func (s *sessionRun) setLive(inventory, names []string) {
 // = keep_last the step stored), its live count read from its typed answer;
 // the delete of the oldest own checkpoint (v3_op_snapshot_delete) only when
 // retention is refused or unknown, its answer unreadable, the policy was not
-// stored, or it leaves more than keep_last. Each retirement is one observe
+// stored, or it leaves more than keep_last. Before each fallback delete, a
+// typed observation of the volume (its baseline, so an unknown delete stays
+// placeable); one not ok sends no delete, recorded outcome not_sent with
+// why, and ends the cycle's retirements. Each retirement is one observe
 // record checkpoint_retire with its retirement_path (retention or
 // delete-fallback); one that is not ok ends the retirements of this cycle
 // (never retried silently; a delete that answered unknown frees no slot).
@@ -1221,6 +1224,15 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 		if err := s.failed(); err != nil {
 			return done, err
 		}
+		// The delete's baseline: a typed observation of the volume after the
+		// cycle's snapshot and retention, so an unknown delete stays
+		// placeable (C6). Not ok: no delete this cycle.
+		if why, err := s.observeBeforeDelete(ctx); err != nil {
+			return done, err
+		} else if why != "" {
+			return done, record(map[string]any{"retirement_path": "delete-fallback", "reason": reason, "name": oldest, "outcome": "not_sent",
+				"why": "the observation before the delete: " + why})
+		}
 		out, err := sessionRetire(ctx, s.actx, tr.Action{Action: "v3_op_snapshot_delete", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": oldest}})
 		if err != nil {
 			return done, fmt.Errorf("delete %s: %w", oldest, err)
@@ -1240,6 +1252,38 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 		}
 	}
 	return done, nil
+}
+
+// observeBeforeDelete takes the typed observation of the volume a fallback
+// delete is placed against (v3_op_observe): "" when it answered ok and its
+// record of the volume holds a readable snapshot listing, else why not. An
+// error is the history's (the step stops).
+func (s *sessionRun) observeBeforeDelete(ctx context.Context) (string, error) {
+	h := s.actx.History
+	from := h.NextSeq()
+	out, err := sessionObserve(ctx, s.actx, tr.Action{Action: "v3_op_observe", Node: s.c.node, Params: map[string]string{"volume": s.c.volume}})
+	to := h.NextSeq()
+	if err != nil {
+		return err.Error(), nil
+	}
+	if o := out["value"]; o != tr.OutcomeOK {
+		return "it answered " + sessionOutcomeOf(out), nil
+	}
+	rs, rerr := randomrun.ObservedWithin(h, randomrun.VerbObserve, s.c.volume, from, to)
+	switch {
+	case rerr != nil:
+		return "", fmt.Errorf("the observation before a delete: %w", rerr)
+	case len(rs) == 0:
+		return "no observation record", nil
+	}
+	r := rs[len(rs)-1].Result
+	if e, bad := r["snapshots_error"]; bad && e != nil {
+		return fmt.Sprint("its snapshot listing is unreadable: ", e), nil
+	}
+	if _, ok := sessionNames(r["snapshots"]); !ok {
+		return "it holds no snapshot listing", nil
+	}
+	return "", nil
 }
 
 // cycle is one checkpoint: the guest sync, the snapshot, the retirements,
