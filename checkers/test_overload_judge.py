@@ -54,6 +54,11 @@ class Seed:
         key = ('op', self.n + 1)
         self._add(t, {'kind': 'invoke', 'client': 'c1', 'op': op, 'verb': verb, 'volume': volume, 'args': dict(args or {})}, key=key)
         if lat is not None:
+            result = dict(result or {})
+            if outcome == 'ok' and verb in ('read', 'write'):
+                if verb + '_ns_unread' not in result:
+                    result.setdefault(verb + '_ns', lat)
+                result.setdefault(verb + '_wait_ns', lat)
             self._add(t + lat, {'kind': 'complete', 'client': 'c1', 'op': op, 'verb': verb, 'volume': volume,
                                 'outcome': outcome, 'result': dict(result or {})}, of=key)
 
@@ -138,7 +143,8 @@ class SnapshotSettlement(unittest.TestCase):
         ops = oj.product_ops([L1_NO_PROGRESS_INVOKE, L1_NO_PROGRESS_ANSWER, retry, answer])
         lo, hi = 11372000000000, 11378000000000
         settled = oj.settle_snapshot_replays(ops, lo, hi)
-        self.assertEqual(oj.ok_latencies(settled, lo, hi),
+        self.assertEqual({kind: [wall for wall, _, _ in samples]
+                          for kind, samples in oj.ok_latency_records(settled, lo, hi).items()},
                          {'snapshot': [answer['mono_ns'] - L1_NO_PROGRESS_INVOKE['mono_ns']]})
 
 
@@ -327,7 +333,7 @@ class Red(unittest.TestCase):
 
     def latency_line(self, out, kind):
         rx = re.compile(r'^latency of %s: p99 [0-9.]+ ms against the baseline p99 [0-9.]+ ms \(bound 10 x = ([0-9.]+) ms\); '
-                        r'n (\d+) ok completions, (\d+) over the bound$' % kind)
+                        r'n (\d+) ok completions, (\d+) over the bound;' % kind)
         line = out['lines']['L3']
         hits = [m for t in line['findings'] + line.get('notes', []) for m in [rx.match(t)] if m]
         self.assertEqual(len(hits), 1, line)
@@ -1899,6 +1905,64 @@ class FencedProbeDeclaration(unittest.TestCase):
         self.assertTrue(any(str(x).startswith('declared not ok (expect not_ok) answered ok: write v001') for x in v['findings']), v)
         self.assertEqual(self.fence(recs)['verdict'], 'FAIL', self.fence(recs))
 
+
+class L3DeviceCommandLatency(unittest.TestCase):
+    def load(self, kind='read', fast=20 * MS, slow=None, missing=0, baseline_missing=0, slow_wall=False):
+        seed = Seed()
+        for window, absent in ((BASE, baseline_missing), (STEP2X, missing)):
+            for j in range(100):
+                is_2x = window == STEP2X
+                own = (slow if slow is not None and j < 2 else fast) if is_2x else 7 * MS
+                wall = (3 * S if j < 2 else 30 * MS) if is_2x and slow_wall else max(30 * MS, own)
+                res = {}
+                if kind in ('read', 'write'):
+                    res[kind + '_wait_ns'] = wall - MS
+                    if j < absent:
+                        res[kind + '_ns_unread'] = 'test node timestamp unavailable'
+                    else:
+                        res[kind + '_ns'] = own
+                seed.op(window[0] + (j + 1) * 2 * S, kind, 'v001', wall, result=res,
+                        op='Guest.Read' if kind == 'read' else 'HolderInterface.Commit')
+        history = seed.records()
+        return oj.l3(history, *STEP2X, '2x', [], (history, BASE))
+
+    def test_fast_device_ignores_slow_harness(self):
+        out = self.load(slow_wall=True)
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertTrue(any('harness slow' in f and '2 over' in f for f in out['findings']), out)
+        self.assertTrue(any('io_wait' in f for f in out['findings']), out)
+
+    def test_write_uses_its_own_declared_time(self):
+        out = self.load(kind='write', slow_wall=True)
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertTrue(any('judged write_ns' in f for f in out['findings']), out)
+
+    def test_slow_device_fails(self):
+        out = self.load(slow=100 * MS)
+        self.assertEqual(out['verdict'], 'FAIL', out)
+        self.assertTrue(any('read_ns' in f and 'p99 100.000 ms' in f and 'seq ' in f for f in out['findings']), out)
+
+    def test_more_than_five_percent_missing_is_unknown(self):
+        out = self.load(missing=6)
+        self.assertEqual(out['verdict'], 'UNKNOWN', out)
+        self.assertTrue(any('6 of 100' in f for f in out['findings']), out)
+
+    def test_few_missing_are_excluded_and_counted(self):
+        out = self.load(missing=3)
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertTrue(any('n 97' in f and '3 of 100' in f for f in out['findings']), out)
+
+    def test_never_mixes_device_and_wall_samples(self):
+        for params in ({'missing': 100}, {'baseline_missing': 100}):
+            with self.subTest(params=params):
+                out = self.load(**params)
+                self.assertEqual(out['verdict'], 'UNKNOWN', out)
+                self.assertTrue(any('100 of 100' in f for f in out['findings']), out)
+
+    def test_cut_uses_wall(self):
+        out = self.load(kind='cut', slow=350 * MS)
+        self.assertEqual(out['verdict'], 'FAIL', out)
+        self.assertTrue(any('latency of cut' in f and 'wall' in f and 'seq ' in f for f in out['findings']), out)
 
 
 if __name__ == '__main__':
