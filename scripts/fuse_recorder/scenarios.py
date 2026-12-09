@@ -9,15 +9,25 @@ minimums stay in the judge, not here.
 """
 SIZE = 4096
 
-ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10']
+ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10', 'FC11']
 
 P = {
-    'reps': {'FC1': 5, 'FC2': 5, 'FC3': 30, 'FC4': 3, 'FC5': 3, 'FC6': 5, 'FC7': 2, 'FC8': 2, 'FC9': 3, 'FC10': 2},
+    'reps': {'FC1': 5, 'FC2': 5, 'FC3': 30, 'FC4': 3, 'FC5': 3, 'FC6': 5, 'FC7': 2, 'FC8': 2, 'FC9': 3, 'FC10': 2,
+             'FC11': 3},
     'ttl': 60,              # -cacheMetaTtlSec of every mount
     'fc3_poll_s': 0.05,     # B's reopen interval
     'fc3_limit_s': 75,      # give up on one repetition (ttl + margin)
     'fc7_cut_s': 20,        # rule: >= 15
-    'fc8_cut_s': 36,        # rule: >= 30
+    'fc8_cut_s': 42,        # rule: >= 40
+    'fc8_lease_s': 6.5,     # the leased arm: the cut after A's lock (rule: >= 6 s)
+    'fc8_fresh_idle_s': 32,  # the fresh arm: A holds no lock this long before its lock (rule: 30 s)
+    'fc8_b_after_s': 5,     # B's blocking lock this long into the cut (rule: within 10 s)
+    'fc8_after_s': 5,       # after A's release, B's lock is given this long before its agent is replaced
+    'fc11_w': [13, 14, 15, 16],  # s from A's unlock to its next lock (rule)
+    'fc11_hold_s': 6.5,     # A's first lock held this long (rule: >= 6 s)
+    'fc11_try_s': 6,        # B's non-blocking attempts for this long (rule)
+    'fc11_try_poll_s': 0.25,  # and this far apart (rule)
+    'fc11_log_pattern': 'lost to another session',
     'fc3_delay_ms': 200,    # the delayed arm: added on B's path to the filer's gRPC port
     'fc9_cuts': [['none', 10], ['reset', 10], ['reset', 3], ['drop', 10]],   # [mechanism, length s], each reps times; none = control
     'fc9_after_s': 2.5,     # rule: >= 2
@@ -224,36 +234,90 @@ def fc7(r):
 
 
 def fc8(r):
+    """FUSE-JUDGE r3: two arms, reps each. fresh: A has held no lock for
+    fc8_fresh_idle_s (> 30 s), locks and is cut at once; leased: A locks and
+    is cut fc8_lease_s (> 6 s) later. The cut lasts fc8_cut_s (>= 40 s);
+    B's blocking lock is invoked fc8_b_after_s into it (rule: within 10 s)
+    and is not waited for: still pending at the uncut is the row's 8a FAIL.
+    After the uncut A writes, syncs, unlocks and closes."""
     r.mounts(('dlm',))
     r.mkdir('/fc8')
     rec = r.rec
     rng = [0, SIZE]
-    for i in range(r.p['reps']['FC8']):
-        path = '/fc8/f%d' % i
-        r.create('A', path)
-        oa = r.open('A', path)
-        if not oa.ok or not rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
-            continue
-        t0 = rec.clock.now()
-        if not rec.fault('A', 'cut').ok:
-            continue
-        rec.sleep(r.p['fc8_cut_s'] / 6)
-        ob = r.open('B', path, timeout_s=r.p['block_s'])
-        lb = rec.start('B', 'lock', handle=r.h(ob), range=rng) if ob.ok else None
-        if lb is not None:
-            rec.wait(lb, r.p['block_s'])
-        rest = r.p['fc8_cut_s'] - (rec.clock.now() - t0) / 1e9
-        if rest > 0:
-            rec.sleep(rest)
-        rec.fault('A', 'uncut')
-        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
-        rec.do('A', 'fsync', handle=r.h(oa))
-        rec.do('A', 'unlock', handle=r.h(oa), range=rng)
-        rec.do('A', 'close', handle=r.h(oa))
-        if lb is not None and lb.done.is_set():
-            rec.do('B', 'unlock', handle=r.h(ob), range=rng)
+    released = None                     # when A last released a lock
+    for arm in ('fresh', 'leased'):
+        for i in range(r.p['reps']['FC8']):
+            path = '/fc8/%s%d' % (arm, i)
+            r.create('A', path)
+            oa = r.open('A', path)
+            if not oa.ok:
+                continue
+            if arm == 'fresh' and released is not None:
+                rest = r.p['fc8_fresh_idle_s'] - (rec.clock.now() - released) / 1e9
+                if rest > 0:
+                    rec.sleep(rest)
+            if not rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
+                continue
+            if arm == 'leased':
+                rec.sleep(r.p['fc8_lease_s'])
+            t0 = rec.clock.now()
+            if not rec.fault('A', 'cut').ok:
+                continue
+            rec.sleep(r.p['fc8_b_after_s'])
+            ob = r.open('B', path, timeout_s=r.p['block_s'])
+            lb = rec.start('B', 'lock', handle=r.h(ob), range=rng) if ob.ok else None
+            rest = r.p['fc8_cut_s'] - (rec.clock.now() - t0) / 1e9
+            if rest > 0:
+                rec.sleep(rest)
+            rec.fault('A', 'uncut')
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+            rec.do('A', 'fsync', handle=r.h(oa))
+            rec.do('A', 'unlock', handle=r.h(oa), range=rng)
+            rec.do('A', 'close', handle=r.h(oa))
+            released = rec.clock.now()
+            if lb is not None:
+                rec.wait(lb, r.p['fc8_after_s'])
+                if lb.done.is_set() and lb.ok:
+                    rec.do('B', 'unlock', handle=r.h(ob), range=rng)
+                    rec.do('B', 'close', handle=r.h(ob))
+            rec.fresh_agents()             # a lock still waiting must not hold the next repetition
+
+
+def fc11(r):
+    """FUSE-JUDGE r3 FC-11, no fault: for each W of fc11_w, reps times: A
+    locks, holds fc11_hold_s (> 6 s), unlocks; W s after the unlock A locks
+    again; B tries a non-blocking lock every fc11_try_poll_s for fc11_try_s
+    (stopping at a grant); A unlocks; the filer's log is read for its
+    "lost to another session" lines."""
+    r.mounts(('dlm',))
+    r.mkdir('/fc11')
+    rec = r.rec
+    rng = [0, SIZE]
+    pat = r.p['fc11_log_pattern']
+    rec.filer_log(pat)                  # the lines before this row are not FC-11's
+    for w in r.p['fc11_w']:
+        for i in range(r.p['reps']['FC11']):
+            path = '/fc11/w%s-%d' % (w, i)
+            r.create('A', path)
+            oa, ob = r.open('A', path), r.open('B', path)
+            if not (oa.ok and ob.ok) or not rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
+                continue
+            rec.sleep(r.p['fc11_hold_s'])
+            if not rec.do('A', 'unlock', handle=r.h(oa), range=rng).ok:
+                continue
+            rec.sleep(w)
+            if rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
+                end, got = rec.clock.now() + int(r.p['fc11_try_s'] * 1e9), False
+                while rec.clock.now() < end and not got:
+                    got = rec.do('B', 'trylock', handle=r.h(ob), range=rng).ok
+                    if not got:
+                        rec.sleep(r.p['fc11_try_poll_s'])
+                rec.do('A', 'unlock', handle=r.h(oa), range=rng)
+                if got:
+                    rec.do('B', 'unlock', handle=r.h(ob), range=rng)
+            rec.do('A', 'close', handle=r.h(oa))
             rec.do('B', 'close', handle=r.h(ob))
-        rec.fresh_agents()             # a lock still waiting must not hold the next repetition
+            rec.filer_log(pat)
 
 
 def fc9_poll(r, d, at_least_s):
@@ -370,16 +434,17 @@ def fc10(r):
 
 
 DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
-           'FC10': fc10}
+           'FC10': fc10, 'FC11': fc11}
 
 
 def cases_planned(row, p):
     """How many cases the row's driver builds: FC3 one per repetition in
     each of its two arms, FC9 one per repetition of each cut case (the
     control included), FC10 one per repetition of each arm in each mode,
+    FC8 one per repetition of each arm, FC11 one per repetition of each W,
     the others one per repetition."""
     n = p['reps'][row]
-    return n * 2 if row == 'FC3' else n * len(p['fc9_cuts']) if row == 'FC9' else n * 4 if row == 'FC10' else n
+    return {'FC3': n * 2, 'FC8': n * 2, 'FC9': n * len(p['fc9_cuts']), 'FC10': n * 4, 'FC11': n * len(p['fc11_w'])}.get(row, n)
 
 
 def run(rec, rows, params=None):

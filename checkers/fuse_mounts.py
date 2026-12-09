@@ -65,10 +65,12 @@ import sys
 KINDS = {'invoke', 'complete', 'end', 'row'}
 COMMIT = re.compile(r'^[0-9a-f]{7,40}$')
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
-               'chmod', 'mkdir', 'rmdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore', 'sub_delay'}
+               'chmod', 'mkdir', 'rmdir', 'lock', 'trylock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore',
+               'sub_delay'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
-HANDLE_VERBS = {'read', 'write', 'fsync', 'close', 'lock', 'unlock'}
+RUNNER_READS = {'filer_log'}   # the filer's own log, read by the runner (FC-11's "lost to another session" lines)
+HANDLE_VERBS = {'read', 'write', 'fsync', 'close', 'lock', 'trylock', 'unlock'}
 SPECIAL = {'zeros', 'undecodable'}
 NAME_OPS = {'unlink': ('path',), 'rmdir': ('path',), 'mkdir': ('path', 'mode'), 'rename': ('path', 'to'),
             'chmod': ('path', 'mode')}
@@ -149,7 +151,7 @@ def read_history(lines):
             continue
         if r['kind'] == 'invoke':
             v = r.get('verb')
-            if v not in MOUNT_VERBS | FILER_VERBS | RUNNER_FAULTS:
+            if v not in MOUNT_VERBS | FILER_VERBS | RUNNER_FAULTS | RUNNER_READS:
                 raise Malformed('seq %d: verb %r' % (n, v))
             if v in MOUNT_VERBS and not r.get('client'):
                 raise Malformed('seq %d: %s without its mount (client)' % (n, v))
@@ -197,6 +199,9 @@ def validate(ops):
         if o.ok and o.verb in ('stat', 'lookup', 'filer_lookup') and not all(
                 isinstance(o.res.get(k), int) and not isinstance(o.res.get(k), bool) for k in ('size', 'mode')):
             raise Malformed('%s: an ok %s without size and mode' % (where, o.verb))
+        if o.ok and o.verb == 'filer_log' and not (isinstance(o.res.get('lines'), list)
+                                                  and all(isinstance(n, str) for n in o.res['lines'])):
+            raise Malformed('%s: an ok filer_log without a lines list' % where)
         if o.verb == 'write':
             if a['tag'] in tags:
                 raise Malformed('%s: write tag %s used twice' % (where, a['tag']))
@@ -696,15 +701,35 @@ def fc7(h):
     return r.result('FC7')
 
 
-def fc8(h):
-    """The operations judged are those of A on the locked handle invoked
-    after the uncut's completion (so after B's lock, which completed
-    during the cut). A failure while the link is cut is a failure of the
-    link, not news of the lock. Preconditions: A is idle on that handle
-    from before the cut to the uncut's completion (no operation invoked
-    in that span, none in flight when the cut is invoked); after the
-    uncut A writes, syncs, then unlocks."""
+def fc8_arm_of(h, la, cut):
+    """FUSE-JUDGE r3: 'leased' if the cut was invoked at least 6 s after A's
+    lock completed; 'fresh' if it was invoked within 1 s of it and A held no
+    lock on any file in the 30 s before this lock; else None."""
+    gap = cut.t0 - la.t1
+    if gap >= 6 * S:
+        return 'leased'
+    if gap > S:
+        return None
+    for o in h.ops:
+        if o.verb not in ('lock', 'trylock') or o.client != la.client or o is la or not before(o, la) or not o.ok:
+            continue
+        hd = h.handle_of(o)
+        end = next((x for x in hd['ops'] if x.verb in ('unlock', 'close') and before(o, x)), None)
+        if end is None or end.t0 > la.t0 - 30 * S:
+            return None
+    return 'fresh'
+
+
+def fc8_arm(h, arm):
+    """One arm of FC-8 (FUSE-JUDGE r3). 8a, released: B's blocking lock,
+    invoked within 10 s of the cut's completion, completes ok within 25 s of
+    it; a lock still pending, or granted later, is a FAIL (rule 2's
+    exception), not a missing case. 8b, told, judged only when 8a holds:
+    some operation of A on its handle invoked after the uncut's completion
+    fails. Preconditions as r2: A idle on that handle from the cut to the
+    uncut's completion; after the uncut A writes, syncs, then unlocks."""
     r = Row(h)
+    grants = []
     for la in h.ops:
         if la.verb != 'lock' or not la.ok:
             continue
@@ -712,39 +737,133 @@ def fc8(h):
         if fa is None or 'dlm' not in fa:
             continue
         hd = h.handle_of(la)
-        for cut, uncut in cut_window(h, la.client, 'link', 30):
-            if not before(la, cut):
+        for cut, uncut in cut_window(h, la.client, 'link', 40):
+            if not before(la, cut) or fc8_arm_of(h, la, cut) != arm:
                 continue
-            lb = [o for o in h.ops if o.verb == 'lock' and o.client != la.client and o.ok and before(cut, o) and before(o, uncut)
+            lb = [o for o in h.ops if o.verb == 'lock' and o.client != la.client and before(cut, o) and o.t0 - cut.t1 <= 10 * S
                   and h.handle_of(o)['open'].path == hd['open'].path and o.args.get('range') == la.args.get('range')
                   and 'dlm' in (h.flags(o.client, o) or ())]
             if not lb:
                 continue
-            # idle from before the cut to the uncut's completion: nothing invoked in that span, nothing in flight across the cut
+            lb = lb[0]
             during = [o for o in hd['ops'] if overlaps(o, cut.t0, uncut.t1)]
             if during:
-                r.unknown('FC8: %r on the locked handle was invoked or in flight between the cut and the uncut completion' % during[0])
+                r.unknown('FC8 %s: %r on the locked handle was invoked or in flight between the cut and the uncut completion'
+                          % (arm, during[0]))
                 continue
+            if h.undeclared(la.t0, uncut.t1, {cut.seq}):   # the cut lasts >= 40 s: 8a's 25 s lie inside it
+                r.unknown('FC8 %s: an undeclared fault overlaps the case' % arm)
+                continue
+            r.judge((la.seq, cut.seq))
+            granted = lb.ok and lb.t1 - cut.t1 <= 25 * S
+            grants.append(round((lb.t1 - cut.t1) / 1e9, 3) if lb.ok else None)
+            if not granted:
+                r.f.append('FC8 %s: %s held the lock (seq %d) and was cut (seq %d); %s\'s lock (seq %d) %s: not released within 25 s'
+                           % (arm, la.client, la.seq, cut.seq, lb.client, lb.seq,
+                              'is still pending' if lb.pending else 'failed with %s' % lb.err if lb.failed
+                              else 'was granted %.1f s after the cut' % ((lb.t1 - cut.t1) / 1e9)))
+                continue
+            # 8b, judged only when 8a holds; its own precondition (FUSE-JUDGE r3 at 6aac8fdb): after the uncut A
+            # writes and syncs under its lock, then unlocks
             after = [o for o in hd['ops'] if before(uncut, o)]
             verbs = [o.verb for o in after]
             w = verbs.index('write') if 'write' in verbs else None
             f = verbs.index('fsync', w) if w is not None and 'fsync' in verbs[w:] else None
             if f is None or 'unlock' not in verbs[f:]:
-                r.unknown('FC8: after the uncut %s did not write, sync and then unlock on its handle' % la.client)
+                r.unknown('FC8 %s: after the uncut %s did not write, sync and then unlock on its handle: 8b not judged'
+                          % (arm, la.client))
                 continue
             if any(o.pending for o in after):
-                r.unknown('FC8: an operation of %s after the uncut pending' % la.client)
+                r.unknown('FC8 %s: an operation of %s after the uncut pending: 8b not judged' % (arm, la.client))
                 continue
             if h.undeclared(la.t0, max(o.t1 for o in after), {cut.seq}):
-                r.unknown('FC8: an undeclared fault overlaps the case')
+                r.unknown('FC8 %s: an undeclared fault overlaps the case: 8b not judged' % arm)
                 continue
-            r.judge((la.seq, cut.seq))
-            told = [o for o in after if before(lb[0], o) and o.failed]
-            if not told:
-                r.f.append('FC8: %s held the lock (seq %d), was cut %.1f s, %s took it (seq %d); every later operation of %s '
+            if not [o for o in after if o.failed]:
+                r.f.append('FC8 %s: %s held the lock (seq %d), was cut %.1f s, %s took it (seq %d); every later operation of %s '
                            'answered ok, the unlock included: %s was never told'
-                           % (la.client, la.seq, (uncut.t0 - cut.t1) / 1e9, lb[0].client, lb[0].seq, la.client, la.client))
-    return r.result('FC8')
+                           % (arm, la.client, la.seq, (uncut.t0 - cut.t1) / 1e9, lb.client, lb.seq, la.client, la.client))
+    if grants:
+        r.numbers['cut_to_grant_s'] = grants
+    return r
+
+
+def fc8(h):
+    """FC-8 judged per arm (leased, fresh); the row is the worst."""
+    by = {arm: fc8_arm(h, arm).result('FC8 %s' % arm) for arm in ('leased', 'fresh')}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
+
+
+def fc11(h):
+    """FUSE-JUDGE r3 FC-11, mutual exclusion with both mounts connected. A
+    case: A's dlm lock (the first) held at least 6 s and unlocked ok; its
+    next lock on the same handle and range (the second) completed ok W s
+    after that unlock completed, 12.5 <= W < 16.5; B's non-blocking lock
+    attempts, from a mount with -dlm, on the same path and range after the
+    second lock completed; unless one is ok, the first invoked within 0.5 s
+    of that lock, at most 0.5 s apart, the last at least 5 s after it, and
+    each failure EAGAIN or EACCES (anything else: UNKNOWN);
+    A's unlock invoked after B's last attempt completed, nothing else of A
+    on that handle in between; no fault window. FAIL: an attempt of B,
+    invoked after A's second lock completed and completed before A's unlock
+    was invoked, is ok. Recorded per case: W, the time from A's second lock
+    to B's grant, and the filer's "lost to another session" lines read
+    after the case."""
+    r = Row(h)
+    rec = []
+    for l2 in h.ops:
+        if l2.verb != 'lock' or not l2.ok or 'dlm' not in (h.flags(l2.client, l2) or ()):
+            continue
+        hd = h.handle_of(l2)
+        mine = hd['ops']
+        prev = [o for o in mine if before(o, l2) and o.verb in ('lock', 'unlock')]
+        if len(prev) < 2 or prev[-1].verb != 'unlock' or prev[-2].verb != 'lock':
+            continue
+        l1, u1 = prev[-2], prev[-1]
+        if not (l1.ok and u1.ok and l1.args.get('range') == l2.args.get('range') == u1.args.get('range')):
+            continue
+        if u1.t0 - l1.t1 < 6 * S:
+            continue
+        w = (l2.t1 - u1.t1) / 1e9
+        if not 12.5 <= w < 16.5:
+            continue
+        u2 = next((o for o in mine if before(l2, o)), None)
+        if u2 is None or u2.verb != 'unlock':
+            continue
+        path, rng = hd['open'].path, l2.args.get('range')
+        tries = [o for o in h.ops if o.verb == 'trylock' and o.client != l2.client and before(l2, o)
+                 and 'dlm' in (h.flags(o.client, o) or ())           # a lock without -dlm is local: says nothing
+                 and h.handle_of(o)['open'].path == path and o.args.get('range') == rng and o.t0 < u2.t0]
+        if not tries:
+            continue
+        if not before(tries[-1], u2):
+            r.unknown('FC11 %s: B\'s attempt %r not completed before A\'s unlock was invoked' % (path, tries[-1]))
+            continue
+        if h.undeclared(l1.t0, u2.t1, set()):
+            r.unknown('FC11 %s: a fault window overlaps the case' % path)
+            continue
+        ok = [o for o in tries if o.ok]   # a grant is the finding whatever the other attempts did
+        odd = [o for o in tries if o.failed and o.err not in ('EAGAIN', 'EACCES')]
+        if odd and not ok:   # only EAGAIN or EACCES says "held by another"
+            r.unknown('FC11 %s: B\'s attempt %r failed with %s' % (path, odd[0], odd[0].err))
+            continue
+        gaps = [b.t0 - a.t0 for a, b in zip(tries, tries[1:])]
+        if not ok and (tries[0].t0 - l2.t1 > S // 2 or any(g > S // 2 for g in gaps) or tries[-1].t0 - l2.t1 < 5 * S):
+            r.unknown('FC11 %s: B\'s attempts do not cover the sweep (the first within 0.5 s of A\'s second lock, '
+                      'at most 0.5 s apart, the last at least 5 s after it)' % path)
+            continue
+        r.judge(l2.seq)
+        log = next((o for o in h.ops if o.verb == 'filer_log' and before(u2, o)), None)
+        lost = len(log.res.get('lines') or []) if log is not None and log.ok else None
+        rec.append([path, round(w, 3), round((ok[0].t1 - l2.t1) / 1e9, 3) if ok else None, lost])
+        if ok:
+            r.f.append('FC11 %s: A held the lock (second lock seq %d, %.1f s after its unlock) and B\'s attempt (seq %d) was granted '
+                       '%.2f s later, both mounts connected: two holders' % (path, l2.seq, w, ok[0].seq, (ok[0].t1 - l2.t1) / 1e9))
+    if rec:   # [path, W, A's second lock to B's grant (None: never), the filer's "lost" lines after the case]
+        r.numbers['cases'] = rec
+    return r.result('FC11')
 
 
 def dir_changes(h, b, d, cut, rest):
@@ -954,7 +1073,7 @@ def fc10(h):
 
 
 CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
-            'FC10': fc10}
+            'FC10': fc10, 'FC11': fc11}
 
 
 def planned(lines):
