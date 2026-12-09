@@ -257,6 +257,10 @@ func drainVolume(ctx context.Context, actx *tr.ActionContext, node, vol string, 
 			if err != nil {
 				return fmt.Errorf("v3_op_snapshot_delete %s %s: %w", vol, name, err)
 			}
+			if out["outcome"] == "not_sent" {
+				dv.deletes["not_sent"]++
+				break
+			}
 			key, code, err := answer("snapshot_delete", name, out["value"])
 			if err != nil {
 				return err

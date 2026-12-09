@@ -159,7 +159,7 @@ func TestDetachedWaiterThatCannotMoveRunsNothing(t *testing.T) {
 	tmp := t.TempDir()
 	var at []string
 	var mu sync.Mutex
-	declared.SetOpLeaves(func(string) (declared.OpLeaf, error) {
+	declared.SetOpLeaves(func(string, time.Duration) (declared.OpLeaf, error) {
 		return declared.OpLeaf{Dir: tmp + "/not-a-cgroup", End: func(a string) { mu.Lock(); at = append(at, a); mu.Unlock() }}, nil
 	})
 	t.Cleanup(func() { declared.SetOpLeaves(nil) })

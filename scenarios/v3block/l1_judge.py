@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the unchanged overload judge with the reviewed L-1 BUSY exception."""
+"""Run the overload judge with the reviewed L-1 BUSY exception."""
 
 import argparse
 import json
@@ -58,14 +58,24 @@ def step_l4(records, step, lo, hi):
 
 def require_latency(line, records, lo, hi, baseline, product_dir=oj.DEFAULT_PRODUCT):
     ops = oj.product_ops(records)
-    base = oj.settled_latencies(ops, *baseline[1], product_dir) if baseline else {}
-    rated = oj.settled_latencies(ops, lo, hi, product_dir)
-    missing = [f"required latency of {verb}: {len(base.get(verb, []))} baseline OK, "
-               f"{len(rated.get(verb, []))} 2x OK (need {oj.MIN_BASELINE} and 1)"
-               for verb in REQUIRED_LATENCY
-               if len(base.get(verb, [])) < oj.MIN_BASELINE or not rated.get(verb)]
+    base = oj.settled_latency_records(ops, *baseline[1], product_dir) if baseline else {}
+    rated = oj.settled_latency_records(ops, lo, hi, product_dir)
+    parts = oj.latency_parts(product_dir)
+
+    def count(samples, verb):
+        field = parts.get(verb, {}).get("io")
+        return sum(not field or oj.duration(result, field) is not None
+                   for _, _, result in samples.get(verb, []))
+
+    missing = []
+    for verb in REQUIRED_LATENCY:
+        before, after = count(base, verb), count(rated, verb)
+        if before < oj.MIN_BASELINE or not after:
+            missing.append(f"required latency of {verb}: {before} usable baseline OK, "
+                           f"{after} usable 2x OK (need {oj.MIN_BASELINE} and 1)")
     if missing:
-        return oj.line(oj.worst([line["verdict"], oj.UNKNOWN]), line["findings"] + missing)
+        return {**line, "verdict": oj.worst([line["verdict"], oj.UNKNOWN]),
+                "findings": line["findings"] + missing}
     return line
 
 

@@ -1814,6 +1814,11 @@ const cutProbeIOSeconds = 10
 // device action's each list) and its attempts (a declared rerun's, with
 // their pauses). An action or a list it cannot bound states none.
 func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
+	if reconnectBoundWrite(o.Action, o.Params) {
+		// The static cut admission budget cannot know the run's reconnect
+		// window. The runner heals an open cut before issuing this write.
+		return 0, false
+	}
 	var a *declared.Action
 	for i := range blockActions.File.Actions {
 		if blockActions.File.Actions[i].Action == o.Action {
@@ -1841,6 +1846,15 @@ func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
 			d += time.Duration(a.Retry.Replay.WithinSeconds) * time.Second
 		}
 		total += d
+	}
+	if o.Action == "v3_op_delete" || o.Action == "v3_op_snapshot_delete" {
+		// Budget one preflight read even if stepBound already budgets a
+		// pre-delete observation: that read can have an unusable listing.
+		observe, err := runnerDeadline("v3_op_observe", nil)
+		if err != nil || observe <= 0 {
+			return 0, false
+		}
+		total += observe
 	}
 	return total, total > 0
 }

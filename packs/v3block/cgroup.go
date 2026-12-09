@@ -526,6 +526,27 @@ func cgroupEscapes(h cgroupOS, d string, mounts []string) error {
 		if err != nil {
 			return fmt.Errorf("the processes of %s: %w", p, err)
 		}
+		if len(pids) > 0 && p != sup {
+			// A run leaf is made (mkdir), then marked live, then given its
+			// child: one made live between the check above and this read
+			// holds the run's own child. Look again: live now is ours; gone
+			// now was torn down (a leaf is removed only empty); still there
+			// and not live is a cgroup the run does not hold.
+			if ours(p) {
+				return nil
+			}
+			again, err := h.Procs(p)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("the processes of %s: %w", p, err)
+			}
+			if ours(p) {
+				return nil
+			}
+			pids = again
+		}
 		for _, pid := range pids {
 			if p == sup && pid == self {
 				continue // the runner

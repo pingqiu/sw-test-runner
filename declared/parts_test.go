@@ -155,6 +155,18 @@ func TestDeviceIOPartsTimed(t *testing.T) {
 	if wait < write {
 		t.Fatalf("write_wait_ns %v < write_ns %v", wait, write)
 	}
+	// The wait's own parts (io_wait split): the launch call, the polls and
+	// the slowest poll call (runner clock), and on the node's one clock the
+	// waiter's start after the launch and the poll that saw rc after the
+	// waiter's end. Each lies inside the wait.
+	launch, slowest := nsOf(t, res, "write_wait_launch_ns"), nsOf(t, res, "write_wait_slowest_poll_ns")
+	startDelay, seenDelay := nsOf(t, res, "write_wait_start_delay_ns"), nsOf(t, res, "write_wait_seen_delay_ns")
+	if polls, ok := res["write_wait_polls"].(float64); !ok || polls < 1 {
+		t.Fatalf("write_wait_polls %#v", res["write_wait_polls"])
+	}
+	if launch+slowest > wait || startDelay > wait || seenDelay > wait {
+		t.Fatalf("a part of the wait exceeds it: launch %v slowest poll %v start delay %v seen delay %v, wait %v", launch, slowest, startDelay, seenDelay, wait)
+	}
 	if span := time.Duration(done.MonoNs - invokeOf(t, rs).MonoNs); resolve+before+wait+after > span {
 		t.Fatalf("the parts %v exceed the operation %v", resolve+before+wait+after, span)
 	}
@@ -236,6 +248,15 @@ func TestDeviceIOPartsWriteIsTheNodesRunNotTheWait(t *testing.T) {
 	}
 	if wait := nsOf(t, done.Result, "write_wait_ns"); wait < 250*time.Millisecond {
 		t.Fatalf("write_wait_ns %v below the held polls' 250ms", wait)
+	}
+	// The held polls are counted (one every 10 ms poll for 250 ms), and the
+	// node clock this witness rewrites to 2023 says nothing: no delay is
+	// computed from it, the reason is recorded instead.
+	if polls, ok := done.Result["write_wait_polls"].(float64); !ok || polls < 5 {
+		t.Fatalf("write_wait_polls %#v for 250ms of held polls", done.Result["write_wait_polls"])
+	}
+	if _, ok := done.Result["write_wait_start_delay_ns"]; ok || done.Result["write_wait_clock_unread"] == nil {
+		t.Fatalf("a delay from a rewritten node clock: %v", done.Result)
 	}
 }
 

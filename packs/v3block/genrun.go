@@ -37,8 +37,8 @@ import (
 
 var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_create": blockActions.Handler("v3_op_create"), "v3_op_attach": blockActions.Handler("v3_op_attach"), "v3_op_write": probeSerial(blockActions.Handler("v3_op_write")), "v3_op_read": probeSerial(blockActions.Handler("v3_op_read")),
-	"v3_op_snapshot": blockActions.Handler("v3_op_snapshot"), "v3_op_snapshot_delete": blockActions.Handler("v3_op_snapshot_delete"), "v3_op_restore": blockActions.Handler("v3_op_restore"),
-	"v3_op_stop": blockActions.Handler("v3_op_stop"), "v3_op_move": blockActions.Handler("v3_op_move"), "v3_op_delete": blockActions.Handler("v3_op_delete"), "v3_op_observe": blockActions.Handler("v3_op_observe"),
+	"v3_op_snapshot": blockActions.Handler("v3_op_snapshot"), "v3_op_snapshot_delete": blockOperationHandler("v3_op_snapshot_delete"), "v3_op_restore": blockActions.Handler("v3_op_restore"),
+	"v3_op_stop": blockActions.Handler("v3_op_stop"), "v3_op_move": blockActions.Handler("v3_op_move"), "v3_op_delete": blockOperationHandler("v3_op_delete"), "v3_op_observe": blockActions.Handler("v3_op_observe"),
 	"v3_op_kill": blockActions.Handler("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_healthy": v3OpHealthy,
 	"v3_op_fault_apply_store": blockActions.Handler("v3_op_fault_apply_store"), "v3_op_fault_restore_store": blockActions.Handler("v3_op_fault_restore_store"),
 	// T8's network cut and uncut (the net_cut event kind).
@@ -76,6 +76,70 @@ func (m *blockModel) Place(action string, params map[string]string, before, afte
 
 var _ randomrun.Rerunner = (*blockModel)(nil)
 
+var volumeBaselineUnchanged = func() []string {
+	var checks struct {
+		Baseline struct {
+			Unchanged []string `json:"nonchanging_verbs"`
+		} `json:"volume_baseline"`
+	}
+	if err := json.Unmarshal(checksJSON, &checks); err != nil {
+		panic(fmt.Sprintf("v3block: invalid checks.json: %v", err))
+	}
+	if len(checks.Baseline.Unchanged) == 0 {
+		panic("v3block: missing volume_baseline.nonchanging_verbs in checks.json")
+	}
+	return checks.Baseline.Unchanged
+}()
+
+func deleteBaselineProblem(h *tr.History, volume string) string {
+	r, ok := h.BaselineObservation(volume, "observe", volumeBaselineUnchanged)
+	if !ok {
+		return "no current observation of the volume"
+	}
+	if problem := r.Result["snapshots_error"]; problem != nil {
+		return fmt.Sprint("snapshot listing is unreadable: ", problem)
+	}
+	switch names := r.Result["snapshots"].(type) {
+	case []string:
+		return ""
+	case []any:
+		if _, ok := sessionNames(names); ok {
+			return ""
+		}
+	}
+	return "observation has no readable snapshot listing"
+}
+
+func blockOperationHandler(name string) tr.ActionHandlerFunc {
+	handle := blockActions.Handler(name)
+	if name != "v3_op_delete" && name != "v3_op_snapshot_delete" {
+		return handle
+	}
+	observe := blockActions.Handler("v3_op_observe")
+	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		volume := opParam(act, actx, "volume")
+		if h := actx.History; h != nil && volume != "" && deleteBaselineProblem(h, volume) != "" {
+			observation := tr.Action{Action: "v3_op_observe", Node: act.Node, Params: map[string]string{"volume": volume}}
+			out, err := observe(ctx, actx, observation)
+			var why string
+			switch {
+			case err != nil:
+				why = err.Error()
+			case out["value"] != "observed":
+				why = fmt.Sprintf("observation answered %q", out["value"])
+			default:
+				why = deleteBaselineProblem(h, volume)
+			}
+			if why != "" {
+				err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "delete_preflight", Volume: volume,
+					Result: map[string]any{"action": name, "name": opParam(act, actx, "name"), "outcome": "not_sent", "reason": why}})
+				return map[string]string{"value": tr.OutcomeUnknown, "outcome": "not_sent", "reason": why}, err
+			}
+		}
+		return handle(ctx, actx, act)
+	}
+}
+
 // driven is the handler a SCRIPTED step runs (register.go): an action with a
 // declared rerun is re-issued by the same driver function as a random run
 // (randomrun.Attempts), its subject observed after each refused attempt
@@ -83,7 +147,7 @@ var _ randomrun.Rerunner = (*blockModel)(nil)
 // the declarations', not a list. The random run's handlers (genHandlers) are
 // the bare ones: its Runner re-issues.
 func driven(name string) tr.ActionHandlerFunc {
-	h := blockActions.Handler(name)
+	h := blockOperationHandler(name)
 	if blockActions.RequestArg(name) == "" {
 		return h
 	}

@@ -200,6 +200,7 @@ func TestBlockOpBound(t *testing.T) {
 	}{
 		{op("v3_op_write", "g1", "lbas", "3", "round", "r", "io_seconds", "10"), 40 * time.Second, true},
 		{op("v3_op_write", "g1", "lbas", "1 2 3", "round", "r"), 450 * time.Second, true},
+		{withRow(op("v3_op_write", "g1", "lbas", "3", "round", "r"), "fault.inop_write"), 0, false},
 		{op("v3_op_read", "g1", "lbas", "1 2"), 300 * time.Second, true},
 		{GenOp{Action: "v3_op_fault_restore_net", Params: map[string]string{}}, 10 * time.Second, true},
 		{GenOp{Action: "v3_op_healthy", Params: map[string]string{"wait_seconds": "95"}}, 155 * time.Second, true},

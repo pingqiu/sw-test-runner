@@ -31,7 +31,12 @@ func (x *Executor) opDeadline(s *scope, a *Action) time.Duration {
 		}
 		d += time.Duration(max(n, 0)) * time.Second
 	}
-	d -= a.ioShortening(s.params)
+	shortened := a.ioShortening(s.params)
+	d -= shortened
+	if a.IO != nil {
+		io := time.Duration(a.IO.RunnerDeadlineSeconds)*time.Second - shortened
+		d += max(s.reconnectWindow-io, 0)
+	}
 	if x.OpDeadline != nil {
 		d = x.OpDeadline(d)
 	}

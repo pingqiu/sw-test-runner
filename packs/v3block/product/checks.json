@@ -6,6 +6,10 @@
   "module": "product_block",
   "about": "The product's code for reading an observation and placing an operation from it: checkers/product_block.py, loaded by file (the checkers run under python -I)."
  },
+ "volume_baseline": {
+   "nonchanging_verbs": ["read", "write"],
+   "why": "A device read or write does not change the root, holder or state used for placement. A definite refusal also changed nothing. Any other operation on the volume may invalidate its observation."
+ },
  "c3_exemption": {"name": "release probe", "direction": "target_to_source", "verb": "release", "answer": "refused", "forced": "probe", "per_run": 1,
    "cite": "docs/standalone-deployment.md:915 (the release of a live restore target is refused: the probe's declared answer); per_run is the runner's own bound, one probe per run",
    "why": "one restore pair per run (only in a run with two or more pairs) is set aside by the generator for the release probe: the negative release of a live restore target on a stopped or reserved source (SD:696). Its source -> target direction is still required. Its target -> source direction cannot be judged with the probe: it needs the target written and read back on a serving source, and the probe needs the target unwritten with its source stopped or reserved (no attach after a stop). C3 exempts that one direction only when the release is DECLARED (its gen_step, written when the step is issued, before the answer, carries forced probe) AND the history shows the release answered refused, with no write to the target before it, the source stopped or reserved at it and never serving again after it, an attach answered unknown counting as serving (checkers/history_check.py release_probe_exempts). The declaration only narrows: a declared probe whose history fails these is not exempt, an undeclared release never is. More than per_run DECLARED probes in one run, or a probe mark recorded after its release completed, breaks this rule and is a violation. The verdict counts exempt_directions."},

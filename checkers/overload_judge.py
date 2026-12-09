@@ -63,7 +63,10 @@ step).
       operation kind (the verb), the p99 latency of its ok completions is at
       most LATENCY_RATIO x the baseline step's p99 of the same kind; a kind
       with fewer than MIN_BASELINE ok completions in the baseline is
-      UNKNOWN (no p99 to compare to). A verb in RATIO_EXEMPT is not bound
+      UNKNOWN (no p99 to compare to). L3 r1 uses the declared device io
+      duration and excludes missing measurements (over 5% in either step
+      is UNKNOWN). Other operations use elapsed wall time. Harness time
+      and recorded io_wait are reported separately. A verb in RATIO_EXEMPT is not bound
       by the ratio (snapshot_delete: an ok answer can include the holder's
       own 30 s resume of the operation); snapshot create has no in-product
       retry and stays bound.
@@ -816,12 +819,78 @@ def resources(recs, lo, hi, b, interval, restarting=None):
 
 # --- L3 ----------------------------------------------------------------------
 
-def ok_latencies(ops_, lo, hi):
+def ok_latency_records(ops_, lo, hi):
     out = {}
     for i, c in ops_:
         if in_window(i, lo, hi) and c is not None and c['outcome'] == 'ok':
-            out.setdefault(i['verb'], []).append(c['mono_ns'] - i['mono_ns'])
+            out.setdefault(i['verb'], []).append((c['mono_ns'] - i['mono_ns'], c['seq'], c.get('result') or {}))
     return out
+
+
+def latency_parts(product_dir):
+    with open(os.path.join(product_dir, 'actions.json'), encoding='utf-8') as f:
+        return {a['verb']: parts for a in json.load(f)['actions']
+                if a.get('kind') == 'device' and (parts := a.get('io', {}).get('parts', {})).get('io')}
+
+
+def duration(result, key):
+    value = result.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+def judge_latency(kind, baseline, measured, parts, fails, unknowns, notes):
+    own, wait = parts.get('io'), parts.get('io_wait')
+    before, during = [], []
+    missing = []
+    harness = []
+    for step, records, judged in (('baseline', baseline, before), ('2x', measured, during)):
+        overhead, waits = [], []
+        for wall, seq, result in records:
+            value = duration(result, own) if own else wall
+            if own and (waited := duration(result, wait)) is not None:
+                waits.append(waited)
+            if value is None:
+                continue
+            judged.append((value, seq))
+            if own:
+                overhead.append(wall - value)
+        missing.append(len(records) - len(judged))
+        if own:
+            harness.append(overhead)
+            text = 'harness of %s at %s (wall minus %s): ' % (kind, step, own)
+            text += ('p99 %.3f ms, max %.3f ms (n %d)' % (sc.pct(overhead, 0.99) / 1e6, max(overhead) / 1e6, len(overhead))
+                     if overhead else 'no paired samples')
+            if wait:
+                text += ('; io_wait (%s) p99 %.3f ms, max %.3f ms (n %d)' %
+                         (wait, sc.pct(waits, 0.99) / 1e6, max(waits) / 1e6, len(waits))
+                         if waits else '; io_wait (%s) unrecorded' % wait)
+            notes.append(text)
+    coverage = ('; missing %s: baseline %d of %d, 2x %d of %d' %
+                (own, missing[0], len(baseline), missing[1], len(measured))) if own else ''
+    basis = own or 'wall'
+    b99 = sc.pct([ns for ns, _ in before], 0.99)
+    if own and len(before) >= MIN_BASELINE and harness[1]:
+        bound = LATENCY_RATIO * b99
+        if sc.pct(harness[1], 0.99) > bound:
+            notes.append('harness slow: %s at 2x, %d over %.3f ms (wall minus %s)'
+                         % (kind, sum(ns > bound for ns in harness[1]), bound / 1e6, own))
+    if own and any(n * 100 > 5 * len(records) for n, records in zip(missing, (baseline, measured))):
+        unknowns.append('latency of %s (%s): over 5%% missing%s' % (kind, basis, coverage))
+        return
+    if len(before) < MIN_BASELINE:
+        unknowns.append('latency of %s: %d ok completions in the baseline, %d needed for its p99 (%s)%s'
+                        % (kind, len(before), MIN_BASELINE, basis, coverage))
+        return
+    s99 = sc.pct([ns for ns, _ in during], 0.99)
+    bound = LATENCY_RATIO * b99
+    def top(samples):
+        return ', '.join('%.3f ms at seq %d' % (ns / 1e6, seq)
+                         for ns, seq in sorted(samples, reverse=True)[:3])
+    text = ('latency of %s: p99 %.3f ms against the baseline p99 %.3f ms (bound %d x = %.3f ms); '
+            'n %d ok completions, %d over the bound; judged %s; largest at 2x: %s; largest at baseline: %s%s'
+            % (kind, s99 / 1e6, b99 / 1e6, LATENCY_RATIO, bound / 1e6, len(during),
+               sum(ns > bound for ns, _ in during), basis, top(during), top(before), coverage))
+    (fails if s99 > bound else notes).append(text)
 
 
 def snapshot_replay_budget(product_dir):
@@ -831,8 +900,8 @@ def snapshot_replay_budget(product_dir):
     return replay.get('within_seconds', 0) * 1_000_000_000
 
 
-def settled_latencies(ops, lo, hi, product_dir=DEFAULT_PRODUCT):
-    return ok_latencies(settle_snapshot_replays(ops, lo, hi, product_dir), lo, hi)
+def settled_latency_records(ops, lo, hi, product_dir=DEFAULT_PRODUCT):
+    return ok_latency_records(settle_snapshot_replays(ops, lo, hi, product_dir), lo, hi)
 
 
 def settle_snapshot_replays(ops, lo, hi, product_dir=DEFAULT_PRODUCT):
@@ -929,25 +998,17 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
         if baseline is None:
             unknowns.append('latency: no baseline step to compare to')
         else:
-            base = settled_latencies(product_ops(baseline[0]), *baseline[1], product_dir)
-            for kind, lats in sorted(ok_latencies(ops_, lo, hi).items()):
+            base = settled_latency_records(product_ops(baseline[0]), *baseline[1], product_dir)
+            parts = latency_parts(product_dir)
+            for kind, records in sorted(ok_latency_records(ops_, lo, hi).items()):
                 if kind in RATIO_EXEMPT:
                     notes.append('latency of %s not bound by the baseline ratio: %s' % (kind, RATIO_EXEMPT[kind]))
                     continue
-                b = base.get(kind, [])
-                if len(b) < MIN_BASELINE:
-                    unknowns.append('latency of %s: %d ok completions in the baseline, %d needed for its p99' % (kind, len(b), MIN_BASELINE))
-                    continue
-                b99, s99 = sc.pct(b, 0.99), sc.pct(lats, 0.99)
-                # n and the count over the bound: a few stalled operations
-                # (one shared cause) read apart from a slow distribution.
-                over = sum(1 for x in lats if x > LATENCY_RATIO * b99)
-                text = ('latency of %s: p99 %.3f ms against the baseline p99 %.3f ms (bound %d x = %.3f ms); n %d ok completions, %d over the bound'
-                        % (kind, s99 / 1e6, b99 / 1e6, LATENCY_RATIO, LATENCY_RATIO * b99 / 1e6, len(lats), over))
-                (fails if s99 > LATENCY_RATIO * b99 else notes).append(text)
+                judge_latency(kind, base.get(kind, []), records, parts.get(kind, {}), fails, unknowns, notes)
     else:
         notes.append('latency not judged at step %s (the bound applies at %s only)' % (step, LATENCY_STEP))
     out = combine(fails, unknowns, notes)
+    out['latency_rule'] = 'r1'
     if known and out['verdict'] == PASS:
         # Never PASS with the known issue counted: the line failed on it alone.
         out['verdict'] = KNOWN_ISSUE

@@ -12,6 +12,36 @@ import (
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
+func TestCgroupFaultOperationDeadlineCleanupUsesReconnectWindow(t *testing.T) {
+	f, d := newFakeCgroupsStarted()
+	makeLeaf := cgroupOpLeaves(f, d, cgroupKillBound)
+	var got []int64
+	cgroupOps.Lock()
+	cgroupOps.record = func(res map[string]any) error {
+		got = append(got, res["kill_bound_ns"].(int64))
+		return nil
+	}
+	cgroupOps.Unlock()
+	t.Cleanup(cgroupDaemonsForget)
+	for _, tc := range []struct {
+		at     string
+		window time.Duration
+	}{{"deadline", 180 * time.Second}, {"launch", 60 * time.Second}, {"deadline", 0}} {
+		leaf, err := makeLeaf("/w/runner-io/fault", tc.window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf.End(tc.at)
+		if cgroupIsLive(leaf.Dir) {
+			t.Fatalf("cleanup returned with leaf %s live", leaf.Dir)
+		}
+	}
+	want := []int64{180e9, 60e9, 10e9}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("cleanup bounds %v, want %v", got, want)
+	}
+}
+
 // v3_cgroup_end opens nothing for effects: a leaf whose receipt is not
 // marked ended, and a guest leaf still live in this runner, are a run stop
 // naming them, their processes left as they are; a receipt marked ended is
