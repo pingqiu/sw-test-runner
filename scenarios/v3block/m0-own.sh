@@ -94,9 +94,33 @@
 #                                             pid, paused_ns, bound_seconds, error}: ok with it;
 #                                             refused (exit 2) when nothing was stopped (the helper
 #                                             cannot launch, or found the process gone); unknown
-#                                             (exit 1), "pause not acknowledged", when none came
-#   m0-own.sh continue WORK TOKEN NAME        continue (SIGCONT) that process now; print
-#                                             {outcome, process, pid, continued_ns, error}
+#                                             (exit 1), "pause not acknowledged", when none came.
+#                                             The pause leaves WORK/.pause-NAME.last (pid, start
+#                                             time, acknowledgement file) BEFORE the helper starts;
+#                                             the helper's continue leaves ACK.cont: "continued NS
+#                                             alive" when it read the process running with its
+#                                             start time AFTER its SIGCONT returned (NS, taken
+#                                             between the two), "continued NS unseen" when not,
+#                                             "gone" when it found the process gone at the bound
+#   m0-own.sh continue WORK TOKEN NAME        continue (SIGCONT) the process the last pause
+#                                             stopped (WORK/.pause-NAME.last; the ledger's latest
+#                                             NAME with no pause record) now; print {outcome,
+#                                             process, pid, continued_ns, exited, exit_status,
+#                                             exit_ns, reason, error}. Running: SIGCONT, ok,
+#                                             exited false. Gone: ok with exited true ONLY when
+#                                             (1) the pause record's pid and start time are ONE
+#                                             line of NAME in the ledger and the exit record
+#                                             WORK/log/NAME.PID.exit (the spawn waiter's or the
+#                                             unit's exit hook's: STATUS NS) exists; (2) the
+#                                             helper's ACK.cont says "continued C alive": the
+#                                             process ran after the continue, so its exit lies
+#                                             in (C, exit NS], wholly after the continue's
+#                                             completion (continued_ns C); (3) the status is
+#                                             recorded as read, never judged. Anything else is
+#                                             unknown, named: no pause record, no exit record,
+#                                             no continue by the helper (killed while stopped),
+#                                             not seen running after it (a window holding the
+#                                             continue), an exit record before C, another pid
 #   m0-own.sh teardown WORK TOKEN NQN_PREFIX  only if WORK/.owner holds TOKEN: delete the kernel
 #                                             NVMe controllers whose subsystem NQN starts with this
 #                                             run's own prefix; stop the units of WORK/units
@@ -367,14 +391,30 @@ pause)
   launcher=${OWN_SETSID:-setsid}
   command -v "$launcher" > /dev/null 2>&1 || refuse_json "$name" "the pause helper cannot launch ($launcher): nothing stopped"
   ack="$w/.pause-$name-$$-$(date +%s%N).ack"
+  # The pause record, for the continue: which incarnation this pause stops
+  # and where its helper writes. Written before anything is stopped.
+  printf '%s %s %s\n' "$pid" "$st" "$ack" > "$w/.pause-$name.last.tmp" && mv "$w/.pause-$name.last.tmp" "$w/.pause-$name.last" ||
+    refuse_json "$name" "the pause record cannot be written: nothing stopped"
+  # The helper's continue record (ACK.cont): its time C is taken after
+  # SIGCONT returned and before the process is read running (bash's own
+  # clock and a builtin read: no fork in between), so "alive" proves the
+  # process ran after C.
+  # Stopped or traced (T, t), a zombie or dead (Z, X) is not running: "unseen".
   "$launcher" bash -c 'pid=$1 st=$2 bound=$3 proc=$4 ack=$5
     startof() { local s; s=$(cat "$proc/$pid/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "${20}"; }
+    alive() { local s; read -r s < "$proc/$pid/stat" 2> /dev/null || return 1; s=${s##*) }; set -- $s; [ "${20:-}" = "$st" ] && case "$1" in Z|X|T|t) false ;; *) true ;; esac; }
     say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
+    cont() { printf "%s\n" "$1" > "$ack.cont.tmp" && mv "$ack.cont.tmp" "$ack.cont"; }
     [ "$(startof)" = "$st" ] || { say "refused the process is gone or recycled"; exit 0; }
     kill -STOP "$pid" || { say "refused SIGSTOP of pid $pid failed"; exit 0; }
     say "paused $(date +%s%N)"
     sleep "$bound"
-    [ "$(startof)" = "$st" ] && kill -CONT "$pid"' _ "$pid" "$st" "$bound" "$PROC" "$ack" > /dev/null 2>&1 < /dev/null &
+    if [ "$(startof)" = "$st" ] && kill -CONT "$pid"; then
+      if [ -n "${EPOCHREALTIME:-}" ]; then c=${EPOCHREALTIME/[.,]/}000; else c=$(date +%s%N); fi
+      if alive; then cont "continued $c alive"; else cont "continued $c unseen"; fi
+    else
+      cont "gone"
+    fi' _ "$pid" "$st" "$bound" "$PROC" "$ack" > /dev/null 2>&1 < /dev/null &
   sleep "${OWN_ACK_DELAY:-0}"
   i=0
   while [ ! -e "$ack" ] && [ "$i" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do
@@ -384,19 +424,49 @@ pause)
   [ -e "$ack" ] || fail_json "$name" "pause not acknowledged within ${OWN_ACK_WAIT:-5} s: the helper may still stop pid $pid, and it continues it by $bound s"
   read -r what rest < "$ack"
   case "$what" in
-  paused) printf '{"outcome":"ok","process":"%s","pid":%s,"paused_ns":%s,"bound_seconds":%s,"error":""}\n' "$name" "$pid" "$rest" "$bound" ;;
+  paused) printf '{"outcome":"ok","process":"%s","pid":%s,"pid_start":%s,"paused_ns":%s,"bound_seconds":%s,"error":""}\n' "$name" "$pid" "$st" "$rest" "$bound" ;;
   refused) refuse_json "$name" "$rest: nothing stopped" ;;
   *) fail_json "$name" "pause acknowledgement unreadable: $what $rest" ;;
   esac ;;
 continue)
   w=$2 tok=$3 name=$4
   owned "$w" "$tok" || fail_json "$name" "not this run's WORK: nothing continued"
-  set -- $(ledger_proc "$w" "$name")
-  pid=${1:-} st=${2:-}
+  ack=""
+  if [ -e "$w/.pause-$name.last" ]; then
+    read -r pid st ack < "$w/.pause-$name.last" || fail_json "$name" "the pause record of $name is unreadable"
+  else
+    set -- $(ledger_proc "$w" "$name")
+    pid=${1:-} st=${2:-}
+  fi
   [ -n "$pid" ] || fail_json "$name" "$name is not in the ownership ledger"
-  [ "$(proc_state "$pid" "$st")" = running ] || fail_json "$name" "$name (pid $pid) is not running with its recorded start time"
-  kill -CONT "$pid" || fail_json "$name" "SIGCONT of pid $pid failed"
-  printf '{"outcome":"ok","process":"%s","pid":%s,"continued_ns":%s,"error":""}\n' "$name" "$pid" "$(date +%s%N)" ;;
+  case "$(proc_state "$pid" "$st")" in
+  running)
+    kill -CONT "$pid" || fail_json "$name" "SIGCONT of pid $pid failed"
+    printf '{"outcome":"ok","process":"%s","pid":%s,"pid_start":%s,"continued_ns":%s,"exited":false,"exit_status":0,"exit_ns":0,"reason":"","error":""}\n' "$name" "$pid" "$st" "$(date +%s%N)"
+    exit 0 ;;
+  gone) ;;
+  *) fail_json "$name" "$name (pid $pid): its identity cannot be read" ;;
+  esac
+  # Gone: ok only as an exit by itself after the pause's continue.
+  gone="$name (pid $pid) is not running with its recorded start time"
+  [ -n "$ack" ] || fail_json "$name" "$gone, and no pause of it is recorded"
+  [ "$(awk -v p="$pid" -v n="$name" '$1 == p && $3 == n' "$w/owned" | wc -l)" = 1 ] &&
+    awk -v p="$pid" -v s="$st" -v n="$name" '$1 == p && $2 == s && $3 == n { f = 1 } END { exit !f }' "$w/owned" ||
+    fail_json "$name" "$gone: pid $pid start $st is not one line of $name in the ownership ledger"
+  ef="$w/log/$name.$pid.exit"
+  [ -f "$ef" ] || fail_json "$name" "$gone, and no exit record of it ($ef)"
+  read -r xs xns < "$ef" || fail_json "$name" "$gone: its exit record is unreadable"
+  case "$xs:$xns" in *[!0-9:]*|:*|*:) fail_json "$name" "$gone: malformed exit record: $xs $xns" ;; esac
+  [ -f "$ack.cont" ] || fail_json "$name" "$gone: the pause's helper recorded no continue (it exited while stopped, or before the bound)"
+  read -r what c seen < "$ack.cont" || fail_json "$name" "$gone: the continue record is unreadable"
+  [ "$what" = continued ] || fail_json "$name" "$gone: the pause's helper found it gone at the bound (it exited while stopped)"
+  case "$c" in ''|*[!0-9]*) fail_json "$name" "$gone: malformed continue record: $what $c $seen" ;; esac
+  [ "$seen" = alive ] || fail_json "$name" "$gone: not seen running after the continue at $c: its exit window holds the continue"
+  # Strictly after: an exit stamped at the continue itself is not ordered
+  # after it by these stamps (the "alive" read is the independent witness).
+  [ "$xns" -gt "$c" ] || fail_json "$name" "$gone: its exit record ($xns) is not after the continue ($c)"
+  printf '{"outcome":"ok","process":"%s","pid":%s,"pid_start":%s,"continued_ns":%s,"exited":true,"exit_status":%s,"exit_ns":%s,"reason":"%s","error":""}\n' \
+    "$name" "$pid" "$st" "$c" "$xs" "$xns" "exited by itself after the continue: seen running after it, exit record status $xs (not judged here)" ;;
 claim)
   w=$2 slots=${3:-} excl=${4:-false}
   case "$w" in /*) ;; *) die "WORK must be absolute" ;; esac

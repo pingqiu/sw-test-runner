@@ -1420,6 +1420,27 @@ def lost_suffix_values(writes, lifted):
     return out
 
 
+def written_blocks(inv):
+    """(lba, sha256) of each block a write or fill operation writes, from its
+    recorded args only. A write: its lba and sha256. A fill: for k in
+    0..chunks-1, lba k*lba_stride holding the tag <volume>|<round>|<lba>|
+    repeated to block_bytes (the content its record states). The fill
+    fsyncs once after its last block and is ok only after that fsync, so
+    each block is judged as a flushed write with the fill's outcome."""
+    args = inv.get('args') or {}
+    if inv['verb'] == 'write':
+        return [(args['lba'], args['sha256'])]
+    out, n = [], args['block_bytes']
+    for k in range(args['chunks']):
+        lba = k * args['lba_stride']
+        t = ('%s|%s|%d|' % (inv['volume'], args['round'], lba)).encode()
+        out.append((lba, hashlib.sha256((t * (n // len(t) + 1))[:n]).hexdigest()))
+    return out
+
+
+WRITE_VERBS = ('write', 'fill')   # the operations C1 and DUR take as block writes
+
+
 def replay(recs, losses=None):
     """Walk the history once and hand each event to the checkers that need it.
 
@@ -1464,25 +1485,25 @@ def replay(recs, losses=None):
             continue
         vol, verb, out = inv['volume'], inv['verb'], r['outcome']
         args, res = inv.get('args') or {}, r.get('result') or {}
-        if verb == 'write':
-            lba = args['lba']
-            # A write completed while a snapshot of ITS volume was open may be
-            # in that snapshot; a refused write changed nothing.
-            if out in ('ok', 'unknown'):
+        if verb in WRITE_VERBS:
+            # A fill is one write per block it names (written_blocks).
+            for lba, sha in written_blocks(inv) if out in ('ok', 'unknown') else []:
+                # A write completed while a snapshot of ITS volume was open may be
+                # in that snapshot; a refused write changed nothing.
                 for svol, s in snap_open.values():
                     if svol == vol:
                         s.setdefault(lba, sh.may_hold(vol, lba))
-                        s[lba] = s[lba] | {args['sha256']}
-            before = sh.may_hold(vol, lba)
-            sh.write(vol, lba, args['sha256'], out)
-            if out == 'ok':
-                # An acknowledged write replaces the move's alternatives. An
-                # unknown one does not: its value is pending (it may land or
-                # not), apart from the recovered image a read still settles.
-                sh.moved.discard((vol, lba))
-            if at_move and out in ('ok', 'unknown'):
-                hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
-            events.append(('write', inv, r))
+                        s[lba] = s[lba] | {sha}
+                before = sh.may_hold(vol, lba)
+                sh.write(vol, lba, sha, out)
+                if out == 'ok':
+                    # An acknowledged write replaces the move's alternatives. An
+                    # unknown one does not: its value is pending (it may land or
+                    # not), apart from the recovered image a read still settles.
+                    sh.moved.discard((vol, lba))
+                if at_move:
+                    hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
+            events.append((verb, inv, r))
         elif verb == 'read':
             if out == 'ok':
                 key, got = (vol, args['lba']), res.get('sha256')
@@ -1525,8 +1546,9 @@ def c1(recs, losses=None):
     last_read = {}    # (vol, lba) -> index of the last ok read event
     for i, ev in enumerate(events):
         kind, inv = ev[0], ev[1]
-        if kind == 'write' and ev[2]['outcome'] in ('ok', 'unknown'):
-            last_write[(inv['volume'], inv['args']['lba'])] = i
+        if kind in WRITE_VERBS and ev[2]['outcome'] in ('ok', 'unknown'):
+            for lba, _ in written_blocks(inv):
+                last_write[(inv['volume'], lba)] = i
         elif kind == 'read':
             judged += 1
             key = (inv['volume'], inv['args']['lba'])
@@ -2485,28 +2507,30 @@ def dur(recs, losses=None):
                     b['moved'] = True
         inv = inv_of[r['of']]
         verb, out, vol, args = inv['verb'], r['outcome'], inv.get('volume'), inv.get('args') or {}
-        if verb == 'write' and out in ('ok', 'unknown'):
-            sha, fl = args['sha256'], flushed(args)
-            b = block(vol, args['lba'])
-            before = set(b['cur'])
-            drop_kill(b)
-            if out == 'ok':
-                # An acknowledged write replaces the move's alternatives; an
-                # unknown one stays open beside them (a read still settles them).
-                b['moved'] = False
-            b['settled'] = None
-            b['produced'].add(sha)
-            if out == 'ok':
-                b['cur'] = {sha}
-            else:
-                b['cur'].add(sha)
-                b['open'].add(sha)
-            if fl and out == 'ok':
-                b['durable'], b['volatile'] = {sha}, []
-            else:
-                b['volatile'].append((sha, out == 'ok'))   # ok here is acknowledged and NOT flushed
-            b['writes'].append((r['seq'], before, set(b['cur'])))
-            last_write[(vol, args['lba'])] = i
+        if verb in WRITE_VERBS and out in ('ok', 'unknown'):
+            for lba, sha in written_blocks(inv):
+                # A fill's blocks are flushed writes (its one fsync precedes its ok).
+                fl = flushed(args) if verb == 'write' else True
+                b = block(vol, lba)
+                before = set(b['cur'])
+                drop_kill(b)
+                if out == 'ok':
+                    # An acknowledged write replaces the move's alternatives; an
+                    # unknown one stays open beside them (a read still settles them).
+                    b['moved'] = False
+                b['settled'] = None
+                b['produced'].add(sha)
+                if out == 'ok':
+                    b['cur'] = {sha}
+                else:
+                    b['cur'].add(sha)
+                    b['open'].add(sha)
+                if fl and out == 'ok':
+                    b['durable'], b['volatile'] = {sha}, []
+                else:
+                    b['volatile'].append((sha, out == 'ok'))   # ok here is acknowledged and NOT flushed
+                b['writes'].append((r['seq'], before, set(b['cur'])))
+                last_write[(vol, lba)] = i
         elif verb == 'flush' and out == 'ok':
             for (v, _), b in st.items():
                 if v != vol or not b['volatile']:

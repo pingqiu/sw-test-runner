@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -67,7 +68,14 @@ func TestX5StoreFullScenario(t *testing.T) {
 		"v3_op_kill": {"until_complete", "kill"}, "v3_op_restart": {"until_complete", "restart"}, "v3_op_verify": {"until", "verify"},
 		"v3_op_holder_exit": {"until", "holder_exit"}, "v3_op_healthy": {"until", "healthy"},
 	}
-	cell, cutsAfterFill, sawFill := false, 0, false
+	cell, cutsAfterFill, sawFill, paced := false, 0, false, false
+	// The product's cut handles (four per holder incarnation, each held to
+	// its cut's end + timeout_seconds + 5 s): the pace covers that lifetime.
+	pace, _ := strconv.Atoi(s.Env["cut_pace_seconds"])
+	cutT, _ := strconv.Atoi(s.Env["cut_timeout_seconds"])
+	if cutT <= 0 || pace < cutT+5 {
+		t.Errorf("cut_pace_seconds %q, cut_timeout_seconds %q: the pace must be at least the cut's window + 5 s", s.Env["cut_pace_seconds"], s.Env["cut_timeout_seconds"])
+	}
 	var order []string
 	for _, p := range s.Phases {
 		if p.Name == "fill-r1" {
@@ -94,6 +102,18 @@ func TestX5StoreFullScenario(t *testing.T) {
 			} else {
 				steps = append(steps, p.Actions[i])
 			}
+		}
+		// The pace before cut-1: the sampler alone, for cut_pace_seconds.
+		if p.Name == "cut-pace" {
+			paced = true
+			if sampler == nil || len(steps) != 0 || sampler.Params["duration_seconds"] != "{{ cut_pace_seconds }}" ||
+				sampler.Params["until"] != "" || sampler.Params["until_complete"] != "" {
+				t.Errorf("phase cut-pace: the sampler alone for cut_pace_seconds, got %v and %d steps", sampler, len(steps))
+			}
+			continue
+		}
+		if p.Name == "cut-1" && !paced {
+			t.Errorf("cut-1 comes with no cut-pace phase before it: the earlier cuts' handles may all be held")
 		}
 		if sampler == nil || len(steps) == 0 {
 			t.Errorf("phase %s: a sampler and its step", p.Name)
@@ -152,7 +172,7 @@ func TestX5StoreFullScenario(t *testing.T) {
 	}
 	want := []string{"v3_op_fill", "v3_op_cut", "v3_op_fill", "v3_op_cut", "v3_op_fill", "v3_op_cut", "v3_op_fill", "v3_op_cut",
 		"v3_op_cut", "v3_op_cut", "v3_op_cut", "v3_op_cut", "v3_op_read", "v3_op_verify", "v3_op_kill", "v3_op_restart",
-		"v3_op_holder_exit", "v3_op_healthy", "v3_op_cut", "v3_op_verify"}
+		"v3_op_holder_exit", "v3_op_healthy", "v3_op_cut", "v3_op_read", "v3_op_verify"}
 	if !slices.Equal(order, want) {
 		t.Fatalf("the cell's steps %v, want %v", order, want)
 	}
