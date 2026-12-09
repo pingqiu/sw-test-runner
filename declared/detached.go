@@ -94,11 +94,11 @@ type OpLeaf struct {
 }
 
 // opLeaves is the maker of operation leaves, set in a cgroup run only.
-var opLeaves atomic.Pointer[func(launch string) (OpLeaf, error)]
+var opLeaves atomic.Pointer[func(launch string, reconnectWindow time.Duration) (OpLeaf, error)]
 
 // SetOpLeaves sets the maker of operation leaves (nil clears it): every
 // later detached command's waiter is placed in a leaf of its own.
-func SetOpLeaves(f func(launch string) (OpLeaf, error)) {
+func SetOpLeaves(f func(launch string, reconnectWindow time.Duration) (OpLeaf, error)) {
 	if f == nil {
 		opLeaves.Store(nil)
 		return
@@ -146,6 +146,10 @@ func RunDetached(ctx context.Context, node Runner, asRoot bool, dir, cmd string,
 // RunDetachedTimed is RunDetached that also answers the command's own run
 // time on the node (RunTime), read with its exit code.
 func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd string, deadline, poll time.Duration) (string, string, int, RunTime, error) {
+	return runDetachedTimed(ctx, node, asRoot, dir, cmd, deadline, poll, 0)
+}
+
+func runDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd string, deadline, poll, reconnectWindow time.Duration) (string, string, int, RunTime, error) {
 	run := node.Run
 	if asRoot {
 		run = node.RunRoot
@@ -158,7 +162,7 @@ func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 	d := fmt.Sprintf("%s/%d-%d", strings.TrimRight(dir, "/"), time.Now().UnixNano(), seq.Add(1))
 	var leaf *OpLeaf
 	if mk := opLeaves.Load(); mk != nil {
-		l, err := (*mk)(d)
+		l, err := (*mk)(d, reconnectWindow)
 		if err != nil {
 			return "", "", -1, RunTime{Why: "the command did not run"}, fmt.Errorf("the operation's leaf: %w: nothing launched", err)
 		}

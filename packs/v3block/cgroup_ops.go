@@ -49,11 +49,11 @@ var cgroupOps struct {
 // run's start: the account starts at zero (one cgroup run per process at a
 // time). Each leaf's end names its command's launch directory, so a
 // straggler can be followed to its operation.
-func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func(launch string) (declared.OpLeaf, error) {
+func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func(launch string, reconnectWindow time.Duration) (declared.OpLeaf, error) {
 	cgroupOps.Lock()
 	cgroupOps.made, cgroupOps.ended, cgroupOps.stops = 0, 0, nil
 	cgroupOps.Unlock()
-	return func(launch string) (declared.OpLeaf, error) {
+	return func(launch string, reconnectWindow time.Duration) (declared.OpLeaf, error) {
 		l, err := cgroupNewLeaf(h, d, fmt.Sprintf("o%d-%s", cgroupOpSeq.Add(1), cgroupToken()), "")
 		if err != nil {
 			return declared.OpLeaf{}, cgroupStop("an operation's leaf: %v: nothing launched", err)
@@ -65,7 +65,9 @@ func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func(launch strin
 		return declared.OpLeaf{Dir: l.path, End: func(at string) {
 			once.Do(func() {
 				if at != "rc" {
-					cgroupOpEnd(l, launch, at, bound)
+					// A fault write without a settled rc can still be blocked
+					// inside the kernel after cgroup.kill.
+					cgroupOpEnd(l, launch, at, max(bound, reconnectWindow))
 					return
 				}
 				cgroupOps.pending.Add(1)
@@ -94,7 +96,7 @@ func cgroupOpEnd(l *cgroupLeaf, launch, at string, bound time.Duration) {
 			}
 		}
 	}
-	res := map[string]any{"leaf": l.path, "launch": launch, "at": at, "outcome": tr.OutcomeOK}
+	res := map[string]any{"leaf": l.path, "launch": launch, "at": at, "kill_bound_ns": bound.Nanoseconds(), "outcome": tr.OutcomeOK}
 	var stops []error
 	pids, perr := l.h.Procs(l.path)
 	if perr != nil {

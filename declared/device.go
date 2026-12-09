@@ -436,6 +436,13 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 
 // device runs a device action: one bounded operation per item.
 func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Action, expect string) (map[string]string, error) {
+	if x.DeviceReconnectWindow != nil {
+		window, err := x.DeviceReconnectWindow(actx, act)
+		if err != nil {
+			return nil, err
+		}
+		s.reconnectWindow = window
+	}
 	if expect == ExpectNotOK {
 		if a.NotOKWhen == nil {
 			return nil, fmt.Errorf("expect %q: this action declares no not_ok_when (where an I/O may be expected not to answer ok)", ExpectNotOK)
@@ -569,12 +576,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 	}
-	deadline := time.Duration(io.RunnerDeadlineSeconds) * time.Second
-	if io.WithinParam != "" {
-		if n, err := strconv.Atoi(s.vals[io.WithinParam]); err == nil && n >= 1 && n < io.RunnerDeadlineSeconds {
-			deadline = time.Duration(n) * time.Second
-		}
-	}
+	deadline := max(time.Duration(io.RunnerDeadlineSeconds)*time.Second-a.ioShortening(s.vals), s.reconnectWindow)
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
@@ -593,7 +595,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		timed(pn.Before, t0)
 	}
 	t0 = time.Now()
-	stdout, stderr, code, rt, err := RunDetachedTimed(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
+	stdout, stderr, code, rt, err := runDetachedTimed(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll(), s.reconnectWindow)
 	timed(pn.IOWait, t0)
 	if pn.IO != "" {
 		if rt.Why == "" {
