@@ -2183,3 +2183,69 @@ func TestSessionFallbackDeleteIsPrecededByAnObservation(t *testing.T) {
 		t.Fatalf("retire %v", r)
 	}
 }
+
+// A checkpoint cycle ends inside its derived bound (sessionCycleBound) even
+// when every typed operation it sends takes its whole declared deadline:
+// the cycle's cost is the guest sync's term of the bound plus, for each
+// operation it sent between its sync step and its checkpoint_cycle record,
+// that action's runner deadline (each observation included). The cycles
+// here retire by fallback deletes, several in one cycle (a refused delete
+// holds the own checkpoints until it is answered ok), each with its
+// observation before it; the plan's slack is derived from this bound, so a
+// bound that trails what a cycle sends ends the session unknown where it
+// should stop as planned.
+func TestSessionCycleFitsItsBound(t *testing.T) {
+	params := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i", "rounds": "0", "keep_last": "2"})
+	f := &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {tr.OutcomeRefused, tr.OutcomeRefused, tr.OutcomeRefused, tr.OutcomeRefused, tr.OutcomeOK}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, &tr.ActionContext{Vars: map[string]string{"work": "/w", "runner_src": "/r"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, why, err := sessionCycleBound(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sync := c.syncBound + (sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond
+	deadline := func(action string) time.Duration {
+		d, err := runnerDeadline(action, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	action := map[string]string{"snapshot": "v3_op_snapshot", "retain": "v3_op_retain", "snapshot_delete": "v3_op_snapshot_delete"}
+	var open string
+	var cost time.Duration
+	most := 0
+	deletes := 0
+	for _, r := range recs {
+		switch {
+		case r.Verb == "session_step" && r.Result["kind"] == "sync":
+			open, cost, deletes = fmt.Sprint(r.Result["checkpoint"]), sync, 0
+		case open == "":
+		case r.Kind == "invoke":
+			a, ok := action[r.Verb]
+			if !ok {
+				t.Fatalf("a cycle sent %s, an operation this test does not price", r.Verb)
+			}
+			cost += deadline(a)
+			if r.Verb == "snapshot_delete" {
+				deletes++
+			}
+		case r.Kind == "observe" && r.Verb == "observe":
+			cost += deadline("v3_op_observe")
+		case r.Verb == "checkpoint_cycle":
+			if cost > bound {
+				t.Errorf("cycle %s: %d delete(s), every operation at its deadline costs %v, over its bound %v (%s)", open, deletes, cost, bound, why)
+			}
+			most, open = max(most, deletes), ""
+		}
+	}
+	if most < 2 {
+		t.Fatalf("no cycle ran two fallback deletes (most %d): the control judges nothing", most)
+	}
+}
