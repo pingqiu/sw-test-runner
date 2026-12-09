@@ -50,6 +50,7 @@ env:
   chunk_collection: ""
   chunk_replication: "000"
   lock_dirs_test_only: "true"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
   filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
