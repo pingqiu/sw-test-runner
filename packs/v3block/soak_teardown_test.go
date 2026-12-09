@@ -46,8 +46,8 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 		t.Fatalf("the unmount step: %+v (ignore_error %v)", um.Params, um.IgnoreError)
 	}
 	// The run's own mount record: written right after the session's mount
-	// (the source and major:minor findmnt reads at the mount point), the
-	// identity the teardown's unmount is held to.
+	// (the source and major:minor findmnt reads at the mount point, raw: -r,
+	// no column padding), the identity the teardown's unmount is held to.
 	recorded := false
 	s, err := tr.ParseFile(soak24hScenario)
 	if err != nil {
@@ -56,9 +56,16 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
 			c := a.Params["cmd"]
-			if strings.Contains(c, `mount "$DEV" "$MNT"`) && strings.Contains(c, `findmnt -n -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"`) &&
+			if strings.Contains(c, `mount "$DEV" "$MNT"`) && strings.Contains(c, `findmnt -rn -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"`) &&
 				a.Params["env.REC"] == "{{ work }}/session-mount.record" {
 				recorded = true
+				// The teardown's compare, run check-only right after the
+				// record: a teardown that would refuse fails at minute 1.
+				w, r := strings.Index(c, `> "$REC"`), strings.Index(c, `bash "$UMOUNT" --check "$WORK" "$TOK" "$MNT" "$REC"`)
+				if r < w || a.Params["env.UMOUNT"] != "{{ runner_src }}/scenarios/v3block/soak-umount.sh" ||
+					a.Params["env.WORK"] != "{{ work }}" || a.Params["env.TOK"] != "{{ owner }}" {
+					t.Fatalf("the session's mount step does not check its record against the teardown's compare: %+v", a.Params)
+				}
 			}
 		}
 	}

@@ -3,6 +3,7 @@
 package v3block
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // The soak's unmount script (scenarios/v3block/soak-umount.sh) with a fake
@@ -56,6 +59,7 @@ const sessionDev = "/dev/nvme7n1 259:7"
 
 type umountRig struct {
 	work, state, bin, tok, mnt, mountinfo string
+	env                                   []string // more of the script's environment (SOAK_UMOUNT_CHECK)
 }
 
 func newUmountRig(t *testing.T) umountRig {
@@ -138,6 +142,7 @@ func (r umountRig) run(t *testing.T, mnt, mountinfo, bound string) (int, string,
 	defer cancel()
 	c := exec.CommandContext(ctx, "bash", script, r.work, r.tok, mnt, r.work+"/session-mount.record", bound)
 	c.Env = append(os.Environ(), "PATH="+r.bin+":"+os.Getenv("PATH"), "STATE="+r.state, "MOUNTINFO="+mountinfo, "MNTESC="+r.mnt)
+	c.Env = append(c.Env, r.env...)
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	c.WaitDelay = 5 * time.Second
@@ -302,5 +307,111 @@ func TestSoakUmountNotOwnedOrUnrecordedIsANoOp(t *testing.T) {
 	code, out, _ = r.run(t, r.mnt, r.mountinfo, "2")
 	if code == 0 || len(r.umountCalls()) != 0 {
 		t.Fatalf("no record: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
+	}
+}
+
+// The session's record as findmnt writes it without -r: its columns padded
+// (a MAJ:MIN shorter than its header gets trailing blanks, "259:3" two), or
+// a tab between them. The script compares the device, not the padding: it
+// unmounts the recorded device (one umount call, exit 0). Seen on a box:
+// a 1 h soak's teardown refused its own session mount, "holds /dev/nvme1n1
+// 259:3, not the session's /dev/nvme1n1 259:3".
+func TestSoakUmountReadsAPaddedRecord(t *testing.T) {
+	for name, rec := range map[string]string{
+		"two trailing blanks": sessionDev + "  \n",
+		"one trailing blank":  sessionDev + " \n",
+		"a tab and padding":   strings.Replace(sessionDev, " ", "\t", 1) + "  \n",
+		"leading padding":     "  " + sessionDev + "\n",
+	} {
+		r := newUmountRig(t)
+		r.write(t, r.work+"/session-mount.record", rec)
+		r.mounted(t, sessionDev)
+		code, out, _ := r.run(t, r.mnt, r.mountinfo, "5")
+		if calls := r.umountCalls(); code != 0 || len(calls) != 1 || !strings.Contains(out, "unmounted") {
+			t.Errorf("%s (%q): exit %d, umount calls %q: %s", name, rec, code, calls, out)
+		}
+	}
+}
+
+// runCheck runs the script check-only (its explicit --check argument), in
+// a process group the test kit bounds and joins.
+func (r umountRig) runCheck(t *testing.T) (int, string) {
+	t.Helper()
+	script, err := filepath.Abs("../../scenarios/v3block/soak-umount.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := testkit.Deadline(t, context.Background(), 60*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	c, err := testkit.StartChild(testkit.NewFixture(t), ctx, time.Second, testkit.Command{
+		Name: "bash", Args: []string{script, "--check", r.work, r.tok, r.mnt, r.work + "/session-mount.record"},
+		Env:    append(append(os.Environ(), "PATH="+r.bin+":"+os.Getenv("PATH"), "STATE="+r.state, "MOUNTINFO="+r.mountinfo, "MNTESC="+r.mnt), r.env...),
+		Stdout: &out, Stderr: &out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Join(ctx)
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("check-only run: %v: %s", err, out.String())
+	}
+	return code, out.String()
+}
+
+// Check-only mode (an explicit --check argument), run by the soak right
+// after the session's mount record is written: the teardown's identity
+// checks and its compare (the record against the mount table), and
+// nothing unmounted, so a teardown that would refuse at hour 24 fails at
+// minute 1. The recorded device, padded or not, passes (exit 0); another
+// device, no mount at MNT, no record, or a WORK this run did not acquire
+// fails (exit 2). No umount call in any case.
+func TestSoakUmountCheckOnlyComparesAndTouchesNothing(t *testing.T) {
+	check := func(prep func(r *umountRig)) (int, string, []string) {
+		t.Helper()
+		r := newUmountRig(t)
+		prep(&r)
+		code, out := r.runCheck(t)
+		return code, out, r.umountCalls()
+	}
+	for name, c := range map[string]struct {
+		prep func(r *umountRig)
+		code int
+		want string
+	}{
+		"the recorded device": {func(r *umountRig) { r.mounted(t, sessionDev) }, 0, "holds the session's"},
+		"a padded record": {func(r *umountRig) {
+			r.write(t, r.work+"/session-mount.record", sessionDev+"  \n")
+			r.mounted(t, sessionDev)
+		}, 0, "holds the session's"},
+		"another device": {func(r *umountRig) { r.mounted(t, "/dev/nvme7n1 8:17") }, 2, "not the session"},
+		"not mounted":    {func(r *umountRig) {}, 2, "not mounted"},
+		"no record": {func(r *umountRig) {
+			r.mounted(t, sessionDev)
+			r.write(t, r.work+"/session-mount.record", "")
+		}, 2, "no mount record"},
+		"a WORK not acquired": {func(r *umountRig) { r.mounted(t, sessionDev); r.tok = strings.Repeat("cd", 16) }, 2, "acquired no WORK"},
+	} {
+		code, out, calls := check(c.prep)
+		if code != c.code || len(calls) != 0 || !strings.Contains(out, c.want) {
+			t.Errorf("%s: exit %d (want %d), umount calls %q: %s", name, code, c.code, calls, out)
+		}
+	}
+}
+
+// Check-only is the argument alone: the teardown's run (no --check)
+// unmounts whatever its environment holds, a SOAK_UMOUNT_CHECK=1 inherited
+// from a parent included.
+func TestSoakUmountTeardownIgnoresAnInheritedCheckMode(t *testing.T) {
+	r := newUmountRig(t)
+	r.env = []string{"SOAK_UMOUNT_CHECK=1", "CHECK=1"}
+	r.mounted(t, sessionDev)
+	code, out, _ := r.run(t, r.mnt, r.mountinfo, "3")
+	if calls := r.umountCalls(); code != 0 || len(calls) != 1 || !strings.Contains(out, "unmounted") {
+		t.Fatalf("a teardown under an inherited check mode: exit %d, umount calls %q: %s", code, calls, out)
 	}
 }
