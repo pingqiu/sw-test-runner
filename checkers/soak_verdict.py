@@ -131,9 +131,15 @@ Validity conditions (the soak model's text, then how it is read here):
       checkpoint is a checkpoint_cycle record whose outcome is ok. G, the
       allowed gap, is the session's own cycle bound plus one interval: its
       recorded cycle_bound_seconds (session_end, else its first record,
-      session_isolation) plus interval_seconds; a history that does not
-      carry the bound is UNKNOWN, never judged against a number written
-      here, and so is one with no session_end. FAIL when, from the
+      session_isolation) plus interval_seconds. A history recorded before
+      the session wrote the bound is judged only on an explicit supplied
+      bound (--session-cycle-bound SECONDS with
+      --session-cycle-bound-commit, the runner commit it was derived at),
+      printed as supplied with that commit; a recorded bound wins. Without
+      either, the spans are UNKNOWN, never judged against a number written
+      here. The two failures that need no G (the cap run, the stop) are
+      judged first: a FAIL there is FAIL with or without the bound or
+      session_end. FAIL when, from the
       session's first step (its first session_step) to the end of its plan
       (plus plan_seconds), some span longer than G holds no ok checkpoint
       (start to the first, between two, the last to the plan's end); when
@@ -1942,10 +1948,11 @@ def judge_rg_short(checks, names, series):
     return not why, why
 
 
-def judge_ck(rd):
+def judge_ck(rd, supplied=None):
     """CK, the session's checkpoint coverage (the module text): a dict with
     status PASS, FAIL, UNKNOWN or not judged, its findings and what it
-    reports."""
+    reports. supplied: (seconds, commit), the session's cycle bound for a
+    history that does not record it."""
     recs = rd.ck
     first = next((res for _, v, res in recs if v == 'session_isolation'), None)
     end = next((res for _, v, res in reversed(recs) if v == 'session_end'), None)
@@ -1954,37 +1961,8 @@ def judge_ck(rd):
     if mode != CK_MODE:
         return out('not judged', ['the session is not in mode %s (checkpoint %s): its checkpoints are judged by its own '
                                   'records' % (CK_MODE, mode)])
-    if end is None:
-        return out('UNKNOWN', ['the session declares checkpoints (mode %s) and the history has no session_end' % CK_MODE])
-
-    def field(k):
-        for src in (end, first or {}):
-            v = src.get(k)
-            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                return v
-        return None
-    bound, interval, plan = field('cycle_bound_seconds'), field('interval_seconds'), field('plan_seconds')
-    missing = [k for k, v in (('cycle_bound_seconds', bound), ('interval_seconds', interval), ('plan_seconds', plan)) if v is None]
-    if missing:
-        return out('UNKNOWN', ['the session does not record %s (session_end or its first record): G, the allowed gap, is the '
-                               'session\'s own bound and is never a number written into the checker' % ', '.join(missing)])
-    start = next((t for t, v, _ in recs if v == 'session_step'), None)
-    if start is None:
-        return out('UNKNOWN', ['the session records no step: no start to judge its coverage from'])
-    plan_end = start + plan * S
-    g = (bound + interval) * S
-    oks = sorted(t for t, v, res in recs if v == 'checkpoint_cycle' and res.get('outcome') == 'ok' and start <= t <= plan_end)
-    hrs = lambda ns: (ns - start) / S / H  # noqa: E731
-    findings, spans = [], []
-    pts = [start] + oks + [plan_end]
-    for a, b in zip(pts, pts[1:]):
-        if b - a > g:
-            spans.append((a, b))
-    for a, b in spans[:MAX_LISTED]:
-        findings.append('no ok checkpoint for %d s, from %.2f h to %.2f h of the plan, longer than G %d s (the cycle bound %d s '
-                        'plus one interval %d s)' % ((b - a) // S, hrs(a), hrs(b), bound + interval, bound, interval))
-    if len(spans) > MAX_LISTED:
-        findings.append('and %d more span(s) longer than G' % (len(spans) - MAX_LISTED))
+    # The failures that need no G come first: FAIL beats UNKNOWN.
+    definite = []
     ticks = sorted(((res.get('every'), v, res.get('reason')) for _, v, res in recs
                     if v in ('checkpoint_cycle', 'checkpoint_skipped') and isinstance(res.get('every'), int)),
                    key=lambda x: x[0])
@@ -1998,10 +1976,48 @@ def judge_ck(rd):
             run = 0
         prev = k
     if worst[0] > CK_CAP_MAX_RUN:
-        findings.append('checkpoint_skipped "%s" on %d consecutive ticks from tick %d (more than %d)'
+        definite.append('checkpoint_skipped "%s" on %d consecutive ticks from tick %d (more than %d)'
                         % (CK_CAP_REASON, worst[0], worst[1], CK_CAP_MAX_RUN))
-    if end.get('stopped_by') != CK_PLANNED:
-        findings.append('session_end stopped_by %r, not %r' % (end.get('stopped_by'), CK_PLANNED))
+    if end is not None and end.get('stopped_by') != CK_PLANNED:
+        definite.append('session_end stopped_by %r, not %r' % (end.get('stopped_by'), CK_PLANNED))
+    unjudged = lambda why: out('FAIL', definite + ['the spans are not judged: %s' % why]) if definite \
+        else out('UNKNOWN', [why])  # noqa: E731
+    if end is None:
+        return unjudged('the session declares checkpoints (mode %s) and the history has no session_end' % CK_MODE)
+
+    def field(k):
+        for src in (end, first or {}):
+            v = src.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                return v
+        return None
+    bound, interval, plan = field('cycle_bound_seconds'), field('interval_seconds'), field('plan_seconds')
+    source = {'seconds': bound, 'source': 'recorded'}
+    if bound is None and supplied is not None:
+        bound = supplied[0]
+        source = {'seconds': bound, 'source': 'supplied', 'commit': supplied[1]}
+    missing = [k for k, v in (('cycle_bound_seconds', bound), ('interval_seconds', interval), ('plan_seconds', plan)) if v is None]
+    if missing:
+        return unjudged('the session does not record %s (session_end or its first record), and no bound is supplied '
+                        '(--session-cycle-bound with its runner commit): G, the allowed gap, is the session\'s own bound '
+                        'and is never a number written into the checker' % ', '.join(missing))
+    start = next((t for t, v, _ in recs if v == 'session_step'), None)
+    if start is None:
+        return unjudged('the session records no step: no start to judge its coverage from')
+    plan_end = start + plan * S
+    g = (bound + interval) * S
+    oks = sorted(t for t, v, res in recs if v == 'checkpoint_cycle' and res.get('outcome') == 'ok' and start <= t <= plan_end)
+    hrs = lambda ns: (ns - start) / S / H  # noqa: E731
+    findings, spans = list(definite), []
+    pts = [start] + oks + [plan_end]
+    for a, b in zip(pts, pts[1:]):
+        if b - a > g:
+            spans.append((a, b))
+    for a, b in spans[:MAX_LISTED]:
+        findings.append('no ok checkpoint for %d s, from %.2f h to %.2f h of the plan, longer than G %d s (the cycle bound %d s '
+                        'plus one interval %d s)' % ((b - a) // S, hrs(a), hrs(b), bound + interval, bound, interval))
+    if len(spans) > MAX_LISTED:
+        findings.append('and %d more span(s) longer than G' % (len(spans) - MAX_LISTED))
     hours = max(1, -(-plan // int(H)))
     per = [0] * hours
     for t in oks:
@@ -2016,13 +2032,13 @@ def judge_ck(rd):
     reported = {'ok_per_hour': {'least': srt[0], 'median': median}, 'skips_by_reason': skips,
                 'first_ok_h': round(hrs(oks[0]), 3) if oks else None, 'last_ok_h': round(hrs(oks[-1]), 3) if oks else None,
                 'covered_share': max(0.0, min(1.0, (plan * S - uncovered) / (plan * S))), 'plan_h': plan / H,
-                'g_seconds': bound + interval}
+                'g_seconds': bound + interval, 'cycle_bound': source}
     return out('FAIL' if findings else 'PASS', findings, reported)
 
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
           expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None,
-          require_daemon_leaf=False):
+          require_daemon_leaf=False, ck_cycle_bound=None):
     reasons = []
     rd = read(history)
     conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons,
@@ -2072,9 +2088,18 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
             fails.append('RG')
             reasons.append('RG (the 1 h row): not the answer a 1 h run gives (UNKNOWN for the span alone): %s; the rehearsal '
                            'fails, soak 4 would meet the same' % '; '.join(why[:3]))
-    ck = cond('not judged', findings=['the history cannot be read whole'], reported={}) if rd.parse_error else judge_ck(rd)
-    if ck['status'] in ('PASS', 'FAIL'):
+    if ck_cycle_bound is not None:
+        secs, commit = ck_cycle_bound
+        if not (isinstance(secs, int) and not isinstance(secs, bool) and secs > 0) or not re.fullmatch(r'[0-9a-f]{40}', str(commit)):
+            raise ValueError('the supplied session cycle bound needs whole seconds above 0 and the full 40-hex runner commit it '
+                             'was derived at (got %r, %r)' % (secs, commit))
+    ck = cond('not judged', findings=['the history cannot be read whole'], reported={}) if rd.parse_error \
+        else judge_ck(rd, ck_cycle_bound)
+    if ck['status'] in ('PASS', 'FAIL') and 'covered_share' in ck['reported']:
         rep = ck['reported']
+        cb = rep['cycle_bound']
+        reasons.append('CK cycle bound %d s %s' % (cb['seconds'], 'recorded by the session' if cb['source'] == 'recorded'
+                                                   else 'supplied, derived at runner commit %s' % cb['commit']))
         reasons.append('CK %s: session checkpoints covered %.0f%% of the %g h plan (ok per hour least %d, median %g; first ok '
                        '%s h, last %s h; skips %s)' % (ck['status'], 100 * rep['covered_share'], rep['plan_h'],
                                                        rep['ok_per_hour']['least'], rep['ok_per_hour']['median'],
@@ -2082,6 +2107,8 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
     if ck['status'] == 'FAIL':
         fails.append('CK')
         findings.extend('CK: %s' % x for x in ck['findings'])
+    if ck['status'] == 'FAIL' and 'covered_share' not in ck['reported']:
+        reasons.append('CK FAIL: %s' % '; '.join(ck['findings']))
     elif ck['status'] == 'UNKNOWN':
         unknowns.append('CK')
         reasons.append('CK UNKNOWN: %s' % '; '.join(ck['findings']))
@@ -2162,12 +2189,19 @@ def main(argv):
     p.add_argument('--require-daemon-leaf', action='store_true',
                    help="the run's runner makes a daemon leaf (the live soak): V4 requires its proof; without it a "
                         "history with neither record is judged as a runner's before the daemon leaf")
+    p.add_argument('--session-cycle-bound', type=int,
+                   help='for a history recorded before the session wrote cycle_bound_seconds: the session\'s cycle bound '
+                        'in seconds, as derived at the run\'s own runner commit (needs --session-cycle-bound-commit)')
+    p.add_argument('--session-cycle-bound-commit', help='the full runner commit the supplied cycle bound was derived at')
     p.add_argument('--json')
     a = p.parse_args(argv)
+    if (a.session_cycle_bound is None) != (a.session_cycle_bound_commit is None):
+        p.error('--session-cycle-bound and --session-cycle-bound-commit go together')
     try:
         v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
                   a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short,
-                  product=a.product, require_daemon_leaf=a.require_daemon_leaf)
+                  product=a.product, require_daemon_leaf=a.require_daemon_leaf,
+                  ck_cycle_bound=None if a.session_cycle_bound is None else (a.session_cycle_bound, a.session_cycle_bound_commit))
     except ValueError as e:
         print('soak verdict: refused: %s' % e, file=sys.stderr)
         return 2
