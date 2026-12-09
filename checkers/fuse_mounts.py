@@ -844,11 +844,11 @@ def fc11(h):
         if h.undeclared(l1.t0, u2.t1, set()):
             r.unknown('FC11 %s: a fault window overlaps the case' % path)
             continue
+        ok = [o for o in tries if o.ok]   # a grant is the finding whatever the other attempts did
         odd = [o for o in tries if o.failed and o.err not in ('EAGAIN', 'EACCES')]
-        if odd:   # only EAGAIN or EACCES says "held by another"
+        if odd and not ok:   # only EAGAIN or EACCES says "held by another"
             r.unknown('FC11 %s: B\'s attempt %r failed with %s' % (path, odd[0], odd[0].err))
             continue
-        ok = [o for o in tries if o.ok]
         gaps = [b.t0 - a.t0 for a, b in zip(tries, tries[1:])]
         if not ok and (tries[0].t0 - l2.t1 > S // 2 or any(g > S // 2 for g in gaps) or tries[-1].t0 - l2.t1 < 5 * S):
             r.unknown('FC11 %s: B\'s attempts do not cover the sweep (the first within 0.5 s of A\'s second lock, '

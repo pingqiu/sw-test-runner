@@ -953,6 +953,10 @@ class FC11(Case):
         self.verdict(fc11_case(attempts=12, gap=0.49), 'FC11', 'PASS')   # the builder adds 2 ms per attempt
         self.verdict(fc11_case(attempts=2, grant_at=1, gap=0.6), 'FC11', 'FAIL', 'two holders')   # an ok attempt is enough
 
+    def test_a_grant_after_odd_refusals_is_still_the_finding(self):
+        # C1: an ok -dlm attempt while A holds is the finding whatever the other attempts did
+        self.verdict(fc11_case(grant_at=5, err='EIO'), 'FC11', 'FAIL', 'two holders')
+
     def test_only_EAGAIN_or_EACCES_says_held(self):
         # 6aac8fdb R3
         self.verdict(fc11_case(err='EIO'), 'FC11', 'UNKNOWN', 'failed with EIO')
