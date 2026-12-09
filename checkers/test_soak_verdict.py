@@ -2323,5 +2323,14 @@ class RgShortRow(unittest.TestCase):
         self.assertIn('checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"', s)
 
 
+class TestTypedNegativeAnswers(unittest.TestCase):
+    def test_unknown_requires_the_declared_code(self):
+        row = {'expect': 'unknown', 'codes': ['restore_source_not_own']}
+        accepted, _ = sv.judge_answer(None, row, 'unknown', 'restore_source_not_own', None, None, None)
+        wrong_code, _ = sv.judge_answer(None, row, 'unknown', 'internal', None, None, None)
+        self.assertEqual(accepted, 'inside')
+        self.assertEqual(wrong_code, 'fail')
+
+
 if __name__ == '__main__':
     unittest.main()

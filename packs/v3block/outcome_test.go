@@ -14,6 +14,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 // Every function that decides an outcome, one row per cell.
@@ -49,8 +50,8 @@ func TestChunkOutcome(t *testing.T) {
 	}{
 		{"ok", `{"name":"s1"}`, 0, "ok"},
 		// Refused only where the product states nothing was applied.
-		{"detach aborted, retryable, applied nothing", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "refused"},
-		{"usage, before the request", `{"code":"bad_request","message":"x","retryable":false}`, 2, "refused"},
+		{"detach aborted after execution started", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "unknown"},
+		{"bad request can follow a remote write", `{"code":"bad_request","message":"x","retryable":false}`, 2, "unknown"},
 		// The product's own unknown stays unknown whatever its flag says.
 		{"outcome unknown, retryable", `{"code":"outcome_unknown","message":"x","retryable":true}`, 1, "unknown"},
 		{"outcome unknown, not retryable", `{"code":"outcome_unknown","message":"x","retryable":false}`, 1, "unknown"},
@@ -79,23 +80,19 @@ func TestChunkOutcomePerOperation(t *testing.T) {
 	// and the HEAD update refused after the reservation committed.
 	const beforeReservation = "layout: delete reservation: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = reserve volume deletion: workspace: deletion refused before persistence: workspace delete: live until 2026-11-26T10:00:00Z: lease live"
 	const afterReservation = "layout: a holder is acting on the volume: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = workspace delete: live until 2026-11-26T10:00:00Z: lease live"
-	// Restore: the foreign-source refusal answers before any write (its
-	// record removed) with its own code, restore_source_not_own; the
-	// not_admitted forms follow the record write (the "layout store not
-	// ready: " wrap).
+	// A restore can answer after writing a pending record, even if it
+	// rolls that record back before answering.
 	const foreignRefused = `rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"v10-s1\"`
 	const foreignAfterRecord = `rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: snapshot names another volume's chunks: \"v10-s1\"`
 	const deletingAfterRecord = "rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: volume is being deleted"
 	all := []opPath{chunkDetach, chunkSnapshot, chunkSnapDelHolder, chunkSnapDelStore, chunkRestore, chunkRelease, chunkVolumeDelete}
 	refused := map[string]map[opPath]string{ // code -> op -> message, for the refused cells
-		"layout_refused":          {chunkSnapDelHolder: "layout: a snapshot has dependents"},
-		"snapshot_has_dependents": {chunkSnapDelStore: "layout: a snapshot has dependents"},
-		"volume_deleting":         {chunkSnapDelStore: "layout: volume is being deleted"},
+		"snapshot_has_dependents": {},
+		"volume_deleting":         {},
 		"conflict":                {chunkSnapDelStore: "layout: HEAD generation moved"},
 		"target_exists":           {chunkRestore: "create volume: t is bound to another restore request"},
 		"target_live":             {chunkRelease: "layout: the dependent's target is live"},
 		"not_admitted":            {chunkVolumeDelete: beforeReservation},
-		"restore_source_not_own":  {chunkRestore: foreignRefused},
 		"snapshot_exists":         {},
 		"snapshot_deleting":       {},
 		"internal":                {},
@@ -379,25 +376,23 @@ func mutant(t *testing.T, f func(*outcomeTable)) []byte {
 
 // restoreRefusals is the behaviour a table must give: restore's
 // not_admitted (the forms after the target's record write) is unknown,
-// whatever its text; the typed foreign-source refusal, restore_source_not_own,
-// is refused by its code alone.
+// including a typed foreign-source answer after successful rollback.
 func restoreRefusals(tab outcomeTable) (notAdmitted, typed string) {
 	notAdmitted, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"not_admitted","message":"rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"s1\"","retryable":false}`, 1)
 	typed, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"restore_source_not_own","message":"x","retryable":false}`, 1)
 	return notAdmitted, typed
 }
 
-// Red control: a table that refuses restore's not_admitted (by any text)
-// fails, and so does one that keeps restore_source_not_own unknown.
+// Red control: neither answer proves that execution never started.
 func TestOutcomeTableRedControlRestoreRefusal(t *testing.T) {
-	if a, f := restoreRefusals(outcomes); a != tr.OutcomeUnknown || f != tr.OutcomeRefused {
-		t.Fatalf("the embedded table: restore not_admitted %s (want unknown), restore_source_not_own %s (want refused)", a, f)
+	if a, f := restoreRefusals(outcomes); a != tr.OutcomeUnknown || f != tr.OutcomeUnknown {
+		t.Fatalf("the embedded table: restore not_admitted %s (want unknown), restore_source_not_own %s (want unknown)", a, f)
 	}
 	for name, change := range map[string]func(*outcomeTable){
-		"the typed refusal kept unknown": func(tab *outcomeTable) {
+		"the rolled-back answer treated as pre-execution": func(tab *outcomeTable) {
 			for i, r := range tab.Rows {
 				if r.Action == "restore" && r.Code == "restore_source_not_own" {
-					tab.Rows[i].Outcome = tr.OutcomeUnknown
+					tab.Rows[i].Outcome = tr.OutcomeRefused
 				}
 			}
 		},
@@ -409,7 +404,7 @@ func TestOutcomeTableRedControlRestoreRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: the changed table should load (its rules hold) and fail on behaviour: %v", name, err)
 		}
-		if a, f := restoreRefusals(tab); a == tr.OutcomeUnknown && f == tr.OutcomeRefused {
+		if a, f := restoreRefusals(tab); a == tr.OutcomeUnknown && f == tr.OutcomeUnknown {
 			t.Fatalf("%s: the mutant table passes the restore refusal check", name)
 		}
 	}
@@ -681,5 +676,51 @@ func TestOutcomeRowExitNarrowsARefusalOnly(t *testing.T) {
 	bad := head + `{"action": "cut", "path": "ops chunk cut", "code": "busy", "outcome": "unknown", "exit": 4, "cite": "x.go:1", "why": "w"}]}`
 	if _, err := loadOutcomes([]byte(bad)); err == nil || !strings.Contains(err.Error(), "exit narrows a refusal only") {
 		t.Errorf("an exit on an unknown row: err %v, want refused at load", err)
+	}
+}
+
+func TestProductOutcomeRowsDecodeTheirNamedAnswers(t *testing.T) {
+	for _, row := range outcomes.Rows {
+		t.Run(row.Action+"/"+row.Path+"/"+row.Code+"/"+row.MessageContains, func(t *testing.T) {
+			exit := 1
+			if row.Exit != nil {
+				exit = *row.Exit
+			}
+			body, err := json.Marshal(map[string]any{"code": row.Code, "message": row.MessageContains})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, code, _, effect := declared.DecodeErrorBody(outcomes.lookupFunc(), row.Action, row.Path, string(body), exit)
+			want := row.Outcome
+			if row.PendingPin {
+				want = tr.OutcomeUnknown
+			}
+			if got != want || code != row.Code || (effect != nil) != (want == tr.OutcomeRefusedEffect) {
+				t.Fatalf("decoded %s %s effect=%v, want %s %s (cite %s)", got, code, effect, want, row.Code, row.Cite)
+			}
+		})
+	}
+}
+
+func TestProductPostExecutionAnswersAreNotRefusals(t *testing.T) {
+	for _, tc := range []struct{ action, path, code string }{
+		{"detach", "ops chunk detach", "detach_aborted"},
+		{"snapshot_delete", "POST /chunk/snapshot/delete", "layout_refused"},
+		{"snapshot_delete", "POST /chunk/snapshot/delete", "not_found"},
+		{"snapshot", "ops chunk snapshot", "snapshot_limit"},
+		{"delete", "ops chunk volume-delete", "bad_request"},
+		{"snapshot_delete", "ops chunk snapshot-delete", "snapshot_has_dependents"},
+		{"snapshot_delete", "ops chunk snapshot-delete", "volume_deleting"},
+		{"restore", "ops chunk restore", "restore_source_not_own"},
+		{"snapshot_delete", "POST /chunk/snapshot/delete", "layout_busy"},
+		{"snapshot_delete", "ops chunk snapshot-delete", "layout_busy"},
+		{"snapshot", "ops chunk snapshot", "head_conflict"},
+		{"snapshot", "ops chunk snapshot", "no_progress"},
+	} {
+		t.Run(tc.code+"/"+tc.path, func(t *testing.T) {
+			if got := outcomes.lookup(opPath{tc.action, tc.path}, tc.code, ""); got != tr.OutcomeUnknown {
+				t.Fatalf("decoded %s, want unknown", got)
+			}
+		})
 	}
 }

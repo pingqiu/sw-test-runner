@@ -91,7 +91,7 @@ var xRequired = []string{
 	"fault.inop_write", "fault.outage_write", "fault.after_store_pause",
 }
 
-var xExpects = map[string]bool{"ok": true, "refused": true, "refused_effect": true, "observe": true, "ok|unknown": true, "ok|not_ok": true,
+var xExpects = map[string]bool{"ok": true, "refused": true, "refused_effect": true, "unknown": true, "observe": true, "ok|unknown": true, "ok|not_ok": true,
 	"layout_busy|queue_full then ok": true}
 
 var xEnv = map[string]bool{"layout_busy": true, "queue_full": true, "remote_full": true, "remote_unavailable": true, "cut_stalled": true}
@@ -138,11 +138,11 @@ func TestExpectRowsCiteARuleAndMatchOutcomes(t *testing.T) {
 		if len(r.Env) > 0 && r.Bound == "" {
 			t.Errorf("%s: env %v without its bound", id, r.Env)
 		}
-		refusal := xExpectParam(r) != ""
-		if refusal && r.proposed() && len(r.Codes) == 0 {
+		typedNegative := xExpectParam(r) != "" || r.Expect == "unknown"
+		if typedNegative && r.proposed() && len(r.Codes) == 0 {
 			t.Errorf("%s: a refusal row without codes", id)
 		}
-		if !refusal && len(r.Codes) > 0 {
+		if !typedNegative && len(r.Codes) > 0 {
 			t.Errorf("%s: codes %v on a row whose class is %q", id, r.Codes, r.Expect)
 		}
 		covered := map[string]bool{}
@@ -193,7 +193,7 @@ func xCheckOp(rows map[string]xRow, where, action string, params map[string]stri
 	if params["expect"] != xExpectParam(r) {
 		return fmt.Errorf("%s: %s %v: expect %q, row %s (%s) gives %q", where, action, params, params["expect"], id, r.Expect, xExpectParam(r))
 	}
-	if negative != "" && xExpectParam(r) == "" {
+	if negative != "" && xExpectParam(r) == "" && r.Expect != "unknown" {
 		return fmt.Errorf("%s: negative %q under row %s (%s)", where, negative, id, r.Expect)
 	}
 	return nil

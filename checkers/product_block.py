@@ -1397,7 +1397,7 @@ ITEM = object()
 def bind_product_dir(product_dir):
     """Read the actions of the description next to checks.json. The block
     reader needs them (followup_calls): a missing actions.json is an error,
-    never an empty set. Also the code of restore's refused foreign-source
+    never an empty set. Also the code of restore's foreign-source
     row (outcomes.json, restore_source_not_own: one definition), which
     replay_refusals reads."""
     global _actions, _restore_refusal_code
@@ -1407,7 +1407,7 @@ def bind_product_dir(product_dir):
     if os.path.exists(po):
         with open(po, encoding='utf-8') as fh:
             for r in json.load(fh).get('rows', []):
-                if r.get('action') == 'restore' and r.get('code') == 'restore_source_not_own' and r.get('outcome') == 'refused':
+                if r.get('action') == 'restore' and r.get('code') == 'restore_source_not_own':
                     _restore_refusal_code = r['code']
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
