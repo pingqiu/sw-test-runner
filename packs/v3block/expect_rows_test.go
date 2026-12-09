@@ -35,6 +35,7 @@ type xRow struct {
 	Facts      []string `json:"facts"`
 	Rule       string   `json:"rule"`
 	OutcomeRow []string `json:"outcome_row"`
+	Limit      string   `json:"limit"`
 	Proposed   *bool    `json:"proposed"`
 	Why        string   `json:"why"`
 }
@@ -65,11 +66,11 @@ func xRows(t *testing.T) map[string]xRow {
 	return out
 }
 
-// xExpectParam is the expect param a row gives a proposal: refused for a
-// refusal class (with or without a documented effect), none otherwise (a
-// random run never declares not_ok).
+// xExpectParam gives a named negative probe its historical intent marker
+// even when the product answer needs observation before it can be placed.
 func xExpectParam(r xRow) string {
-	if r.Expect == "refused" || r.Expect == "refused_effect" {
+	if r.Expect == "refused" || r.Expect == "refused_effect" ||
+		(r.Expect == "unknown" && r.Limit != "" && strings.HasPrefix(r.ID, "neg.")) {
 		return tr.OutcomeRefused
 	}
 	return ""
@@ -138,7 +139,7 @@ func TestExpectRowsCiteARuleAndMatchOutcomes(t *testing.T) {
 		if len(r.Env) > 0 && r.Bound == "" {
 			t.Errorf("%s: env %v without its bound", id, r.Env)
 		}
-		typedNegative := xExpectParam(r) != "" || r.Expect == "unknown"
+		typedNegative := xExpectParam(r) != ""
 		if typedNegative && r.proposed() && len(r.Codes) == 0 {
 			t.Errorf("%s: a refusal row without codes", id)
 		}
@@ -193,7 +194,7 @@ func xCheckOp(rows map[string]xRow, where, action string, params map[string]stri
 	if params["expect"] != xExpectParam(r) {
 		return fmt.Errorf("%s: %s %v: expect %q, row %s (%s) gives %q", where, action, params, params["expect"], id, r.Expect, xExpectParam(r))
 	}
-	if negative != "" && xExpectParam(r) == "" && r.Expect != "unknown" {
+	if negative != "" && xExpectParam(r) == "" {
 		return fmt.Errorf("%s: negative %q under row %s (%s)", where, negative, id, r.Expect)
 	}
 	return nil

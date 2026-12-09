@@ -3,10 +3,10 @@ package v3block
 // The expected outcome class of each generated operation (soak condition
 // V2): every operation the random run proposes carries Params["expect_row"],
 // the id of the product rule row in product/expectations.json that gives
-// its class, set when it is proposed. The expect param (refused) is derived
-// from the row, never set by hand. The typed actions record expect_row in
-// the invoke args as they record expect (declared.ExpectRowParam), so the
-// verdict reads the expectation from the history and never reconstructs it.
+// its class, set when it is proposed. The expect param marks a negative
+// probe for the generator and history checkers. The typed actions record
+// both fields so the verdict can judge the observed outcome against the
+// row without reconstructing the probe intent.
 //
 // One function per proposal path names the row (ordinaryRow, negativeRow,
 // forcedRow; the tail, the sweep, the observations and the fault follow-ups
@@ -43,11 +43,12 @@ type expectRow struct {
 
 func (r expectRow) proposed() bool { return r.Proposed == nil || *r.Proposed }
 
-// expectParam is the expect param the row gives a proposal: refused for a
-// refusal, with or without a documented effect; none otherwise (a random
-// run never declares not_ok).
+// expectParam preserves the negative probe marker even when the typed
+// answer must be classified unknown and placed by observation. The row
+// still supplies the actual outcome class and expected code to the verdict.
 func (r expectRow) expectParam() string {
-	if r.Expect == "refused" || r.Expect == "refused_effect" {
+	if r.Expect == tr.OutcomeRefused || r.Expect == tr.OutcomeRefusedEffect ||
+		(r.Expect == tr.OutcomeUnknown && r.Limit != "" && strings.HasPrefix(r.ID, "neg.")) {
 		return tr.OutcomeRefused
 	}
 	return ""
