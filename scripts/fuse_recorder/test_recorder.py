@@ -261,8 +261,9 @@ class LaggingB:
     lag listings of B (the metadata subscription delivering late). Keeps
     every operation in order, and whether B's listing was right when each
     fault was invoked."""
-    def __init__(self, lag):
+    def __init__(self, lag, name_lag=None):
         self.lag, self.t, self.log, self.names, self.seen = lag, 0, [], {}, {}
+        self.name_lag, self.name_seen = dict(name_lag or {}), {}
         self.p = dict(sc.P, **{'reps': {'FC3': 1, 'FC9': 1}, 'fc9_cuts': [['reset', 3]]})
         self.rec = self
         self.clock = type('Clock', (), {'now': lambda c: self.t})()
@@ -271,7 +272,11 @@ class LaggingB:
         pass
 
     def mkdir(self, d):
+        self.log.append(('mkdir', {'path': d}))
         self.names[d] = []
+        parent, n = d.rsplit('/', 1)
+        if parent in self.names:
+            self.names[parent].append(n)
 
     def create(self, c, path):
         d, n = path.rsplit('/', 1)
@@ -292,7 +297,12 @@ class LaggingB:
             self.log.append((verb, a))
             return Op(verb, True, {})
         k = self.seen[a['path']] = self.seen.get(a['path'], 0) + 1
-        op = Op('listdir', True, {'names': list(self.names[a['path']])}) if k > self.lag else Op('listdir', False, {'err': 'ENOENT'})
+        names = []
+        for n in self.names[a['path']]:   # a name in name_lag shows only after that many listings
+            self.name_seen[n] = self.name_seen.get(n, 0) + 1
+            if self.name_seen[n] > self.name_lag.get(n, 0):
+                names.append(n)
+        op = Op('listdir', True, {'names': names}) if k > self.lag else Op('listdir', False, {'err': 'ENOENT'})
         self.log.append(('listdir', a, op.ok, op.result.get('names')))
         return op
 
@@ -317,8 +327,21 @@ class BListsBeforeTheCase(unittest.TestCase):
     def test_fc9_lists_the_old_names_before_the_cut(self):
         r = LaggingB(lag=3)
         sc.fc9(r)
-        ls = self.last_listing_before(r.log, 'sub_cut')
-        self.assertEqual((ls[2], sorted(ls[3] or [])), (True, ['old1', 'old2']), r.log)
+        i = next(i for i, x in enumerate(r.log) if x[0] == 'sub_cut')
+        ls = [x for x in r.log[:i] if x[0] == 'listdir']
+        self.assertTrue(any(x[2] and sorted(x[3]) == ['old1', 'old2'] for x in ls), r.log)
+
+    def test_fc9_shows_the_stream_live_by_two_probes_before_the_cut(self):
+        # FUSE-JUDGE r2: the second probe after B showed the first, each within 1 s; a slow pair is made again
+        r = LaggingB(lag=0, name_lag={'probe2': 12})
+        sc.fc9(r)
+        i = next(i for i, x in enumerate(r.log) if x[0] == 'sub_cut')
+        made = [x[1]['path'].rsplit('/', 1)[1] for x in r.log[:i] if x[0] == 'mkdir' and 'probe' in x[1]['path']]
+        self.assertEqual(made, ['probe1', 'probe2', 'probe3', 'probe4'], r.log)
+        for n in ('probe3', 'probe4'):
+            j = next(j for j, x in enumerate(r.log) if x[0] == 'mkdir' and x[1]['path'].endswith('/' + n))
+            shown = next(x for x in r.log[j:] if x[0] == 'listdir' and n in (x[3] or []))
+            self.assertLess(r.log.index(shown), i)
 
     def test_fc3_lists_the_empty_directory_before_the_create(self):
         r = LaggingB(lag=3)

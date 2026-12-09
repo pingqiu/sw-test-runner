@@ -349,9 +349,17 @@ class FC2(Case):
 
 
 # ---- FC-3 ----
-def fc3_rep(h, i, b_opens, ttl_wait=0, after_listdir=None):
-    """b_opens: 'ok', 'enoent' or 'old' for each of B's opens after A's close."""
+def fc3_rep(h, i, b_opens, ttl_wait=0, after_listdir=None, mk_enoent=None):
+    """b_opens: 'ok', 'enoent' or 'old' for each of B's opens after A's
+    close. mk_enoent: A makes the directory first, and B's listdir fails
+    that many times with ENOENT (or with each errno of a list), 0.1 s
+    apart, before it lists."""
     d, path = '/m/d%d' % i, '/m/d%d/n' % i
+    if mk_enoent is not None:
+        h.op('A', 'mkdir', path=d, mode=0o755)
+        for err in (['ENOENT'] * mk_enoent if isinstance(mk_enoent, int) else mk_enoent):
+            h.op('B', 'listdir', 'fail', {'err': err}, path=d)
+            h.wait(0.1)
     h.op('B', 'listdir', result={'names': []}, path=d)
     if after_listdir:
         after_listdir(h)
@@ -389,6 +397,24 @@ def fc3_case(reps, ttl_wait=0, delayed=(['ok'],), delay_from=None):
 
 
 class FC3(Case):
+    def test_mkdir_to_listed_recorded_per_arm(self):
+        # FUSE-JUDGE r2: per arm, the time from A's mkdir to B's first ok listdir, and the ENOENT answers before it
+        h = H()
+        h.mount('A')
+        h.mount('B', ttl=60)
+        fc3_rep(h, 1, ['ok'], mk_enoent=1)
+        fc3_rep(h, 2, ['ok'], mk_enoent=['ENOENT', 'EIO', 'ENOENT'])   # an EIO is not counted
+        h.op('B', 'sub_delay', delay_ms=200)
+        fc3_rep(h, 501, ['ok'], mk_enoent=3)
+        h.op('B', 'sub_restore')
+        fc3_rep(h, 3, ['ok'])                     # no mkdir in the history: nothing recorded for it
+        v = h.check('FC3')
+        p, d = v['by_arm']['plain']['numbers'], v['by_arm']['delayed']['numbers']
+        self.assertEqual((p['listdir_not_found'], d['listdir_not_found']), (3, 3))
+        self.assertEqual([round(x) for x in p['mkdir_to_listed_ms']], [104, 308])
+        self.assertEqual([round(x) for x in d['mkdir_to_listed_ms']], [308])
+        self.assertEqual(v['verdict'], 'PASS')
+
     def test_control_every_open_good(self):
         self.verdict(fc3_case([['ok', 'ok']]), 'FC3', 'PASS')
 
@@ -724,12 +750,37 @@ def new_and_unlink_old(h, d):
     h.op('A', 'unlink', path=d + '/old')
 
 
+def fc9_probes(h, d, kind='live'):
+    """FUSE-JUDGE r2: A's two probe changes, each shown by B's listdir; kind
+    'live' (each within 1 s, the second after the first was shown), 'slow'
+    (the second shown 1.2 s after A's mkdir), 'early' (the second invoked
+    before B's listing showed the first), 'one' (a single probe), 'cut'
+    (another cut of B between the probes and the case's cut), 'hidden' (B's
+    listing after the second probe does not show it)."""
+    h.op('A', 'mkdir', path=d + '/p1', mode=0o755)
+    if kind == 'early':
+        h.op('A', 'mkdir', path=d + '/p2', mode=0o755)
+    h.op('B', 'listdir', result={'names': ['old', 'p1']}, path=d)
+    if kind == 'one':
+        return
+    if kind != 'early':
+        h.op('A', 'mkdir', path=d + '/p2', mode=0o755)
+    if kind == 'slow':
+        h.wait(1.2)
+    h.op('B', 'listdir', result={'names': ['old', 'p1'] if kind == 'hidden' else ['old', 'p1', 'p2']}, path=d)
+    if kind == 'cut':
+        h.op('B', 'sub_cut', mechanism='none', length_s=1)
+        h.op('B', 'sub_restore')
+
+
 def fc9_rep(h, d, mech, names=('new',), after_s=2.5, changes=new_and_unlink_old, extra=None, ls_pending=False,
-            b_during=None):
+            b_during=None, probes='live'):
     hd = h.hid()
     h.open('A', d + '/old', hd, creat=True)
     h.close('A', hd)
     h.op('B', 'listdir', result={'names': ['old']}, path=d)
+    if probes:
+        fc9_probes(h, d, probes)
     h.op('B', 'sub_cut', mechanism=mech, length_s=10)
     changes(h, d)
     if b_during:
@@ -779,6 +830,37 @@ class FC9(Case):
     def test_one_mechanism_only_is_unknown(self):
         v = self.verdict(fc9_case(mechs=('reset', 'none')), 'FC9', 'UNKNOWN', 'FC9 drop not exercised')
         self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
+
+    def test_a_cut_without_a_live_stream_is_not_a_case(self):
+        # FUSE-JUDGE r2: two probe changes, the second after B showed the first, each shown within 1 s
+        for kind in (None, 'one', 'slow', 'early', 'cut', 'hidden'):
+            v = fc9_case(probes=kind).check('FC9')
+            x = v['by_mechanism']['reset']
+            self.assertEqual((x['verdict'], x.get('cases')), ('UNKNOWN', 0), (kind, x))
+            self.assertEqual(v['by_mechanism']['drop']['verdict'], 'PASS', kind)
+
+    def test_a_probe_shown_only_after_the_cut_does_not_count(self):
+        h = H()
+        h.mount('A')
+        h.mount('B')
+        hd = h.hid()
+        h.open('A', '/d0/old', hd, creat=True)
+        h.close('A', hd)
+        h.op('B', 'listdir', result={'names': ['old']}, path='/d0')
+        h.op('A', 'mkdir', path='/d0/p1', mode=0o755)
+        h.op('B', 'listdir', result={'names': ['old', 'p1']}, path='/d0')
+        h.op('A', 'mkdir', path='/d0/p2', mode=0o755)
+        h.op('B', 'sub_cut', mechanism='reset', length_s=0)
+        new_and_unlink_old(h, '/d0')
+        h.op('B', 'sub_restore')
+        h.op('B', 'listdir', result={'names': ['p1', 'p2', 'new']}, path='/d0')   # within 1 s of p2, but after the cut
+        h.wait(2.5)
+        h.op('B', 'listdir', result={'names': ['p1', 'p2', 'new']}, path='/d0')
+        x = h.check('FC9')['by_mechanism']['reset']
+        self.assertEqual((x['verdict'], x.get('cases')), ('UNKNOWN', 0), x)
+
+    def test_a_live_stream_lets_a_planted_fail_through(self):
+        self.verdict(fc9_case(names=('new', 'old')), 'FC9', 'FAIL', "shows removed ['old']")
 
     def test_planted_rename_away_still_shown(self):
         ren = lambda h, d: h.op('A', 'rename', path=d + '/old', to=d + '/moved')

@@ -24,7 +24,8 @@ P = {
     'fc9_poll_s': 0.25,     # B's listing interval after the restore (or, in the control, after A's changes)
     'fc9_poll_max_s': 20,   # B stops listing a directory after this long
     'b_list_poll_s': 0.25,  # FC3/FC9: B's listing interval until it shows the directory before the case
-    'b_list_max_s': 30,     # FC3/FC9: B stops waiting for that listing after this long
+    'b_list_max_s': 30,     # FC3/FC9: B stops waiting for that listing (FC9: for the live-stream probes) after this long
+    'fc9_probe_poll_s': 0.1,  # FC9: B's listing interval while it waits for a probe (shown within 1 s: rule)
     'block_s': 30,          # longest wait for an operation expected to block (B's open/lock under -dlm)
 }
 
@@ -263,16 +264,47 @@ def fc9_poll(r, d, at_least_s):
     while True:
         ls = rec.do('B', 'listdir', path=d)
         age = (rec.clock.now() - t0) / 1e9
-        if ls.ok and sorted(ls.result.get('names') or []) == ['new1', 'old2'] and age >= at_least_s:
+        names = set(ls.result.get('names') or []) if ls.ok else set()
+        if ls.ok and 'new1' in names and 'old1' not in names and age >= at_least_s:
             return
         if age + r.p['fc9_poll_s'] > r.p['fc9_poll_max_s']:
             return
         rec.sleep(r.p['fc9_poll_s'])
 
 
+def fc9_live(r, d):
+    """FUSE-JUDGE r2: show B's stream live before the cut. A makes a probe
+    directory in d and B lists d every fc9_probe_poll_s until it shows it;
+    then a second one, after the first was shown. Both shown within 1 s of
+    A's mkdir is the proof (after a distrust B lists from the filer, so one
+    fresh listing proves nothing); otherwise a new pair, for up to
+    b_list_max_s. Returns whether a pair was shown."""
+    rec = r.rec
+    limit = rec.clock.now() + int(r.p['b_list_max_s'] * 1e9)
+    k = 0
+    while rec.clock.now() < limit:
+        fast = 0
+        for _ in range(2):
+            k += 1
+            name = 'probe%d' % k
+            r.mkdir(d + '/' + name)
+            t = rec.clock.now()
+            while True:
+                ls = rec.do('B', 'listdir', path=d)
+                if ls.ok and name in (ls.result.get('names') or []):
+                    fast += rec.clock.now() - t <= 1e9
+                    break
+                if rec.clock.now() >= limit:
+                    return False
+                rec.sleep(r.p['fc9_probe_poll_s'])
+        if fast == 2:
+            return True
+    return False
+
+
 def fc9(r):
     """Each cut case of fc9_cuts (mechanism, length): B lists the
-    directory, B's subscription is cut while B runs nothing, A creates one
+    directory, two probes show B's stream live (fc9_live), B's subscription is cut while B runs nothing, A creates one
     name and removes another, the subscription is restored, B polls its
     listing until it is right and at least fc9_after_s has passed. The
     first case, mechanism none, is the control: the same steps, the cut
@@ -287,6 +319,7 @@ def fc9(r):
             r.create('A', d + '/old1')
             r.create('A', d + '/old2')
             b_lists(r, d, ['old1', 'old2'])
+            fc9_live(r, d)
             t0 = rec.clock.now()
             if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=length).ok:
                 continue
