@@ -16,6 +16,7 @@ import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'wsl-gotest.sh'
+V3BLOCK_SHORT_SCRIPT = SCRIPT.with_name('v3block-short-test.sh')
 
 # The fake go answers 'go env GOFLAGS' from FAKE_GOENV_GOFLAGS (FAKE_GOENV_FAIL=1: the read fails)
 # and records the arguments of any other call.
@@ -56,7 +57,7 @@ class WslGotest(unittest.TestCase):
             './heavy\tTestAwait|TestReady\t40\tmeasured: that exact scope of the fixture package\n'
             './light\t-\t30\tmeasured: a full run of the light fixture\n', newline='\n')
 
-    def run_guard(self, *args, extra=None):
+    def run_guard(self, *args, extra=None, script=SCRIPT):
         env = dict(os.environ)
         env.pop('GOFLAGS', None)
         env.pop('FAKE_GOENV_GOFLAGS', None)
@@ -70,7 +71,7 @@ class WslGotest(unittest.TestCase):
             'WSL_BOOKING_MARKER': self.posix(self.marker),
             'WSL_SEAT': 'seat-a',
         })
-        return subprocess.run([BASH, self.posix(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=120)
+        return subprocess.run([BASH, self.posix(script), *args], capture_output=True, text=True, env=env, timeout=120)
 
     @staticmethod
     def posix(p):
@@ -138,6 +139,27 @@ class WslGotest(unittest.TestCase):
         r = self.run_guard('./unknown/', './heavy')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.args.read_text().split('\n')[:3], ['test', './unknown/', './heavy'])
+
+    def test_v3block_short_passes_a_timeout_at_least_twice_the_measured_bound(self):
+        durations = SCRIPT.with_name('gotest-durations.tsv').read_text()
+        (self.dir / 'durations.tsv').write_text(durations, newline='\n')
+        [measured] = [int(seconds) for package, scope, seconds, source in
+                      (line.split('\t') for line in durations.splitlines()[1:] if line and not line.startswith('#'))
+                      if package == './packs/v3block' and scope == '-' and source.startswith('measured:')]
+
+        r = self.run_guard(script=V3BLOCK_SHORT_SCRIPT)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('over the 300 s WSL bound', r.stderr)
+        self.assertFalse(self.ran())
+
+        self.osrelease.write_text('6.8.0-1015-azure\n')
+        r = self.run_guard(script=V3BLOCK_SHORT_SCRIPT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = self.args.read_text().splitlines()
+        [timeout] = [arg.removeprefix('-timeout=') for arg in args if arg.startswith('-timeout=')]
+        self.assertRegex(timeout, r'^\d+s$')
+        self.assertGreaterEqual(int(timeout[:-1]), 2 * measured)
+        self.assertEqual(args, ['test', '-short', f'-timeout={timeout}', '-count=1', './packs/v3block'])
 
     def test_the_checked_in_table_is_well_formed(self):
         table = Path(__file__).resolve().parents[1] / 'gotest-durations.tsv'
