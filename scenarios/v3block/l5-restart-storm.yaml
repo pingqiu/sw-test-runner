@@ -332,6 +332,7 @@ phases:
       - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: v3_op_holder_liveness, node: host, volumes: "{{ live_volumes }}", timeout: 5s}
       - {action: sleep, node: host, duration: "{{ hold_1x }}"}
       - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
       - {action: sleep, node: host, duration: "{{ observe_after }}"}
@@ -355,6 +356,7 @@ phases:
       - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: v3_op_holder_liveness, node: host, volumes: "{{ live_volumes }}", timeout: 5s}
       - {action: sleep, node: host, duration: "{{ hold_2x }}"}
       - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
       - {action: sleep, node: host, duration: "{{ observe_after }}"}

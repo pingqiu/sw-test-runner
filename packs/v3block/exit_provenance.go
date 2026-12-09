@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
 )
 
 const lastExitSnapshotMissing = "missing"
@@ -175,6 +177,52 @@ func observeHolderExitIdentity(ctx context.Context, node runner, v *opVolume, ar
 	}
 	v.ExitWitness = witness
 	return procRunning, bootID
+}
+
+// v3OpHolderLiveness refreshes the exit bracket using the holder's own
+// process identity. It runs without the master and never restarts a holder.
+func v3OpHolderLiveness(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if actx.History == nil {
+		return nil, fmt.Errorf("v3_op_holder_liveness: no history")
+	}
+	volumes := strings.Fields(requireParam(act, actx, "volumes"))
+	if len(volumes) == 0 {
+		return nil, fmt.Errorf("v3_op_holder_liveness: volumes are required")
+	}
+	node, err := opNode(actx, act.Node)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range volumes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		v, err := loadVolume(actx, name)
+		if err != nil {
+			return nil, err
+		}
+		record := tr.HistoryRecord{Client: "runner", Verb: "holder_liveness", Volume: name}
+		state := procUnreadable
+		var argv []string
+		if held(v) && json.Unmarshal([]byte(v.Extra["launch_argv"]), &argv) == nil && len(argv) > 0 {
+			previous := v.ExitWitness
+			var boot string
+			state, boot = observeHolderExitIdentity(ctx, node, v, argv, actx.History.Now)
+			if state == procRunning {
+				if boot == "" || (previous != nil && previous.Boot != "" && previous.Boot != boot) {
+					state = procUnreadable
+				} else {
+					saveVolume(actx, v)
+					record.FromNs = v.ExitWitness.LiveFrom
+				}
+			}
+		}
+		record.Result = map[string]any{"state": state, "pid": v.PID, "pid_start": v.PIDStart}
+		if err := actx.History.Observe(tr.HistoryObserve, record); err != nil {
+			return nil, err
+		}
+	}
+	return nil, ctx.Err()
 }
 
 func exitRecordFingerprint(raw string) string {

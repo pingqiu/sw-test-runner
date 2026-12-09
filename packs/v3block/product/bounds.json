@@ -5045,7 +5045,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l5-restart-storm.yaml: step-1x[4] v3_op_restart timeout",
+    "id": "l5-restart-storm.yaml: step-1x[3] v3_op_holder_liveness timeout",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[5] v3_op_restart timeout",
     "value": "5m",
     "basis": "unmeasured"
   },
@@ -5055,7 +5060,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l5-restart-storm.yaml: step-2x[4] v3_op_restart timeout",
+    "id": "l5-restart-storm.yaml: step-2x[3] v3_op_holder_liveness timeout",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[5] v3_op_restart timeout",
     "value": "5m",
     "basis": "unmeasured"
   },

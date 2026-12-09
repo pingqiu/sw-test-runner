@@ -50,6 +50,52 @@ func TestExitRecordLookupFollowsTheLaunchedLayout(t *testing.T) {
 	}
 }
 
+func TestHolderLivenessSamplesOnlyTheRecordedIncarnation(t *testing.T) {
+	for _, tc := range []struct {
+		name, boot, answer, state string
+		advances                  bool
+	}{
+		{"same holder", exitBootA, "start 100", procRunning, true},
+		{"different boot", exitBootB, "start 100", procUnreadable, false},
+		{"recycled PID", exitBootA, "start 101", procGone, false},
+		{"gone", exitBootA, "absent", procGone, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actx, history, _ := faultSetup(t)
+			v := vol1(t, actx)
+			raw, err := json.Marshal(holderArgv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.Extra["launch_argv"] = string(raw)
+			v.ExitWitness = &holderExitWitness{PID: v.PID, PIDStart: v.PIDStart, Boot: exitBootA,
+				LiveFrom: 1, Baseline: lastExitSnapshotMissing}
+			saveVolume(actx, v)
+			node := (&fakeNode{}).on("/proc/4242/stat", ok(exitEvidence(tc.boot, tc.answer)))
+			old := opNode
+			opNode = func(*tr.ActionContext, string) (runner, error) { return node, nil }
+			t.Cleanup(func() { opNode = old })
+
+			stop := actx.History.Now()
+			action := tr.Action{Action: "v3_op_holder_liveness", Node: "host", Params: map[string]string{"volumes": "v1"}}
+			if _, err := v3OpHolderLiveness(t.Context(), actx, action); err != nil {
+				t.Fatal(err)
+			}
+			if len(node.calls) != 1 || !strings.HasSuffix(node.calls[0], " process /proc/4242/stat 100 ''") {
+				t.Fatalf("expected exactly one local identity lookup, got %q", node.calls)
+			}
+			updated := vol1(t, actx).ExitWitness.LiveFrom
+			if (tc.advances && updated < stop) || (!tc.advances && updated != 1) {
+				t.Fatalf("live lower bound = %d, stop = %d, advances = %t", updated, stop, tc.advances)
+			}
+			recs := closeRecords(t, actx, history)
+			if len(recs) != 1 || recs[0].Verb != "holder_liveness" || recs[0].Result["state"] != tc.state {
+				t.Fatalf("holder observations: %+v", recs)
+			}
+		})
+	}
+}
+
 func TestExitRecordRequiresTheSameIncarnation(t *testing.T) {
 	const first = int64(1_999_999_900_000_000_000)
 	good := holderExitJSON(first + int64(time.Second))
