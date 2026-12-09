@@ -54,8 +54,8 @@ before Y was invoked; an overlap orders nothing. A row that depends on a
 pending operation, a missing record or a precondition that does not hold
 is UNKNOWN: the history did not exercise the case. UNKNOWN never counts
 as PASS. "The whole of tag T" is one segment from offset 0, of the length
-T's write was acknowledged for, all of T. A row marked recorded (FC4,
-FC10) gives numbers and the verdict RECORDED.
+T's write was acknowledged for, all of T. A row marked recorded (FC4)
+gives numbers and the verdict RECORDED.
 """
 import argparse
 import json
@@ -829,16 +829,82 @@ def fc9(h):
     return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by}
 
 
+FC10_ARMS = [(arm, mode) for mode in ('default', 'concurrentWriteMerge') for arm in ('before', 'after')]
+
+
+def fc10_cases(h):
+    """Each FC-10 case: (arm, mode, A's append handle, its close, B's chmod,
+    the old tag), for A's handles opened for append with one write. Not a
+    case: a chmod that failed, overlaps A's close, or was invoked before
+    A's write completed; mounts that do not both carry exactly the arm's
+    flags (none, or concurrentWriteMerge alone); no ok filer_lookup before
+    A's open showing a mode other than the chmod's (a chmod that changes
+    nothing proves nothing)."""
+    out = []
+    for c in closes(h):
+        hd = h.handle_of(c)
+        op = hd['open']
+        ws = [o for o in hd['ops'] if o.verb == 'write']
+        if 'append' not in (op.args.get('flags') or ()) or len(ws) != 1:
+            continue
+        path = op.path
+        prev = [x for x in closes(h) if x.ok and x is not c and h.handle_of(x)['open'].path == path and before(x, op)]
+        old = whole_writer(h, h.handle_of(prev[-1]), prev[-1]) if prev else None
+        fl = h.flags(c.client, c)
+        pre = [o for o in h.ops if o.verb == 'filer_lookup' and o.path == path and before(o, op)]
+        for ch in h.ops:
+            if ch.verb != 'chmod' or ch.client == c.client or ch.path != path or not before(ws[0], ch) or not ch.ok:
+                continue
+            arm = 'before' if before(ch, c) else 'after' if before(c, ch) else None
+            fb = h.flags(ch.client, ch)
+            if arm is None or fl is None or old in (None, 'unsure') or fl != fb or fl not in (set(), {'concurrentWriteMerge'}):
+                continue
+            if not pre or not pre[-1].ok or (pre[-1].res['mode'] & 0o7777) == ch.args['mode']:
+                continue
+            out.append((arm, 'concurrentWriteMerge' if fl else 'default', hd, c, ch, old))
+    return out
+
+
 def fc10(h):
-    r = Row(h)
-    finals = {}
-    for o in h.ops:
-        if o.verb == 'filer_get' and o.ok:
-            finals.setdefault(o.path, {})['segments'] = o.res['segments']
-        if o.verb in ('stat', 'filer_lookup') and o.ok and 'mode' in o.res:
-            finals.setdefault(o.path, {})['mode'] = o.res['mode']
-    r.numbers = {'final': finals}
-    return r.result('FC10', recorded=True)
+    """FUSE-JUDGE r1 (frozen 12-09 09:45Z): A appended one tag T and has not
+    closed; B's chmod to m completed before A's close (arm before) or after
+    it (arm after). PASS: A's close ok, the file is the old content followed
+    by the whole of T, the mode is m. Judged per arm and per mode (default,
+    -concurrentWriteMerge); the row is the worst."""
+    rows = {'%s %s' % k: Row(h) for k in FC10_ARMS}
+    for arm, mode, hd, c, ch, old in fc10_cases(h):
+        r = rows['%s %s' % (arm, mode)]
+        path, w = hd['open'].path, [o for o in hd['ops'] if o.verb == 'write'][0]
+        end = max(c, ch, key=lambda o: o.t1 if o.t1 is not None else h.end)
+        g = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path and before(end, o)), None)
+        lk = next((o for o in h.ops if o.verb == 'filer_lookup' and o.path == path and before(end, o)), None)
+        if c.pending or h.filer_unanswered(g) or lk is None or lk.pending or not w.ok or not before(w, c):
+            r.unknown('FC10 %s %s %s: the close pending, the append not acknowledged before it, or no answered filer_get and filer_lookup after both' % (arm, mode, path))
+            continue
+        hi = max(g.t1, lk.t1)
+        others = [o for o in h.ops if o.path == path and o not in (hd['open'], ch, g, lk) and o.verb not in FILER_VERBS
+                  and (o.verb not in HANDLE_VERBS or o.args['handle'] != hd['open'].res['handle']) and overlaps(o, hd['open'].t0, hi)]
+        if others:
+            r.unknown('FC10 %s %s: another operation on %s: %r' % (arm, mode, path, others[0]))
+            continue
+        if h.undeclared(hd['open'].t0, hi):
+            r.unknown('FC10 %s %s %s: an undeclared fault overlaps the case' % (arm, mode, path))
+            continue
+        r.judge(c.seq)
+        m, tag = ch.args['mode'], w.args['tag']
+        want = [[0, h.acked_len.get(old), old], [w.args['off'], h.acked_len.get(tag), tag]]
+        if c.failed:
+            r.f.append('FC10 %s %s %s: A\'s close failed with %s' % (arm, mode, path, c.err))
+        elif g.failed or g.res['segments'] != want or w.args['off'] != h.acked_len.get(old):
+            r.f.append('FC10 %s %s %s: the filer answered %s; want the old content and the whole of %s'
+                       % (arm, mode, path, content(h, g), tag))
+        elif lk.failed or (lk.res['mode'] & 0o7777) != m:
+            r.f.append('FC10 %s %s %s: mode %s, want %04o' % (arm, mode, path, 'not found' if lk.failed else
+                                                            '%04o' % (lk.res['mode'] & 0o7777), m))
+    by = {k: r.result('FC10 %s' % k) for k, r in rows.items()}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
 
 
 CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,

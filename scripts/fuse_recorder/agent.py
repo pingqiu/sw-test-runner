@@ -20,7 +20,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
 
-OPEN_FLAGS = {'rd': os.O_RDONLY, 'wr': os.O_RDWR, 'creat': os.O_CREAT, 'excl': os.O_EXCL, 'trunc': os.O_TRUNC}
+OPEN_FLAGS = {'rd': os.O_RDONLY, 'wr': os.O_RDWR, 'creat': os.O_CREAT, 'excl': os.O_EXCL, 'trunc': os.O_TRUNC, 'append': os.O_APPEND}
 
 
 class Agent:

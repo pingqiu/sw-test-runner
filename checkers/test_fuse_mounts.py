@@ -133,8 +133,8 @@ class Cases(Case):
 
     def test_a_recorded_row_needs_no_plan(self):
         h = H()
-        h.mount('A', ['concurrentWriteMerge'])
-        self.verdict(h, 'FC10', 'RECORDED', planned=None)
+        h.mount('A')
+        self.verdict(h, 'FC4', 'RECORDED', planned=None)
 
     def test_a_version_string_is_no_commit(self):
         h = fc1_case()
@@ -854,18 +854,129 @@ class FC9(Case):
 
 
 # ---- FC-10 ----
+def fc10_case(arm='before', flags=(), close='ok', seen=None, mode=0o600, chmod='ok', other=None, path='/m/x',
+              b_flags=None, pre=0o644, chmod_before_write=False):
+    """A creates the file (A:1), the filer shows its mode (pre), A opens it
+    for append and writes A:2 after it; B chmods to 0600 before or after
+    A's close; then filer_get and filer_lookup."""
+    h = H()
+    h.mount('A', flags)
+    h.mount('B', flags if b_flags is None else b_flags)
+    h.open('A', path, 1, creat=True)
+    h.write('A', 1, 'A:1')
+    h.close('A', 1)
+    if pre is not None:
+        h.op(None, 'filer_lookup', result={'size': L, 'mode': pre}, path=path)
+    h.op('A', 'open', result={'handle': 2}, path=path, flags=['wr', 'append'])
+    ch = lambda: h.op('B', 'chmod', chmod, {'err': 'EAGAIN'} if chmod == 'fail' else None, path=path, mode=0o600)
+    if chmod_before_write:
+        ch()
+    h.write('A', 2, 'A:2', off=L)
+    if arm == 'before' and not chmod_before_write:
+        ch()
+    if other:
+        other(h)
+    h.close('A', 2, close, 'EIO' if close == 'fail' else None)
+    if arm == 'after':
+        ch()
+    h.get(path, res=seen or {'segments': [[0, L, 'A:1'], [L, L, 'A:2']]})
+    h.op(None, 'filer_lookup', result={'size': 2 * L, 'mode': mode}, path=path)
+    return h
+
+
 class FC10(Case):
-    def test_recorded_final_mode_and_segments(self):
+    def test_control_each_arm_and_mode(self):
+        for arm in ('before', 'after'):
+            for fl in ((), ('concurrentWriteMerge',)):
+                v = self.verdict(fc10_case(arm=arm, flags=fl), 'FC10', 'UNKNOWN', 'not exercised')
+                key = '%s %s' % (arm, 'concurrentWriteMerge' if fl else 'default')
+                self.assertEqual(v['by_arm'][key]['verdict'], 'PASS', (key, v))
+
+    def test_planted_close_failed(self):
+        self.verdict(fc10_case(close='fail'), 'FC10', 'FAIL', "A's close failed")
+
+    def test_planted_mode_lost(self):
+        self.verdict(fc10_case(arm='after', mode=0o644), 'FC10', 'FAIL', 'mode 0644, want 0600')
+
+    def test_planted_append_missing(self):
+        self.verdict(fc10_case(seen=whole('A:1')), 'FC10', 'FAIL', 'want the old content and the whole of A:2')
+
+    def test_planted_old_content_short(self):
+        self.verdict(fc10_case(seen={'segments': [[0, 64, 'A:1'], [L, L, 'A:2']]}), 'FC10', 'FAIL', 'want the old content')
+
+    def test_a_handle_not_opened_for_append_is_not_a_case(self):
+        h = fc10_case()
+        for r in h.recs:
+            if r.get('verb') == 'open' and r['args'].get('flags') == ['wr', 'append']:
+                r['args']['flags'] = ['wr']
+        self.assertEqual(self.verdict(h, 'FC10', 'UNKNOWN', 'not exercised')['cases'], 0)
+
+    def test_preconditions_made_exact_are_not_cases(self):
+        # FUSE-JUDGE r1 at 09:58Z: the chmod after A's write; both mounts carry exactly the arm's flags;
+        # a filer_lookup before A's open shows a mode other than m
+        for name, h in [('chmod before the write', fc10_case(chmod_before_write=True)),
+                        ('writebackCache on both', fc10_case(flags=('writebackCache',))),
+                        ('merge and dlm', fc10_case(flags=('concurrentWriteMerge', 'dlm'))),
+                        ('B without the merge flag', fc10_case(flags=('concurrentWriteMerge',), b_flags=())),
+                        ('no lookup before the open', fc10_case(pre=None)),
+                        ('the mode already m', fc10_case(pre=0o600))]:
+            v = h.check('FC10')
+            self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), (name, v))
+
+    def test_a_failed_chmod_is_not_a_case(self):
+        v = self.verdict(fc10_case(chmod='fail'), 'FC10', 'UNKNOWN', 'not exercised')
+        self.assertEqual(v['cases'], 0)
+
+    def test_another_operation_on_the_path(self):
+        self.verdict(fc10_case(other=lambda h: h.op('B', 'stat', result={'size': L, 'mode': 0o644}, path='/m/x')),
+                     'FC10', 'UNKNOWN', 'another operation on /m/x')
+
+    def test_a_chmod_overlapping_the_close_has_no_arm(self):
         h = H()
-        h.mount('A', ['concurrentWriteMerge'])
+        h.mount('A')
+        h.mount('B')
         h.open('A', '/m/x', 1, creat=True)
         h.write('A', 1, 'A:1')
         h.close('A', 1)
-        h.get('/m/x', res={'segments': [[0, 64, 'A:1'], [64, 64, 'B:1']]})
-        h.op(None, 'filer_lookup', result={'size': 128, 'mode': 0o600}, path='/m/x')
-        v = h.check('FC10')
-        self.assertEqual(v['verdict'], 'RECORDED')
-        self.assertEqual(v['numbers']['final']['/m/x'], {'segments': [[0, 64, 'A:1'], [64, 64, 'B:1']], 'mode': 0o600})
+        h.op('A', 'open', result={'handle': 2}, path='/m/x', flags=['wr', 'append'])
+        h.write('A', 2, 'A:2', off=L)
+        c = h.inv('A', 'close', handle=2)
+        ch = h.inv('B', 'chmod', path='/m/x', mode=0o600)
+        h.done(c)
+        h.done(ch)
+        h.get('/m/x', res={'segments': [[0, L, 'A:1'], [L, L, 'A:2']]})
+        h.op(None, 'filer_lookup', result={'size': 2 * L, 'mode': 0o600}, path='/m/x')
+        v = self.verdict(h, 'FC10', 'UNKNOWN', 'not exercised')
+        self.assertEqual(v['cases'], 0)
+
+    def test_judged_per_arm_and_mode_and_the_row_is_the_worst(self):
+        h = H()
+        for i, (fl, arm) in enumerate([((), 'before'), ((), 'after'), (('concurrentWriteMerge',), 'before'),
+                                       (('concurrentWriteMerge',), 'after')]):
+            h.mount('A', fl)
+            h.mount('B', fl)
+            p = '/m/y%d' % i
+            h.open('A', p, 10 * i + 1, creat=True)
+            h.write('A', 10 * i + 1, 'A:%d' % (10 * i + 1))
+            h.close('A', 10 * i + 1)
+            h.op(None, 'filer_lookup', result={'size': L, 'mode': 0o644}, path=p)
+            h.op('A', 'open', result={'handle': 10 * i + 2}, path=p, flags=['wr', 'append'])
+            h.write('A', 10 * i + 2, 'A:%d' % (10 * i + 2), off=L)
+            ch = lambda: h.op('B', 'chmod', path=p, mode=0o600)
+            if arm == 'before':
+                ch()
+            h.close('A', 10 * i + 2)
+            if arm == 'after':
+                ch()
+            h.get(p, res={'segments': [[0, L, 'A:%d' % (10 * i + 1)], [L, L, 'A:%d' % (10 * i + 2)]]})
+            h.op(None, 'filer_lookup', result={'size': 2 * L, 'mode': 0o600 if i != 3 else 0o644}, path=p)
+        v = self.verdict(h, 'FC10', 'FAIL', 'mode 0644', planned=4)
+        self.assertEqual({k: x['verdict'] for k, x in v['by_arm'].items()},
+                         {'before default': 'PASS', 'after default': 'PASS', 'before concurrentWriteMerge': 'PASS',
+                          'after concurrentWriteMerge': 'FAIL'})
+        self.assertEqual(v['cases'], 4)
+        v = self.verdict(h, 'FC10', 'FAIL', planned=5)
+        self.assertIn('FC10: 4 of 5 planned cases', v['findings'])
 
 
 # ---- the reader and rule 4 ----
