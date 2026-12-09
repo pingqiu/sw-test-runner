@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -106,5 +107,34 @@ func TestCgroupDaemonLeafLivesThroughTheGuestLeavesEnd(t *testing.T) {
 	var stop *tr.RunStopError
 	if _, err := v3CgroupDaemonsEnd(context.Background(), actx, end); !errors.As(err, &stop) || !strings.Contains(err.Error(), "no daemon leaf") {
 		t.Fatalf("a second end: %v, want a run stop", err)
+	}
+}
+
+// The start check's cgroup_start record names the run's daemon leaf: the
+// soak verdict's V4 then requires that leaf's end (cgroup_daemons_end) ok,
+// empty and of that leaf, and reads a history whose start names none as a
+// runner before the daemon leaf.
+func TestCgroupStartRecordNamesTheDaemonLeaf(t *testing.T) {
+	f := newFakeCgroups()
+	useFakeCgroups(t, f)
+	t.Cleanup(cgroupDaemonsForget)
+	p := filepath.Join(t.TempDir(), "h.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	if _, err := v3CgroupStart(context.Background(), actx, tr.Action{Action: "v3_cgroup_start", Node: "host"}); err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	var named string
+	for _, r := range records(t, p) {
+		if r.Verb == "cgroup_start" {
+			named, _ = r.Result["daemon_leaf"].(string)
+		}
+	}
+	if dl := cgroupDaemonPath(); named == "" || named != dl {
+		t.Fatalf("cgroup_start names the daemon leaf %q, the run holds %q", named, dl)
 	}
 }

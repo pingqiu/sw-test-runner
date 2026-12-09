@@ -37,6 +37,9 @@ TABLE = {'rows': [
 ]}
 
 
+DAEMON_LEAF = '/sys/fs/cgroup/run/daemons-0123456789abcdef'
+
+
 class Run:
     """A seeded soak: a history on the history's clock (seconds from the
     window's start), the checkers' JSON and the owned steps' exit files.
@@ -57,6 +60,9 @@ class Run:
         self.table = TABLE  # None: no --expectations; a str: the file's raw text
         end_at = window if end_at is None else end_at
         self.obs('capacity_preflight', -50, {'resources': [{'resource': 'names', 'ok': True}], 'refused': False}, client='runner')
+        # The run's cgroup start check: it names the run's daemon leaf (a
+        # runner with the daemon leaf), whose end the teardown records.
+        self.obs('cgroup_start', -50, {'outcome': 'ok', 'subtree': '/sys/fs/cgroup/run', 'daemon_leaf': DAEMON_LEAF}, client='')
         self.obs('resource_sampling_start', 0, {'interval_seconds': interval})
         self.obs('gen_header', 0.01, {'generator': 'm2-gen/test'}, client='gen')
         t = 0
@@ -68,6 +74,7 @@ class Run:
             # the real clean record: no live leaf is null on the wire (v3CgroupEnd's nil list)
             self.obs('cgroup_end', end_at + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': None, 'outcome': 'ok',
                                                   'subtree': '/sys/fs/cgroup/run'}, client='')
+            self.daemons_end(end_at + 1.6)
             self.obs('gen_coverage', end_at + 2, {'ended': 'planned duration'}, client='gen')
             self.obs('session_end', end_at + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
             self.obs('resource_sampling_end', end_at + 4, {'stopped_by': 'until', 'samples': 10})
@@ -78,6 +85,11 @@ class Run:
         r = dict(r, seq=self.seq, mono_ns=self.base + int(at * S))
         self.recs.append(r)
         return r
+
+    def daemons_end(self, at, **res):
+        """The daemon leaf's clean end (v3_cgroup_daemons_end): empty, ended."""
+        return self.obs('cgroup_daemons_end', at, dict({'outcome': 'ok', 'leaf': DAEMON_LEAF, 'left': None, 'state': 'ended'}, **res),
+                        client='')
 
     def obs(self, verb, at, result, client='c1', **kw):
         return self.add(dict({'kind': 'observe', 'client': client, 'verb': verb, 'result': result}, **kw), at)
@@ -170,6 +182,46 @@ class Run:
             shutil.rmtree(d)
 
 
+def _run_cli(self, untyped_share=0.05, gap=300, kinds=KINDS, session_volume='sv'):
+    """The judge through main(): its soak-verdict.json and exit status."""
+    import contextlib
+    import io
+    d = tempfile.mkdtemp(prefix='soakv-cli-')
+    try:
+        hist = os.path.join(d, 'history.jsonl')
+        with open(hist, 'w', encoding='utf-8') as fh:
+            for r in sorted(self.recs, key=lambda r: (r['mono_ns'], r['seq'])):
+                fh.write(json.dumps(r) + '\n')
+        checks = os.path.join(d, 'checks.json')
+        with open(checks, 'w', encoding='utf-8') as fh:
+            json.dump(self.checks, fh)
+        argv = [hist, '--checks', checks, '--checkers', CHECKERS, '--window', str(self.window), '--gap-limit', str(gap),
+                '--untyped-share', str(untyped_share), '--sampler-streams', ' '.join(kinds) if not isinstance(kinds, str) else kinds,
+                '--session-volume', session_volume, '--json', os.path.join(d, 'soak-verdict.json')]
+        for name, rc in self.rcs.items():
+            p = os.path.join(d, name + '.rc')
+            if rc is not None:
+                with open(p, 'w', encoding='utf-8') as fh:
+                    fh.write(rc + '\n')
+            argv += ['--start-rc' if name.startswith('start-') else '--teardown-rc', p]
+        if self.table is not None:
+            tp = os.path.join(d, 'expectations.json')
+            with open(tp, 'w', encoding='utf-8') as fh:
+                fh.write(self.table if isinstance(self.table, str) else json.dumps(self.table))
+            argv += ['--expectations', tp]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = sv.main(argv)
+        with open(os.path.join(d, 'soak-verdict.json'), encoding='utf-8') as fh:
+            out = json.load(fh)
+        out['rc'] = rc
+        return out
+    finally:
+        shutil.rmtree(d)
+
+
+Run.cli = _run_cli
+
+
 def text(v):
     return ' | '.join(v['reasons'])
 
@@ -201,6 +253,7 @@ class V1Window(unittest.TestCase):
         r = Run(window=24 * H, end_at=20 * H)
         r.obs('cgroup_end', 20 * H + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': [], 'outcome': 'ok',
                                            'subtree': '/sys/fs/cgroup/run'}, client='')
+        r.daemons_end(20 * H + 1.6)
         r.obs('gen_coverage', 20 * H + 2, {'ended': 'planned duration'}, client='gen')
         r.obs('session_end', 20 * H + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
         r.obs('resource_sampling_end', 20 * H + 4, {'stopped_by': 'until'})
@@ -408,6 +461,64 @@ class V4Teardown(unittest.TestCase):
             self.assertEqual(v['verdict'], 'INVALID', (res, text(v)))
             self.assertEqual(v['conditions']['V4']['status'], 'not met', res)
             self.assertIn('cgroup_end', text(v))
+
+    # The daemon leaf (the processes the ownership script starts to outlive
+    # their step): a run whose cgroup start named one must show its end
+    # (cgroup_daemons_end) ok, empty and of that leaf; else V4 is not shown
+    # (no record) or not met, whatever cgroup_end and the exit statuses say.
+    def test_red_a_named_daemon_leaf_with_no_end_record_is_invalid(self):
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_daemons_end']
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V4']['status'], 'not shown')
+        self.assertIn('cgroup_daemons_end', text(v))
+
+    def test_red_a_daemon_leaf_end_not_ok_left_or_of_another_leaf_is_invalid(self):
+        for res in ({'outcome': 'unknown', 'reason': 'the daemon leaf still holds 1 process(es)', 'left': ['4242 sleep 300']},
+                    {'outcome': 'ok', 'left': ['4242 sleep 300']},
+                    {'outcome': 'ok', 'leaf': '/sys/fs/cgroup/run/daemons-ffffffffffffffff'},
+                    {'outcome': 'unknown', 'leaf': '', 'reason': 'no daemon leaf'}):
+            r = Run()
+            for x in r.recs:
+                if x.get('verb') == 'cgroup_daemons_end':
+                    x['result'] = dict(x['result'], **res)
+            v = r.judge()
+            self.assertEqual(v['verdict'], 'INVALID', (res, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not met', res)
+            self.assertIn('cgroup_daemons_end', text(v))
+
+    def test_red_a_daemon_leaf_end_with_no_start_record_is_still_judged(self):
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_start']
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_daemons_end':
+                x['result'] = dict(x['result'], outcome='unknown')
+        v = r.judge()
+        self.assertEqual(v['conditions']['V4']['status'], 'not met', text(v))
+
+    def test_green_a_legacy_history_with_no_daemon_leaf_says_so(self):
+        # A runner before the daemon leaf: its cgroup start names none and
+        # no end is recorded. V4 judges what it has and says, in its own
+        # field, that the daemon leaf is not part of this history.
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_daemons_end']
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_start':
+                x['result'] = {k: w for k, w in x['result'].items() if k != 'daemon_leaf'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('legacy', v['conditions']['V4'].get('daemon_leaf', ''))
+
+    def test_red_the_cli_writes_a_non_pass_verdict_without_the_daemon_leaf_end(self):
+        # Through the judge's own output: main() writes soak-verdict.json and
+        # answers 0 only on PASS.
+        for drop, want, rc in ((False, 'PASS', 0), (True, 'INVALID', 1)):
+            r = Run()
+            if drop:
+                r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_daemons_end']
+            out = r.cli()
+            self.assertEqual((out['verdict'], out['rc']), (want, rc), (drop, out.get('reasons')))
 
     def test_red_no_cgroup_end_record_is_invalid(self):
         r = Run()
