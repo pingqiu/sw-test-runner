@@ -119,16 +119,22 @@ func TestAwaitAMaintenancePassOnALoadedHost(t *testing.T) {
 }
 
 // awaitPassRun runs v3_op_await over a fake maintenance observation that
-// reads passes[i] at its i-th try, each try taking delay.
+// reads passes[i] at its i-th try, each try taking delay on the await's
+// clock: nowFn is moved forward by the fake probe, nothing sleeps.
 func awaitPassRun(t *testing.T, passes []any, observe, within string, delay time.Duration) (map[string]string, error) {
 	t.Helper()
+	spent := time.Duration(0)
+	if delay > 0 {
+		defer func(f func() time.Time) { nowFn = f }(nowFn)
+		nowFn = func() time.Time { return time.Now().Add(spent) }
+	}
 	defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
 	i := 0
 	var asked string
 	awaitObserve = func(action string) tr.ActionHandlerFunc {
 		asked = action
 		return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-			time.Sleep(delay)
+			spent += delay
 			m := map[string]any{"present": false}
 			if p := passes[min(i, len(passes)-1)]; p != nil {
 				m = map[string]any{"present": true, "passesOk": p}
