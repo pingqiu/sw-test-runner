@@ -20,6 +20,8 @@ P = {
     'fc8_cut_s': 36,        # rule: >= 30
     'fc9_cut_s': 10,        # the subscription cut's planned length
     'fc9_after_s': 2.5,     # rule: >= 2
+    'fc9_poll_s': 0.25,     # B's listing interval after the restore (or, in the control, after A's changes)
+    'fc9_poll_max_s': 15,   # B stops listing a directory after this long
     'block_s': 30,          # longest wait for an operation expected to block (B's open/lock under -dlm)
 }
 
@@ -226,21 +228,43 @@ def fc8(r):
         rec.fresh_agents()             # a lock still waiting must not hold the next repetition
 
 
+def fc9_poll(r, d, at_least_s):
+    """B lists d every fc9_poll_s until a listing shows A's changes and
+    at_least_s has passed, or for fc9_poll_max_s."""
+    rec = r.rec
+    t0 = rec.clock.now()
+    while True:
+        ls = rec.do('B', 'listdir', path=d)
+        age = (rec.clock.now() - t0) / 1e9
+        if ls.ok and sorted(ls.result.get('names') or []) == ['new1', 'old2'] and age >= at_least_s:
+            return
+        if age + r.p['fc9_poll_s'] > r.p['fc9_poll_max_s']:
+            return
+        rec.sleep(r.p['fc9_poll_s'])
+
+
 def fc9(r):
-    """Per mechanism (reset, drop), B lists the directory, then B's
-    subscription is cut while B runs nothing; A creates one name and
-    removes another; the subscription is restored; B lists 2.5 s and
-    7.5 s later."""
+    """First a control without a cut (the plain event lag): B lists the
+    directory, A creates one name and removes another, B polls its
+    listing. Then per mechanism (reset, drop) the same with B's
+    subscription cut while B runs nothing, A's changes inside the cut,
+    and B polling after the restore until it is right and at least
+    fc9_after_s has passed."""
     r.mounts()
     r.mkdir('/fc9')
     rec = r.rec
-    for mech in ('reset', 'drop'):
+    for mech in ('none', 'reset', 'drop'):
         for i in range(r.p['reps']['FC9']):
             d = '/fc9/%s%d' % (mech, i)
             r.mkdir(d)
             r.create('A', d + '/old1')
             r.create('A', d + '/old2')
             rec.do('B', 'listdir', path=d)
+            if mech == 'none':
+                r.create('A', d + '/new1')
+                rec.do('A', 'unlink', path=d + '/old1')
+                fc9_poll(r, d, 0)
+                continue
             t0 = rec.clock.now()
             if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=r.p['fc9_cut_s']).ok:
                 continue
@@ -249,11 +273,8 @@ def fc9(r):
             rest = r.p['fc9_cut_s'] - (rec.clock.now() - t0) / 1e9
             if rest > 0:
                 rec.sleep(rest)
-            rec.fault('B', 'sub_restore')
-            rec.sleep(r.p['fc9_after_s'])
-            rec.do('B', 'listdir', path=d)
-            rec.sleep(5)
-            rec.do('B', 'listdir', path=d)
+            if rec.fault('B', 'sub_restore').ok:
+                fc9_poll(r, d, r.p['fc9_after_s'])
 
 
 def fc10(r):

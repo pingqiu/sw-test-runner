@@ -391,6 +391,8 @@ def fc2(h):
         if fa is None or fb is None or (fa | fb) & {'dlm', 'concurrentWriteMerge'}:
             continue
         oa, ob = ha['open'], hb['open']
+        if before(ca, ob) or before(cb, oa):  # one handle closed before the other opened: not concurrent, not a case
+            continue
         exists = any(o.verb in FILER_VERBS and o.path == path and o.ok and before(o, oa) and before(o, ob) for o in h.ops)
         if not exists or not (before(oa, ca) and before(oa, cb) and before(ob, ca) and before(ob, cb)):
             r.unknown('FC2 %s: the file not shown to exist before the opens, or an open not before both closes' % path)
@@ -636,7 +638,7 @@ def fc8(h):
             # idle from before the cut to the uncut's completion: nothing invoked in that span, nothing in flight across the cut
             during = [o for o in hd['ops'] if overlaps(o, cut.t0, uncut.t1)]
             if during:
-                r.unknown('FC8: %r on the locked handle was invoked between the cut and the uncut completion' % during[0])
+                r.unknown('FC8: %r on the locked handle was invoked or in flight between the cut and the uncut completion' % during[0])
                 continue
             after = [o for o in hd['ops'] if before(uncut, o)]
             verbs = [o.verb for o in after]
@@ -690,7 +692,7 @@ def touches(o, d):
 
 def fc9_mechanism(h, mech):
     r = Row(h)
-    stale = []
+    stale, ages = [], []
     for b in sorted({o.client for o in h.ops if o.verb == 'sub_cut'}):
         for cut, rest in cut_window(h, b, 'sub', 0):
             if cut.args['mechanism'] != mech:
@@ -708,6 +710,7 @@ def fc9_mechanism(h, mech):
                 created, removed = dir_changes(h, b, d, cut, rest)
                 if not created and not removed:
                     continue
+                seen, failed = [], False
                 for ls in h.ops:
                     if ls.verb != 'listdir' or ls.client != b or ls.path != d or not before(rest, ls):
                         continue
@@ -719,18 +722,59 @@ def fc9_mechanism(h, mech):
                     age = (ls.t0 - rest.t1) / 1e9
                     for n in bad:
                         stale.append([d + '/' + n, age])
+                    seen.append((age, bool(bad)))
                     if ls.t0 - rest.t1 < 2 * S:
                         continue
                     if h.undeclared(cut.t0, ls.t1, {cut.seq}):
                         r.unknown('FC9 %s %s: an undeclared fault overlaps the case' % (mech, d))
                         continue
                     r.judged += 1
-                    if bad:
+                    if bad and not failed:
+                        failed = True
                         r.f.append('FC9 %s %s: %r, %.1f s after the restore, shows removed %s and misses created %s'
                                    % (mech, d, ls, age, sorted(removed & names), sorted(created - names)))
+                if seen:
+                    ages.append([d] + stale_ages(seen))
     if stale:
-        r.numbers = {'stale_seen': stale}
+        r.numbers['stale_seen'] = stale
+    if ages:
+        r.numbers['ages'] = ages
     return r.result('FC9 %s' % mech)
+
+
+def stale_ages(seen):
+    """[the age of the last stale listing, the age of the first right one
+    after it]; None where there is none."""
+    last = max((a for a, bad in seen if bad), default=None)
+    fresh = min((a for a, bad in seen if not bad and (last is None or a > last)), default=None)
+    return [last, fresh]
+
+
+def fc9_control(h):
+    """Directories B listed, then another client changed with no fault of
+    B's anywhere from that listing to B's last listing of it: the plain
+    event lag, ages from the last change's answer. Recorded, not judged."""
+    ages = []
+    for b in sorted({o.client for o in h.ops if o.verb == 'sub_cut'}):
+        faults = [o for o in h.ops if (o.client == b and o.verb in ('cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'))
+                  or o.verb in RUNNER_FAULTS]
+        for d in sorted({o.path for o in h.ops if o.verb == 'listdir' and o.client == b and o.ok}):
+            lss = [o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == d and not o.pending]
+            first = lss[0]
+            changes = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink', 'rmdir', 'rename', 'mkdir')
+                       and touches(o, d) and before(first, o)]
+            if not first.ok or not changes or any(overlaps(f, first.t0, lss[-1].t1) for f in faults):
+                continue
+            if any(o.pending or not o.ok for o in changes):
+                continue
+            last = max(changes, key=lambda o: o.t1)
+            created, removed = dir_changes(h, b, d, first, lss[-1])
+            seen = [((ls.t0 - last.t1) / 1e9, bool((removed & set(ls.res.get('names') or [])) |
+                                                     (created - set(ls.res.get('names') or []))))
+                    for ls in lss if before(last, ls) and ls.ok]
+            if seen and (created or removed):
+                ages.append([d] + stale_ages(seen))
+    return {'ages': ages}
 
 
 def fc9(h):
@@ -741,7 +785,8 @@ def fc9(h):
     by = {m: fc9_mechanism(h, m) for m in ('reset', 'drop')}
     vs = [v['verdict'] for v in by.values()]
     verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
-    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by}
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_mechanism': by,
+            'control': fc9_control(h)}
 
 
 def fc10(h):

@@ -226,10 +226,15 @@ class FC1(Case):
 
 
 # ---- FC-2 ----
-def fc2_case(a='ok', b='fail', final='A:1', flags=(), exists=True, late_open=False, between=None, b_close_pending=False):
+def fc2_case(a='ok', b='fail', final='A:1', flags=(), exists=True, late_open=False, between=None, b_close_pending=False,
+             setup=False):
     h = H()
     h.mount('A', flags)
     h.mount('B', flags)
+    if setup:  # as the recorder does: A creates the file through a handle closed before the pair opens
+        h.open('A', '/m/g', 9, creat=True)
+        h.write('A', 9, 'A:0')
+        h.close('A', 9)
     if exists:
         h.lookup('/m/g')
     h.open('A', '/m/g', 1)
@@ -287,6 +292,12 @@ class FC2(Case):
 
     def test_a_pending_close(self):
         self.verdict(fc2_case(b_close_pending=True), 'FC2', 'UNKNOWN', 'pending')
+
+    def test_a_handle_closed_before_the_other_opens_is_not_a_case(self):
+        # Rehearsal r0: the setup handle that created the file was paired
+        # with B's handle and its missing precondition made the row UNKNOWN.
+        v = self.verdict(fc2_case(setup=True), 'FC2', 'PASS')
+        self.assertFalse(any('not shown to exist' in f for f in v['findings']), v)
 
     def test_a_kill_of_A_is_undeclared(self):
         self.verdict(fc2_case(between=lambda h: h.op('A', 'kill')), 'FC2', 'UNKNOWN', 'undeclared')
@@ -717,6 +728,40 @@ class FC9(Case):
 
     def test_a_link_cut_of_B_is_undeclared(self):
         self.verdict(fc9_case(extra=lambda h: (h.op('B', 'cut'), h.op('B', 'uncut'))), 'FC9', 'UNKNOWN', 'undeclared')
+
+    def test_polled_listings_one_finding_per_case_and_its_ages(self):
+        def polls(h):
+            for t, names in ((0.5, ['new', 'old']), (2.0, ['new', 'old']), (0.5, ['new', 'old']), (0.25, ['new'])):
+                h.wait(t)
+                h.op('B', 'listdir', result={'names': names}, path='/d0')
+        v = self.verdict(fc9_case(extra=polls), 'FC9', 'FAIL', 'FC9 reset /d0')
+        self.assertEqual(len([f for f in v['findings'] if f.startswith('FC9 reset /d0')]), 1, v)
+        (d, stale, fresh), = v['by_mechanism']['reset']['numbers']['ages']
+        self.assertEqual(d, '/d0')
+        self.assertAlmostEqual(stale, 3.0, delta=0.02)
+        self.assertAlmostEqual(fresh, 3.25, delta=0.02)
+
+    def test_no_cut_control_ages_recorded_not_judged(self):
+        h = fc9_case()
+        hd = h.hid()
+        h.open('A', '/c0/old', hd, creat=True)
+        h.close('A', hd)
+        h.op('B', 'listdir', result={'names': ['old']}, path='/c0')
+        new_and_unlink_old(h, '/c0')
+        h.wait(0.25)
+        h.op('B', 'listdir', result={'names': ['old']}, path='/c0')
+        h.wait(0.25)
+        h.op('B', 'listdir', result={'names': ['new']}, path='/c0')
+        v = self.verdict(h, 'FC9', 'PASS')
+        (d, stale, fresh), = v['control']['ages']
+        self.assertEqual(d, '/c0')
+        self.assertAlmostEqual(stale, 0.25, delta=0.02)
+        self.assertAlmostEqual(fresh, 0.5, delta=0.02)
+        self.assertEqual([a[0] for a in v['by_mechanism']['reset']['numbers']['ages']], ['/d0'])
+
+    def test_a_case_inside_a_cut_is_no_control(self):
+        v = self.verdict(fc9_case(), 'FC9', 'PASS')
+        self.assertEqual(v['control']['ages'], [])
 
     def test_a_failed_restore_is_no_restore(self):
         h = H()

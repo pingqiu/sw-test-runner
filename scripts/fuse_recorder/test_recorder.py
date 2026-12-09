@@ -91,6 +91,11 @@ class Recorder(unittest.TestCase):
         self.assertEqual([x[2] for x in out['FC10']['numbers']['final']['/fc10/f0']['segments']], ['A:1', 'A:2'])
         # FC8: on one local file B's lock waits for A's, so B is never granted: the row is not exercised
         self.assertTrue(any('not exercised' in f for f in out['FC8']['findings']), out['FC8'])
+        # FC9: a no-cut control first, right at once on one local directory; after a restore B polls past 2.5 s
+        self.assertEqual(out['FC9']['control']['ages'], [['/fc9/none0', None, out['FC9']['control']['ages'][0][2]]])
+        for m in ('reset', 'drop'):
+            (d, stale, fresh), = out['FC9']['by_mechanism'][m]['numbers']['ages']
+            self.assertEqual((d, stale), ('/fc9/%s0' % m, None))
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
         self.assertEqual(sorted(a['mechanism'] for a in subs), ['drop', 'reset'])
