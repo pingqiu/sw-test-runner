@@ -12,6 +12,14 @@ package declared
 //     killed; whatever survives the kill is abandoned, and its pid and
 //     start time are returned so the history and the teardown know of it.
 //
+// In a cgroup run every runner call is born in a tool leaf that ends when
+// the call returns, so a detached command's waiter must leave it first:
+// SetOpLeaves names the maker of an operation leaf per command; the waiter
+// moves itself into it before it starts the command and says so (in-leaf,
+// or rc 97 with the reason), and the launch answers only after that word.
+// The leaf is ended at the command's rc (its End, "rc") or at the deadline
+// (End "deadline", after the session's kill), never by the launch call.
+//
 // Every protocol command starts with a no-op marker (": runner-io <verb>
 // <dir> ..."); the launch's marker carries the command in base64, which
 // SimHost reads to stand in for a host in tests.
@@ -76,6 +84,36 @@ func (d *Detached) Error() string {
 
 var seq atomic.Uint64
 
+// OpLeaf is one detached command's operation leaf: Dir, the cgroup the
+// waiter moves itself into, and End, which ends it once: at "rc" (the exit
+// code read), "deadline" (after the session's kill) or "launch" (the
+// launch failed). End never blocks the command's answer at "rc".
+type OpLeaf struct {
+	Dir string
+	End func(at string)
+}
+
+// opLeaves is the maker of operation leaves, set in a cgroup run only.
+var opLeaves atomic.Pointer[func(launch string) (OpLeaf, error)]
+
+// SetOpLeaves sets the maker of operation leaves (nil clears it): every
+// later detached command's waiter is placed in a leaf of its own.
+func SetOpLeaves(f func(launch string) (OpLeaf, error)) {
+	if f == nil {
+		opLeaves.Store(nil)
+		return
+	}
+	opLeaves.Store(&f)
+}
+
+// OpMoveRC is the exit code a waiter writes when it cannot move itself
+// into its operation leaf: the command did not run.
+const OpMoveRC = 97
+
+// opInLeafPolls bounds the launch's wait for the waiter's in-leaf word
+// (polls 20 ms apart: about 10 s).
+const opInLeafPolls = 500
+
 // procStartShell prints "<prefix> <pid> <start>" for pid variable p.
 func procStartShell(prefix, p string) string {
 	return fmt.Sprintf(`s=$(cat /proc/%[2]s/stat 2>/dev/null); s=${s##*) }; set -- $s; echo "%[1]s %[2]s ${20}"`, prefix, p)
@@ -117,9 +155,37 @@ func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 		defer cancel()
 		return Call(cctx, run, c)
 	}
-	end := time.Now().Add(deadline)
 	d := fmt.Sprintf("%s/%d-%d", strings.TrimRight(dir, "/"), time.Now().UnixNano(), seq.Add(1))
+	var leaf *OpLeaf
+	if mk := opLeaves.Load(); mk != nil {
+		l, err := (*mk)(d)
+		if err != nil {
+			return "", "", -1, RunTime{Why: "the command did not run"}, fmt.Errorf("the operation's leaf: %w: nothing launched", err)
+		}
+		leaf = &l
+	}
+	end := time.Now().Add(deadline)
 	q := ShellQuote
+	// In a cgroup run the waiter's first act is its move into the operation
+	// leaf (SWT_TEST_OP_MOVE_DELAY, a test's control, delays it): then
+	// in-leaf, or rc OpMoveRC with the move's error and nothing run. The
+	// launch waits for one of the two before it answers, so the waiter has
+	// left the launch call's tool leaf before that leaf ends.
+	move, waitMove, after := "", "", ""
+	if leaf != nil {
+		// SWT_TEST_OP_EXIT_DELAY, a test's control, holds the waiter a
+		// moment after its rc: the leaf's end at rc must wait for it.
+		after = `; [ -z "${SWT_TEST_OP_EXIT_DELAY:-}" ] || sleep "$SWT_TEST_OP_EXIT_DELAY"`
+		move = fmt.Sprintf(`[ -z "${SWT_TEST_OP_MOVE_DELAY:-}" ] || sleep "$SWT_TEST_OP_MOVE_DELAY"; : >%[1]s; if ! { echo $$ >%[2]s; } 2>%[3]s; then echo %[4]d >%[5]s; mv %[5]s %[6]s; exit %[4]d; fi; : >%[7]s; `,
+			q(d+"/out"), q(leaf.Dir+"/cgroup.procs"), q(d+"/err"), OpMoveRC, q(d+"/rc.tmp"), q(d+"/rc"), q(d+"/in-leaf"))
+		waitMove = fmt.Sprintf(`i=0; while [ ! -e %[1]s ] && [ ! -e %[2]s ]; do i=$((i+1)); [ $i -le %[3]d ] || { echo "the waiter did not report itself in its operation leaf" >&2; exit 5; }; sleep 0.02; done; `,
+			q(d+"/in-leaf"), q(d+"/rc"), opInLeafPolls)
+	}
+	ended := func(at string) {
+		if leaf != nil {
+			leaf.End(at)
+		}
+	}
 	// The waiter (this session) starts the command in a session of its own
 	// and waits for it: a kill at the deadline ends the command's session
 	// only, so the waiter lives on and writes the exit status of the
@@ -127,29 +193,33 @@ func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 	// abandoned-child watcher reads it. Before rc it writes ns: its clock
 	// just before the start and just after the reaping (RunTime), raw, so
 	// no arithmetic can fail in the waiter.
-	inner := fmt.Sprintf("t0=$(date +%%s%%N); (exec setsid bash -c %s >%s 2>%s </dev/null) & c=$!; echo $c >%s; wait $c; r=$?; t1=$(date +%%s%%N); echo \"$t0 $t1\" >%s; echo $r >%s; mv %s %s",
-		q(cmd), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/rc.tmp"), q(d+"/rc.tmp"), q(d+"/rc"))
-	launch := fmt.Sprintf(": runner-io launch %s %s; mkdir -p %s || exit 1; setsid bash -c %s >/dev/null 2>&1 </dev/null & p=$!; %s",
-		q(d), base64.StdEncoding.EncodeToString([]byte(cmd)), q(d), q(inner), procStartShell("launched", "$p"))
+	inner := fmt.Sprintf("%st0=$(date +%%s%%N); (exec setsid bash -c %s >%s 2>%s </dev/null) & c=$!; echo $c >%s; wait $c; r=$?; t1=$(date +%%s%%N); echo \"$t0 $t1\" >%s; echo $r >%s; mv %s %s%s",
+		move, q(cmd), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/rc.tmp"), q(d+"/rc.tmp"), q(d+"/rc"), after)
+	launch := fmt.Sprintf(": runner-io launch %s %s; mkdir -p %s || exit 1; setsid bash -c %s >/dev/null 2>&1 </dev/null & p=$!; %s%s",
+		q(d), base64.StdEncoding.EncodeToString([]byte(cmd)), q(d), q(inner), waitMove, procStartShell("launched", "$p"))
 	none := RunTime{Why: "the command did not complete"}
 	out, errOut, code, err := short(launch)
 	if err != nil {
 		// The command did not run: the launch's own answer.
+		ended("launch")
 		return out, errOut, code, none, err
 	}
 	f := strings.Fields(strings.TrimSpace(out))
 	if code != 0 || len(f) < 2 || f[0] != "launched" {
+		ended("launch")
 		return "", "", -1, none, fmt.Errorf("launch exit %d: %s", code, FirstLine(out+" "+errOut))
 	}
 	pid := f[1]
 	if _, err := strconv.Atoi(pid); err != nil {
+		ended("launch")
 		return "", "", -1, none, fmt.Errorf("launch answered pid %q", pid)
 	}
-	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; rm -f %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
-		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/ns"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d))
+	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; rm -f %s %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
+		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/ns"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/in-leaf"), q(d))
 	for {
 		if o, _, c, err := short(fetch); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(o); ok && done {
+				ended("rc")
 				return so, se, rc, parseRunTime(o), nil
 			}
 		}
@@ -171,10 +241,14 @@ func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 	if kerr == nil && strings.TrimSpace(o) == "done" {
 		if fo, _, c, err := short(fetch); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(fo); ok && done {
+				ended("rc")
 				return so, se, rc, parseRunTime(fo), nil
 			}
 		}
 	}
+	// The session's kill, then the leaf's: whatever the kill left in the
+	// operation leaf ends with it (End "deadline", which counts it).
+	defer ended("deadline")
 	t := &Detached{Deadline: deadline, Dir: d}
 	killed := false
 	for _, l := range strings.Split(o, "\n") {

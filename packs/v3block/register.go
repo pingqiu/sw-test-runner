@@ -106,6 +106,7 @@ func RegisterPack(r *tr.Registry) {
 	// The L-7 capacity storm's write load (capacity_load.go).
 	r.RegisterFunc("v3_capacity_load", tr.TierBlock, v3CapacityLoad)
 	r.AddScenarioCheck(netCutNeedsCensus)
+	r.AddScenarioCheck(cgroupRunPlacesEveryChild)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).
 	r.AddScenarioCheck(sessionCommitCheck)

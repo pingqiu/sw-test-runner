@@ -318,6 +318,14 @@ func DecodeArgv(b64 string) ([]string, error) {
 // status> <unix ns>" to logPath.exit (each file written whole, by a
 // rename). A wait status above 128 is a signal (128+n), as the shell
 // reports it. The process keeps its own pid: it is the wrapper's child.
+//
+// In a cgroup run (SWT_DAEMON_CGROUP set in the launching shell) the wrapper
+// is placed in the run's daemon leaf before it exists: a shell moves itself
+// there, then execs the wrapper's setsid (SWT_TEST_DAEMON_MOVE_DELAY, a
+// test's control, delays the move). The launch waits for the pid file,
+// which the wrapper writes only after that move, so nothing it starts is
+// left in the launch call's tool leaf; a move that fails starts nothing and
+// the launch fails, naming why (logPath.leaf).
 func WrapperLaunch(argv []string, logPath string) string {
 	pidf, exitf := logPath+".pid", logPath+".exit"
 	wrap := fmt.Sprintf(`"$@" >%[1]s 2>&1 </dev/null & p=$!; echo "$p" >%[2]s.tmp && mv %[2]s.tmp %[2]s; wait "$p"; s=$?; echo "$s $(date +%%s%%N)" >%[3]s.tmp && mv %[3]s.tmp %[3]s`,
@@ -326,8 +334,9 @@ func WrapperLaunch(argv []string, logPath string) string {
 	for i, a := range argv {
 		q[i] = ShellQuote(a)
 	}
-	return fmt.Sprintf(`setsid sh -c %s sh %s >/dev/null 2>&1 </dev/null & for i in $(seq 1 100); do [ -s %[3]s ] && exec cat %[3]s; sleep 0.05; done; echo "no pid file %[3]s" >&2; exit 1`,
-		ShellQuote(wrap), strings.Join(q, " "), ShellQuote(pidf))
+	place := `d=$1 why=$2; shift 2; if [ -n "$d" ]; then [ -z "${SWT_TEST_DAEMON_MOVE_DELAY:-}" ] || sleep "$SWT_TEST_DAEMON_MOVE_DELAY"; echo $$ 2>/dev/null >"$d/cgroup.procs" || { echo "the wrapper cannot be moved into the daemon leaf $d" >"$why"; exit 97; }; fi; exec setsid sh -c "$@"`
+	return fmt.Sprintf(`sh -c %[4]s sh "${SWT_DAEMON_CGROUP:-}" %[5]s %[1]s sh %[2]s >/dev/null 2>&1 </dev/null & for i in $(seq 1 100); do [ -s %[3]s ] && exec cat %[3]s; [ -s %[5]s ] && { cat %[5]s >&2; exit 1; }; sleep 0.05; done; echo "no pid file %[3]s" >&2; exit 1`,
+		ShellQuote(wrap), strings.Join(q, " "), ShellQuote(pidf), ShellQuote(place), ShellQuote(logPath+".leaf"))
 }
 
 var pidRe = regexp.MustCompile(`pid=([0-9]+)`)

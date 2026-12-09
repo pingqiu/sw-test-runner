@@ -437,6 +437,16 @@ var maintenanceFlag = regexp.MustCompile(` '?--chunk-maintenance-interval'? '?[0
 // a subject keeps, its quotes escaped or not).
 var maintenanceArgv = regexp.MustCompile(`,\\?"--chunk-maintenance-interval\\?",\\?"[0-9a-z]+\\?"`)
 
+// The fourth deliberate addition: in a cgroup run the unit wrapper is
+// placed in the run's daemon leaf before it exists (declared.WrapperLaunch;
+// its own tests on the kernel, cgroup_place_linux_test.go). Set aside: the
+// placing shell in front of the wrapper's setsid, and the launch's look at
+// the refused placement's reason.
+var (
+	wrapperPlace  = regexp.MustCompile(`sh -c '[^']*' sh "\$\{SWT_DAEMON_CGROUP:-\}" ('[^']*'|\S+) `)
+	wrapperRefuse = regexp.MustCompile(`\[ -s ('[^']*'|\S+) \] && \{ cat ('[^']*'|\S+) >&2; exit 1; \}; `)
+)
+
 func withoutReadback(r eqRun) eqRun {
 	var calls []string
 	for _, c := range r.calls {
@@ -447,6 +457,9 @@ func withoutReadback(r eqRun) eqRun {
 			// The third deliberate addition: the holder's maintenance
 			// interval on its command line (the frozen handler passes none,
 			// so the product default, 1h, the attach's default too).
+			if strings.Contains(c, "cannot be moved into the daemon leaf") {
+				c = wrapperRefuse.ReplaceAllString(wrapperPlace.ReplaceAllString(c, "setsid sh -c "), "")
+			}
 			calls = append(calls, maintenanceFlag.ReplaceAllString(c, ""))
 		}
 	}

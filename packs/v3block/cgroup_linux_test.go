@@ -23,7 +23,9 @@ import (
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/childcg"
+	"github.com/pingqiu/sw-test-runner/declared"
 	"github.com/pingqiu/sw-test-runner/infra"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // Review round 3, red controls on the kernel: each needs a delegated
@@ -1251,5 +1253,33 @@ func TestOwnDaemonLeafRefusalsStartNothing(t *testing.T) {
 		if err := teardown(); err != nil {
 			t.Fatalf("teardown: %v", err)
 		}
+	}
+}
+
+// A declared (typed) operation runs DETACHED: its launch call returns at
+// once and the runner polls the command's files under runner_io_dir
+// (declared.RunDetached, the path of every declared action). Inside a
+// cgroup run the launch call is a runner child, born in a tool leaf that
+// ends when the call returns; the waiter it starts must still run the
+// command to its end and write rc. Seen on a box: the launch dirs stayed
+// empty and every typed operation ended 'timeout after <n>s'.
+func TestCgroupDetachedDeclaredCommandReachesItsEndOnTheKernel(t *testing.T) {
+	h, d, tmp := kernelRunStarted(t)
+	t.Cleanup(func() { endLiveLeaves(t.Name(), d) })
+	node := &infra.Node{IsLocal: true}
+	marker := tmp + "/ran"
+	cmd := "sleep 1; echo ran > " + marker + "; echo answered; exit 7"
+	ctx, cancel := testkit.Deadline(t, context.Background(), 60*time.Second)
+	defer cancel()
+	out, errOut, code, err := declared.RunDetached(ctx, node, false, tmp+"/runner-io", cmd, 15*time.Second, 100*time.Millisecond)
+	if err != nil || code != 7 || strings.TrimSpace(out) != "answered" {
+		t.Fatalf("a detached declared command in a cgroup run did not reach its end: out %q, err %q, code %d, error %v; ran: %q; live leaves %v",
+			out, errOut, code, err, strings.TrimSpace(cgReadFile(marker)), cgroupLiveBelow(d))
+	}
+	if got := strings.TrimSpace(cgReadFile(marker)); got != "ran" {
+		t.Fatalf("the command answered but its own effect is missing: %q", got)
+	}
+	if err := cgroupEscapes(h, d, nil); err != nil {
+		t.Fatalf("the census after the detached command: %v", err)
 	}
 }

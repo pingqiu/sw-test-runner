@@ -71,9 +71,14 @@ class Run:
             self.op('write', 'v01', {'lba': 1, 'sha256': 'a' * 64}, 'ok', {}, t + 1)
             t += interval
         if end_at >= window:
+            # Each typed operation's leaf ended at its rc, nothing killed
+            # (v3block's op_leaf_end), and the run's account of them.
+            for i, at in enumerate((end_at + 1.2, end_at + 1.3)):
+                self.op_leaf_end(at, leaf='/sys/fs/cgroup/run/o%d-%s' % (i + 1, 'c' * 16))
             # the real clean record: no live leaf is null on the wire (v3CgroupEnd's nil list)
             self.obs('cgroup_end', end_at + 1.5, {'receipts': 2, 'states': {'ended': 2}, 'live_leaves': None, 'outcome': 'ok',
-                                                  'subtree': '/sys/fs/cgroup/run'}, client='')
+                                                  'subtree': '/sys/fs/cgroup/run',
+                                                  'op_leaves': 2, 'op_leaf_ends': 2, 'op_leaves_left': []}, client='')
             self.daemons_end(end_at + 1.6)
             self.obs('gen_coverage', end_at + 2, {'ended': 'planned duration'}, client='gen')
             self.obs('session_end', end_at + 3, {'outcome': 'ok', 'stopped_by': 'planned duration'})
@@ -85,6 +90,12 @@ class Run:
         r = dict(r, seq=self.seq, mono_ns=self.base + int(at * S))
         self.recs.append(r)
         return r
+
+    def op_leaf_end(self, at, **res):
+        """One operation leaf's clean end at its rc (v3block's op_leaf_end)."""
+        return self.obs('op_leaf_end', at, dict({'leaf': '/sys/fs/cgroup/run/o9-' + 'c' * 16, 'launch': '/w/.runner-io/1-9',
+                                                 'at': 'rc', 'killed': 0,
+                                                 'state': 'settled', 'end_ns': 2000000, 'outcome': 'ok'}, **res), client='')
 
     def daemons_end(self, at, **res):
         """The daemon leaf's clean end (v3_cgroup_daemons_end): empty, settled."""
@@ -573,6 +584,91 @@ class V4Teardown(unittest.TestCase):
             self.assertIn(want[name], text(v), name)
             out = r.cli(extra=['--require-daemon-leaf'])
             self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (name, out.get('reasons')))
+
+    # The live soak's runner places every typed operation's command in an
+    # operation leaf of its own and records each leaf's end (op_leaf_end)
+    # and, at the cgroup end, the run's account (op_leaves, op_leaf_ends,
+    # op_leaves_left). With --require-daemon-leaf the proof is required: a
+    # cgroup_end without the account, or fewer op_leaf_end records than the
+    # ends it counts, is not shown.
+    def test_red_required_op_leaf_proof_missing_is_invalid(self):
+        cases = []
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_end':
+                x['result'] = {k: w for k, w in x['result'].items() if k not in ('op_leaves', 'op_leaf_ends', 'op_leaves_left')}
+        cases.append(('no account', r, 'op_leaves_left'))
+        r = Run()
+        drop = next(x for x in r.recs if x.get('verb') == 'op_leaf_end')
+        r.recs = [x for x in r.recs if x is not drop]
+        cases.append(('an end unrecorded', r, '1 op_leaf_end record'))
+        # The flag alone requires the proof: a history with neither the
+        # account nor any op_leaf_end (a runner before operation leaves).
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'op_leaf_end']
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_end':
+                x['result'] = {k: w for k, w in x['result'].items() if k not in ('op_leaves', 'op_leaf_ends', 'op_leaves_left')}
+        cases.append(('neither account nor ends, flag only', r, 'op_leaves_left'))
+        # The runner always writes a list: null is not an account.
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_end':
+                x['result'] = dict(x['result'], op_leaves_left=None)
+        cases.append(('op_leaves_left null', r, 'op_leaves_left'))
+        for name, r, want in cases:
+            v = r.judge(require_daemon_leaf=True)
+            self.assertEqual(v['verdict'], 'INVALID', (name, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not shown', name)
+            self.assertIn(want, text(v), name)
+            out = r.cli(extra=['--require-daemon-leaf'])
+            self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (name, out.get('reasons')))
+
+    # An operation leaf still held at the cgroup end, an end at rc that had
+    # to kill a straggler, an end not ok, or fewer ends than leaves made is
+    # not met. A kill at the deadline is the operation's own unknown (its
+    # completion already says so): not a finding of V4.
+    def test_red_op_leaf_left_killed_or_failed_is_invalid(self):
+        def with_end(**upd):
+            r = Run()
+            for x in r.recs:
+                if x.get('verb') == 'cgroup_end':
+                    x['result'] = dict(x['result'], **upd)
+            return r
+
+        def with_op(**res):
+            r = Run()
+            for x in r.recs:
+                if x.get('verb') == 'op_leaf_end':
+                    x['result'] = dict(x['result'], **res)
+                    break
+            return r
+        cases = [
+            ('a leaf left', with_end(op_leaves_left=['/sys/fs/cgroup/run/o3-' + 'd' * 16]), 'still held'),
+            ('a straggler at rc', with_op(killed=1, killed_procs=['4242 sleep']), 'killed 1'),
+            ('an end not ok', with_op(outcome='unknown', reason='residue', state='residue'), "outcome 'unknown'"),
+            ('fewer ends than leaves', with_end(op_leaves=3), '2 ends of 3'),
+        ]
+        for name, r, want in cases:
+            v = r.judge(require_daemon_leaf=True)
+            self.assertEqual(v['verdict'], 'INVALID', (name, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not met', name)
+            self.assertIn(want, text(v), name)
+            out = r.cli(extra=['--require-daemon-leaf'])
+            self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (name, out.get('reasons')))
+        # A kill at the deadline is not V4's finding.
+        r = with_op(at='deadline', killed=1, killed_procs=['4242 dd'])
+        v = r.judge(require_daemon_leaf=True)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        # A history from a runner before operation leaves (no account, no
+        # op_leaf_end), re-judged without the flag: as before.
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'op_leaf_end']
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_end':
+                x['result'] = {k: w for k, w in x['result'].items() if k not in ('op_leaves', 'op_leaf_ends', 'op_leaves_left')}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
 
     def test_red_no_cgroup_end_record_is_invalid(self):
         r = Run()

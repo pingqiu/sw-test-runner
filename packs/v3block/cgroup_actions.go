@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -26,6 +27,15 @@ func v3CgroupStart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		// The run's daemon leaf: the soak verdict's V4 requires its end
 		// (cgroup_daemons_end) once a start names one.
 		res["daemon_leaf"] = cgroupDaemonPath()
+		// Each operation leaf's end is one op_leaf_end record.
+		cgroupOps.Lock()
+		cgroupOps.record = nil
+		if hist := actx.History; hist != nil {
+			cgroupOps.record = func(r map[string]any) error {
+				return hist.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "op_leaf_end", Result: r})
+			}
+		}
+		cgroupOps.Unlock()
 	}
 	if actx.History != nil {
 		if herr := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "cgroup_start", Result: res}); herr != nil {
@@ -101,13 +111,21 @@ func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 			stops = append(stops, err)
 		}
 	}
+	// Every operation leaf's end at rc runs after its operation's answer:
+	// wait for those still pending, then account for them.
+	opsMade, opsEnded, opStops := cgroupOpsSettled(cgroupKillBound + cgroupOpSettle + time.Second)
+	stops = append(stops, opStops...)
 	d, derr := cgroupRunD(h)
 	var left []string
+	opLeft := []string{}
 	if derr == nil {
 		dl := cgroupDaemonPath()
 		for _, l := range cgroupLiveBelow(d) {
 			if l == dl {
 				continue // the daemon leaf: ended after the teardown (v3_cgroup_daemons_end)
+			}
+			if cgroupIsOpLeaf(l) {
+				opLeft = append(opLeft, l)
 			}
 			left = append(left, l)
 			stops = append(stops, fmt.Errorf("the leaf %s is still live at the run's end: left for a human, never opened by the run's end", l))
@@ -119,8 +137,12 @@ func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		stops = append(stops, fmt.Errorf("the run's subtree cannot be found (%v): its live leaves and its escape and holder censuses are unknown", derr))
 	}
 	res := map[string]any{"receipts": len(receipts), "states": states, "live_leaves": left, "outcome": tr.OutcomeOK}
+	res["op_leaves"], res["op_leaf_ends"] = opsMade, opsEnded
 	if derr == nil {
 		res["subtree"] = d
+		// The operation leaves still held at the end (the soak verdict's V4
+		// requires the field, and it empty, under the live-soak flag).
+		res["op_leaves_left"] = opLeft
 	} else {
 		res["subtree_unknown"] = derr.Error()
 	}

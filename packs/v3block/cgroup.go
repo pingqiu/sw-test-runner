@@ -19,6 +19,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 // The run's guest commands live in cgroup v2 leaves: the one mechanism by
@@ -690,6 +691,9 @@ func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
 	if err := h.Adopt(cgroupToolLeaves(h, d, bound)); err != nil {
 		return refuse("the tool leaves: %v", err)
 	}
+	// A typed operation's detached waiter leaves its launch's tool leaf for
+	// an operation leaf of its own (cgroup_ops.go).
+	declared.SetOpLeaves(cgroupOpLeaves(h, d, bound))
 	sup, err := h.OpenDir(d + "/" + cgroupSupervisor)
 	if err != nil {
 		return refuse("%s/%s: %v", d, cgroupSupervisor, err)
@@ -747,6 +751,7 @@ func cgroupDaemonsEnd(bound time.Duration) (left []string, e cgroupEnd, err erro
 		return nil, e, cgroupStop("no daemon leaf: the run's cgroup start check made none, or it was ended already: what it held is unknown")
 	}
 	os.Unsetenv(cgroupDaemonEnv)
+	declared.SetOpLeaves(nil)
 	var stops []error
 	empty := false
 	for end := time.Now().Add(bound); ; time.Sleep(50 * time.Millisecond) {
