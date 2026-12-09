@@ -900,12 +900,16 @@ func TestSessionSnapshotCapIsNeverPassed(t *testing.T) {
 			skips = append(skips, l)
 		}
 	}
-	sessionWant(t, skips, []string{"retired retention unknown live 10", "retired delete-fallback unknown live 10", "skip 11 snapshot cap", "skip 12 snapshot cap"})
+	// At the cap the step looks again once a re-read period (the second
+	// pair, before skip 11): retention still unknown, the delete unknown,
+	// nothing freed; skip 12 falls inside the period.
+	sessionWant(t, skips, []string{"retired retention unknown live 10", "retired delete-fallback unknown live 10",
+		"retired retention unknown live 10", "retired delete-fallback unknown live 10", "skip 11 snapshot cap", "skip 12 snapshot cap"})
 	if end := sessionLast(t, recs, "session_end"); end["checkpoints_ok"] != float64(10) || end["skipped_snapshot_cap"] != float64(2) {
 		t.Fatalf("end %v", end)
 	}
-	// A refused retention and a refused fallback delete at 10 live: the
-	// next checkpoint is not taken.
+	// A refused retention and a refused fallback delete at 10 live, and
+	// again at the look at the cap: the next checkpoint is not taken.
 	f = &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {tr.OutcomeRefused}}}
 	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k", "rounds": "0", "keep_last": "9"}))
 	if err != nil {
@@ -917,7 +921,8 @@ func TestSessionSnapshotCapIsNeverPassed(t *testing.T) {
 			skips = append(skips, l)
 		}
 	}
-	sessionWant(t, skips, []string{"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 11 snapshot cap"})
+	sessionWant(t, skips, []string{"retired retention refused live 10", "retired delete-fallback refused live 10",
+		"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 11 snapshot cap"})
 }
 
 // A guest command is typed by its exit status alone: 0 ok, any other
@@ -2282,6 +2287,33 @@ func TestSessionCapRecoversAfterATransientOutage(t *testing.T) {
 	}
 	if r := sessionLast(t, recs, "checkpoint_pending_reread"); r["listing_complete"] != true {
 		t.Fatalf("the look at the cap: %v", r)
+	}
+
+	// A plan whose end comes before a look could end: no look starts (the
+	// plan's slack never holds one), the cap holds.
+	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, &tr.ActionContext{Vars: map[string]string{"work": "/w", "runner_src": "/r"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	look, _, err := sessionLookBound(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned := map[string]string{}
+	for k, v := range params {
+		planned[k] = v
+	}
+	planned["plan_seconds"] = strconv.Itoa(int(look/time.Second) - 1)
+	planned["session_seconds"] = "60000"
+	f = &sessionFakes{retain: []string{tr.OutcomeUnknown, tr.OutcomeUnknown, tr.OutcomeOK}, observe: []string{"unreadable", "unreadable", "ok"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, planned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Verb == "checkpoint_pending_reread" || (r.Kind == "invoke" && r.Verb == "snapshot" && r.Args["name"] == "cp11") {
+			t.Fatalf("a look at the cap past the plan: %s %v", r.Verb, r.Result)
+		}
 	}
 
 	// Red control: the master stays down (retention unknown, every
