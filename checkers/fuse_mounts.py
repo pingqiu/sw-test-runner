@@ -280,13 +280,391 @@ def closes(h):
     return [o for o in h.ops if o.verb == 'close']
 
 
-def _not_built(name):
-    def row(h):
-        return {'verdict': 'UNKNOWN', 'findings': ['%s: not built yet' % name]}
-    return row
+def fc1(h):
+    r = Row(h)
+    for c in closes(h):
+        if not c.ok:
+            continue
+        hd = h.handle_of(c)
+        path, fl = hd['open'].path, h.flags(c.client, c)
+        if fl is None or 'writebackCache' in fl:
+            continue
+        tag = h.last_write_before(hd, c)
+        if tag is None:
+            continue
+        g = h.first_after('filer_get', path, c)
+        if tag == 'unsure' or g is None or g.pending:
+            r.unknown('%r: %s' % (c, 'a write of the handle not acknowledged before the close' if tag == 'unsure'
+                                  else 'no answered filer_get of %s after the close' % path))
+            continue
+        hi = g.t1
+        if any(o.client != c.client and (o.verb in ('close', 'unlink', 'rename')) and
+               (o.verb != 'close' or h.handle_of(o)['open'].path == path) and
+               (o.verb == 'close' or o.path == path) and overlaps(o, c.t0, hi) for o in h.ops):
+            r.unknown('%r: another client closed, removed or renamed %s between the close and the filer read' % (c, path))
+            continue
+        if h.undeclared(c.t0, hi):
+            r.unknown('%r: an undeclared fault overlaps the close and the filer read' % c)
+            continue
+        r.judged += 1
+        if not h.whole(g, tag):
+            r.f.append('FC1: %s closed %s ok (close seq %d, last write %s); the filer then answered %s (filer_get seq %d)'
+                       % (c.client, path, c.seq, tag, content(h, g), g.seq))
+    return r.result('FC1')
 
 
-fc1, fc2, fc3, fc4, fc5, fc6, fc7, fc8, fc9, fc10 = (_not_built('FC%d' % i) for i in range(1, 11))
+def writer_pairs(h, need_flags=None, forbid=()):
+    """Pairs of handles of two mounts on one path, each with a close."""
+    by_path = {}
+    for hd in h.handles.values():
+        cl = [o for o in hd['ops'] if o.verb == 'close']
+        if cl:
+            by_path.setdefault(hd['open'].path, []).append((hd, cl[0]))
+    for path, hs in sorted(by_path.items()):
+        for i in range(len(hs)):
+            for j in range(i + 1, len(hs)):
+                if hs[i][0]['open'].client != hs[j][0]['open'].client:
+                    yield path, hs[i], hs[j]
+
+
+def whole_writer(h, hd, close):
+    """The handle wrote the whole file with its own tag: its last
+    acknowledged write before the close is at offset 0."""
+    tag = h.last_write_before(hd, close)
+    if tag in (None, 'unsure'):
+        return tag
+    w = [o for o in hd['ops'] if o.verb == 'write' and o.args['tag'] == tag][0]
+    return tag if w.args['off'] == 0 else None
+
+
+def judge_one_winner(r, h, name, path, a, b, get):
+    (ha, ca), (hb, cb) = a, b
+    ta, tb = whole_writer(h, ha, ca), whole_writer(h, hb, cb)
+    oks = [x for x in ((ca, ta), (cb, tb)) if x[0].ok]
+    failed = [x[0] for x in ((ca, ta), (cb, tb)) if x[0].failed]
+    for c in failed:
+        r.notes.append('%s: %s %s close failed with %s' % (name, path, c.client, c.err))
+    r.judged += 1
+    if len(oks) != 1:
+        r.f.append('%s: %s: %d of the two closes ok (%s ok=%s, %s ok=%s), want exactly one'
+                   % (name, path, len(oks), ca.client, ca.ok, cb.client, cb.ok))
+        return
+    if not h.whole(get, oks[0][1]):
+        r.f.append('%s: %s: %s\'s close kept; the filer then answered %s, want the whole of %s (filer_get seq %d)'
+                   % (name, path, oks[0][0].client, content(h, get), oks[0][1], get.seq))
+
+
+def fc2(h):
+    r = Row(h)
+    for path, a, b in writer_pairs(h):
+        (ha, ca), (hb, cb) = a, b
+        fa, fb = h.flags(ca.client, ha['open']), h.flags(cb.client, hb['open'])
+        if fa is None or fb is None or (fa | fb) & {'dlm', 'concurrentWriteMerge'}:
+            continue
+        oa, ob = ha['open'], hb['open']
+        exists = any(o.verb in FILER_VERBS and o.path == path and o.ok and before(o, oa) and before(o, ob) for o in h.ops)
+        if not exists or not (before(oa, ca) and before(oa, cb) and before(ob, ca) and before(ob, cb)):
+            r.unknown('FC2 %s: the file not shown to exist before the opens, or an open not before both closes' % path)
+            continue
+        if ca.pending or cb.pending or whole_writer(h, ha, ca) in (None, 'unsure') or whole_writer(h, hb, cb) in (None, 'unsure'):
+            r.unknown('FC2 %s: a close pending, or a writer did not write the whole file with an acknowledged write' % path)
+            continue
+        get = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path and before(ca, o) and before(cb, o)), None)
+        if get is None or get.pending:
+            r.unknown('FC2 %s: no answered filer_get after both closes' % path)
+            continue
+        if h.undeclared(min(oa.t0, ob.t0), get.t1):
+            r.unknown('FC2 %s: an undeclared fault overlaps the case' % path)
+            continue
+        judge_one_winner(r, h, 'FC2', path, a, b, get)
+    return r.result('FC2')
+
+
+def pct(xs, p):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(round(p / 100.0 * (len(xs) - 1))))]
+
+
+def fc3(h):
+    r = Row(h)
+    delays, enoent, old = [], 0, 0
+    for c in closes(h):
+        hd = h.handle_of(c)
+        cr = hd['open']
+        if 'creat' not in (cr.args.get('flags') or []) or not c.ok:
+            continue
+        path = cr.path
+        parent = path.rsplit('/', 1)[0] or '/'
+        tag = h.last_write_before(hd, c)
+        for b in sorted({o.client for o in h.ops if o.verb == 'listdir' and o.client != c.client}):
+            fl = h.mount_at(b, cr)
+            ls = [o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == parent and o.ok and before(o, cr)]
+            if fl is None or not ls or (cr.t0 - ls[-1].t1) >= fl.args['cache_meta_ttl_sec'] * S:
+                continue
+            if tag in (None, 'unsure'):
+                r.unknown('FC3 %s: A\'s write not acknowledged before its close' % path)
+                continue
+            first_good = None
+            for o in h.ops:
+                if o.verb != 'open' or o.client != b or o.path != path or not before(c, o):
+                    continue
+                if o.pending:
+                    r.unknown('FC3 %s: %r pending' % (path, o))
+                    continue
+                if h.undeclared(c.t0, o.t1):
+                    r.unknown('FC3 %s: an undeclared fault overlaps %r' % (path, o))
+                    continue
+                rd = [x for x in h.handles[o.res['handle']]['ops'] if x.verb == 'read'] if o.ok else []
+                if o.ok and (not rd or rd[0].pending):
+                    r.unknown('FC3 %s: %r has no answered read' % (path, o))
+                    continue
+                r.judged += 1
+                if o.ok and h.whole(rd[0], tag):
+                    if first_good is None:
+                        first_good = o
+                    continue
+                if o.failed and o.err == 'ENOENT':
+                    enoent += 1
+                else:
+                    old += 1
+                r.f.append('FC3 %s: %r after A\'s close (seq %d): %s' % (path, o, c.seq, 'not found' if o.failed and o.err == 'ENOENT'
+                                                                         else (o.err if o.failed else content(h, rd[0]))))
+            if first_good is not None:
+                delays.append((first_good.t0 - c.t1) / 1e6)
+    r.numbers = {'repetitions': len(delays), 'not_found': enoent, 'other_content': old}
+    if len(delays) >= 30:
+        r.numbers.update({'delay_ms_p50': pct(delays, 50), 'delay_ms_p99': pct(delays, 99), 'delay_ms_max': max(delays)})
+    elif delays:
+        r.notes.append('FC3: %d repetitions; the delay distribution needs at least 30' % len(delays))
+    return r.result('FC3')
+
+
+def fc4(h):
+    r = Row(h)
+    counts = {'old whole': 0, 'new whole': 0, 'mixed': 0, 'error': 0}
+    for c in closes(h):
+        hd = h.handle_of(c)
+        if not c.ok:
+            continue
+        new = h.last_write_before(hd, c)
+        ws = [o for o in hd['ops'] if o.verb == 'write']
+        if new in (None, 'unsure') or not ws:
+            continue
+        for bh in h.handles.values():
+            bo = bh['open']
+            if bo.client == c.client or bo.path != hd['open'].path or not before(bo, ws[0]):
+                continue
+            for rd in bh['ops']:
+                if rd.verb != 'read' or not before(c, rd) or rd.pending:
+                    continue
+                segs = rd.res.get('segments') if rd.ok else None
+                if rd.failed:
+                    k = 'error'
+                elif h.whole(rd, new):
+                    k = 'new whole'
+                elif len(segs) == 1 and segs[0][2] not in SPECIAL and h.whole(rd, segs[0][2]):
+                    k = 'old whole'
+                else:
+                    k = 'mixed'
+                counts[k] += 1
+                r.notes.append('FC4 %s: %r through the handle opened before the rewrite: %s' % (bo.path, rd, k))
+    r.numbers = counts
+    return r.result('FC4', recorded=True)
+
+
+def fc5(h):
+    r = Row(h)
+    for c in closes(h):
+        hd = h.handle_of(c)
+        path = hd['open'].path
+        ws = [o for o in hd['ops'] if o.verb == 'write']
+        if not ws:
+            continue
+        un = [o for o in h.ops if o.verb == 'unlink' and o.path == path and o.client != c.client and o.ok
+              and before(ws[-1], o) and before(o, c)]
+        if not un:
+            continue
+        tag = h.last_write_before(hd, c)
+        g = h.first_after('filer_get', path, c)
+        if c.pending or tag in (None, 'unsure') or g is None or g.pending:
+            r.unknown('FC5 %s: the close pending, a write not acknowledged, or no answered filer_get after the close' % path)
+            continue
+        if h.undeclared(ws[-1].t0, g.t1):
+            r.unknown('FC5 %s: an undeclared fault overlaps the case' % path)
+            continue
+        r.judged += 1
+        if c.ok and not h.whole(g, tag):
+            r.f.append('FC5 %s: %s\'s close answered ok after %s unlinked it (seq %d); the filer then answered %s: the data is gone'
+                       % (path, c.client, un[0].client, un[0].seq, content(h, g)))
+    return r.result('FC5')
+
+
+def fc6(h):
+    r = Row(h)
+    lost = n = 0
+    for c in closes(h):
+        fl = h.flags(c.client, c)
+        if not c.ok or fl is None or 'writebackCache' not in fl:
+            continue
+        hd = h.handle_of(c)
+        path = hd['open'].path
+        k = next((o for o in h.ops if o.verb == 'kill' and o.client == c.client and before(c, o)), None)
+        if k is None:
+            continue
+        tag = h.last_write_before(hd, c)
+        g = h.first_after('filer_get', path, k)
+        if tag in (None, 'unsure') or g is None or g.pending:
+            # a pending kill has no completion, so no filer_get is after it
+            r.unknown('FC6 %s: a write not acknowledged, or the kill pending or no answered filer_get after it' % path)
+            continue
+        if h.undeclared(c.t0, g.t1, {k.seq}):
+            r.unknown('FC6 %s: an undeclared fault overlaps the case' % path)
+            continue
+        r.judged += 1
+        n += 1
+        if not h.whole(g, tag):
+            lost += 1
+            r.f.append('FC6 %s: %s closed ok (seq %d) and was killed (seq %d); the filer then answered %s'
+                       % (path, c.client, c.seq, k.seq, content(h, g)))
+    if n:
+        r.numbers = {'repetitions': n, 'lost': lost}
+    return r.result('FC6')
+
+
+def cut_window(h, client, kind, at_least_s):
+    """(cut, uncut) pairs of the mount whose guaranteed span, from the
+    cut's completion to the uncut's invoke, is at least at_least_s."""
+    down, up = (('cut', 'uncut') if kind == 'link' else ('sub_cut', 'sub_restore'))
+    out = []
+    for o in h.ops:
+        if o.verb == down and o.client == client and o.ok:
+            u = next((x for x in h.ops if x.verb == up and x.client == client and before(o, x)), None)
+            if u is not None and u.t0 - o.t1 >= at_least_s * S:
+                out.append((o, u))
+    return out
+
+
+def fc7(h):
+    r = Row(h)
+    for path, a, b in writer_pairs(h):
+        for (ha, ca), (hb, cb) in ((a, b), (b, a)):
+            oa, ob = ha['open'], hb['open']
+            fa, fb = h.flags(oa.client, oa), h.flags(ob.client, ob)
+            if fa is None or fb is None or 'dlm' not in fa or 'dlm' not in fb or not oa.ok:
+                continue
+            for cut, uncut in cut_window(h, oa.client, 'link', 15):
+                if not (before(oa, cut) and before(cut, ob) and before(ob, uncut) and before(ob, ca)):
+                    continue
+                if ca.pending or cb.pending or uncut.pending or not before(uncut, ca) or not before(uncut, cb) \
+                        or whole_writer(h, ha, ca) in (None, 'unsure') or whole_writer(h, hb, cb) in (None, 'unsure'):
+                    r.unknown('FC7 %s: a close pending or not after the uncut, or a writer without a whole acknowledged write' % path)
+                    continue
+                get = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path and before(ca, o) and before(cb, o)), None)
+                if get is None or get.pending:
+                    r.unknown('FC7 %s: no answered filer_get after both closes' % path)
+                    continue
+                if h.undeclared(oa.t0, get.t1, {cut.seq}):
+                    r.unknown('FC7 %s: an undeclared fault overlaps the case' % path)
+                    continue
+                judge_one_winner(r, h, 'FC7', path, (ha, ca), (hb, cb), get)
+    return r.result('FC7')
+
+
+def fc8(h):
+    r = Row(h)
+    for la in h.ops:
+        if la.verb != 'lock' or not la.ok:
+            continue
+        fa = h.flags(la.client, la)
+        if fa is None or 'dlm' not in fa:
+            continue
+        hd = h.handle_of(la)
+        for cut, uncut in cut_window(h, la.client, 'link', 30):
+            if not before(la, cut):
+                continue
+            lb = [o for o in h.ops if o.verb == 'lock' and o.client != la.client and o.ok and before(cut, o) and before(o, uncut)
+                  and h.handle_of(o)['open'].path == hd['open'].path and o.args.get('range') == la.args.get('range')
+                  and 'dlm' in (h.flags(o.client, o) or ())]
+            if not lb:
+                continue
+            after = [o for o in hd['ops'] if before(uncut, o)]
+            if not any(o.verb == 'unlock' for o in after):
+                r.unknown('FC8: %s never unlocked after the uncut' % la.client)
+                continue
+            if any(o.pending for o in after):
+                r.unknown('FC8: an operation of %s after the uncut pending' % la.client)
+                continue
+            if h.undeclared(la.t0, max(o.t1 for o in after), {cut.seq}):
+                r.unknown('FC8: an undeclared fault overlaps the case')
+                continue
+            r.judged += 1
+            told = [o for o in after if before(lb[0], o) and o.failed]
+            if not told:
+                r.f.append('FC8: %s held the lock (seq %d), was cut %.1f s, %s took it (seq %d); every later operation of %s '
+                           'answered ok, the unlock included: %s was never told'
+                           % (la.client, la.seq, (uncut.t0 - cut.t1) / 1e9, lb[0].client, lb[0].seq, la.client, la.client))
+    return r.result('FC8')
+
+
+def fc9(h):
+    r = Row(h)
+    stale = []
+    for b in sorted({o.client for o in h.ops if o.verb == 'sub_cut'}):
+        for cut, rest in cut_window(h, b, 'sub', 0):
+            if rest.pending:
+                r.unknown('FC9: %s\'s subscription restore pending' % b)
+                continue
+            for d in sorted({o.path for o in h.ops if o.verb == 'listdir' and o.client == b and o.ok and before(o, cut)}):
+                created, removed = set(), set()
+                for o in h.ops:
+                    if o.client == b or not o.ok or not (before(cut, o) and before(o, rest)):
+                        continue
+                    p = o.path if o.verb == 'unlink' else (o.path if o.verb == 'open' and 'creat' in (o.args.get('flags') or []) else None)
+                    if p is None or p.rsplit('/', 1)[0] != d:
+                        continue
+                    (removed if o.verb == 'unlink' else created).add(p.rsplit('/', 1)[1])
+                touched = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink') and (o.path or '').rsplit('/', 1)[0] == d
+                           and overlaps(o, cut.t1, rest.t0) and not (before(cut, o) and before(o, rest))]
+                if touched:
+                    r.unknown('FC9 %s: %r overlaps the cut\'s edges' % (d, touched[0]))
+                    continue
+                if not created and not removed:
+                    continue
+                for ls in h.ops:
+                    if ls.verb != 'listdir' or ls.client != b or ls.path != d or not before(rest, ls):
+                        continue
+                    if ls.pending or not ls.ok:
+                        r.unknown('FC9 %s: %r %s' % (d, ls, 'pending' if ls.pending else 'failed: %s' % ls.err))
+                        continue
+                    names = set(ls.res.get('names') or [])
+                    bad = sorted((removed & names) | (created - names))
+                    age = (ls.t0 - rest.t1) / 1e9
+                    for n in bad:
+                        stale.append([d + '/' + n, age])
+                    if ls.t0 - rest.t1 < 2 * S:
+                        continue
+                    if h.undeclared(cut.t0, ls.t1, {cut.seq}):
+                        r.unknown('FC9 %s: an undeclared fault overlaps the case' % d)
+                        continue
+                    r.judged += 1
+                    if bad:
+                        r.f.append('FC9 %s: %r, %.1f s after the restore, shows removed %s and misses created %s'
+                                   % (d, ls, age, sorted(removed & names), sorted(created - names)))
+    if stale:
+        r.numbers = {'stale_seen': stale}
+    return r.result('FC9')
+
+
+def fc10(h):
+    r = Row(h)
+    finals = {}
+    for o in h.ops:
+        if o.verb == 'filer_get' and o.ok:
+            finals.setdefault(o.path, {})['segments'] = o.res['segments']
+        if o.verb in ('stat', 'filer_lookup') and o.ok and 'mode' in o.res:
+            finals.setdefault(o.path, {})['mode'] = o.res['mode']
+    r.numbers = {'final': finals}
+    return r.result('FC10', recorded=True)
 
 
 CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
