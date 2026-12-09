@@ -1199,3 +1199,148 @@ class RGModernBlockSize(unittest.TestCase):
         v = rg(RGHist().run(24, allocated=lambda t: 512 * MiB + 4096, **RGRefined.base).end())
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertIn('legacy', ' '.join(v['findings']))
+
+
+WALL0 = 1_765_000_000 * 10**9   # the runner's wall clock (Unix ns) at mono 0
+
+
+class RGConserved(unittest.TestCase):
+    """A volume attached with its
+    maintenance pass off (chunk_maintenance_interval "0": no cleaning) grows
+    its objects by design, so the objects slope does not judge it. Its
+    listed objects are judged by conservation instead: per sample window,
+    the growth is at most what the holder logged as written (uploaded +
+    root_writes + segment_writes of its cut-phase lines) plus one operation
+    receipt per snapshot or snapshot_delete request, and the count never
+    falls (nothing removes an object with the pass off). Pool volumes keep
+    the generic slope bound."""
+
+    per_tick = 5   # logged writes per tick: uploaded 3, root 1, segment 1
+    base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(setattr, hc, 'HOLDER_LOGS', getattr(hc, 'HOLDER_LOGS', None))
+
+    def history(self, hours=8, extra_at=None, missing_at=None, maint='0', snapshot_every=1, logs=True, delete_at=None, uploaded=3, flat_at=None):
+        """sv: attached with the pass off (maint), each 5 min tick one
+        session snapshot (a receipt) and one cut-phase line logged a minute
+        before the sample (uploaded + 1 root + 1 segment); its listed
+        objects grow by exactly that. extra_at: from that hour on, 3 objects
+        no log line or receipt explains (above the fixed records' 2);
+        missing_at: from that hour on, 10 objects gone (more than a
+        window's growth: the count falls); flat_at: that hour's sample no
+        higher than the one before (no receipt of its snapshot)."""
+        ticks = int(hours * 12)
+        grow = uploaded + 2 + (1 if snapshot_every else 0)
+
+        def objects(t):
+            i = int(round(t * 12))
+            n = 1000 + grow * i
+            if extra_at is not None and i >= int(extra_at * 12):
+                n += 3
+            if missing_at is not None and i >= int(missing_at * 12):
+                n -= 10
+            if flat_at is not None and i == int(flat_at * 12):
+                n -= grow
+            return n
+        h = RGHist()
+        h.start()
+        h.recs[-1]['result'].update(interval_seconds=300, sweep_budget_seconds=60)
+        h.op(500, 'sv', verb='attach', args={'chunk_maintenance_interval': maint, 'chunk_capture_interval': '0'})
+        lines = []
+        for i in range(1, ticks + 1):
+            ns = int(i / 12.0 * H) + 1000
+            if snapshot_every and i % snapshot_every == 0:
+                verb = 'snapshot_delete' if delete_at is not None and i == int(delete_at * 12) else 'snapshot'
+                h.op(ns - 120 * 10**9, 'sv', verb=verb, args={'name': 'cp-%d' % i})
+            wall = (WALL0 + ns - 60 * 10**9) // 10**9
+            stamp = __import__('time').strftime('%Y/%m/%d %H:%M:%S', __import__('time').gmtime(wall))
+            lines.append('%s level=INFO storage: cut phases phase_scope=publication work_scope=attempt volume="sv" holder="host-a" epoch=1 '
+                         'h=%d noop=false candidates=%d compared=0 staged=0 uploaded=%d manifest_read_ms=0.000 segment_writes_ms=0.000 '
+                         'commit_check_ms=0.000 root_reads=0 segment_reads=0 root_writes=1 segment_writes=1 manifest_bytes_written=0 '
+                         'candidates_ms=0.000 compare_prepare_ms=0.000 upload_ms=0.000 commit_ms=0.000 head_write_ms=0.000 '
+                         'settle_ms=0.000 total_ms=1.000 err=""' % (stamp, i, uploaded, uploaded))
+        scratch = RGHist().run(hours, volumes=('v01', 'sv'), per_owner={'sv': {'objects': objects}}, **self.base)
+        merge_in(h, [r for r in scratch.recs if r['verb'] == 'resource_sample'])
+        for r in h.recs:
+            if r.get('verb') == 'resource_sample':
+                r['from_wall_ns'] = WALL0 + r['mono_ns']
+        h.end()
+        log = Path(self.tmp.name) / 'blockvolume-a.123.log'
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        hc.HOLDER_LOGS = [str(log)] if logs else None
+        return h
+
+    def sv_findings(self, v):
+        return [f for f in v['findings'] if 'objects sv' in f]
+
+    def test_green_growth_as_logged_passes(self):
+        # 72 objects an hour, far above the generic 20: conserved, so not UNBOUNDED.
+        v = rg(self.history())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('sv', v['coverage']['objects']['owners'])
+        self.assertTrue([f for f in self.sv_findings(v) if 'conserved' in f], v['findings'])
+
+    def test_red_planted_extra_object_fails_as_a_leak(self):
+        v = rg(self.history(extra_at=5))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        leak = [f for f in v['findings'] if f.startswith('LEAK: objects sv')]
+        self.assertEqual(len(leak), 1, v['findings'])
+        self.assertIn('grew 579, 480 logged + 96 receipt(s)', leak[0])
+        self.assertIn('3 object(s) beyond', leak[0])
+
+    def test_red_planted_missing_object_fails_as_a_removal(self):
+        v = rg(self.history(missing_at=5))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        gone = [f for f in v['findings'] if f.startswith('REMOVAL: objects sv')]
+        self.assertEqual(len(gone), 1, v['findings'])
+
+    def test_red_growth_below_its_receipts_fails_as_a_shortfall(self):
+        v = rg(self.history(flat_at=5))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        short = [f for f in v['findings'] if f.startswith('SHORTFALL: objects sv')]
+        self.assertEqual(len(short), 1, v['findings'])
+        self.assertIn('grew 0', short[0])
+
+    def test_a_reuse_below_the_logged_count_passes(self):
+        # Fewer new objects than logged writes (an EnsureObject that reused an
+        # existing content-named entry): never a removal while the count rises.
+        h = self.history()
+        for r in h.recs:
+            res = r.get('result') or {}
+            if r.get('verb') == 'resource_sample' and res.get('volume') == 'sv' and res.get('objects'):
+                res['objects'] -= int(round(r['mono_ns'] / H * 12)) // 2   # one write in two reused
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_without_the_holder_logs_it_is_unknown_never_pass_or_unbounded(self):
+        v = rg(self.history(logs=False))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertFalse([f for f in v['findings'] if 'UNBOUNDED' in f], v['findings'])
+        self.assertIn('--holder-logs', ' '.join(self.sv_findings(v)))
+
+    def test_a_completed_delete_window_is_not_judged(self):
+        # A snapshot delete writes intent pages no log line counts: its window
+        # is noted, not judged, even with an extra object in it.
+        v = rg(self.history(delete_at=5, extra_at=5))
+        self.assertNotIn('FAIL', v['verdict'], v['findings'])
+        self.assertIn('snapshot_delete', ' '.join(self.sv_findings(v)))
+
+    def test_pass_on_keeps_the_generic_slope_bound(self):
+        # The same 72/h on a volume whose pass runs (the default 1h): UNBOUNDED.
+        v = rg(self.history(maint='1h'))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('UNBOUNDED: objects sv')], v['findings'])
+
+    def test_pool_volume_keeps_the_generic_bound_beside_a_conserved_one(self):
+        h = self.history()
+        for r in h.recs:
+            res = r.get('result') or {}
+            if r.get('verb') == 'resource_sample' and res.get('volume') == 'v01' and res.get('kind') == 'volume':
+                res['objects'] = 140 + int(25 * r['mono_ns'] / H)
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('UNBOUNDED: objects v01')], v['findings'])
+        self.assertFalse([f for f in v['findings'] if 'UNBOUNDED: objects sv' in f], v['findings'])
