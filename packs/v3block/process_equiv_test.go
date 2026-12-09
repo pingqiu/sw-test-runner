@@ -68,7 +68,9 @@ func checkProcEquivalentTo(t *testing.T, rep reporter, action string, frozen tr.
 			}
 			c.vars = vars
 		}
-		want, got := runEq(t, frozen, c, false), runEq(t, h, c, false)
+		declaredCase := c
+		c.afterCommand = nil
+		want, got := runEq(t, frozen, c, false), runEq(t, h, declaredCase, false)
 		got = withoutReadback(got)
 		if (want.err == nil) != (got.err == nil) {
 			rep.Errorf("%s %s: error %v, frozen %v", action, c.name, got.err, want.err)
