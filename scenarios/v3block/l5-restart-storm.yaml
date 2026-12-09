@@ -310,11 +310,29 @@ phases:
       - {action: v3_op_observe, node: host, volume: v008, when: {var: live, in: ["8"]}}
       - {action: v3_op_verify, node: host, volume: v008, when: {var: live, in: ["8"]}}
 
+  - name: save-exits-baseline
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        env.STEP: "baseline"
+        cmd: &save_exits |
+          set -eu
+          out="$WORK/log/last-exit-$STEP"
+          mkdir "$out"
+          cd "$WORK/vol"
+          find . -mindepth 2 -maxdepth 3 -type f -name '.last-exit-*.json' \
+            -exec cp --parents -t "$out" -- {} +
+          cd "$out"
+          find . -type f -name '.last-exit-*.json' -exec sha256sum -- {} + > SHA256SUMS
+
   - name: step-1x
     actions:
       - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: v3_op_holder_liveness, node: host, volumes: "{{ live_volumes }}", timeout: 5s}
       - {action: sleep, node: host, duration: "{{ hold_1x }}"}
       - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
       - {action: sleep, node: host, duration: "{{ observe_after }}"}
@@ -324,11 +342,21 @@ phases:
   - name: check-1x
     actions: *check_live
 
+  - name: save-exits-1x
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        env.STEP: "1x"
+        cmd: *save_exits
+
   - name: step-2x
     actions:
       - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_op_stop_master, node: host, timeout: 45s}
+      - {action: v3_op_holder_liveness, node: host, volumes: "{{ live_volumes }}", timeout: 5s}
       - {action: sleep, node: host, duration: "{{ hold_2x }}"}
       - {action: v3_op_restart, node: host, process: blockmaster, ready_seconds: "{{ restart_ready_seconds }}", timeout: 5m}
       - {action: sleep, node: host, duration: "{{ observe_after }}"}
@@ -337,6 +365,15 @@ phases:
 
   - name: check-2x
     actions: *check_live
+
+  - name: save-exits-2x
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        env.STEP: "2x"
+        cmd: *save_exits
 
   - name: teardown
     always: true
@@ -348,7 +385,7 @@ phases:
         node: host
         timeout: 3m
         when: {var: workers_settled, equals: settled}
-        env.OWN: "{{ own_script }}"
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"

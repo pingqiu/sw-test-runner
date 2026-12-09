@@ -118,7 +118,8 @@ func RegisterPack(r *tr.Registry) {
 		// Process faults (faults.go): kill and restart by recorded identity, and the healthy observation.
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_await_maintenance": v3OpAwaitMaintenance, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
 		// The exit of a volume's current holder after a start: its code and the product's reason (holderexit.go).
-		"v3_op_holder_exit": v3OpHolderExit,
+		"v3_op_holder_exit":     v3OpHolderExit,
+		"v3_op_holder_liveness": v3OpHolderLiveness,
 		// The restarts of holders run as systemd units (units.go): read, never made.
 		"v3_unit_restarts": v3UnitRestarts,
 		"v3_judgeable":     v3Judgeable,

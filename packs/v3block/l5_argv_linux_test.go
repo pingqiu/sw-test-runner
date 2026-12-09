@@ -107,6 +107,36 @@ func TestL5ScenarioLaunchesMasterWithTheSameStoresAndChunkFlags(t *testing.T) {
 	t.Fatal("missing blockmaster launch")
 }
 
+func TestL5ExitSnapshotsKeepSeparateRecords(t *testing.T) {
+	_, phases := l5Scenario(t)
+	fixture := testkit.NewFixture(t)
+	const relative = "a-v001/v001-373eed9e/.last-exit-bc432d47ed4cd919c82699b1bf936e13.json"
+	live := filepath.Join(fixture.Dir(), "vol", relative)
+	if err := os.MkdirAll(filepath.Join(fixture.Dir(), "log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(live), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"baseline", "1x", "2x"} {
+		if err := os.WriteFile(live, []byte(step), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		action := phases["save-exits-"+step].Actions[0]
+		runChild(t, fixture, "bash", []string{"-c", action.Params["cmd"]}, []string{
+			"WORK=" + fixture.Dir(), "STEP=" + action.Params["env.STEP"],
+		})
+	}
+	for _, step := range []string{"baseline", "1x", "2x"} {
+		out := filepath.Join(fixture.Dir(), "log", "last-exit-"+step)
+		got, err := os.ReadFile(filepath.Join(out, relative))
+		if err != nil || string(got) != step {
+			t.Fatalf("snapshot %s: got %q, err %v", step, got, err)
+		}
+		runChild(t, fixture, "bash", []string{"-c", "cd \"$OUT\" && sha256sum -c SHA256SUMS"}, []string{"OUT=" + out})
+	}
+}
+
 func TestL5ScenarioWritesSharedRestartEvidence(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("requires python3")
