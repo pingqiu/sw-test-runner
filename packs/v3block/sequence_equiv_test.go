@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 func chunkBody(code, msg string) eqAnswer {
@@ -120,6 +122,28 @@ func TestDeclaredMoveEquivalent(t *testing.T) {
 // that does not exit after the revoke, one with no identity recorded, and
 // an ACK that never comes.
 func TestDeclaredHandOverWaitsEquivalent(t *testing.T) {
+	checkHandOverWaitsEquivalent(t, nil)
+}
+
+func TestDeclaredHandOverWaitsEquivalentUnderLoad(t *testing.T) {
+	synctest.Test(t, func(bubble *testing.T) {
+		checkHandOverWaitsEquivalent(bubble, func(ctx context.Context, cmd string) {
+			if !strings.Contains(cmd, "ops workspace revoke") {
+				return
+			}
+			// Model a delayed delivery of the fake revoke's answer on
+			// the same clock that drives the operation's deadline.
+			wait, cancel := testkit.Deadline(t, context.WithoutCancel(ctx), 800*time.Millisecond)
+			defer cancel()
+			select {
+			case <-wait.Done():
+			}
+		})
+	})
+}
+
+func checkHandOverWaitsEquivalent(t *testing.T, afterCommand func(context.Context, string)) {
+	t.Helper()
 	defer func(d time.Duration) { exceptionDeadlineOverride = d }(exceptionDeadlineOverride)
 	exceptionDeadlineOverride = 700 * time.Millisecond
 	p := map[string]string{"volume": "v1"}
@@ -130,6 +154,9 @@ func TestDeclaredHandOverWaitsEquivalent(t *testing.T) {
 		{name: "the holder's state unreadable", params: p, vols: heldVols(), rules: handOverRules(map[string][]eqAnswer{"/proc/4242": {{errOut: "x", code: 3}}})},
 		{name: "no start time recorded", params: p, vols: noID, rules: handOverRules(nil)},
 		{name: "no ACK", params: p, vols: heldVols(), rules: handOverRules(map[string][]eqAnswer{"ops workspace show": {{out: "recorded ACK: none\n"}}})},
+	}
+	for i := range cases {
+		cases[i].afterCommand = afterCommand
 	}
 	checkProcEquivalent(t, "v3_op_stop", v3OpStopFrozen, cases)
 	checkProcEquivalent(t, "v3_op_move", v3OpMoveFrozen, cases)

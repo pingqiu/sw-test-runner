@@ -39,13 +39,17 @@ type eqRule struct {
 // eqNode answers a command by the first rule whose substring it holds, each
 // rule's answers in turn (the last repeats); no rule is exit 127.
 type eqNode struct {
-	rules []eqRule
-	n     []int
-	calls []string
+	rules        []eqRule
+	n            []int
+	calls        []string
+	afterCommand func(context.Context, string)
 }
 
-func (f *eqNode) Run(_ context.Context, cmd string) (string, string, int, error) {
+func (f *eqNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
 	f.calls = append(f.calls, cmd)
+	if f.afterCommand != nil {
+		defer f.afterCommand(ctx, cmd)
+	}
 	for i, r := range f.rules {
 		if strings.Contains(cmd, r.match) {
 			a := r.answers[min(f.n[i], len(r.answers)-1)]
@@ -61,12 +65,13 @@ func (f *eqNode) RunRoot(ctx context.Context, cmd string) (string, string, int, 
 }
 
 type eqCase struct {
-	name      string
-	params    map[string]string
-	vars      map[string]string // set (or, with "", removed) over the base vars
-	rules     []eqRule
-	vols      []*opVolume
-	noHistory bool
+	name         string
+	params       map[string]string
+	vars         map[string]string // set (or, with "", removed) over the base vars
+	rules        []eqRule
+	vols         []*opVolume
+	noHistory    bool
+	afterCommand func(context.Context, string)
 }
 
 type eqRun struct {
@@ -96,7 +101,7 @@ func eqBaseVars() map[string]string {
 // scripted one, which sees exactly the commands a direct run issues.
 func runEq(t *testing.T, h tr.ActionHandlerFunc, c eqCase, detached bool) eqRun {
 	t.Helper()
-	node := &eqNode{rules: c.rules, n: make([]int, len(c.rules))}
+	node := &eqNode{rules: c.rules, n: make([]int, len(c.rules)), afterCommand: c.afterCommand}
 	old := opNode
 	opNode = func(*tr.ActionContext, string) (runner, error) {
 		if detached {
