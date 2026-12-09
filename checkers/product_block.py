@@ -1636,6 +1636,38 @@ RESOURCE_SERIES = (
     ('holder', 'holder', 'wal', 'wal_retained_lsns', 'drain', 0.10, 'LSNs'),
     ('volume', 'volume', 'objects', 'objects', 'slope', 20, 'objects'),
 )
+# RG's conservation rule for a volume whose maintenance pass is off (derived
+# from the code, 2026-12-09). The attach records the pass's interval
+# (actions.json v3_op_attach record args chunk_maintenance_interval); "0" runs
+# no pass, so no cleaning (seaweed-block provider_chunk.go:467-469) and the
+# object store keeps every object it ever wrote: its objects grow by design
+# and the objects slope does not judge it. Its listing is judged per sample
+# window instead:
+#   - LEAK: growth above what the holder logged as written (its cut-phase
+#     lines' uploaded + root_writes + segment_writes, chunk_layer.go:1664;
+#     upper bounds: EnsureObject counts a reused content-named entry too,
+#     layout/objects.go:51-56), plus one operation receipt per request of the
+#     receipt verbs (snapshot_operation_index.go:60-68), plus the fixed
+#     records' constant over the run;
+#   - REMOVAL: the count below the window's start (nothing removes an object
+#     with the pass off; the receipt trim at 4096 held is unreached in 24 h);
+#   - SHORTFALL: growth below one per receipt-verb request that answered ok
+#     inside the window (a receipt is never a reused name).
+# A window holding a completed delete is not judged on the leak side: its
+# intent pages are logged nowhere.
+RESOURCE_CONSERVED = {
+    'series': 'objects',
+    'attach_verb': 'attach', 'attach_arg': 'chunk_maintenance_interval', 'attach_off': '0',
+    'receipt_verbs': ('snapshot', 'snapshot_delete', 'retain'),
+    'intent_verbs': ('snapshot_delete',),
+    'log_line': r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? .*storage: cut phases .*\bvolume="([^"]*)"',
+    'log_counts': ('uploaded', 'root_writes', 'segment_writes'),
+    # The fixed records written after the sampler's first sample, over the
+    # whole run: VOLUME and HEAD precede it (the create), RETENTION is
+    # rewritten in place; 2 is the stated slack for a first RETENTION and a
+    # first delete list page.
+    'fixed': 2,
+}
 # A holder's store file is never allocated beyond its apparent size and one
 # filesystem block (a size not block-aligned allocates its last block whole):
 # (record kind, the owner field, the allocated field, the apparent field, the

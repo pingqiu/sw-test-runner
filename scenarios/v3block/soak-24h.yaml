@@ -735,7 +735,7 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --holder-logs "{{ work }}/log/holders" --checkers "{{ checkers }}"
       # The soak verdict: the run's class from the history, the checkers'
       # output above, the owned steps' exit statuses (a status file
       # missing is V4 not shown: INVALID) and the expectation table each

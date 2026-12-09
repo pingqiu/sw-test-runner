@@ -590,8 +590,10 @@ import importlib.util
 import json
 import math
 import os
+import re
 import statistics
 import sys
+import time
 
 ZERO = None       # sha256 of one block of zeros, the product's block_bytes: set by load_product
 KINDS = {'invoke', 'complete', 'observe', 'end'}   # a fault is an operation of module Runner, not a kind
@@ -6288,6 +6290,132 @@ def _rg_owner(res, owner_f):
     return owner
 
 
+HOLDER_LOGS = None   # RG's conservation rule: the holders' log files (--holder-logs), None: not given
+RG_DEFAULT_BUDGET_S = 300   # a sweep's work budget when the sampler's start record names none
+
+
+def _rg_conserved_volumes(recs, cons):
+    """The volumes the conservation rule judges: every attach of the volume
+    recorded its maintenance pass off. {volume: None} judged, {volume: why}
+    when attaches disagree (judged by neither rule: fail closed)."""
+    seen = {}
+    for r in recs:
+        if r['kind'] == 'invoke' and r.get('verb') == cons['attach_verb'] and r.get('volume'):
+            v = (r.get('args') or {}).get(cons['attach_arg'])
+            seen.setdefault(r['volume'], set()).add(None if v is None else str(v))
+    out = {}
+    for vol, vals in seen.items():
+        if cons['attach_off'] in vals:
+            out[vol] = None if vals == {cons['attach_off']} else (
+                'its attaches record %s %s: the pass was off for only part of the run' % (cons['attach_arg'], ', '.join(sorted(str(v) for v in vals))))
+    return out
+
+
+def _rg_holder_writes(paths, cons):
+    """The holders' logged object writes: {volume: [(wall ns, writes)]} from
+    every cut-phase line (its time read as UTC), and the count of lines
+    whose counts did not parse."""
+    import calendar
+    line_re = re.compile(cons['log_line'])
+    count_res = [re.compile(r'\b%s=(\d+)\b' % re.escape(k)) for k in cons['log_counts']]
+    out, bad = {}, 0
+    for path in paths or ():
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                m = line_re.match(line)
+                if not m:
+                    continue
+                counts = [c.search(line) for c in count_res]
+                if not all(counts):
+                    bad += 1
+                    continue
+                wall = calendar.timegm(time.strptime(m.group(1), '%Y/%m/%d %H:%M:%S')) * 10**9
+                out.setdefault(m.group(2), []).append((wall, sum(int(c.group(1)) for c in counts)))
+    return out, bad
+
+
+def _rg_budget_ns(recs):
+    """The sampler's sweep budget: a listing ends at its sample's record and
+    began at most this long before it."""
+    b = None
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') == 'resource_sampling_start':
+            res = r.get('result') or {}
+            b = res.get('sweep_budget_seconds') or res.get('interval_seconds') or b
+    return int((b or RG_DEFAULT_BUDGET_S) * 10**9), b is None
+
+
+def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
+    """Judge one conserved volume's listed objects, pts [(mono, wall, value,
+    seq)] in order: (findings, notes, not judged why or None)."""
+    if len(pts) < 2:
+        return [], [], 'objects %s: fewer than two samples: conservation not judged' % vol
+    if any(w is None for _, w, _, _ in pts):
+        return [], [], 'objects %s: a sample without its wall time (from_wall_ns): conservation not judged' % vol
+    logged = sorted(writes.get(vol, ()))
+    if not any(pts[0][1] - budget_ns <= w <= pts[-1][1] for w, _ in logged):
+        return [], [], ('objects %s: no cut-phase line of this volume in the holder logs within the sampled span: '
+                        'conservation not judged (the log is missing, or its clock is not UTC)' % vol)
+    invokes, ok_done = [], []
+    by_seq = {r['seq']: r for r in recs}
+    for r in recs:
+        if r.get('volume') != vol or r.get('verb') not in cons['receipt_verbs']:
+            continue
+        if r['kind'] == 'invoke':
+            invokes.append((r['mono_ns'], r['verb']))
+        elif r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in by_seq:
+            ok_done.append((by_seq[r['of']]['mono_ns'], r['mono_ns'], r['verb']))
+    f, skipped, excess_total, first_excess = [], [], 0, None
+    windows = 0
+    # The leak side is judged per run of consecutive judged windows (a
+    # segment), not per window: a write logged near a boundary may belong to
+    # either neighbour, so the slack is taken only at a segment's two ends.
+    segs, seg = [], None
+    for (am, aw, av, aseq), (bm, bw, bv, bseq) in zip(pts, pts[1:]):
+        grew = bv - av
+        if grew < 0:
+            f.append('REMOVAL: objects %s: listed %d at seq %d, %d at seq %d: fell by %d on a volume whose maintenance pass is off '
+                     '(nothing removes an object)' % (vol, av, aseq, bv, bseq, -grew))
+            continue
+        # At least one receipt per request answered ok wholly inside the
+        # window: invoked after a's listing, done before b's could begin.
+        floor = sum(1 for im, cm, _ in ok_done if im > am and cm <= bm - budget_ns)
+        if grew < floor:
+            f.append('SHORTFALL: objects %s: grew %d between seq %d and %d, below the %d receipt(s) of requests answered ok in it '
+                     '(a receipt is never a reused name)' % (vol, grew, aseq, bseq, floor))
+        if any(am - budget_ns < cm <= bm and verb in cons['intent_verbs'] for _, cm, verb in ok_done):
+            skipped.append(bseq)
+            seg = None
+            continue
+        windows += 1
+        if seg is None:
+            seg = [(am, aw, av, aseq), None]
+            segs.append(seg)
+        seg[1] = (bm, bw, bv, bseq)
+    for (am, aw, av, aseq), (bm, bw, bv, bseq) in segs:
+        grew = bv - av
+        allow_w = sum(n for w, n in logged if aw - budget_ns - 10**9 < w <= bw + 10**9)
+        allow_r = sum(1 for m, _ in invokes if am - budget_ns < m <= bm)
+        if grew > allow_w + allow_r:
+            excess_total += grew - allow_w - allow_r
+            if first_excess is None:
+                first_excess = (aseq, bseq, grew, allow_w, allow_r)
+    if excess_total > cons['fixed']:
+        aseq, bseq, grew, allow_w, allow_r = first_excess
+        f.append('LEAK: objects %s: %d object(s) beyond the logged writes and receipts over the run (fixed records allow %d); '
+                 'first in the judged windows from seq %d to %d: grew %d, %d logged + %d receipt(s)'
+                 % (vol, excess_total, cons['fixed'], aseq, bseq, grew, allow_w, allow_r))
+    notes = []
+    if skipped:
+        notes.append('objects %s: %d window(s) holding a completed %s not judged for a leak (its intent pages are logged '
+                     'nowhere), first ending seq %d' % (vol, len(skipped), '/'.join(cons['intent_verbs']), skipped[0]))
+    if not f:
+        notes.append('objects %s: conserved over %d window(s): never fell, never below its receipts, %d beyond the logged '
+                     'writes and receipts (fixed records allow %d); listed %d -> %d'
+                     % (vol, windows, excess_total, cons['fixed'], pts[0][2], pts[-1][2]))
+    return f, notes, None
+
+
 def rg(recs):
     """RG, resource growth over a soak's samples (see RG above)."""
     need = ('RESOURCE_SAMPLE_VERB', 'RESOURCE_SERIES', 'RESOURCE_CAP')
@@ -6299,6 +6427,8 @@ def rg(recs):
     series_vol = {}   # (name, owner) -> the first volume its load is attributed to
     vol_conflict = {}   # (name, owner) -> the other volumes later samples named
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
+    cons = getattr(PRODUCT, 'RESOURCE_CONSERVED', None)
+    conserved = _rg_conserved_volumes(recs, cons) if cons else {}
     ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
     sf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state')
     over_cap, assumed_block, cap_owners, cap_samples = {}, set(), set(), 0
@@ -6354,8 +6484,37 @@ def rg(recs):
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
+    cons_writes = None
     for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
         _, _, _, _, rule, bound, unit = spec[name]
+        if cons and name == cons['series'] and owner in conserved:
+            # The pass is off: the objects grow by design, judged by
+            # conservation (RESOURCE_CONSERVED), never by the slope.
+            if conserved[owner]:
+                lighter.append('%s %s: %s: judged by neither the slope nor conservation' % (name, owner, conserved[owner]))
+                continue
+            if HOLDER_LOGS is None:
+                lighter.append('%s %s: its maintenance pass is off: judged by conservation, which needs the holder logs '
+                               '(--holder-logs): not judged' % (name, owner))
+                continue
+            if cons_writes is None:
+                cons_writes, bad = _rg_holder_writes(HOLDER_LOGS, cons)
+                budget_ns, assumed = _rg_budget_ns(recs)
+                if bad:
+                    notes.append(Note('conservation: %d cut-phase line(s) without their write counts, not counted' % bad))
+                if assumed:
+                    notes.append(Note('conservation: the sampler names no sweep budget: %d s assumed' % RG_DEFAULT_BUDGET_S))
+            cpts = sorted((r['mono_ns'], r.get('from_wall_ns'), (r.get('result') or {}).get(cons['series']), r['seq']) for r in samples
+                          if (r.get('result') or {}).get('kind') == 'volume' and (r.get('result') or {}).get('volume') == owner
+                          and isinstance((r.get('result') or {}).get(cons['series']), int))
+            cf, cn, why = _rg_conserve(owner, cpts, recs, cons_writes, budget_ns, cons)
+            f += cf
+            notes += [Note(n) for n in cn]
+            if why:
+                lighter.append(why)
+            else:
+                judged[name].append(owner)
+            continue
         pts.sort()
         post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
         span = post[-1][0] - post[0][0] if post else 0.0
@@ -6768,8 +6927,17 @@ def main(argv):
                         'history: one-at-a-time precondition): it still runs, is written with verdict '
                         'NOT_APPLICABLE and its own verdict beside, decides nothing, is never PASS, and is '
                         'listed first on stdout and stderr; it cannot gate the run (repeatable)')
+    p.add_argument('--holder-logs', metavar='DIR',
+                   help="RG's conservation rule: a directory of the holders' logs (every *.log below it), read for the "
+                        'cut-phase lines of a volume whose maintenance pass is off; without it such a volume is not '
+                        'judged (UNKNOWN)')
     a = p.parse_args(argv)
     load_product(a.product)
+    global HOLDER_LOGS
+    if a.holder_logs:
+        if not os.path.isdir(a.holder_logs):
+            p.error('--holder-logs %s: not a directory' % a.holder_logs)
+        HOLDER_LOGS = sorted(os.path.join(d, n) for d, _, ns in os.walk(a.holder_logs) for n in ns if n.endswith('.log'))
     required = sorted(c for c in CHECKERS if c not in NAMED_ONLY)
     if a.checkers:
         required = [c.strip() for c in a.checkers.split(',') if c.strip()]
