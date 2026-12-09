@@ -345,7 +345,7 @@ variants. Reference: the standard §5 (VFS column) + §8.
    would.
 4. **One binary per product** (`cmd/<product>`); link only that product's pack.
    Shared changes go in `actions/` + `infra/` with a test.
-5. **`go test ./... -count=1`** must stay green for the runner itself before you
+5. **`go test ./... -count=1 -timeout 70m`** (2x the measured packs/v3block run, `scripts/gotest-timeouts.tsv`) must stay green for the runner itself before you
    push a pack/action.
 6. **Scenarios are self-contained + zero-residue.** Pre-clean at the start, a
    `always: true` cleanup at the end, and a residue assertion.

@@ -162,7 +162,7 @@ co-evolves with, the suite should move to the product repo.)
    ```
 2. `cmd/<binary>/main.go`: `actions.RegisterCore(r)` + `myproduct.RegisterPack(r)`
    + `cli.Main(...)` (copy `cmd/swblock`).
-3. `go test ./... -count=1` green; `swblock list` shows the new tier.
+3. `go test ./... -count=1 -timeout 70m` green; `swblock list` shows the new tier.
 4. Write one **smoke scenario** (`build → seed → test → cleanup`, zero-residue),
    validate, run, eyeball `result.html` + the console.
 5. Add a `validate-bundle` **profile** for that product's release gate when the

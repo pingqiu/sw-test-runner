@@ -307,7 +307,10 @@ A pack registers actions under whichever tier fits.
 - Actions communicate via shell-out and HTTP/gRPC clients only — no direct
   imports of product daemon internal types. This is what keeps the runner
   pluggable across V2/V3 and cross-language products.
-- Test the testrunner on its own (`go test ./... -count=1`); product
+- Test the testrunner on its own (`go test ./... -count=1 -timeout 70m`; the
+  pack's short run: `go test -short ./packs/v3block -count=1 -timeout 60m`;
+  each bound is 2x the measured run in `scripts/gotest-timeouts.tsv`, go's
+  default 10m is below both); product
   validation is what scenarios run on real labs.
 - On WSL, run go test through `scripts/wsl-gotest.sh` (the same
   arguments): it refuses a run expected over 5 minutes, from the measured
