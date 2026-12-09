@@ -1241,12 +1241,12 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None, require_daemon_leaf=Fals
         lres = last.get('result') if last is not None and isinstance(last.get('result'), dict) else {}
         if require_daemon_leaf or 'op_leaves_left' in lres or rd.op_leaf_ends:
             made, ended_n, left = lres.get('op_leaves'), lres.get('op_leaf_ends'), lres.get('op_leaves_left', _ABSENT)
-            if last is None or left is _ABSENT or not _int(made) or not _int(ended_n):
+            if last is None or not isinstance(left, list) or not _int(made) or not _int(ended_n):
                 missing = True
-                f.append("no %s carries the operation leaves' account (op_leaves, op_leaf_ends, op_leaves_left): "
+                f.append("no %s carries the operation leaves' account (op_leaves, op_leaf_ends, op_leaves_left a list): "
                          "the typed operations' leaves are not shown ended" % CGROUP_END_VERB)
             else:
-                if left not in (None, []):
+                if left:
                     failed = True
                     f.append("%s seq %s: operation leaves still held at the run's end %r" % (CGROUP_END_VERB, last.get('seq'), left))
                 if ended_n != made:
@@ -1262,7 +1262,8 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None, require_daemon_leaf=Fals
                 if res.get('outcome') != 'ok':
                     why.append('outcome %r%s' % (res.get('outcome'), (' (%s)' % res['reason']) if res.get('reason') else ''))
                 if res.get('at') == 'rc' and res.get('killed') != 0:
-                    why.append('killed %s at rc %r: a process outlived its command' % (res.get('killed'), res.get('killed_procs')))
+                    why.append('killed %s at rc %r: a process outlived its command (launch %s)'
+                               % (res.get('killed'), res.get('killed_procs'), res.get('launch')))
                 if why:
                     failed = True
                     f.append('%s seq %s (%s): %s' % (OP_LEAF_END_VERB, r.get('seq'), res.get('leaf'), '; '.join(why)))

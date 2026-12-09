@@ -93,7 +93,8 @@ class Run:
 
     def op_leaf_end(self, at, **res):
         """One operation leaf's clean end at its rc (v3block's op_leaf_end)."""
-        return self.obs('op_leaf_end', at, dict({'leaf': '/sys/fs/cgroup/run/o9-' + 'c' * 16, 'at': 'rc', 'killed': 0,
+        return self.obs('op_leaf_end', at, dict({'leaf': '/sys/fs/cgroup/run/o9-' + 'c' * 16, 'launch': '/w/.runner-io/1-9',
+                                                 'at': 'rc', 'killed': 0,
                                                  'state': 'settled', 'end_ns': 2000000, 'outcome': 'ok'}, **res), client='')
 
     def daemons_end(self, at, **res):
@@ -601,6 +602,20 @@ class V4Teardown(unittest.TestCase):
         drop = next(x for x in r.recs if x.get('verb') == 'op_leaf_end')
         r.recs = [x for x in r.recs if x is not drop]
         cases.append(('an end unrecorded', r, '1 op_leaf_end record'))
+        # The flag alone requires the proof: a history with neither the
+        # account nor any op_leaf_end (a runner before operation leaves).
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'op_leaf_end']
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_end':
+                x['result'] = {k: w for k, w in x['result'].items() if k not in ('op_leaves', 'op_leaf_ends', 'op_leaves_left')}
+        cases.append(('neither account nor ends, flag only', r, 'op_leaves_left'))
+        # The runner always writes a list: null is not an account.
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_end':
+                x['result'] = dict(x['result'], op_leaves_left=None)
+        cases.append(('op_leaves_left null', r, 'op_leaves_left'))
         for name, r, want in cases:
             v = r.judge(require_daemon_leaf=True)
             self.assertEqual(v['verdict'], 'INVALID', (name, text(v)))

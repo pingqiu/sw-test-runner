@@ -109,6 +109,12 @@ func TestCgroupOpLeafEndWaitsForTheWaiterAndCountsAStragglerOnTheKernel(t *testi
 	if got[1]["killed"] != 1 || got[1]["state"] != "settled" || !strings.Contains(string(procs), "sleep") {
 		t.Fatalf("a straggler that outlived its command: %v", got[1])
 	}
+	// The straggler's record leads to its operation: its launch directory.
+	for _, g := range got {
+		if l, _ := g["launch"].(string); !strings.HasPrefix(l, tmp+"/runner-io/") {
+			t.Fatalf("an op_leaf_end that names no launch directory: %v", g)
+		}
+	}
 }
 
 // A waiter that cannot move into its operation leaf runs nothing: exit
@@ -119,7 +125,7 @@ func TestDetachedWaiterThatCannotMoveRunsNothing(t *testing.T) {
 	tmp := t.TempDir()
 	var at []string
 	var mu sync.Mutex
-	declared.SetOpLeaves(func() (declared.OpLeaf, error) {
+	declared.SetOpLeaves(func(string) (declared.OpLeaf, error) {
 		return declared.OpLeaf{Dir: tmp + "/not-a-cgroup", End: func(a string) { mu.Lock(); at = append(at, a); mu.Unlock() }}, nil
 	})
 	t.Cleanup(func() { declared.SetOpLeaves(nil) })

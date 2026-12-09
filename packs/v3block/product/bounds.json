@@ -725,6 +725,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "cgroup_actions.go: v3CgroupEnd cgroupKillBound + cgroupOpSettle + time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup_ops.go: cgroupOpEnd 10 * time.Millisecond",
+    "value": "10ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup_ops.go: cgroupOpSettle time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "churn.go: (*loadRun).openLoop float64(time.Second) / target",
     "value": "derived",
     "basis": "param: rate"

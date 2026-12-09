@@ -21,8 +21,8 @@ import (
 // (declared.SetOpLeaves). The leaf's life is the operation's: it is ended
 // at the command's rc (after a short wait for it to empty by itself: the
 // waiter on its way out is no straggler) or at the deadline (after the
-// session's kill). Each end is one op_leaf_end observe record: the leaf, at
-// (rc, deadline, launch), killed (the processes its cgroup.kill found:
+// session's kill). Each end is one op_leaf_end observe record: the leaf,
+// its command's launch directory, at (rc, deadline, launch), killed (the processes its cgroup.kill found:
 // after the wait at rc), end_ns (the end's own time, never inside a
 // completion's), its state and outcome. An end at rc never delays the
 // operation's answer: it runs after it, and v3_cgroup_end waits for every
@@ -45,9 +45,15 @@ var cgroupOps struct {
 	pending sync.WaitGroup
 }
 
-// cgroupOpLeaves is the maker of the operation leaves below d.
-func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func() (declared.OpLeaf, error) {
-	return func() (declared.OpLeaf, error) {
+// cgroupOpLeaves is the maker of the operation leaves below d, made at the
+// run's start: the account starts at zero (one cgroup run per process at a
+// time). Each leaf's end names its command's launch directory, so a
+// straggler can be followed to its operation.
+func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func(launch string) (declared.OpLeaf, error) {
+	cgroupOps.Lock()
+	cgroupOps.made, cgroupOps.ended, cgroupOps.stops = 0, 0, nil
+	cgroupOps.Unlock()
+	return func(launch string) (declared.OpLeaf, error) {
 		l, err := cgroupNewLeaf(h, d, fmt.Sprintf("o%d-%s", cgroupOpSeq.Add(1), cgroupToken()), "")
 		if err != nil {
 			return declared.OpLeaf{}, cgroupStop("an operation's leaf: %v: nothing launched", err)
@@ -59,13 +65,13 @@ func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func() (declared.
 		return declared.OpLeaf{Dir: l.path, End: func(at string) {
 			once.Do(func() {
 				if at != "rc" {
-					cgroupOpEnd(l, at, bound)
+					cgroupOpEnd(l, launch, at, bound)
 					return
 				}
 				cgroupOps.pending.Add(1)
 				go func() {
 					defer cgroupOps.pending.Done()
-					cgroupOpEnd(l, at, bound)
+					cgroupOpEnd(l, launch, at, bound)
 				}()
 			})
 		}}, nil
@@ -75,7 +81,7 @@ func cgroupOpLeaves(h cgroupOS, d string, bound time.Duration) func() (declared.
 // cgroupOpEnd ends one operation leaf and records it. At rc it first waits
 // up to cgroupOpSettle for the leaf to be empty (populated 0); killed counts
 // the members the leaf still holds when its cgroup.kill is written.
-func cgroupOpEnd(l *cgroupLeaf, at string, bound time.Duration) {
+func cgroupOpEnd(l *cgroupLeaf, launch, at string, bound time.Duration) {
 	t0 := time.Now()
 	if at == "rc" {
 		for end := t0.Add(cgroupOpSettle); ; time.Sleep(10 * time.Millisecond) {
@@ -88,7 +94,7 @@ func cgroupOpEnd(l *cgroupLeaf, at string, bound time.Duration) {
 			}
 		}
 	}
-	res := map[string]any{"leaf": l.path, "at": at, "outcome": tr.OutcomeOK}
+	res := map[string]any{"leaf": l.path, "launch": launch, "at": at, "outcome": tr.OutcomeOK}
 	var stops []error
 	pids, perr := l.h.Procs(l.path)
 	if perr != nil {

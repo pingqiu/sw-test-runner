@@ -94,11 +94,11 @@ type OpLeaf struct {
 }
 
 // opLeaves is the maker of operation leaves, set in a cgroup run only.
-var opLeaves atomic.Pointer[func() (OpLeaf, error)]
+var opLeaves atomic.Pointer[func(launch string) (OpLeaf, error)]
 
 // SetOpLeaves sets the maker of operation leaves (nil clears it): every
 // later detached command's waiter is placed in a leaf of its own.
-func SetOpLeaves(f func() (OpLeaf, error)) {
+func SetOpLeaves(f func(launch string) (OpLeaf, error)) {
 	if f == nil {
 		opLeaves.Store(nil)
 		return
@@ -155,16 +155,16 @@ func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 		defer cancel()
 		return Call(cctx, run, c)
 	}
+	d := fmt.Sprintf("%s/%d-%d", strings.TrimRight(dir, "/"), time.Now().UnixNano(), seq.Add(1))
 	var leaf *OpLeaf
 	if mk := opLeaves.Load(); mk != nil {
-		l, err := (*mk)()
+		l, err := (*mk)(d)
 		if err != nil {
 			return "", "", -1, RunTime{Why: "the command did not run"}, fmt.Errorf("the operation's leaf: %w: nothing launched", err)
 		}
 		leaf = &l
 	}
 	end := time.Now().Add(deadline)
-	d := fmt.Sprintf("%s/%d-%d", strings.TrimRight(dir, "/"), time.Now().UnixNano(), seq.Add(1))
 	q := ShellQuote
 	// In a cgroup run the waiter's first act is its move into the operation
 	// leaf (SWT_TEST_OP_MOVE_DELAY, a test's control, delays it): then
