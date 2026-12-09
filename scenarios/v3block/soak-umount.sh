@@ -34,14 +34,17 @@
 # lazy unmount (umount -l, bounded) lets the teardown go on; exit 1 either
 # way.
 #
-# Check-only (SOAK_UMOUNT_CHECK=1, run by the soak right after the record is
+# Check-only (soak-umount.sh --check WORK TOKEN MNT RECORD; the explicit
+# argument only, never an inherited variable: the teardown's run, without
+# it, always unmounts; run by the soak right after the record is
 # written): every identity check above and the compare of the record
 # against the mount table, then exit; nothing unmounted, nothing listed.
 # The recorded device at MNT: exit 0. Anything else fails (exit 2): another
 # device, no mount at MNT, no record, a WORK this run did not acquire. So a
 # teardown that would refuse at the run's end fails at its start.
 set -u
-check=${SOAK_UMOUNT_CHECK:-0}
+check=0
+if [ "${1:-}" = --check ]; then check=1; shift; fi
 PROC=${PROC:-/proc}
 MOUNTINFO=${MOUNTINFO:-/proc/self/mountinfo}
 work=${1:-} tok=${2:-} mnt=${3:-} rec=${4:-} bound=${5:-30}
