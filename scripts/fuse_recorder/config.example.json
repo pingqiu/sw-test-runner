@@ -1,5 +1,5 @@
 {
-  "_comment": "Two mounts, each in its own network namespace (its 'host'), reaching a filer at 10.200.0.1. cut drops all of the namespace's traffic but loopback; sub_cut touches only the filer's gRPC port (volume servers stay reachable). reset: new packets are rejected with a TCP reset and the open sockets are destroyed (ss -K needs CONFIG_INET_DIAG_DESTROY); drop: packets vanish both ways. Mounts enter only the network namespace (nsenter --net), so their FUSE mounts are seen by the agents; ip netns exec would hide them in a private mount namespace. Run as root.",
+  "_comment": "Two mounts, each in its own network namespace (its 'host'), reaching a filer at 10.200.0.1. cut drops all of the namespace's traffic but loopback; sub_cut touches only the filer's gRPC port (volume servers stay reachable). reset: new packets are rejected with a TCP reset and the open sockets are destroyed (ss -K needs CONFIG_INET_DIAG_DESTROY); drop: packets vanish both ways. Mounts enter only the network namespace (nsenter --net), so their FUSE mounts are seen by the agents; ip netns exec would hide them in a private mount namespace. sub_delay adds {delay_ms} ms on the namespace's veth (named v<mount>) to packets for the filer's gRPC port only (tc prio + netem + u32 filter; needs sch_netem); sub_undelay removes it. Run as root.",
   "weed": "/usr/local/bin/weed",
   "filer": "10.200.0.1:8888",
   "filer_grpc_port": 18888,
@@ -18,6 +18,9 @@
     "sub_cut_drop": ["ip", "netns", "exec", "{host}", "sh", "-ec",
       "iptables -I OUTPUT -p tcp -d {filer_host} --dport {filer_grpc_port} -j DROP; iptables -I INPUT -p tcp -s {filer_host} --sport {filer_grpc_port} -j DROP"],
     "sub_restore_drop": ["ip", "netns", "exec", "{host}", "sh", "-ec",
-      "iptables -D OUTPUT -p tcp -d {filer_host} --dport {filer_grpc_port} -j DROP; iptables -D INPUT -p tcp -s {filer_host} --sport {filer_grpc_port} -j DROP"]
+      "iptables -D OUTPUT -p tcp -d {filer_host} --dport {filer_grpc_port} -j DROP; iptables -D INPUT -p tcp -s {filer_host} --sport {filer_grpc_port} -j DROP"],
+    "sub_delay": ["ip", "netns", "exec", "{host}", "sh", "-ec",
+      "tc qdisc add dev v{mount} root handle 1: prio bands 3 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1; tc qdisc add dev v{mount} parent 1:3 handle 30: netem delay {delay_ms}ms; tc filter add dev v{mount} parent 1: protocol ip prio 1 u32 match ip dst {filer_host}/32 match ip dport {filer_grpc_port} 0xffff flowid 1:3"],
+    "sub_undelay": ["ip", "netns", "exec", "{host}", "tc", "qdisc", "del", "dev", "v{mount}", "root"]
   }
 }

@@ -66,7 +66,9 @@ hostname; uname -r; . /etc/os-release; echo "$PRETTY_NAME"; python3 --version; n
 step packages
 DEBIAN_FRONTEND=noninteractive apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 git iptables iproute2 >/dev/null
-command -v fusermount3 nsenter iptables ss
+command -v fusermount3 nsenter iptables ss tc
+# FC3's delayed arm needs netem; the cloud kernels keep it in the extra modules
+modprobe sch_netem 2>/dev/null || { DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null && modprobe sch_netem; }
 
 step "go $GO_VER (sha256 pinned)"
 curl -fsSL -o "$WORK/go.tgz" "https://go.dev/dl/go$GO_VER.linux-amd64.tar.gz"
@@ -80,7 +82,9 @@ rm -rf "$WORK/src"
 git clone -q --filter=blob:none https://github.com/seaweedfs/seaweedfs "$WORK/src"
 git -C "$WORK/src" checkout -q "$COMMIT"
 git -C "$WORK/src" rev-parse HEAD | tee "$OUT/weed-commit"
-(cd "$WORK/src/weed" && go build -o "$WORK/weed" .)
+# the commit goes into the binary: the mount record must name it (FUSE-JUDGE r1 section 4)
+(cd "$WORK/src/weed" && go build -ldflags "-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse HEAD)" -o "$WORK/weed" .)
+"$WORK/weed" version | grep -q "$(git -C "$WORK/src" rev-parse HEAD)" || { echo "weed version does not name $COMMIT"; exit 1; }
 "$WORK/weed" version | tee "$OUT/weed-version"
 sha256sum "$WORK/weed" | tee "$OUT/weed.sha256"
 
@@ -128,9 +132,18 @@ fault() {  # fault KEY: run the config's command for KEY in nsA
     python3 - "$OUT/config.json" "$1" <<'PY'
 import json, subprocess, sys
 cfg = json.load(open(sys.argv[1]))
-sub = {'mount': 'A', 'host': 'nsA', 'filer_host': cfg['filer'].split(':')[0], 'filer_grpc_port': str(cfg['filer_grpc_port'])}
+sub = {'mount': 'A', 'host': 'nsA', 'filer_host': cfg['filer'].split(':')[0], 'filer_grpc_port': str(cfg['filer_grpc_port']),
+       'delay_ms': '200'}
 sys.exit(subprocess.run([a.format(**sub) for a in cfg['faults'][sys.argv[2]]]).returncode)
 PY
+}
+connect_ms() {  # connect_ms NS PORT -> milliseconds a TCP connect to the filer host takes
+    ip netns exec "$1" bash -c "s=\$(date +%s%N); exec 3<>/dev/tcp/$NET.1/$2 && echo \$(( (\$(date +%s%N) - s) / 1000000 ))"
+}
+expect_ms() {  # expect_ms WHAT PORT MIN MAX
+    ms=$(connect_ms nsA "$2")
+    echo "preflight: $1 port $2 connect ${ms} ms (want $3..$4)"
+    [ "$ms" -ge "$3" ] && [ "$ms" -le "$4" ] || { echo "preflight FAILED: $1"; exit 1; }
 }
 expect() {  # expect WHAT PORT yes|no
     if reach nsA "$2"; then got=yes; else got=no; fi
@@ -146,6 +159,9 @@ for m in reset drop; do
     fault "sub_cut_$m"; expect "sub_cut_$m" 18888 no; expect "sub_cut_$m" 8888 yes; expect "sub_cut_$m" 8080 yes
     fault "sub_restore_$m"; expect "sub_restore_$m" 18888 yes
 done
+fault sub_delay; expect_ms sub_delay 18888 180 400; expect_ms sub_delay 8888 0 50; expect_ms sub_delay 8080 0 50
+fault sub_undelay; expect_ms sub_undelay 18888 0 50
+if ip netns exec nsA tc qdisc show dev vA | grep -q netem; then echo "preflight FAILED: netem left in nsA"; exit 1; fi
 if ip netns exec nsA iptables -S | grep -q -- '-j \(DROP\|REJECT\)'; then echo "preflight FAILED: rules left in nsA"; exit 1; fi
 
 step "record rows $ROWS (deadline ${DEADLINE_S}s)"

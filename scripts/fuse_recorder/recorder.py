@@ -35,8 +35,12 @@ CONFIG (JSON):
                   to the filer's gRPC port only (the volume servers stay
                   reachable): reset = connections reset (e.g. REJECT with
                   tcp-reset), drop = packets dropped in silence. sub_restore
-                  runs the command of the mechanism its cut used. See
-                  config.example.json.
+                  runs the command of the mechanism its cut used.
+                  "sub_delay" / "sub_undelay" ({delay_ms} substituted too) add
+                  and remove a fixed delay on the mount's path to the filer's
+                  gRPC port (FC3's delayed arm). See config.example.json.
+                  Fault completions carry wall_ns (the host clock) so the
+                  mounts' log lines between two faults can be found.
   filer_grpc_port the filer's gRPC port (default: HTTP port + 10000)
   mount_timeout_s how long a mount may take to appear in /proc/mounts (60)
   fusermount      the unmount helper (default fusermount3, else fusermount)
@@ -47,6 +51,7 @@ CONFIG (JSON):
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -61,7 +66,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore')
+FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore', 'sub_delay', 'sub_undelay')
+COMMIT = re.compile(r'\b[0-9a-f]{7,40}\b')
 HANDLE_VERBS = ('read', 'write', 'fsync', 'close', 'lock', 'unlock')
 
 
@@ -125,6 +131,10 @@ class History:
 
     def complete(self, of, outcome, result):
         return self._write({'kind': 'complete', 'of': of, 'outcome': outcome, 'result': result})
+
+    def row(self, row, cases_planned):
+        """The row's first record: how many cases its driver builds (FUSE-JUDGE r1 rule 3a)."""
+        return self._write({'kind': 'row', 'row': row, 'cases_planned': cases_planned})
 
     def end(self):
         with self.lock:
@@ -208,7 +218,7 @@ class Recorder:
         self.log = open(os.path.join(out_dir, 'recorder.log'), 'a', encoding='utf-8')
         self.fake = cfg.get('fake')
         self.handles, self.procs, self.agents, self.sub_mech = 0, {}, {}, {}
-        self.commit = 'fake' if self.fake else self._weed_commit()
+        self.commit = '0000000' if self.fake else self._weed_commit()
         for name, m in sorted(cfg['mounts'].items()):
             self.agents[name] = Agent(name, self.fake or m['dir'], self.hist, self.log)
 
@@ -278,7 +288,7 @@ class Recorder:
     def do(self, client, verb, timeout_s=None, **args):
         return self.wait(self.start(client, verb, **args), timeout_s)
 
-    def _cmd(self, seq, argv, timeout_s):
+    def _cmd(self, seq, argv, timeout_s, wall=False):
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=min(timeout_s, self.remaining()))
         except subprocess.TimeoutExpired:
@@ -288,7 +298,7 @@ class Recorder:
         self.note('cmd %s rc=%d %s' % (argv, r.returncode, (r.stdout + r.stderr)[-400:]))
         if r.returncode != 0:
             return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'rc=%d %s' % (r.returncode, (r.stderr or r.stdout)[-200:])})
-        return self._done(seq, 'ok', {})
+        return self._done(seq, 'ok', {'wall_ns': time.time_ns()} if wall else {})
 
     def _done(self, seq, outcome, result):
         self.hist.complete(seq, outcome, result)
@@ -343,13 +353,16 @@ class Recorder:
         err = self._kill_proc(client)
         return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', {})
 
-    def fault(self, client, verb, mechanism=None, length_s=None):
-        """cut, uncut, sub_restore; sub_cut with its mechanism (reset or
-        drop) and planned length, both recorded."""
+    def fault(self, client, verb, mechanism=None, length_s=None, delay_ms=None):
+        """cut, uncut, sub_restore, sub_undelay; sub_cut with its mechanism
+        (reset or drop) and planned length; sub_delay with its delay."""
         assert verb in FAULTS
         m = self.cfg['mounts'][client]
         args, key = {}, verb
-        if verb == 'sub_cut':
+        if verb == 'sub_delay':
+            assert isinstance(delay_ms, int) and delay_ms > 0
+            args = {'delay_ms': delay_ms}
+        elif verb == 'sub_cut':
             assert mechanism in ('reset', 'drop') and length_s is not None
             args, key = {'mechanism': mechanism, 'length_s': length_s}, 'sub_cut_' + mechanism
             self.sub_mech[client] = mechanism
@@ -360,9 +373,10 @@ class Recorder:
         seq = self.hist.invoke(verb, client, args)
         host, _, port = self.cfg.get('filer', ':8888').partition(':')
         sub = {'mount': client, 'host': m.get('host', client), 'filer_host': host,
-               'filer_grpc_port': str(self.cfg.get('filer_grpc_port', int(port or 8888) + 10000))}
+               'filer_grpc_port': str(self.cfg.get('filer_grpc_port', int(port or 8888) + 10000)),
+               'delay_ms': str(delay_ms or 0)}
         argv = [a.format(**sub) for a in self.cfg['faults'][key]]
-        return self._cmd(seq, argv, 60)
+        return self._cmd(seq, argv, 60, wall=True)
 
     # --- the filer, asked directly ---
     def filer_get(self, path):
@@ -418,7 +432,11 @@ class Recorder:
         r = subprocess.run([self.cfg['weed'], 'version'], capture_output=True, text=True, timeout=30)
         if r.returncode != 0 or not r.stdout.strip():
             raise RuntimeError('weed version: rc=%d %s' % (r.returncode, r.stderr[-200:]))
-        return r.stdout.strip().splitlines()[0]
+        m = COMMIT.search(r.stdout)
+        if not m:
+            raise RuntimeError('weed version names no commit hash (%r): build weed with -ldflags '
+                               '"-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=<sha>"' % r.stdout.strip()[:80])
+        return m.group(0)
 
 
 def mounted(d):

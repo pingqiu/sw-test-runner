@@ -30,9 +30,13 @@ FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC
         'fc3_limit_s': 5, 'block_s': 0.5}
 
 
+FAULT_KEYS = ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop', 'sub_delay',
+              'sub_undelay')
+
+
 def config(root, faults=None):
     return {'fake': root, 'filer_path': '/', 'mounts': {'A': {'dir': root, 'host': 'hA'}, 'B': {'dir': root, 'host': 'hB'}},
-            'faults': faults or {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop')}}
+            'faults': faults or {k: ['true'] for k in FAULT_KEYS}}
 
 
 class Main(Exception):
@@ -43,9 +47,8 @@ class ExampleConfig(unittest.TestCase):
     def test_the_example_names_every_command_the_recorder_runs(self):
         with open(os.path.join(HERE, 'config.example.json')) as f:
             cfg = json.load(f)
-        self.assertEqual(set(cfg['faults']), {'cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset',
-                                              'sub_restore_drop'})
-        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888'}
+        self.assertEqual(set(cfg['faults']), set(FAULT_KEYS))
+        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888', 'delay_ms': '200'}
         for argv in cfg['faults'].values():
             self.assertNotIn('{', ' '.join(a.format(**sub) for a in argv))
         for k in ('weed', 'filer', 'filer_path', 'mounts'):
@@ -92,15 +95,25 @@ class Recorder(unittest.TestCase):
         # FC8: on one local file B's lock waits for A's, so B is never granted: the row is not exercised
         self.assertTrue(any('not exercised' in f for f in out['FC8']['findings']), out['FC8'])
         # FC9: a no-cut control first, right at once on one local directory; after a restore B polls past 2.5 s
-        self.assertEqual(out['FC9']['control']['ages'], [['/fc9/none0', None, out['FC9']['control']['ages'][0][2]]])
-        for m in ('reset', 'drop'):
-            (d, stale, fresh), = out['FC9']['by_mechanism'][m]['numbers']['ages']
-            self.assertEqual((d, stale), ('/fc9/%s0' % m, None))
+        self.assertEqual(out['FC9']['control']['ages'], [['/fc9/none0-0', None, out['FC9']['control']['ages'][0][2]]])
+        ages = out['FC9']['by_mechanism']['reset']['numbers']['ages'] + out['FC9']['by_mechanism']['drop']['numbers']['ages']
+        self.assertEqual(sorted((a[0], a[1], a[2]) for a in ages),
+                         [('/fc9/drop10-0', 10, None), ('/fc9/reset10-0', 10, None), ('/fc9/reset3-0', 3, None)])
+        # rule 3a: each row's first record says how many cases its driver builds; every judged row has them all
+        for row in sc.ROWS:
+            first = json.loads(open(os.path.join(self.out, row, 'history.jsonl')).readline())
+            self.assertEqual((first['kind'], first['row'], first['cases_planned']), ('row', row, sc.cases_planned(row, sc.P | FAST)))
+        self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
+                         {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 3})
+        self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
-        self.assertEqual(sorted(a['mechanism'] for a in subs), ['drop', 'reset'])
+        self.assertEqual(sorted((a['mechanism'], a['length_s']) for a in subs), [('drop', 10), ('reset', 3), ('reset', 10)])
+        self.assertEqual([r['args'] for r in recs if r.get('verb') == 'sub_delay'], [{'delay_ms': 200}])
+        walls = [r for r in recs if r.get('kind') == 'complete' and 'wall_ns' in r['result']]
+        self.assertEqual(len(walls), len([r for r in recs if r.get('verb') in rc.FAULTS]))
         mounts = [r['args'] for r in recs if r.get('verb') == 'mount']
-        self.assertTrue(all(m['weed_commit'] == 'fake' and m['host'] in ('hA', 'hB') for m in mounts))
+        self.assertTrue(all(m['weed_commit'] == '0000000' and m['host'] in ('hA', 'hB') for m in mounts))
 
     def test_interrupt_every_step(self):
         mains = [0]
@@ -142,7 +155,7 @@ class Recorder(unittest.TestCase):
         self.assertEqual((last[0].ok, last[1].pending), (True, True))
 
     def test_a_failing_fault_command_is_a_failed_operation(self):
-        faults = {k: ['true'] for k in ('uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop')}
+        faults = {k: ['true'] for k in FAULT_KEYS}
         faults['cut'] = ['sh', '-c', 'echo no such chain >&2; exit 3']
         with rc.Recorder(config(self.root, faults), self.out) as rec:
             sc.Run(rec, FAST).mounts()
@@ -155,7 +168,7 @@ class Recorder(unittest.TestCase):
 
     def test_fault_arguments_are_substituted(self):
         log = os.path.join(self.d, 'argv')
-        faults = {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop')}
+        faults = {k: ['true'] for k in FAULT_KEYS}
         faults['sub_cut_reset'] = ['sh', '-c', 'echo "$0 $1 $2" > ' + log, '{host}', '{filer_host}', '{filer_grpc_port}']
         cfg = dict(config(self.root, faults), filer='filer1:8888')
         with rc.Recorder(cfg, self.out) as rec:
@@ -166,7 +179,7 @@ class Recorder(unittest.TestCase):
 
     def test_sub_restore_undoes_the_mechanism_its_cut_used(self):
         log = os.path.join(self.d, 'which')
-        faults = {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop')}
+        faults = {k: ['true'] for k in FAULT_KEYS}
         for m in ('reset', 'drop'):
             faults['sub_restore_' + m] = ['sh', '-c', 'echo ' + m + ' >> ' + log]
         with rc.Recorder(config(self.root, faults), self.out) as rec:
@@ -187,11 +200,11 @@ class Recorder(unittest.TestCase):
                 rec.do('A', 'write', handle=999, tag='A:1', off=0, len=64)
         fm.read_history(self.history())
 
-    def weed(self, body):
+    def weed(self, body, version='version 30GB 4.57 e9261c42c linux amd64'):
         """A stand-in weed binary: `version` answers, `mount` runs body."""
         w = os.path.join(self.d, 'weed')
         with open(w, 'w') as f:
-            f.write(chr(10).join(['#!/bin/sh', 'if [ "$1" = version ]; then echo "version 0.0 test"; exit 0; fi', body, '']))
+            f.write(chr(10).join(['#!/bin/sh', 'if [ "$1" = version ]; then echo "%s"; exit 0; fi' % version, body, '']))
         os.chmod(w, 0o755)
         cfg = config(self.root)
         del cfg['fake']
@@ -207,13 +220,18 @@ class Recorder(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rc.Recorder(cfg, self.out)
 
+    def test_a_weed_version_without_a_commit_refuses_the_run(self):
+        # rehearsal r0: a weed built without the COMMIT ldflag says only "30GB 4.57 linux amd64"
+        with self.assertRaisesRegex(RuntimeError, 'names no commit hash'):
+            rc.Recorder(self.weed('exit 0', version='version 30GB 4.57  linux amd64'), self.out)
+
     def test_a_mount_that_exits_is_a_failed_mount(self):
         with rc.Recorder(self.weed('echo no fuse >&2; exit 1'), self.out) as rec:
             op = rec.mount('A')
         self.assertEqual(op.outcome, 'fail')
         self.assertIn('weed mount exited 1', op.result['detail'])
         recs = [json.loads(x) for x in self.history()]
-        self.assertEqual(recs[0]['args']['weed_commit'], 'version 0.0 test')
+        self.assertEqual(recs[0]['args']['weed_commit'], 'e9261c42c')
 
     def test_a_mount_that_never_appears_times_out_and_is_killed(self):
         with rc.Recorder(self.weed('exec sleep 60'), self.out) as rec:
