@@ -32,11 +32,24 @@ FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC
 
 def config(root, faults=None):
     return {'fake': root, 'filer_path': '/', 'mounts': {'A': {'dir': root, 'host': 'hA'}, 'B': {'dir': root, 'host': 'hB'}},
-            'faults': faults or {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore')}}
+            'faults': faults or {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop')}}
 
 
 class Main(Exception):
     pass
+
+
+class ExampleConfig(unittest.TestCase):
+    def test_the_example_names_every_command_the_recorder_runs(self):
+        with open(os.path.join(HERE, 'config.example.json')) as f:
+            cfg = json.load(f)
+        self.assertEqual(set(cfg['faults']), {'cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset',
+                                              'sub_restore_drop'})
+        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888'}
+        for argv in cfg['faults'].values():
+            self.assertNotIn('{', ' '.join(a.format(**sub) for a in argv))
+        for k in ('weed', 'filer', 'filer_path', 'mounts'):
+            self.assertIn(k, cfg)
 
 
 @unittest.skipUnless(LINUX, 'the agent needs fcntl and a Linux file system')
@@ -124,7 +137,7 @@ class Recorder(unittest.TestCase):
         self.assertEqual((last[0].ok, last[1].pending), (True, True))
 
     def test_a_failing_fault_command_is_a_failed_operation(self):
-        faults = {k: ['true'] for k in ('uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore')}
+        faults = {k: ['true'] for k in ('uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop')}
         faults['cut'] = ['sh', '-c', 'echo no such chain >&2; exit 3']
         with rc.Recorder(config(self.root, faults), self.out) as rec:
             sc.Run(rec, FAST).mounts()
@@ -137,7 +150,7 @@ class Recorder(unittest.TestCase):
 
     def test_fault_arguments_are_substituted(self):
         log = os.path.join(self.d, 'argv')
-        faults = {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_drop', 'sub_restore')}
+        faults = {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop')}
         faults['sub_cut_reset'] = ['sh', '-c', 'echo "$0 $1 $2" > ' + log, '{host}', '{filer_host}', '{filer_grpc_port}']
         cfg = dict(config(self.root, faults), filer='filer1:8888')
         with rc.Recorder(cfg, self.out) as rec:
@@ -145,6 +158,22 @@ class Recorder(unittest.TestCase):
             self.assertTrue(rec.fault('B', 'sub_cut', mechanism='reset', length_s=10).ok)
         with open(log) as f:
             self.assertEqual(f.read().split(), ['hB', 'filer1', '18888'])
+
+    def test_sub_restore_undoes_the_mechanism_its_cut_used(self):
+        log = os.path.join(self.d, 'which')
+        faults = {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop')}
+        for m in ('reset', 'drop'):
+            faults['sub_restore_' + m] = ['sh', '-c', 'echo ' + m + ' >> ' + log]
+        with rc.Recorder(config(self.root, faults), self.out) as rec:
+            sc.Run(rec, FAST).mounts()
+            with self.assertRaises(rc.RecorderBug):
+                rec.fault('B', 'sub_restore')
+            rec.fault('B', 'sub_cut', mechanism='drop', length_s=1)
+            rec.fault('B', 'sub_restore')
+            rec.fault('B', 'sub_cut', mechanism='reset', length_s=1)
+            rec.fault('B', 'sub_restore')
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ['drop', 'reset'])
 
     def test_a_malformed_agent_command_is_the_recorders_bug(self):
         with rc.Recorder(config(self.root), self.out) as rec:

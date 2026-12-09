@@ -27,11 +27,13 @@ CONFIG (JSON):
   judged by that row's checker (fuse_mounts.py --checkers <row>).
 
   faults          {"cut": argv, "uncut": argv, "sub_cut_reset": argv, "sub_cut_drop": argv,
-                   "sub_restore": argv}, with {mount}, {host}, {filer_host} and
+                   "sub_restore_reset": argv, "sub_restore_drop": argv}, with {mount}, {host}, {filer_host} and
                   {filer_grpc_port} substituted. sub_cut cuts the mount's path
                   to the filer's gRPC port only (the volume servers stay
                   reachable): reset = connections reset (e.g. REJECT with
-                  tcp-reset), drop = packets dropped in silence.
+                  tcp-reset), drop = packets dropped in silence. sub_restore
+                  runs the command of the mechanism its cut used. See
+                  config.example.json.
   filer_grpc_port the filer's gRPC port (default: HTTP port + 10000)
   mount_timeout_s how long a mount may take to appear in /proc/mounts (60)
   fake            a directory: no weed at all. Every mount is that
@@ -200,7 +202,7 @@ class Recorder:
         self.hist = History(os.path.join(out_dir, 'history.jsonl'), self.clock, on_record)
         self.log = open(os.path.join(out_dir, 'recorder.log'), 'a', encoding='utf-8')
         self.fake = cfg.get('fake')
-        self.handles, self.procs, self.agents = 0, {}, {}
+        self.handles, self.procs, self.agents, self.sub_mech = 0, {}, {}, {}
         self.commit = 'fake' if self.fake else self._weed_commit()
         for name, m in sorted(cfg['mounts'].items()):
             self.agents[name] = Agent(name, self.fake or m['dir'], self.hist, self.log)
@@ -344,6 +346,11 @@ class Recorder:
         if verb == 'sub_cut':
             assert mechanism in ('reset', 'drop') and length_s is not None
             args, key = {'mechanism': mechanism, 'length_s': length_s}, 'sub_cut_' + mechanism
+            self.sub_mech[client] = mechanism
+        elif verb == 'sub_restore':
+            if client not in self.sub_mech:
+                raise RecorderBug('sub_restore of %s with no sub_cut before it' % client)
+            key = 'sub_restore_' + self.sub_mech.pop(client)
         seq = self.hist.invoke(verb, client, args)
         host, _, port = self.cfg.get('filer', ':8888').partition(':')
         sub = {'mount': client, 'host': m.get('host', client), 'filer_host': host,
