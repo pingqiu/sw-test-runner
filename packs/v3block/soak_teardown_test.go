@@ -46,8 +46,8 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 		t.Fatalf("the unmount step: %+v (ignore_error %v)", um.Params, um.IgnoreError)
 	}
 	// The run's own mount record: written right after the session's mount
-	// (the source and major:minor findmnt reads at the mount point), the
-	// identity the teardown's unmount is held to.
+	// (the source and major:minor findmnt reads at the mount point, raw: -r,
+	// no column padding), the identity the teardown's unmount is held to.
 	recorded := false
 	s, err := tr.ParseFile(soak24hScenario)
 	if err != nil {
@@ -56,7 +56,7 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
 			c := a.Params["cmd"]
-			if strings.Contains(c, `mount "$DEV" "$MNT"`) && strings.Contains(c, `findmnt -n -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"`) &&
+			if strings.Contains(c, `mount "$DEV" "$MNT"`) && strings.Contains(c, `findmnt -rn -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"`) &&
 				a.Params["env.REC"] == "{{ work }}/session-mount.record" {
 				recorded = true
 			}

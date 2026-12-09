@@ -304,3 +304,26 @@ func TestSoakUmountNotOwnedOrUnrecordedIsANoOp(t *testing.T) {
 		t.Fatalf("no record: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
 	}
 }
+
+// The session's record as findmnt writes it without -r: its columns padded
+// (a MAJ:MIN shorter than its header gets trailing blanks, "259:3" two), or
+// a tab between them. The script compares the device, not the padding: it
+// unmounts the recorded device (one umount call, exit 0). Seen on a box:
+// a 1 h soak's teardown refused its own session mount, "holds /dev/nvme1n1
+// 259:3, not the session's /dev/nvme1n1 259:3".
+func TestSoakUmountReadsAPaddedRecord(t *testing.T) {
+	for name, rec := range map[string]string{
+		"two trailing blanks": sessionDev + "  \n",
+		"one trailing blank":  sessionDev + " \n",
+		"a tab and padding":   strings.Replace(sessionDev, " ", "\t", 1) + "  \n",
+		"leading padding":     "  " + sessionDev + "\n",
+	} {
+		r := newUmountRig(t)
+		r.write(t, r.work+"/session-mount.record", rec)
+		r.mounted(t, sessionDev)
+		code, out, _ := r.run(t, r.mnt, r.mountinfo, "5")
+		if calls := r.umountCalls(); code != 0 || len(calls) != 1 || !strings.Contains(out, "unmounted") {
+			t.Errorf("%s (%q): exit %d, umount calls %q: %s", name, rec, code, calls, out)
+		}
+	}
+}
