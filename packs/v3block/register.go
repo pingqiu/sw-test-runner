@@ -115,6 +115,8 @@ func RegisterPack(r *tr.Registry) {
 		// The restarts of holders run as systemd units (units.go): read, never made.
 		"v3_unit_restarts": v3UnitRestarts,
 		"v3_judgeable":     v3Judgeable,
+		// The master's re-admissions of relaunched holders (publishes.go): read from its log.
+		"v3_master_publishes": v3MasterPublishes,
 		// The format gate's operator commands (formatgate.go): finalize-format and retire-host.
 		"v3_op_finalize_format": v3OpFinalizeFormat, "v3_op_retire_host": v3OpRetireHost,
 		// A CPU profile of a volume's holder (cpuprofile.go): SIGUSR1 to its recorded identity.
