@@ -895,6 +895,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "declared.go: faultDeviceReconnectWindow time.Duration(seconds) * time.Second",
+    "value": "derived",
+    "basis": "param: ctrl_loss_tmo"
+  },
+  {
     "id": "expect_rows.go: intentBusyBound const intentBusyBound",
     "value": "3",
     "basis": "unmeasured"

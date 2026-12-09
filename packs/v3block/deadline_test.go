@@ -102,6 +102,12 @@ func TestInOperationFaultWriteCanAnswerAfterReconnectAt170Seconds(t *testing.T) 
 	var outer time.Duration
 	blockActions.OpDeadline = func(d time.Duration) time.Duration { outer = d; return d }
 	t.Cleanup(func() { blockActions.Deadline, blockActions.OpDeadline = oldDeadline, oldOpDeadline })
+	var cleanupFloor time.Duration
+	declared.SetOpLeaves(func(_ string, window time.Duration) (declared.OpLeaf, error) {
+		cleanupFloor = window
+		return declared.OpLeaf{Dir: "/test/leaf", End: func(string) {}}, nil
+	})
+	t.Cleanup(func() { declared.SetOpLeaves(nil) })
 	dev := (&fakeNode{}).
 		on("sha256sum", ok(declared.RepeatSHA("v1|fault|0|", 4096)+"\n")).
 		on("subsysnqn", ok(oneDevice)).
@@ -110,7 +116,7 @@ func TestInOperationFaultWriteCanAnswerAfterReconnectAt170Seconds(t *testing.T) 
 		on("runner-io kill", ok("killed"))
 	actx, _ := deadlineCtx(t, dev)
 	t.Cleanup(func() { _ = actx.History.Close() })
-	out, err := blockActions.Handler("v3_op_write")(context.Background(), actx, tr.Action{Params: map[string]string{
+	out, err := blockActions.Handler("v3_op_write")(context.Background(), actx, tr.Action{Action: "v3_op_write", Params: map[string]string{
 		"volume": "v1", "lbas": "0", "round": "fault", declared.ExpectRowParam: "fault.inop_write",
 	}})
 	if err != nil || out["value"] != tr.OutcomeOK {
@@ -118,6 +124,23 @@ func TestInOperationFaultWriteCanAnswerAfterReconnectAt170Seconds(t *testing.T) 
 	}
 	if outer != 210*time.Second {
 		t.Fatalf("whole operation budget %s, want 180 s I/O plus 30 s for the other steps", outer)
+	}
+	if cleanupFloor != 180*time.Second {
+		t.Fatalf("operation leaf cleanup floor %s, want 180 s", cleanupFloor)
+	}
+}
+
+func TestReconnectFloorFollowsTheFaultWritesConnectProfile(t *testing.T) {
+	actx := &tr.ActionContext{}
+	a := tr.Action{Action: "v3_op_write", Params: map[string]string{
+		declared.ExpectRowParam: "fault.inop_write", guest.Connect.SelectVar: "fast_faults",
+	}}
+	if got, err := faultDeviceReconnectWindow(actx, a); err != nil || got != 60*time.Second {
+		t.Fatalf("fault write with 60 s connect: %v, %v", got, err)
+	}
+	delete(a.Params, declared.ExpectRowParam)
+	if got, err := faultDeviceReconnectWindow(actx, a); err != nil || got != 0 {
+		t.Fatalf("ordinary write got a reconnect floor: %v, %v", got, err)
 	}
 }
 

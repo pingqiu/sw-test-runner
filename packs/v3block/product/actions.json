@@ -732,7 +732,7 @@
       "io": {
         "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
         "runner_deadline_seconds": 120, "within_param": "io_seconds",
-        "cite": "declared/detached.go:103-198 (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s",
+        "cite": "declared/detached.go (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s. For fault.inop_write, packs/v3block/declared.go derives the I/O and unsettled operation-leaf cleanup minimum from the selected guest connect's ctrl_loss_tmo; the whole operation retains its non-I/O allowance",
         "failure": "dd exit {{exit}}: {{stderr_first_line}}",
         "after_ok": {
           "netns": "{{volume.netns}}",

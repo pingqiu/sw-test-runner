@@ -295,6 +295,7 @@ var blockActions = func() *declared.Executor {
 }()
 
 func init() {
+	blockActions.DeviceReconnectWindow = faultDeviceReconnectWindow
 	// The placement rows (product/checks.json placement): how the driver
 	// places a rerun's unknown, the same rows C6 reads.
 	p, err := declared.ParsePlacements(checksJSON)
@@ -340,6 +341,28 @@ func init() {
 		return s, ""
 	}
 
+}
+
+func reconnectBoundWrite(action string, params map[string]string) bool {
+	return action == "v3_op_write" && params[declared.ExpectRowParam] == "fault.inop_write"
+}
+
+// The forced in-operation write can lose its controller while dd is in
+// flight. Use the same connect profile as the attach; ordinary device I/O
+// and short coverage probes must keep their own bounds.
+func faultDeviceReconnectWindow(actx *tr.ActionContext, act tr.Action) (time.Duration, error) {
+	if !reconnectBoundWrite(act.Action, act.Params) {
+		return 0, nil
+	}
+	c, err := selectConnect(opParam(act, actx, guest.Connect.SelectVar))
+	if err != nil {
+		return 0, err
+	}
+	seconds := c.Declared["ctrl_loss_tmo"]
+	if seconds <= 0 || seconds > 1<<31-1 {
+		return 0, fmt.Errorf("fault.inop_write: connect profile %q has no finite positive ctrl_loss_tmo", c.Name)
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 // boundedNode bounds every command of a Go handler: a command runs at most
