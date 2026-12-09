@@ -8,8 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "checkers"))
 
 import overload_judge as oj
-from test_overload_judge import BASE, STEP2X, VOLS, BUDGETS, S, MS, run_seed, safety_pass
-from l1_judge import judge_l1
+from test_overload_judge import BASE, STEP2X, VOLS, BUDGETS, S, MS, Seed, run_seed, safety_pass
+from l1_judge import judge_l1, require_latency
 
 
 def add_drains(seed, missing=None, delay=4 * S, stuck=False):
@@ -69,6 +69,22 @@ class CoverageTest(unittest.TestCase):
                 result = self.judge("baseline", edit)
                 self.assertEqual(result["lines"]["L4"]["verdict"], expected)
                 self.assertEqual(result["verdict"], expected)
+
+    def test_required_latency_counts_a_snapshot_settled_after_stop(self):
+        seed = Seed()
+        for verb in ("write", "read", "cut", "snapshot"):
+            for i in range(oj.MIN_BASELINE):
+                seed.op(BASE[0] + S + i * MS * 2, verb, "v001", MS)
+        for verb in ("write", "read", "cut"):
+            seed.op(STEP2X[0] + S, verb, "v001", MS)
+        args = {"name": "snap", "request": "v001-snap"}
+        for attempt, when in ((1, STEP2X[1] - S), (2, STEP2X[1] + S)):
+            outcome = "unknown" if attempt == 1 else "ok"
+            result = {"code": "no_progress"} if attempt == 1 else {}
+            seed.op(when, "snapshot", "v001", MS, outcome, result, {**args, "attempt": attempt})
+        recs = seed.records()
+        line = require_latency(oj.line(oj.PASS, []), recs, *STEP2X, (recs, BASE))
+        self.assertEqual(line["verdict"], oj.PASS, line)
 
     def test_required_cut_needs_both_latency_series(self):
         for base, rated, expected in ((100, 0, oj.UNKNOWN), (99, 1, oj.UNKNOWN), (100, 1, oj.PASS)):

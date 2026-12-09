@@ -1869,15 +1869,18 @@ func sessionCycleBound(c sessionConfig) (time.Duration, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	attempts, every := 1, 0
+	attempts, every, replaySeconds := 1, 0, 0
 	for _, a := range blockActions.File.Actions {
 		if a.Action == "v3_op_snapshot" && a.Retry != nil && a.Retry.MaxAttempts > 0 {
 			attempts, every = a.Retry.MaxAttempts, a.Retry.EverySeconds
+			if replay := a.Retry.Replay; replay != nil {
+				replaySeconds = replay.WithinSeconds
+			}
 		}
 	}
-	snapshot := time.Duration(attempts)*snap + time.Duration(attempts-1)*time.Duration(every)*time.Second + 2*obs
+	snapshot := time.Duration(attempts)*snap + time.Duration((attempts-1)*every+replaySeconds)*time.Second + 2*obs
 	total := sync + snapshot
-	why := fmt.Sprintf("sync %ds, snapshot %d attempt(s) and two observations %ds", int(sync/sessionSecond), attempts, int(snapshot/time.Second))
+	why := fmt.Sprintf("sync %ds, snapshot %d attempt(s), up to %ds of same-request replay and two observations %ds", int(sync/sessionSecond), attempts, replaySeconds, int(snapshot/time.Second))
 	if c.keepLast > 0 {
 		retain, err := runnerDeadline("v3_op_retain", nil)
 		if err != nil {

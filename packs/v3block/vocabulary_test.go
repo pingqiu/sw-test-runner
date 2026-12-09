@@ -87,7 +87,8 @@ var vocabulary = map[string][]string{
 	".actions[].derived.*":     {"kind", "from", "error", "map"},
 	// Done: the driver re-issues (randomrun.Attempts) and reads this.
 	".actions[].retry": {"while_code", "while_message_contains", "answers", "max_attempts", "every_seconds", "within_param",
-		"request_arg", "page_cite", "expected_refusal", "note"},
+		"request_arg", "page_cite", "expected_refusal", "note", "replay"},
+	".actions[].retry.replay":              {"code", "within_seconds", "every_seconds", "page_cite"},
 	".actions[].retry.answers[]":           {"code", "message_contains"},
 	".actions[].retry.expected_refusal":    {"param", "why"},
 	".actions[].variants[]":                {"name", "when", "netns", "command", "runner_deadline_seconds", "plus_param", "decode", "cite"},

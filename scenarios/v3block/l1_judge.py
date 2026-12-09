@@ -56,10 +56,10 @@ def step_l4(records, step, lo, hi):
     return oj.merge_line(line, additional, [])
 
 
-def require_latency(line, records, lo, hi, baseline):
+def require_latency(line, records, lo, hi, baseline, product_dir=oj.DEFAULT_PRODUCT):
     ops = oj.product_ops(records)
-    base = oj.ok_latencies(ops, *baseline[1]) if baseline else {}
-    rated = oj.ok_latencies(ops, lo, hi)
+    base = oj.settled_latencies(ops, *baseline[1], product_dir) if baseline else {}
+    rated = oj.settled_latencies(ops, lo, hi, product_dir)
     missing = [f"required latency of {verb}: {len(base.get(verb, []))} baseline OK, "
                f"{len(rated.get(verb, []))} 2x OK (need {oj.MIN_BASELINE} and 1)"
                for verb in REQUIRED_LATENCY
@@ -87,12 +87,13 @@ def judge_l1(lines, step, budgets, product_dir=oj.DEFAULT_PRODUCT, safety=oj.run
 
     raw = result["lines"]["L3"]
     contradicted = []
-    line = oj.l3(records, lo, hi, step, oj.load_outcomes(product_dir), baseline, contradicted, known=known)
+    line = oj.l3(records, lo, hi, step, oj.load_outcomes(product_dir), baseline, contradicted, known=known,
+                 product_dir=product_dir)
     result["known_issues"]["regrant_writer_busy"]["count"] = len(known)
     if known:
         result["raw_l3"] = raw
     if step == oj.LATENCY_STEP:
-        line = require_latency(line, records, lo, hi, baseline)
+        line = require_latency(line, records, lo, hi, baseline, product_dir)
     result["lines"]["L3"] = line
     result["outcomes_row_contradicted"] = contradicted
     result["raw_l4"] = result["lines"]["L4"]

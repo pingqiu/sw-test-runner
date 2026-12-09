@@ -81,8 +81,9 @@ import (
 	"github.com/pingqiu/sw-test-runner/declared"
 )
 
+const churnSnapshotNoProgress = "no_progress"
+
 const (
-	churnSnapshotNoProgress = "no_progress"
 	// churnBusyBudget is the overload judge's BUSY_BUDGET: busy answers of
 	// one delete before it is left (a test holds the two equal).
 	churnBusyBudget = 3

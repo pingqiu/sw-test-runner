@@ -447,8 +447,8 @@ type Decode struct {
 // answer in the product marked "retryable" is not one. The rerun is for the
 // answer whose error code is WhileCode and whose message contains
 // WhileMessageContains (the page's answer), and only when that answer
-// decodes refused, unless an answer explicitly authorizes replay of the
-// same request ID. The executor runs ONE attempt
+// decodes refused or can be placed. Replay separately names a typed answer
+// authorizing the same request ID until its time limit. The executor runs ONE attempt
 // per call and never loops: the DRIVER re-issues the action (Rerun says
 // when), so every attempt is its OWN operation in the history: an invoke
 // and a complete, its args carrying the request id (RequestArg, one of the
@@ -462,6 +462,7 @@ type Retry struct {
 	WhileMessageContains string `json:"while_message_contains,omitempty"`
 	// Answers lists the page's answers when there are several, each a code
 	// and (optional, when the page names the code alone) a message phrase.
+	Replay          *SameRequestReplay    `json:"replay,omitempty"`
 	Answers         []RerunAnswer         `json:"answers,omitempty"`
 	MaxAttempts     int                   `json:"max_attempts"`
 	EverySeconds    int                   `json:"every_seconds"`
@@ -478,7 +479,15 @@ type Retry struct {
 type RerunAnswer struct {
 	Code            string `json:"code"`
 	MessageContains string `json:"message_contains,omitempty"`
-	SameRequest     bool   `json:"same_request,omitempty"` // a typed answer that explicitly authorizes replay
+}
+
+// SameRequestReplay bounds settlement of an admitted request. Its clock
+// starts when the first typed answer asks the driver to replay the request.
+type SameRequestReplay struct {
+	Code          string `json:"code"`
+	WithinSeconds int    `json:"within_seconds"`
+	EverySeconds  int    `json:"every_seconds"`
+	PageCite      string `json:"page_cite"`
 }
 
 // scriptRefs lists the paths every {"script": path} word of a description
@@ -524,7 +533,7 @@ func (r *Retry) answers() []RerunAnswer {
 // names.
 func (r *Retry) matches(detail string) bool {
 	for _, a := range r.answers() {
-		if !a.SameRequest && strings.HasPrefix(detail, a.Code+":") && strings.Contains(detail, a.MessageContains) {
+		if strings.HasPrefix(detail, a.Code+":") && strings.Contains(detail, a.MessageContains) {
 			return true
 		}
 	}
@@ -535,12 +544,7 @@ func (r *Retry) matches(detail string) bool {
 // admitted request. A textual error, transport loss or generic unknown is
 // never evidence for this branch.
 func (r *Retry) replays(code string) bool {
-	for _, a := range r.Answers {
-		if a.SameRequest && a.Code == code {
-			return true
-		}
-	}
-	return false
+	return r.Replay != nil && r.Replay.Code == code
 }
 
 // ExpectedRefusalRetry names the bool param that lets a step declaring
@@ -975,8 +979,11 @@ func (a *Action) check(keys, run map[string]bool) error {
 			if an.Code == "" {
 				return errors.New("retry: an answer without its code")
 			}
-			if an.SameRequest && an.MessageContains != "" {
-				return errors.New("retry: a same-request replay must use the typed code alone")
+		}
+		if replay := r.Replay; replay != nil {
+			if replay.Code == "" || replay.EverySeconds <= 0 || replay.WithinSeconds <= replay.EverySeconds ||
+				!pageCite.MatchString(replay.PageCite) {
+				return errors.New("retry.replay needs a typed code, positive spacing below its time limit, and a page citation")
 			}
 		}
 		if r.WithinParam != "" && !ints[r.WithinParam] {
@@ -1603,12 +1610,11 @@ func (x *Executor) RequestArg(name string) string {
 
 // Rerun is action name's declared rerun, read by the DRIVER, which
 // re-issues the action: whether attempt n+1 follows attempt n, which
-// answered out (the handler's value, detail, code and transport) since the
+// answered out (the handler's value, detail and transport) since the
 // first attempt began, and after what pause. An attempt that answered
 // refused, with an answer the operator page names (Retry.matches), is
-// re-issued (again). A typed same-request replay answer bypasses placement
-// because it asks to observe or resume the existing request. An unknown with
-// a page-named answer, of a verb with a placement row (Placements), answers
+// re-issued (again). An unknown with a page-named answer, of a verb with a
+// placement row (Placements), answers
 // why "place": the driver observes the subject, places the attempt
 // (Place), and re-issues only when it did not take effect (did_not), with
 // that observation as the next attempt's "before". Any other unknown, a
@@ -1624,11 +1630,9 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		return false, 0, ""
 	}
 	r := a.Retry
-	unknown := out["value"] == tr.OutcomeUnknown
-	replay := unknown && r.replays(out["code"])
-	place := !replay && unknown && x.Placements[a.Verb] != nil
+	place := out["value"] == tr.OutcomeUnknown && x.Placements[a.Verb] != nil
 	namedAnswer := (out["value"] == tr.OutcomeRefused || place) && r.matches(out["detail"])
-	if out["transport"] != "" || (!replay && !namedAnswer) {
+	if out["transport"] != "" || !namedAnswer {
 		return false, 0, ""
 	}
 	if params["expect"] == tr.OutcomeRefused {
@@ -1650,6 +1654,23 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		return false, pause, "place"
 	}
 	return true, pause, ""
+}
+
+// Replay gives the driver the time budget and spacing for a positively
+// typed same-request replay. Legacy refusal reruns have their own policy.
+func (x *Executor) Replay(name string, params, out map[string]string) (budget, spacing time.Duration) {
+	a := x.action(name)
+	if a == nil || a.Retry == nil || out["value"] != tr.OutcomeUnknown ||
+		out["transport"] != "" || !a.Retry.replays(out["code"]) {
+		return 0, 0
+	}
+	if params["expect"] == tr.OutcomeRefused {
+		if er := a.Retry.ExpectedRefusal; er == nil || !a.boolParam(er.Param, params) {
+			return 0, 0
+		}
+	}
+	replay := a.Retry.Replay
+	return time.Duration(replay.WithinSeconds) * time.Second, time.Duration(replay.EverySeconds) * time.Second
 }
 
 // Placeable says whether an unknown of action name can be placed by an

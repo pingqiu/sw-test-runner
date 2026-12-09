@@ -118,6 +118,17 @@ class SnapshotSettlement(unittest.TestCase):
                 self.assertEqual(self.judge(retry, answer)['verdict'], expected)
 
 
+    def test_snapshot_settled_after_its_budget_is_still_a_failure(self):
+        retry = dict(L1_NO_PROGRESS_INVOKE, seq=451960,
+                     mono_ns=L1_NO_PROGRESS_ANSWER['mono_ns'] + 290 * S,
+                     args={**L1_NO_PROGRESS_INVOKE['args'], 'attempt': 2})
+        answer = dict(L1_NO_PROGRESS_ANSWER, seq=451961, of=451960,
+                      mono_ns=L1_NO_PROGRESS_ANSWER['mono_ns'] + 301 * S,
+                      outcome='ok', result={})
+        verdict = self.judge(retry, answer)
+        self.assertEqual(verdict['verdict'], 'FAIL')
+        self.assertIn('unsettled', ' '.join(verdict['findings']))
+
     def test_snapshot_settles_after_the_plateau_stop(self):
         retry = dict(L1_NO_PROGRESS_INVOKE, seq=451960, mono_ns=11379000000000,
                      args={**L1_NO_PROGRESS_INVOKE['args'], 'attempt': 2})

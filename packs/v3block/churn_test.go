@@ -216,8 +216,6 @@ func stalled(t *testing.T, wall, window time.Duration) bool {
 	return false
 }
 
-// rate_factor scales the given rate inside the action (the 2x step passes
-// the baseline's rate and factor 2: no arithmetic in the scenario).
 func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
 	noProgress := eqAnswer{out: `{"code":"no_progress","message":"snapshot stalled; repeat with the same request id","retryable":true}`, code: 1}
 	otherUnknown := chunkErr("outcome_unknown", "lost")
@@ -291,6 +289,8 @@ func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
 	}
 }
 
+// rate_factor scales the given rate inside the action (the 2x step passes
+// the baseline's rate and factor 2: no arithmetic in the scenario).
 func TestSnapshotChurnRateFactorDoublesTheRate(t *testing.T) {
 	f := &churnFake{latency: 10 * time.Millisecond}
 	actx, p := churnCtx(t, f)
