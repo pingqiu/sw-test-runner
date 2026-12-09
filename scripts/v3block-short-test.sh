@@ -1,6 +1,6 @@
 #!/bin/bash
 # The whole pack took up to 1950 seconds in gotest-durations.tsv. Use twice
-# that measured bound for the short pack until a completed short run is recorded.
+# the longest measured bound (scripts/gotest-timeouts.tsv) in both modes.
 set -euo pipefail
 if (($#)); then
   echo "usage: bash scripts/v3block-short-test.sh" >&2

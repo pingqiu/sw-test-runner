@@ -307,15 +307,16 @@ A pack registers actions under whichever tier fits.
 - Actions communicate via shell-out and HTTP/gRPC clients only — no direct
   imports of product daemon internal types. This is what keeps the runner
   pluggable across V2/V3 and cross-language products.
-- Test the testrunner on its own (`go test ./... -count=1`); product
-  validation is what scenarios run on real labs.
+- Run the full suite with `make test` (`go test ./... -count=1 -timeout=3900s`).
+  Run the v3block short pack with `make test-short` or
+  `bash scripts/v3block-short-test.sh`. Both use a 3,900-second Go timeout,
+  twice the longest recorded pack duration in `scripts/gotest-timeouts.tsv`.
+  Product validation runs through scenarios on real labs.
 - On WSL, run go test through `scripts/wsl-gotest.sh` (the same
   arguments): it refuses a run expected over 5 minutes, from the measured
   durations in `scripts/gotest-durations.tsv`, unless a WSL booking marker
   is in place.
-- Run the v3block short pack with `bash scripts/v3block-short-test.sh`.
-  It passes an explicit 65-minute Go timeout, based on twice the longest
-  recorded whole-pack duration, and uses the WSL booking guard.
+  The short-pack command invokes this guard automatically.
 
 ## Status
 
