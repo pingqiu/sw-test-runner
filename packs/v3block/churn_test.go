@@ -27,7 +27,11 @@ import (
 type churnFake struct {
 	latency time.Duration
 	answer  func(verb, name string, n int) (outcome, code string)
-	fail    string // an action that answers a runner error
+	// answerOn, when set, answers in place of answer and also gets the
+	// volume: a test that needs a per-volume premise (a volume's create
+	// answering unknown) builds it here instead of waiting for it.
+	answerOn func(verb, volume, name string, n int) (outcome, code string)
+	fail     string // an action that answers a runner error
 
 	mu       sync.Mutex
 	calls    map[string]int // verb+" "+name -> calls
@@ -66,7 +70,10 @@ func (f *churnFake) handler(name string) tr.ActionHandlerFunc {
 		}
 		time.Sleep(f.latency)
 		outcome, code := tr.OutcomeOK, ""
-		if f.answer != nil {
+		switch {
+		case f.answerOn != nil:
+			outcome, code = f.answerOn(verb, act.Params["volume"], snap, n)
+		case f.answer != nil:
 			outcome, code = f.answer(verb, snap, n)
 		}
 		res := map[string]any{}

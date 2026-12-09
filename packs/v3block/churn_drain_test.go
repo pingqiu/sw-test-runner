@@ -426,14 +426,15 @@ func TestSnapshotChurnDrainRetryIntervalRefusals(t *testing.T) {
 func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 	for _, c := range []struct {
 		name    string
-		okEvery int // a create answers ok when its count is a multiple; 0: never
+		okEvery int // a create answers ok when its count on its volume is a multiple; 0: never
 	}{{"mixed leftovers", 2}, {"only unknown creates", 0}} {
 		var draining atomic.Bool
 		var mu sync.Mutex
 		createAns := map[string]string{}
 		landed := map[string]bool{} // of the unknown creates, every other one landed
-		creates, unknowns := 0, 0
-		f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+		creates := map[string]int{} // per volume: each volume's first create answers unknown
+		unknowns := 0
+		f := &churnFake{latency: time.Millisecond, answerOn: func(verb, vol, name string, n int) (string, string) {
 			mu.Lock()
 			defer mu.Unlock()
 			if verb == "snapshot" {
@@ -441,8 +442,8 @@ func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 					createAns[name] = tr.OutcomeOK
 					return tr.OutcomeOK, ""
 				}
-				creates++
-				if c.okEvery > 0 && creates%c.okEvery == 0 {
+				creates[vol]++
+				if c.okEvery > 0 && creates[vol]%c.okEvery == 0 {
 					createAns[name] = tr.OutcomeOK
 					return tr.OutcomeOK, ""
 				}
@@ -459,9 +460,35 @@ func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 			}
 			return tr.OutcomeOK, ""
 		}}
-		actx, p := churnCtx(t, f)
-		if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "60ms", "inflight": "1"}); err != nil {
-			t.Fatal(err)
+		// The premise: every volume made two creates (its first answered
+		// unknown, its second ok when okEvery is 2). A 60 ms load on a slow
+		// host can end before a volume's second turn, and the drain reads
+		// only the last load's leftovers, so the setup starts over on a fresh
+		// history with a twice longer load until the premise holds (bounded).
+		var actx *tr.ActionContext
+		var p string
+		for dur := 60 * time.Millisecond; ; dur *= 2 {
+			mu.Lock()
+			createAns, landed, creates, unknowns = map[string]string{}, map[string]bool{}, map[string]int{}, 0
+			mu.Unlock()
+			f.mu.Lock()
+			f.calls = nil
+			f.mu.Unlock()
+			actx, p = churnCtx(t, f)
+			if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": dur.String(), "inflight": "1"}); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			built := creates["v1"] >= 2 && creates["tgt"] >= 2
+			mu.Unlock()
+			if built {
+				break
+			}
+			_ = actx.History.Close()
+			t.Logf("%s: setup: a %v load made creates %v; again on a fresh history", c.name, dur, creates)
+			if dur >= 8*time.Second {
+				t.Fatalf("%s: setup: a %v load made creates %v, want 2 on each volume", c.name, dur, creates)
+			}
 		}
 		draining.Store(true)
 		anchor := actx.History.NextSeq() // the stop record's seq: the judge's anchor
