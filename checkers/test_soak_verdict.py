@@ -539,6 +539,7 @@ class V4Teardown(unittest.TestCase):
             v = r.judge(require_daemon_leaf=True)
             self.assertEqual(v['verdict'], 'INVALID', (start, text(v)))
             self.assertEqual(v['conditions']['V4']['status'], 'not shown', start)
+            self.assertIn('cgroup_start names a daemon leaf', text(v), start)
             out = r.cli(extra=['--require-daemon-leaf'])
             self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (start, out.get('reasons')))
         # The clean run with the flag still passes, through the CLI too.
@@ -564,10 +565,12 @@ class V4Teardown(unittest.TestCase):
             if x.get('verb') == 'cgroup_daemons_end':
                 x['result'] = dict(x['result'], state='residue')
         cases.append(('not settled', r))
+        want = {'two named leaves': 'ambiguous', 'end before start': 'not recorded after the cgroup start', 'not settled': 'not settled'}
         for name, r in cases:
             v = r.judge(require_daemon_leaf=True)
             self.assertEqual(v['verdict'], 'INVALID', (name, text(v)))
             self.assertEqual(v['conditions']['V4']['status'], 'not met', name)
+            self.assertIn(want[name], text(v), name)
             out = r.cli(extra=['--require-daemon-leaf'])
             self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (name, out.get('reasons')))
 

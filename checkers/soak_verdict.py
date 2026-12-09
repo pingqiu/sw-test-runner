@@ -140,7 +140,10 @@ Validity conditions (the soak model's text, then how it is read here):
       none is not shown; one not ok, with members left, or of a leaf
       other than the one named is not met. A history whose start names
       none and that records no end (a runner before the daemon leaf) says
-      so in V4's daemon_leaf field.
+      so in V4's daemon_leaf field, unless --require-daemon-leaf (the live
+      soak's) makes the proof required: then exactly one leaf is named, and
+      its end is ok, settled, empty, of that leaf and recorded after the
+      start that named it.
   V5  Typed observation. Every terminal state the run observes is typed;
       untyped terminal states above the declared share (--untyped-share)
       make the run UNKNOWN. The terminal states counted: every unit_restart
@@ -1132,7 +1135,7 @@ def read_rc(path):
         return None, 'its content %r is not an exit status' % txt[:40]
 
 
-def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
+def judge_v4(start_rcs, teardown_rcs, reasons, rd=None, require_daemon_leaf=False):
     f, missing, failed = [], False, False
     steps = {}
     # The owned cgroup proof (cgroup_end: every receipt ended, no guest leaf
@@ -1157,35 +1160,58 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None):
                 f.append('%s seq %s: %s: what the run owns is not shown cleared (the next run is INVALID until it is cleaned)'
                          % (CGROUP_END_VERB, r.get('seq'), '; '.join(why)))
     # The daemon leaf (the processes the ownership script starts to outlive
-    # their step): once a cgroup start names one, or any end of one is
-    # recorded, its end must be shown: no cgroup_daemons_end is not shown;
-    # one not ok, with members left, or of a leaf other than the one
-    # named (or of none) is not met. A history whose start names none and
-    # that records no end is a runner's before the daemon leaf: said so.
+    # their step). Required (--require-daemon-leaf, the live soak's: its
+    # runner makes one), or once a cgroup start names one or an end is
+    # recorded: exactly one leaf is named (two are ambiguous, none is not
+    # shown) and its end is shown: no cgroup_daemons_end is not shown; an
+    # end not ok, not settled, with members left, of another leaf, or
+    # recorded before the start that named the leaf is not met. Not
+    # required, and neither record present: a history from a runner
+    # before the daemon leaf (a re-judge), said so in V4's daemon_leaf.
     daemon_leaf = None
     if rd is not None and not rd.parse_error:
-        named = set()
+        starts = []
         for r in rd.cgroup_starts:
             res = r.get('result') if isinstance(r.get('result'), dict) else {}
             if res.get('daemon_leaf'):
-                named.add(res.get('daemon_leaf'))
-        if not named and not rd.daemons_ends:
+                starts.append((r.get('seq'), r.get('mono_ns'), res.get('daemon_leaf')))
+        named = sorted(set(leaf for _, _, leaf in starts))
+        if not require_daemon_leaf and not starts and not rd.daemons_ends:
             daemon_leaf = ('legacy: the cgroup start names no daemon leaf and no %s is recorded (a runner before the '
                            'daemon leaf); its end is not part of this history' % CGROUP_DAEMONS_END_VERB)
         else:
-            daemon_leaf = 'named %s' % (', '.join(sorted(named)) or 'none')
+            daemon_leaf = 'named %s' % (', '.join(named) or 'none')
+            leaf, start_seq, start_ns = None, None, None
+            if not named:
+                missing = True
+                f.append("no %s names a daemon leaf: the run's daemons are not shown cleared" % CGROUP_START_VERB)
+            elif len(named) > 1:
+                failed = True
+                f.append('%s names %d daemon leaves (%s): one per run, which one ended is ambiguous'
+                         % (CGROUP_START_VERB, len(named), ', '.join(named)))
+            else:
+                leaf = named[0]
+                first = min((st for st in starts if _int(st[0]) and _int(st[1])), default=None)
+                if first is not None:
+                    start_seq, start_ns = first[0], first[1]
             if not rd.daemons_ends:
                 missing = True
-                f.append("no %s record: the run's daemon leaf %s is not shown ended" % (CGROUP_DAEMONS_END_VERB, ', '.join(sorted(named))))
+                f.append("no %s record: the run's daemon leaf %s is not shown ended" % (CGROUP_DAEMONS_END_VERB, ', '.join(named) or '(none named)'))
             for r in rd.daemons_ends:
                 res = r.get('result') if isinstance(r.get('result'), dict) else {}
                 why = []
                 if res.get('outcome') != 'ok':
                     why.append('outcome %r%s' % (res.get('outcome'), (' (%s)' % res['reason']) if res.get('reason') else ''))
+                if res.get('state') != 'settled':
+                    why.append('state %r, not settled' % (res.get('state'),))
                 if res.get('left') not in (None, []):
                     why.append('left %r' % (res.get('left'),))
-                if not res.get('leaf') or res.get('leaf') not in named:
-                    why.append('leaf %r is not the one the cgroup start named (%s)' % (res.get('leaf'), ', '.join(sorted(named)) or 'none'))
+                if leaf is None or res.get('leaf') != leaf:
+                    why.append('leaf %r is not the one leaf the cgroup start named (%s)' % (res.get('leaf'), ', '.join(named) or 'none'))
+                if (start_seq is None or not _int(r.get('seq')) or not _int(r.get('mono_ns'))
+                        or r.get('seq') <= start_seq or r.get('mono_ns') <= start_ns):
+                    why.append('not recorded after the cgroup start that named the leaf (seq %r at %r ns, the start seq %r at %r ns)'
+                               % (r.get('seq'), r.get('mono_ns'), start_seq, start_ns))
                 if why:
                     failed = True
                     f.append("%s seq %s: %s: the run's daemons are not shown cleared (the next run is INVALID until it is cleaned)"
@@ -1836,7 +1862,8 @@ def judge_rg_short(checks, names, series):
 
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
-          expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None):
+          expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None,
+          require_daemon_leaf=False):
     reasons = []
     rd = read(history)
     conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons,
@@ -1848,7 +1875,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         conds['V2'] = judge_v2(rd, expectations, reasons, session_volume)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
-    conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd)
+    conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd, require_daemon_leaf=require_daemon_leaf)
     for c, v in conds.items():
         v['class_if_not_met'] = CLASS_OF[c]
     names = [c for c in checkers if c]
@@ -1959,12 +1986,15 @@ def main(argv):
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row: RG reported, not deciding, and required to be UNKNOWN for the span alone '
                         '(refused on a window RG can judge)')
+    p.add_argument('--require-daemon-leaf', action='store_true',
+                   help="the run's runner makes a daemon leaf (the live soak): V4 requires its proof; without it a "
+                        "history with neither record is judged as a runner's before the daemon leaf")
     p.add_argument('--json')
     a = p.parse_args(argv)
     try:
         v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
                   a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short,
-                  product=a.product)
+                  product=a.product, require_daemon_leaf=a.require_daemon_leaf)
     except ValueError as e:
         print('soak verdict: refused: %s' % e, file=sys.stderr)
         return 2
