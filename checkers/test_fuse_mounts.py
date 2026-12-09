@@ -116,8 +116,16 @@ class Cases(Case):
     def test_fewer_cases_than_planned_is_unknown(self):
         self.verdict(fc1_case(), 'FC1', 'UNKNOWN', '1 of 2 planned cases', planned=2)
 
-    def test_a_fail_with_fewer_cases_than_planned_is_unknown_and_keeps_its_finding(self):
-        self.verdict(fc1_case(seen=whole('B:1')), 'FC1', 'UNKNOWN', 'the filer then answered short B:1', planned=2)
+    def test_a_fail_with_fewer_cases_than_planned_stays_a_fail(self):
+        # rule 3a as made exact: a short row cannot PASS, but a red does not turn grey because a case is missing
+        v = self.verdict(fc1_case(seen=whole('B:1')), 'FC1', 'FAIL', 'the filer then answered short B:1', planned=2)
+        self.assertIn('FC1: 1 of 2 planned cases', v['findings'])
+        self.verdict(fc1_case(seen=whole('B:1')), 'FC1', 'FAIL', 'no cases_planned', planned=None)
+
+    def test_a_fail_with_a_version_string_for_its_commit_is_unknown(self):
+        h = fc1_case(seen=whole('B:1'))
+        h.recs[0]['args']['weed_commit'] = '30GB 4.57'
+        self.verdict(h, 'FC1', 'UNKNOWN', 'not a commit hash')
 
     def test_a_pair_missing_the_precondition_is_not_counted(self):
         v = self.verdict(fc2_case(setup=True), 'FC2', 'UNKNOWN', '1 of 2 planned cases', planned=2)

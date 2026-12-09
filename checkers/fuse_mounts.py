@@ -856,22 +856,23 @@ def planned(lines):
 
 
 def counted(name, v, plan, bad_mounts):
-    """Rule 3a and the mount record: a judged row with no cases_planned, or
-    fewer cases than planned, or a mount record without a commit hash, is
-    UNKNOWN; its findings stay."""
+    """Rule 3a: a judged row with no cases_planned, or fewer cases than
+    planned, cannot PASS (UNKNOWN); a FAIL stays a FAIL. A mount record
+    without a commit hash is a missing record: UNKNOWN. Findings stay."""
     if v['verdict'] == 'RECORDED':
         return v
-    why = ['%s: mount record seq %d: weed_commit %r is not a commit hash' % (name, o.seq, o.args['weed_commit'])
+    bad = ['%s: mount record seq %d: weed_commit %r is not a commit hash' % (name, o.seq, o.args['weed_commit'])
            for o in bad_mounts]
     cases = v.get('cases', sum(x.get('cases', 0) for x in v.get('by_mechanism', v.get('by_arm', {})).values()))
     v['cases'] = cases
+    short = []
     if plan is None:
-        why.append('%s: no cases_planned: the recorder did not say how many cases it built' % name)
+        short.append('%s: no cases_planned: the recorder did not say how many cases it built' % name)
     elif cases < plan:
-        why.append('%s: %d of %d planned cases' % (name, cases, plan))
-    if why:
+        short.append('%s: %d of %d planned cases' % (name, cases, plan))
+    if bad or (short and v['verdict'] == 'PASS'):
         v['verdict'] = 'UNKNOWN'
-        v['findings'] = why + v['findings']
+    v['findings'] = bad + short + v['findings']
     return v
 
 
