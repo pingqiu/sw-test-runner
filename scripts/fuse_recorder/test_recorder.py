@@ -1,0 +1,200 @@
+"""The recorder against the checker's own reader, on a plain directory
+("fake": no weed, every mount is the directory, faults run `true`).
+
+- conformance: every row's driver writes a history checkers/fuse_mounts.py
+  reads, and on a local file system each row gets the verdict a single
+  coherent file system must give (FC2, FC5, FC7 FAIL: no compare-and-set
+  on a local close);
+- interrupt every step: the run stopped at each record still ends with
+  its end record and reads;
+- the deadline, a failing fault command and a malformed agent command.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..', '..', 'checkers'))
+LINUX = sys.platform.startswith('linux')
+if LINUX:
+    import recorder as rc  # noqa: E402
+    import scenarios as sc  # noqa: E402
+import fuse_mounts as fm  # noqa: E402
+
+FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1},
+        'fc3_limit_s': 5, 'block_s': 0.5}
+
+
+def config(root, faults=None):
+    return {'fake': root, 'filer_path': '/', 'mounts': {'A': {'dir': root, 'host': 'hA'}, 'B': {'dir': root, 'host': 'hB'}},
+            'faults': faults or {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore')}}
+
+
+class Main(Exception):
+    pass
+
+
+@unittest.skipUnless(LINUX, 'the agent needs fcntl and a Linux file system')
+class Recorder(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.root = os.path.join(self.d, 'fs')
+        os.mkdir(self.root)
+        self.out = os.path.join(self.d, 'out')
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def history(self, out=None):
+        with open(os.path.join(out or self.out, 'history.jsonl')) as f:
+            return f.read().splitlines()
+
+    def record(self, rows, cfg=None, deadline_s=600, on_record=None, params=FAST, out=None):
+        with rc.Recorder(cfg or config(self.root), out or self.out, clock=rc.SkewClock(), deadline_s=deadline_s,
+                         on_record=on_record) as rec:
+            sc.run(rec, rows, params)
+        return self.history(out)
+
+    def test_every_row_reads_and_is_judged_on_its_own_history(self):
+        want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'FAIL', 'FC6': 'PASS',
+                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'RECORDED'}
+        out, every = {}, []
+        for row in sc.ROWS:
+            shutil.rmtree(self.root)
+            os.mkdir(self.root)
+            lines = self.record([row], out=os.path.join(self.out, row))
+            every += [json.loads(x) for x in lines]
+            out[row] = fm.check(lines, [row])[row]
+        self.assertEqual({k: v['verdict'] for k, v in out.items()}, want, json.dumps(out, indent=1)[:4000])
+        for row in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9'):
+            self.assertFalse(any('not exercised' in f or 'unreadable' in f for f in out[row]['findings']), (row, out[row]))
+        self.assertIn('2 of the two closes ok', ' '.join(out['FC2']['findings']))
+        self.assertGreater(out['FC4']['numbers']['new whole'], 0)
+        self.assertEqual([x[2] for x in out['FC10']['numbers']['final']['/fc10/f0']['segments']], ['A:1', 'A:2'])
+        # FC8: on one local file B's lock waits for A's, so B is never granted: the row is not exercised
+        self.assertTrue(any('not exercised' in f for f in out['FC8']['findings']), out['FC8'])
+        recs = every
+        subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
+        self.assertEqual(sorted(a['mechanism'] for a in subs), ['drop', 'reset'])
+        mounts = [r['args'] for r in recs if r.get('verb') == 'mount']
+        self.assertTrue(all(m['weed_commit'] == 'fake' and m['host'] in ('hA', 'hB') for m in mounts))
+
+    def test_interrupt_every_step(self):
+        mains = [0]
+
+        def count(seq):
+            if threading.current_thread() is threading.main_thread():
+                mains[0] += 1
+        self.record(['FC1', 'FC2'], on_record=count)
+        self.assertGreater(mains[0], 30)
+        for k in range(1, mains[0] + 1):
+            shutil.rmtree(self.out)
+            count = [0]
+
+            def stop(seq, k=k):
+                if threading.current_thread() is threading.main_thread():
+                    count[0] += 1
+                    if count[0] == k:
+                        raise Main('stop at %d' % k)
+            with self.assertRaises(Main):
+                self.record(['FC1', 'FC2'], on_record=stop)
+            lines = self.history()
+            self.assertEqual(json.loads(lines[-1])['kind'], 'end', k)
+            fm.read_history(lines)       # raises Malformed if the history does not read
+
+    def test_deadline_leaves_the_blocked_operation_pending(self):
+        def blocked(rec):
+            r = sc.Run(rec, FAST)
+            r.mounts()
+            oa = r.open('A', '/f', ('wr', 'creat'))
+            rec.do('A', 'lock', handle=oa.result['handle'], range=[0, 64])
+            ob = r.open('B', '/f')
+            rec.do('B', 'lock', handle=ob.result['handle'], range=[0, 64])     # waits for A's lock
+        with self.assertRaises(rc.Deadline):
+            with rc.Recorder(config(self.root), self.out, deadline_s=1.5) as rec:
+                blocked(rec)
+        lines = self.history()
+        ops, _ = fm.read_history(lines)
+        last = [o for o in ops if o.verb == 'lock']
+        self.assertEqual((last[0].ok, last[1].pending), (True, True))
+
+    def test_a_failing_fault_command_is_a_failed_operation(self):
+        faults = {k: ['true'] for k in ('uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore')}
+        faults['cut'] = ['sh', '-c', 'echo no such chain >&2; exit 3']
+        with rc.Recorder(config(self.root, faults), self.out) as rec:
+            sc.Run(rec, FAST).mounts()
+            op = rec.fault('A', 'cut')
+        self.assertEqual(op.outcome, 'fail')
+        self.assertIn('rc=3', op.result['detail'])
+        recs = [json.loads(x) for x in self.history()]
+        done = [r for r in recs if r['kind'] == 'complete' and r['result'].get('detail')]
+        self.assertEqual(done[0]['result']['err'], 'EIO')
+
+    def test_fault_arguments_are_substituted(self):
+        log = os.path.join(self.d, 'argv')
+        faults = {k: ['true'] for k in ('cut', 'uncut', 'sub_cut_drop', 'sub_restore')}
+        faults['sub_cut_reset'] = ['sh', '-c', 'echo "$0 $1 $2" > ' + log, '{host}', '{filer_host}', '{filer_grpc_port}']
+        cfg = dict(config(self.root, faults), filer='filer1:8888')
+        with rc.Recorder(cfg, self.out) as rec:
+            sc.Run(rec, FAST).mounts()
+            self.assertTrue(rec.fault('B', 'sub_cut', mechanism='reset', length_s=10).ok)
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ['hB', 'filer1', '18888'])
+
+    def test_a_malformed_agent_command_is_the_recorders_bug(self):
+        with rc.Recorder(config(self.root), self.out) as rec:
+            sc.Run(rec, FAST).mounts()
+            with self.assertRaises(rc.RecorderBug):
+                rec.do('A', 'write', handle=999, tag='A:1', off=0, len=64)
+        fm.read_history(self.history())
+
+    def weed(self, body):
+        """A stand-in weed binary: `version` answers, `mount` runs body."""
+        w = os.path.join(self.d, 'weed')
+        with open(w, 'w') as f:
+            f.write(chr(10).join(['#!/bin/sh', 'if [ "$1" = version ]; then echo "version 0.0 test"; exit 0; fi', body, '']))
+        os.chmod(w, 0o755)
+        cfg = config(self.root)
+        del cfg['fake']
+        cfg.update(weed=w, filer='127.0.0.1:1', mount_timeout_s=1)
+        for m in cfg['mounts'].values():
+            m['dir'] = self.root
+        return cfg
+
+    def test_weed_version_failing_refuses_the_run(self):
+        cfg = self.weed('exit 0')
+        with open(cfg['weed'], 'w') as f:
+            f.write(chr(10).join(['#!/bin/sh', 'echo broken >&2', 'exit 1', '']))
+        with self.assertRaises(RuntimeError):
+            rc.Recorder(cfg, self.out)
+
+    def test_a_mount_that_exits_is_a_failed_mount(self):
+        with rc.Recorder(self.weed('echo no fuse >&2; exit 1'), self.out) as rec:
+            op = rec.mount('A')
+        self.assertEqual(op.outcome, 'fail')
+        self.assertIn('weed mount exited 1', op.result['detail'])
+        recs = [json.loads(x) for x in self.history()]
+        self.assertEqual(recs[0]['args']['weed_commit'], 'version 0.0 test')
+
+    def test_a_mount_that_never_appears_times_out_and_is_killed(self):
+        with rc.Recorder(self.weed('exec sleep 60'), self.out) as rec:
+            op = rec.mount('A')
+            self.assertEqual(op.outcome, 'fail')
+            self.assertEqual(op.result['err'], 'ETIMEDOUT')
+            self.assertNotIn('A', rec.procs)
+
+    def test_cli_refuses_unknown_rows(self):
+        cfgp = os.path.join(self.d, 'cfg.json')
+        with open(cfgp, 'w') as f:
+            json.dump(config(self.root), f)
+        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC11']), 2)
+        self.assertEqual(rc.main([cfgp, self.out, '--rows', '']), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
