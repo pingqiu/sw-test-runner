@@ -2673,14 +2673,14 @@ def _volume_changed(recs, vol, lo, hi, lba=None):
     that block, a restore onto the volume or a delete. A refused one changed
     nothing."""
     for inv, comp in operations(recs):
-        if not lo < inv['seq'] < hi or inv.get('volume') != vol or inv['verb'] == 'read':
+        if not lo < inv['seq'] < hi or inv.get('volume') != vol:
             continue
         if comp is not None and comp['outcome'] == 'refused':
             continue
         if lba is not None and not ((inv['verb'] == 'write' and (inv.get('args') or {}).get('lba') == lba) or inv['verb'] in ('restore', 'delete')):
             continue
-        if lba is None and inv['verb'] == 'write':
-            continue   # a write moves no root, holder or state
+        if lba is None and inv['verb'] in CHECKS.get('volume_baseline', {}).get('nonchanging_verbs', ('read', 'write')):
+            continue
         return inv
     return None
 
