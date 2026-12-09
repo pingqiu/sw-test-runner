@@ -822,7 +822,7 @@ func wantHeadVersion(t *testing.T, out string) any {
 
 // writeParts are the timed parts the declared write records on an ok
 // answer (actions.json v3_op_write io.parts).
-var writeParts = []string{"resolve_ns", "status_before_ns", "write_ns", "write_wait_ns", "status_after_ns"}
+var writeParts = append([]string{"resolve_ns", "status_before_ns", "write_ns", "write_wait_ns", "status_after_ns"}, waitParts("write_wait")...)
 
 // asWriteParts is the deliberate change of v3_op_write since the frozen
 // handler: an ok write's result also holds its timed parts (writeParts),
@@ -836,7 +836,14 @@ var writeParts = []string{"resolve_ns", "status_before_ns", "write_ns", "write_w
 // other completion holds none of them.
 // readParts are v3_op_read's timed parts (its io.parts): the lookup's time,
 // its slowest scan, the read's run on the node and the runner's wait for it.
-var readParts = []string{"resolve_ns", "resolve_slowest_ns", "read_ns", "read_wait_ns"}
+var readParts = append([]string{"resolve_ns", "resolve_slowest_ns", "read_ns", "read_wait_ns"}, waitParts("read_wait")...)
+
+// waitParts are an ok I/O's io_wait parts (declared.RunTime): the launch
+// call, the polls and the slowest poll call, and the node-clock start and
+// seen delays; each a count (ns, or polls).
+func waitParts(b string) []string {
+	return []string{b + "_launch_ns", b + "_polls", b + "_slowest_poll_ns", b + "_start_delay_ns", b + "_seen_delay_ns"}
+}
 
 // scanSummaryRe is a lookup's run-length scan states ending in one device.
 var scanSummaryRe = regexp.MustCompile(`^((absent|incomplete)(\*[0-9]+)?,)*one(\*[0-9]+)?$`)

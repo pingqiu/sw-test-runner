@@ -67,6 +67,12 @@ func realShell(t *testing.T, sh shell) {
 	if err != nil || code != 0 || rt.Why != "" || time.Duration(rt.Ns) < 300*time.Millisecond || time.Duration(rt.Ns) > wait {
 		t.Fatalf("run time: %+v (code %d, %v) within a wait of %s", rt, code, err, wait)
 	}
+	// The wait's parts on a real node: the node's clock readings are there
+	// and in order, so both delays are computed, and they and the launch
+	// lie inside the wait; at least one poll ran.
+	if rt.Clock != "" || rt.Polls < 1 || rt.LaunchNs <= 0 || time.Duration(rt.LaunchNs+rt.StartDelayNs+rt.SeenDelayNs) > wait {
+		t.Fatalf("the wait's parts: %+v within a wait of %s", rt, wait)
+	}
 	start := time.Now()
 	_, _, _, err = RunDetached(ctx, sh, false, dir, `sleep 300; echo late`, time.Second, 50*time.Millisecond)
 	d, ok := AsDetached(err)

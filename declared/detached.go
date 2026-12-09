@@ -131,6 +131,17 @@ func procStartShell(prefix, p string) string {
 type RunTime struct {
 	Ns  int64
 	Why string
+	// The runner's wait split (io_wait's parts), each measured whatever
+	// Why says: the launch call's time and the polls' count and slowest
+	// call (runner's monotonic clock). On the node's one wall clock, when
+	// both readings are there and in order (Clock empty): StartDelay, the
+	// waiter's t0 after the launch's reading; SeenDelay, the reading of the
+	// poll that saw rc after the waiter's t1. Clock says why not.
+	LaunchNs, SlowestPollNs int64
+	Polls                   int
+	StartDelayNs            int64
+	SeenDelayNs             int64
+	Clock                   string
 }
 
 // RunDetached runs cmd detached under dir on node (as root with asRoot) and
@@ -199,10 +210,12 @@ func runDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 	// no arithmetic can fail in the waiter.
 	inner := fmt.Sprintf("%st0=$(date +%%s%%N); (exec setsid bash -c %s >%s 2>%s </dev/null) & c=$!; echo $c >%s; wait $c; r=$?; t1=$(date +%%s%%N); echo \"$t0 $t1\" >%s; echo $r >%s; mv %s %s%s",
 		move, q(cmd), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/rc.tmp"), q(d+"/rc.tmp"), q(d+"/rc"), after)
-	launch := fmt.Sprintf(": runner-io launch %s %s; mkdir -p %s || exit 1; setsid bash -c %s >/dev/null 2>&1 </dev/null & p=$!; %s%s",
+	launch := fmt.Sprintf(": runner-io launch %s %s; mkdir -p %s || exit 1; w=$(date +%%s%%N); setsid bash -c %s >/dev/null 2>&1 </dev/null & p=$!; %s%s; echo \"wall $w\"",
 		q(d), base64.StdEncoding.EncodeToString([]byte(cmd)), q(d), q(inner), waitMove, procStartShell("launched", "$p"))
 	none := RunTime{Why: "the command did not complete"}
+	tl := time.Now()
 	out, errOut, code, err := short(launch)
+	none.LaunchNs = time.Since(tl).Nanoseconds()
 	if err != nil {
 		// The command did not run: the launch's own answer.
 		ended("launch")
@@ -218,13 +231,21 @@ func runDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 		ended("launch")
 		return "", "", -1, none, fmt.Errorf("launch answered pid %q", pid)
 	}
-	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; rm -f %s %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
+	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; date +%%s%%N; rm -f %s %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
 		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/ns"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/in-leaf"), q(d))
+	launchWall := wallOf(f)
+	polled := func() (string, int, error) {
+		tp := time.Now()
+		o, _, c, err := short(fetch)
+		none.Polls++
+		none.SlowestPollNs = max(none.SlowestPollNs, time.Since(tp).Nanoseconds())
+		return o, c, err
+	}
 	for {
-		if o, _, c, err := short(fetch); err == nil && c == 0 {
+		if o, c, err := polled(); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(o); ok && done {
 				ended("rc")
-				return so, se, rc, parseRunTime(o), nil
+				return so, se, rc, timedRun(o, none, launchWall), nil
 			}
 		}
 		if time.Now().After(end) || ctx.Err() != nil {
@@ -243,10 +264,10 @@ func runDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 		q(d), pid, q(d+"/rc"), q(d+"/cpid"), pid, procStartShell("left", "$q"))
 	o, _, _, kerr := short(kill)
 	if kerr == nil && strings.TrimSpace(o) == "done" {
-		if fo, _, c, err := short(fetch); err == nil && c == 0 {
+		if fo, c, err := polled(); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(fo); ok && done {
 				ended("rc")
-				return so, se, rc, parseRunTime(fo), nil
+				return so, se, rc, timedRun(fo, none, launchWall), nil
 			}
 		}
 	}
@@ -273,6 +294,45 @@ func runDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd st
 		t.Abandoned = append(t.Abandoned, Proc{PID: pid, Start: f2(f)})
 	}
 	return "", "", -1, none, t
+}
+
+// wallOf reads the launch's "wall <ns>" (the node's clock just before the
+// waiter's start), or 0.
+func wallOf(f []string) int64 {
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "wall" {
+			if n, err := strconv.ParseInt(f[i+1], 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// timedRun is the done poll's RunTime with the wait's parts so far (w) and
+// the two node-clock delays: the waiter's t0 after the launch's reading,
+// and the poll's reading (its sixth line) after the waiter's t1.
+func timedRun(o string, w RunTime, launchWall int64) RunTime {
+	rt := parseRunTime(o)
+	rt.LaunchNs, rt.Polls, rt.SlowestPollNs = w.LaunchNs, w.Polls, w.SlowestPollNs
+	lines := strings.Split(o, "\n")
+	var t0, t1, seen int64
+	if len(lines) > 5 {
+		if f := strings.Fields(lines[4]); len(f) == 2 {
+			t0, _ = strconv.ParseInt(f[0], 10, 64)
+			t1, _ = strconv.ParseInt(f[1], 10, 64)
+		}
+		seen, _ = strconv.ParseInt(strings.TrimSpace(lines[5]), 10, 64)
+	}
+	switch {
+	case launchWall <= 0 || t0 <= 0 || t1 <= 0 || seen <= 0:
+		rt.Clock = "the node did not report its clock at the launch, the waiter's start and end, and the poll"
+	case t0 < launchWall || seen < t1 || t1 < t0:
+		rt.Clock = fmt.Sprintf("the node's readings are not in order (launch %d, waiter %d %d, poll %d)", launchWall, t0, t1, seen)
+	default:
+		rt.StartDelayNs, rt.SeenDelayNs = t0-launchWall, seen-t1
+	}
+	return rt
 }
 
 func f2(f []string) string {

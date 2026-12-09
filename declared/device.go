@@ -150,7 +150,12 @@ func checkParts(io *IO) error {
 			taken[r.Before], taken[r.Before+"_unread"] = true, true
 		}
 	}
-	for _, n := range []string{p.Resolve, p.ResolveScans, p.ResolveSlowest, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After} {
+	w := strings.TrimSuffix(p.IOWait, "_ns")
+	waitParts := []string{}
+	if p.IOWait != "" {
+		waitParts = []string{w + "_launch_ns", w + "_polls", w + "_slowest_poll_ns", w + "_start_delay_ns", w + "_seen_delay_ns", w + "_clock_unread"}
+	}
+	for _, n := range append([]string{p.Resolve, p.ResolveScans, p.ResolveSlowest, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After}, waitParts...) {
 		if n == "" || n == "_unread" {
 			continue
 		}
@@ -597,6 +602,16 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	t0 = time.Now()
 	stdout, stderr, code, rt, err := runDetachedTimed(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll(), s.reconnectWindow)
 	timed(pn.IOWait, t0)
+	if pn.IOWait != "" {
+		// The wait's parts (io_wait split, named from io_wait without _ns).
+		b := strings.TrimSuffix(pn.IOWait, "_ns")
+		parts[b+"_launch_ns"], parts[b+"_polls"], parts[b+"_slowest_poll_ns"] = rt.LaunchNs, rt.Polls, rt.SlowestPollNs
+		if rt.Why == "" && rt.Clock == "" {
+			parts[b+"_start_delay_ns"], parts[b+"_seen_delay_ns"] = rt.StartDelayNs, rt.SeenDelayNs
+		} else if rt.Why == "" {
+			parts[b+"_clock_unread"] = rt.Clock
+		}
+	}
 	if pn.IO != "" {
 		if rt.Why == "" {
 			parts[pn.IO] = rt.Ns
