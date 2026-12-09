@@ -70,6 +70,54 @@ class Seed:
         return out
 
 
+# L-1 run 2e41, original snapshot invoke and completion.
+L1_NO_PROGRESS_INVOKE = {
+    'seq': 451936, 'kind': 'invoke', 'client': 'c1', 'op': 'SnapshotRemoval.Commit',
+    'verb': 'snapshot', 'volume': 'v001', 'mono_ns': 11372144365748,
+    'args': {'attempt': 1, 'name': 'churn-l1rrated9d1e0f89-2x-312301-1106',
+             'request': 'v001-churn-l1rrated9d1e0f89-2x-312301-1106'},
+}
+L1_NO_PROGRESS_ANSWER = {
+    'seq': 451952, 'kind': 'complete', 'of': 451936, 'client': 'c1',
+    'op': 'SnapshotRemoval.Commit', 'verb': 'snapshot', 'volume': 'v001',
+    'mono_ns': 11372363832827, 'outcome': 'unknown',
+    'result': {'code': 'no_progress', 'detail': 'no_progress: snapshot stalled; repeat with --request-id v001-churn-l1rrated9d1e0f89-2x-312301-1106'},
+}
+
+
+class SnapshotSettlement(unittest.TestCase):
+    def setUp(self):
+        self.rows = oj.load_outcomes(oj.DEFAULT_PRODUCT)
+
+    def judge(self, *followups):
+        recs = [L1_NO_PROGRESS_INVOKE, L1_NO_PROGRESS_ANSWER, *followups]
+        return oj.l3(recs, 11372000000000, 11378000000000, 'baseline', self.rows, None)
+
+    def test_l1_no_progress_is_typed_but_unsettled(self):
+        rows = oj.table_row(self.rows, 'snapshot', oj.code_of(L1_NO_PROGRESS_ANSWER))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['outcome'], 'unknown')
+        verdict = self.judge()
+        self.assertEqual(verdict['verdict'], 'FAIL')
+        self.assertIn('451952', ' '.join(verdict['findings']))
+        self.assertIn('unsettled', ' '.join(verdict['findings']))
+
+    def test_only_a_settled_same_request_can_replace_no_progress(self):
+        for changed, final, expected in (
+            ({}, 'ok', 'PASS'),
+            ({'request': 'another-id'}, 'ok', 'FAIL'),
+            ({'attempt': 1}, 'ok', 'FAIL'),
+            ({'attempt': 3}, 'ok', 'FAIL'),
+            ({}, 'unknown', 'FAIL'),
+        ):
+            with self.subTest(changed=changed, final=final):
+                retry = dict(L1_NO_PROGRESS_INVOKE, seq=451960, mono_ns=11373400000000,
+                             args={**L1_NO_PROGRESS_INVOKE['args'], 'attempt': 2, **changed})
+                answer = dict(L1_NO_PROGRESS_ANSWER, seq=451961, of=451960, mono_ns=11373500000000,
+                              outcome=final, result={} if final == 'ok' else {'code': 'no_progress'})
+                self.assertEqual(self.judge(retry, answer)['verdict'], expected)
+
+
 def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok', fail_from=STEP2X[1]):
     """The green run: a baseline step (load at 2 ms) and a 2x step (load at
     lat2x), each 300 s, on two volumes. A probe series (one read, one write

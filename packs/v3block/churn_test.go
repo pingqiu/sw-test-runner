@@ -16,6 +16,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // churnFake stands in for the typed snapshot create and delete: each call
@@ -216,6 +217,75 @@ func stalled(t *testing.T, wall, window time.Duration) bool {
 
 // rate_factor scales the given rate inside the action (the 2x step passes
 // the baseline's rate and factor 2: no arithmetic in the scenario).
+func TestSnapshotChurnSettlesNoProgressUsingTheWireRequest(t *testing.T) {
+	noProgress := eqAnswer{out: `{"code":"no_progress","message":"snapshot stalled; repeat with the same request id","retryable":true}`, code: 75}
+	for _, tc := range []struct {
+		name string
+		last eqAnswer
+		want string
+	}{
+		{"settled", eqAnswer{out: `{}`}, tr.OutcomeOK},
+		{"exhausted", noProgress, tr.OutcomeUnknown},
+		{"different_unknown", chunkErr("outcome_unknown", "lost"), tr.OutcomeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := testkit.Deadline(t, context.Background(), 8*time.Second)
+			defer cancel()
+			run := runEq(t, func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				return v3SnapshotChurn(ctx, actx, act)
+			}, eqCase{
+				params: map[string]string{"step": "2x", "volumes": "v1", "source": "snapshot",
+					"duration": "10ms", "rate": "1", "max_inflight": "1"},
+				rules: []eqRule{{match: "ops chunk snapshot ", answers: []eqAnswer{noProgress, noProgress, tc.last}}},
+			}, true)
+			if run.err != nil {
+				t.Fatal(run.err)
+			}
+			var calls []string
+			for _, cmd := range run.calls {
+				if strings.Contains(cmd, "ops chunk snapshot ") {
+					calls = append(calls, cmd)
+				}
+			}
+			if len(calls) != 3 || !strings.Contains(calls[0], "--request-id v1-churn-") ||
+				calls[1] != calls[0] || calls[2] != calls[0] {
+				t.Fatalf("want exactly three calls with one wire request ID, got %q", calls)
+			}
+			var request any
+			attempts := 0
+			for _, rec := range run.records {
+				if rec.Kind == tr.HistoryInvoke && rec.Verb == "snapshot" {
+					attempts++
+					if attempts == 1 {
+						request = rec.Args["request"]
+					}
+					if request == nil || rec.Args["request"] != request || rec.Args["attempt"] != float64(attempts) {
+						t.Fatalf("unbound snapshot attempt %d: %+v", attempts, rec)
+					}
+				}
+				if rec.Verb == "load_summary" && rec.Kind == tr.HistoryObserve {
+					if rec.Result["started"] != float64(1) || rec.Result["completed"] != float64(1) {
+						t.Fatalf("replays must not inflate the load: %v", rec.Result)
+					}
+					key := tc.want
+					if tc.name == "exhausted" {
+						key += "/no_progress"
+					} else if tc.name == "different_unknown" {
+						key += "/outcome_unknown"
+					}
+					snapshot := rec.Result["by_outcome"].(map[string]any)["snapshot"].(map[string]any)
+					if snapshot[key] != float64(1) || len(snapshot) != 1 {
+						t.Fatalf("wanted settled summary %s, got %v", key, snapshot)
+					}
+				}
+			}
+			if attempts != 3 {
+				t.Fatalf("want all three attempts in history, got %d", attempts)
+			}
+		})
+	}
+}
+
 func TestSnapshotChurnRateFactorDoublesTheRate(t *testing.T) {
 	f := &churnFake{latency: 10 * time.Millisecond}
 	actx, p := churnCtx(t, f)
