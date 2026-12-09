@@ -273,3 +273,34 @@ func TestSoak24hAlwaysPathLeavesTheVerdictItsBound(t *testing.T) {
 			verdictLeft, scaled*alwaysScale, verdictBound, want, order)
 	}
 }
+
+// The soak's session volume runs the holder's maintenance pass (1 h), so its
+// cleaning removes what retired checkpoints alone referenced and its
+// fallback deletes' intents are consumed: with the pass off its objects grew
+// for the whole run and its live checkpoints reached the cap. The periodic
+// cut and the scheduled snapshots stay off: every cut and every retirement
+// in the run is still the session's own.
+func TestSoak24hSessionVolumeRunsItsMaintenancePass(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action != "v3_op_attach" || a.Params["volume"] != "{{ session_volume }}" {
+				continue
+			}
+			found++
+			if a.Params["chunk_maintenance_interval"] != "1h" {
+				t.Errorf("session volume attach: chunk_maintenance_interval %q, want 1h (the pass on)", a.Params["chunk_maintenance_interval"])
+			}
+			if a.Params["chunk_capture_interval"] != "0" || a.Params["chunk_snapshot_schedule"] != "off" {
+				t.Errorf("session volume attach %v: the periodic cut and scheduled snapshots stay off", a.Params)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("%d session volume attaches, want 1", found)
+	}
+}
