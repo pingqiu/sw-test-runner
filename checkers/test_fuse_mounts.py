@@ -25,7 +25,11 @@ class H:
     the recorder's clock on."""
 
     def __init__(self):
-        self.recs, self.t = [], 0
+        self.recs, self.t, self.last_handle = [], 0, 1000
+
+    def hid(self):
+        self.last_handle += 1
+        return self.last_handle
 
     def _add(self, r):
         self.t += 1000000
@@ -146,6 +150,33 @@ class FC1(Case):
         self.verdict(fc1_case(err='ENOENT', between=lambda h: h.op('B', 'unlink', path='/m/f')),
                      'FC1', 'UNKNOWN', 'removed or renamed')
 
+    def test_a_filer_error_other_than_enoent_is_unknown(self):
+        self.verdict(fc1_case(err='EIO'), 'FC1', 'UNKNOWN', 'no answered filer_get')
+
+    def test_another_clients_rename_onto_the_path(self):
+        self.verdict(fc1_case(seen=whole('B:9'), between=lambda h: h.op('B', 'rename', path='/m/other', to='/m/f')),
+                     'FC1', 'UNKNOWN', 'removed or renamed')
+
+    def test_a_failed_uncut_leaves_the_window_open(self):
+        def cut_failed_uncut(h):
+            h.op('A', 'cut')
+            h.op('A', 'uncut', 'fail')
+        h = H()
+        h.mount('A')
+        cut_failed_uncut(h)
+        h.open('A', '/m/f', 1, creat=True)
+        h.write('A', 1, 'A:1')
+        h.close('A', 1)
+        h.get('/m/f', 'A:1')
+        self.verdict(h, 'FC1', 'UNKNOWN', 'undeclared')
+        h.op('A', 'uncut')                       # a later ok uncut ends the window
+        h.open('A', '/m/f2', 2, creat=True)
+        h.write('A', 2, 'A:2')
+        h.close('A', 2)
+        h.get('/m/f2', 'A:2')
+        v = h.check('FC1')
+        self.assertEqual(sum('undeclared' in f for f in v['findings']), 1, v)
+
     def test_a_cut_of_A_is_undeclared(self):
         self.verdict(fc1_case(between=lambda h: (h.op('A', 'cut'), h.op('A', 'uncut'))), 'FC1', 'UNKNOWN', 'undeclared')
 
@@ -216,6 +247,12 @@ class FC2(Case):
 
     def test_planted_mixed(self):
         self.verdict(fc2_case(final={'segments': [[0, 2048, 'A:1'], [2048, 2048, 'B:1']]}), 'FC2', 'FAIL', 'segments')
+
+    def test_filer_eio_is_unknown(self):
+        h = fc2_case()
+        h.recs[-2]['outcome'] = 'fail'
+        h.recs[-1].update(outcome='fail', result={'err': 'EIO'})
+        self.verdict(h, 'FC2', 'UNKNOWN', 'no answered filer_get')
 
     def test_dlm_is_not_fc2s(self):
         self.verdict(fc2_case(flags=['dlm']), 'FC2', 'UNKNOWN', 'not exercised')
@@ -451,7 +488,7 @@ class FC7(Case):
 
 
 # ---- FC-8 ----
-def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100)):
+def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100), write=True, do_sync=None):
     h = H()
     h.mount('A', ['dlm'])
     h.mount('B', ['dlm'])
@@ -463,8 +500,10 @@ def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100)):
     h.op('B', 'lock', handle=2, range=list(b_range))
     h.wait(cut_s / 2)
     h.op('A', 'uncut')
-    h.write('A', 1, 'A:1')
-    h.op('A', 'fsync', sync, {'err': 'EIO'} if sync == 'fail' else None, handle=1)
+    if write:
+        h.write('A', 1, 'A:1')
+    if write if do_sync is None else do_sync:
+        h.op('A', 'fsync', sync, {'err': 'EIO'} if sync == 'fail' else None, handle=1)
     if unlock:
         h.op('A', 'unlock', handle=1, range=[0, 100])
     return h
@@ -478,7 +517,14 @@ class FC8(Case):
         self.verdict(fc8_case(sync='fail'), 'FC8', 'PASS')
 
     def test_missing_unlock(self):
-        self.verdict(fc8_case(unlock=False), 'FC8', 'UNKNOWN', 'never unlocked')
+        self.verdict(fc8_case(unlock=False), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
+
+    def test_unlock_without_write_and_sync(self):
+        self.verdict(fc8_case(write=False), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
+
+    def test_sync_without_write_or_write_without_sync(self):
+        self.verdict(fc8_case(write=False, do_sync=True), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
+        self.verdict(fc8_case(do_sync=False), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
 
     def test_cut_too_short(self):
         self.verdict(fc8_case(cut_s=20), 'FC8', 'UNKNOWN', 'not exercised')
@@ -488,48 +534,110 @@ class FC8(Case):
 
 
 # ---- FC-9 ----
-def fc9_case(names=('new',), after_s=2.5, extra=None, ls_pending=False):
-    h = H()
-    h.mount('A')
-    h.mount('B')
-    h.open('A', '/d/old', 1, creat=True)
-    h.close('A', 1)
-    h.op('B', 'listdir', result={'names': ['old']}, path='/d')
-    h.op('B', 'sub_cut')
-    h.open('A', '/d/new', 2, creat=True)
-    h.close('A', 2)
-    h.op('A', 'unlink', path='/d/old')
+def new_and_unlink_old(h, d):
+    h.open('A', d + '/new', h.hid(), creat=True)
+    h.close('A', h.last_handle)
+    h.op('A', 'unlink', path=d + '/old')
+
+
+def fc9_rep(h, d, mech, names=('new',), after_s=2.5, changes=new_and_unlink_old, extra=None, ls_pending=False,
+            b_during=None):
+    hd = h.hid()
+    h.open('A', d + '/old', hd, creat=True)
+    h.close('A', hd)
+    h.op('B', 'listdir', result={'names': ['old']}, path=d)
+    h.op('B', 'sub_cut', mechanism=mech, length_s=10)
+    changes(h, d)
+    if b_during:
+        b_during(h)
     h.op('B', 'sub_restore')
     if extra:
         extra(h)
     h.wait(after_s)
     if ls_pending:
-        h.inv('B', 'listdir', path='/d')
+        h.inv('B', 'listdir', path=d)
     else:
-        h.op('B', 'listdir', result={'names': list(names)}, path='/d')
+        h.op('B', 'listdir', result={'names': list(names)}, path=d)
+
+
+def fc9_case(mechs=('reset', 'drop'), **kw):
+    """One repetition per mechanism, each in its own directory; kw shapes
+    the first (reset) one, the second is a clean control."""
+    h = H()
+    h.mount('A')
+    h.mount('B')
+    for i, m in enumerate(mechs):
+        fc9_rep(h, '/d%d' % i, m, **(kw if i == 0 else {}))
     return h
 
 
 class FC9(Case):
-    def test_control_fresh_listing(self):
-        self.verdict(fc9_case(), 'FC9', 'PASS')
+    def test_control_fresh_listing_both_mechanisms(self):
+        v = self.verdict(fc9_case(), 'FC9', 'PASS')
+        self.assertEqual({m: x['verdict'] for m, x in v['by_mechanism'].items()}, {'reset': 'PASS', 'drop': 'PASS'})
 
     def test_planted_removed_name_shown(self):
         v = self.verdict(fc9_case(names=('new', 'old')), 'FC9', 'FAIL', "shows removed ['old']")
-        self.assertEqual(v['numbers']['stale_seen'][0][0], '/d/old')
+        self.assertEqual(v['by_mechanism']['reset']['numbers']['stale_seen'][0][0], '/d0/old')
 
     def test_planted_created_name_missing(self):
         self.verdict(fc9_case(names=()), 'FC9', 'FAIL', "misses created ['new']")
 
+    def test_a_drop_fail_is_the_rows_fail(self):
+        h = H()
+        h.mount('A')
+        h.mount('B')
+        fc9_rep(h, '/d0', 'reset')
+        fc9_rep(h, '/d1', 'drop', names=('new', 'old'))
+        v = self.verdict(h, 'FC9', 'FAIL', 'FC9 drop /d1')
+        self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
+
+    def test_one_mechanism_only_is_unknown(self):
+        v = self.verdict(fc9_case(mechs=('reset',)), 'FC9', 'UNKNOWN', 'FC9 drop not exercised')
+        self.assertEqual(v['by_mechanism']['reset']['verdict'], 'PASS')
+
+    def test_planted_rename_away_still_shown(self):
+        ren = lambda h, d: h.op('A', 'rename', path=d + '/old', to=d + '/moved')
+        self.verdict(fc9_case(changes=ren, names=('old', 'moved')), 'FC9', 'FAIL', "shows removed ['old']")
+        self.verdict(fc9_case(changes=ren, names=('old',)), 'FC9', 'FAIL', "misses created ['moved']")
+        self.verdict(fc9_case(changes=ren, names=('moved',)), 'FC9', 'PASS')
+
+    def test_control_created_then_removed_name_absent(self):
+        def churn(h, d):
+            hd = h.hid()
+            h.open('A', d + '/x', hd, creat=True)
+            h.close('A', hd)
+            h.op('A', 'unlink', path=d + '/x')
+        self.verdict(fc9_case(changes=churn, names=('old',)), 'FC9', 'PASS')
+        self.verdict(fc9_case(changes=churn, names=('old', 'x')), 'FC9', 'FAIL', "shows removed ['x']")
+
+    def test_B_running_an_operation_during_the_cut(self):
+        self.verdict(fc9_case(b_during=lambda h: h.op('B', 'stat', result={'size': 0, 'mode': 0o644}, path='/d0/old')),
+                     'FC9', 'UNKNOWN', 'ran between the cut and the restore')
+
     def test_a_listing_inside_2s_is_recorded_not_judged(self):
-        v = self.verdict(fc9_case(names=('new', 'old'), after_s=1), 'FC9', 'UNKNOWN', 'not exercised')
-        self.assertEqual(v['numbers']['stale_seen'][0][0], '/d/old')
+        v = self.verdict(fc9_case(names=('new', 'old'), after_s=1), 'FC9', 'UNKNOWN', 'FC9 reset not exercised')
+        self.assertEqual(v['by_mechanism']['reset']['numbers']['stale_seen'][0][0], '/d0/old')
 
     def test_pending_listing(self):
         self.verdict(fc9_case(ls_pending=True), 'FC9', 'UNKNOWN', 'pending')
 
     def test_a_link_cut_of_B_is_undeclared(self):
         self.verdict(fc9_case(extra=lambda h: (h.op('B', 'cut'), h.op('B', 'uncut'))), 'FC9', 'UNKNOWN', 'undeclared')
+
+    def test_a_failed_restore_is_no_restore(self):
+        h = H()
+        h.mount('A')
+        h.mount('B')
+        h.open('A', '/d0/old', 1, creat=True)
+        h.close('A', 1)
+        h.op('B', 'listdir', result={'names': ['old']}, path='/d0')
+        h.op('B', 'sub_cut', mechanism='reset', length_s=10)
+        new_and_unlink_old(h, '/d0')
+        h.op('B', 'sub_restore', 'fail')
+        h.wait(3)
+        h.op('B', 'listdir', result={'names': ['new']}, path='/d0')
+        self.verdict(h, 'FC9', 'UNKNOWN', 'FC9 reset not exercised')
 
 
 # ---- FC-10 ----
@@ -569,6 +677,9 @@ class Reader(Case):
         h = self.base(); h.get('/m/f', res={'segments': [[0, 10]]}); cases.append(('a bad segment', h))
         h = self.base(); h.get('/m/f', res={'segments': [[0, 10, 'garbage']]}); cases.append(('a tag that is not writer:seq', h))
         h = self.base(); s = h.inv('A', 'stat', path='/m/f'); h.done(s); h.done(s); cases.append(('completed twice', h))
+        h = self.base(); h.op('A', 'sub_cut', length_s=5); cases.append(('a sub_cut without its mechanism', h))
+        h = self.base(); h.op('A', 'sub_cut', mechanism='slow', length_s=5); cases.append(('a sub_cut mechanism unknown', h))
+        h = self.base(); h.op('A', 'rename', path='/m/a'); cases.append(('a rename without to', h))
         h = self.base(); h.recs[0]['mono_ns'] = 10 ** 12; h.op('A', 'stat', path='/m/f'); cases.append(('clock backwards', h))
         for name, h in cases:
             out = fm.check(h.lines())
