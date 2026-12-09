@@ -2880,6 +2880,36 @@
     "basis": "unmeasured"
   },
   {
+    "id": "session.go: sessionLookBound del / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound obs / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound obs / time.Second #2",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound why + fmt.Sprintf(\"; per pending name a resubmit of %ds\", int(resubmit / time.Second))",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound retain / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound time.Duration(attempts) * snap + time.Duration((attempts - 1) * every + replaySeconds) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
     "id": "session.go: sessionPendingRereadSeconds const sessionPendingRereadSeconds",
     "value": "60s",
     "basis": "unmeasured"

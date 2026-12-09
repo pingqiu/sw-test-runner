@@ -918,12 +918,16 @@ func TestSessionSnapshotCapIsNeverPassed(t *testing.T) {
 			skips = append(skips, l)
 		}
 	}
-	sessionWant(t, skips, []string{"retired retention unknown live 10", "retired delete-fallback unknown live 10", "skip 11 snapshot cap", "skip 12 snapshot cap"})
+	// At the cap the step looks again once a re-read period (the second
+	// pair, before skip 11): retention still unknown, the delete unknown,
+	// nothing freed; skip 12 falls inside the period.
+	sessionWant(t, skips, []string{"retired retention unknown live 10", "retired delete-fallback unknown live 10",
+		"retired retention unknown live 10", "retired delete-fallback unknown live 10", "skip 11 snapshot cap", "skip 12 snapshot cap"})
 	if end := sessionLast(t, recs, "session_end"); end["checkpoints_ok"] != float64(10) || end["skipped_snapshot_cap"] != float64(2) {
 		t.Fatalf("end %v", end)
 	}
-	// A refused retention and a refused fallback delete at 10 live: the
-	// next checkpoint is not taken.
+	// A refused retention and a refused fallback delete at 10 live, and
+	// again at the look at the cap: the next checkpoint is not taken.
 	f = &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {tr.OutcomeRefused}}}
 	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k", "rounds": "0", "keep_last": "9"}))
 	if err != nil {
@@ -935,7 +939,8 @@ func TestSessionSnapshotCapIsNeverPassed(t *testing.T) {
 			skips = append(skips, l)
 		}
 	}
-	sessionWant(t, skips, []string{"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 11 snapshot cap"})
+	sessionWant(t, skips, []string{"retired retention refused live 10", "retired delete-fallback refused live 10",
+		"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 11 snapshot cap"})
 }
 
 // A guest command is typed by its exit status alone: 0 ok, any other
@@ -1323,9 +1328,12 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 	// cp9 lands behind cp11's refused retention; the observation before
 	// cp11's fallback delete lists it, which settles it live (a pending name
 	// a listing shows is settled). At step 12 the cap is met with nothing
-	// pending: no re-read, still 10, the checkpoint not taken.
+	// pending but more own checkpoints than keep_last: the look at the cap
+	// retries the retirements (retention refused, the delete refused
+	// again), still 10, the checkpoint not taken.
 	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9",
-		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
+		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10",
+		"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
 	cycles := func(recs []tr.HistoryRecord) []string {
 		var lives []string
 		for _, r := range recs {
@@ -2264,6 +2272,107 @@ func TestSessionCycleFitsItsBound(t *testing.T) {
 	}
 	if most < 2 {
 		t.Fatalf("no cycle ran two fallback deletes (most %d): the control judges nothing", most)
+	}
+}
+
+// A transient outage that fills the cap does not end the session's
+// checkpoints. Two cycles in a row meet a master that does not answer:
+// retention answers unknown and the observation before the fallback delete
+// is unreadable, so nothing is retired and the live count reaches the cap
+// (seen in a 24 h soak: checkpoints stopped at 4.3 h for the rest of the
+// session). At the cap, with no cycle in flight and more own checkpoints
+// than keep_last, the step looks again (an observation of the volume, then
+// the retirements, as after a checkpoint), at most once a re-read period.
+// The master back, live returns under the cap and the next step
+// checkpoints. Red control: the master still down, the cap holds (nothing
+// is deleted without its observation, nothing taken past the cap).
+func TestSessionCapRecoversAfterATransientOutage(t *testing.T) {
+	params := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l", "rounds": "0", "keep_last": "8"})
+	f := &sessionFakes{retain: []string{tr.OutcomeUnknown, tr.OutcomeUnknown, tr.OutcomeOK}, observe: []string{"unreadable", "unreadable", "ok"}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trace []string
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "skip") || strings.HasPrefix(l, "snapshot cp1") {
+			trace = append(trace, l)
+		}
+	}
+	if !slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("no checkpoint after the outage filled the cap: %v", trace)
+	}
+	if f.maxHead > sessionSnapshotCap {
+		t.Fatalf("the cap was passed: %d live", f.maxHead)
+	}
+	if r := sessionLast(t, recs, "checkpoint_pending_reread"); r["listing_complete"] != true {
+		t.Fatalf("the look at the cap: %v", r)
+	}
+
+	// Near the plan's end (30 min left, less than the look's bound): a look
+	// with no pending name sends no resubmit, its bound is at most a
+	// cycle's, and a look and a cycle never run together (no cycle in flight,
+	// none starts at the cap), so it stands where the cycle would, inside
+	// the slack's one cycle: it still runs, and the session recovers.
+	planned := map[string]string{}
+	for k, v := range params {
+		planned[k] = v
+	}
+	planned["plan_seconds"], planned["session_seconds"] = "1800", "60000"
+	f = &sessionFakes{retain: []string{tr.OutcomeUnknown, tr.OutcomeUnknown, tr.OutcomeOK}, observe: []string{"unreadable", "unreadable", "ok"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, planned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	took := false
+	for _, r := range recs {
+		took = took || (r.Kind == "invoke" && r.Verb == "snapshot" && r.Args["name"] == "cp11")
+	}
+	if !took {
+		t.Fatal("30 min before the plan's end, a look with no pending name did not run: no checkpoint after the cap")
+	}
+
+	// Three pending names (each a resubmit), less than their look's bound
+	// left in the plan, and that bound above a cycle's: no look starts (the
+	// plan's slack holds one cycle, not this look), the cap holds.
+	pend := map[string]string{"setup_steps": "a b c d e f g h i j k l", "rounds": "0", "keep_last": "7", "plan_seconds": "1800", "session_seconds": "60000"}
+	for k, v := range sessionParams(nil) {
+		if _, set := pend[k]; !set {
+			pend[k] = v
+		}
+	}
+	f = &sessionFakes{snap: map[string][]string{"cp8": {tr.OutcomeUnknown}, "cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, pend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capped := 0
+	for _, r := range recs {
+		if r.Verb == "checkpoint_pending_reread" {
+			t.Fatalf("a look with three pending names past the plan's room: %v", r.Result)
+		}
+		if r.Verb == "checkpoint_skipped" && r.Result["reason"] == "snapshot cap" {
+			capped++
+		}
+	}
+	if capped == 0 {
+		t.Fatal("three pending names did not reach the cap: the control judges nothing")
+	}
+
+	// Red control: the master stays down (retention unknown, every
+	// observation unreadable): no delete is sent, the cap holds.
+	f = &sessionFakes{retain: []string{tr.OutcomeUnknown}, observe: []string{"unreadable"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Kind == "invoke" && (r.Verb == "snapshot_delete" || (r.Verb == "snapshot" && r.Args["name"] == "cp11")) {
+			t.Fatalf("the master down: %s %v sent", r.Verb, r.Args["name"])
+		}
+	}
+	if end := sessionLast(t, recs, "session_end"); end["skipped_snapshot_cap"] != float64(2) {
+		t.Fatalf("end %v", end)
 	}
 }
 
