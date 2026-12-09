@@ -863,7 +863,7 @@ class FC8(Case):
 # ---- FC-11 ----
 def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fault=False, a_between=False,
               b_range=(0, 100), lost=0, early_grant=False, a_after=False, first_range=(0, 100), last_late=False,
-              b_flags=('dlm',), first_delay=0.25, gap=0.25, err='EAGAIN'):
+              b_flags=('dlm',), first_delay=0.25, gap=0.25, err='EAGAIN', b_write=False, shared=True):
     """A locks, holds `hold` s, unlocks; w s later locks again; B tries a
     non-blocking lock every 0.25 s (`attempts` times; the one at index
     grant_at is granted); A unlocks; the filer's log is read."""
@@ -871,7 +871,10 @@ def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fa
     h.mount('A', ['dlm'])
     h.mount('B', list(b_flags))
     h.open('A', '/m/k', 1, creat=True)
-    h.open('B', '/m/k', 2)
+    if b_write:
+        h.open('B', '/m/k', 2)
+    else:   # FUSE-JUDGE r4: B's handle read-only
+        h.op('B', 'open', result={'handle': 2}, path='/m/k', flags=['rd'])
     h.op('A', 'lock', handle=1, range=list(first_range))
     h.wait(hold)
     h.op('A', 'unlock', handle=1, range=list(first_range))
@@ -879,7 +882,7 @@ def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fa
         h.op('B', 'sub_cut', mechanism='reset', length_s=1)
         h.op('B', 'sub_restore')
     if early_grant:
-        h.op('B', 'trylock', handle=2, range=[0, 100])
+        h.op('B', 'trylock', handle=2, range=[0, 100], shared=shared)
         h.op('B', 'unlock', handle=2, range=[0, 100])
     h.wait(w)
     h.op('A', 'lock', handle=1, range=[0, 100])
@@ -888,7 +891,7 @@ def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fa
     for i in range(attempts):
         h.wait(first_delay if i == 0 else gap)
         if (last_pending or last_late) and i == attempts - 1:
-            t = h.inv('B', 'trylock', handle=2, range=list(b_range))
+            t = h.inv('B', 'trylock', handle=2, range=list(b_range), shared=shared)
             if last_late:                     # completes after A's unlock was invoked
                 u = h.inv('A', 'unlock', handle=1, range=[0, 100])
                 h.done(t, 'fail', err='EAGAIN')
@@ -897,9 +900,9 @@ def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fa
                 return h
             break
         if i == grant_at:
-            h.op('B', 'trylock', handle=2, range=list(b_range))
+            h.op('B', 'trylock', handle=2, range=list(b_range), shared=shared)
             break
-        h.op('B', 'trylock', 'fail', {'err': err}, handle=2, range=list(b_range))
+        h.op('B', 'trylock', 'fail', {'err': err}, handle=2, range=list(b_range), shared=shared)
     if a_after:
         h.write('A', 1, 'A:3')
     h.op('A', 'unlock', handle=1, range=[0, 100])
@@ -938,6 +941,15 @@ class FC11(Case):
 
     def test_another_range_is_not_fc11s(self):
         self.verdict(fc11_case(b_range=(200, 300)), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_r4_a_shared_grant_from_a_read_only_handle_is_two_holders(self):
+        self.verdict(fc11_case(grant_at=3), 'FC11', 'FAIL', 'two holders')
+
+    def test_r4_an_exclusive_attempt_or_a_write_handle_is_no_case(self):
+        for kw in ({'shared': False}, {'b_write': True}, {'shared': False, 'b_write': True}):
+            for grant in (None, 3):
+                v = fc11_case(grant_at=grant, **kw).check('FC11')
+                self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), (kw, grant, v))
 
     def test_B_without_dlm_is_not_fc11s(self):
         # 6aac8fdb R1: a lock on a mount without -dlm is local; its grant says nothing

@@ -801,7 +801,9 @@ def fc11(h):
     case: A's dlm lock (the first) held at least 6 s and unlocked ok; its
     next lock on the same handle and range (the second) completed ok W s
     after that unlock completed, 12.5 <= W < 16.5; B's non-blocking lock
-    attempts, from a mount with -dlm, on the same path and range after the
+    attempts (FUSE-JUDGE r4: shared locks from a read-only handle, since
+    with -dlm a write open holds a whole-file lock until close), from a
+    mount with -dlm, on the same path and range after the
     second lock completed; unless one is ok, the first invoked within 0.5 s
     of that lock, at most 0.5 s apart, the last at least 5 s after it, and
     each failure EAGAIN or EACCES (anything else: UNKNOWN);
@@ -835,6 +837,8 @@ def fc11(h):
         path, rng = hd['open'].path, l2.args.get('range')
         tries = [o for o in h.ops if o.verb == 'trylock' and o.client != l2.client and before(l2, o)
                  and 'dlm' in (h.flags(o.client, o) or ())           # a lock without -dlm is local: says nothing
+                 and o.args.get('shared') is True                    # r4: shared attempts from a read-only handle
+                 and 'wr' not in (h.handle_of(o)['open'].args.get('flags') or ['wr'])
                  and h.handle_of(o)['open'].path == path and o.args.get('range') == rng and o.t0 < u2.t0]
         if not tries:
             continue

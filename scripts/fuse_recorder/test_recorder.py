@@ -350,6 +350,8 @@ class LockRows(unittest.TestCase):
         i = seq.index(('A', 'lock'))
         self.assertEqual(seq[i:i + 4], [('A', 'lock'), ('A', 'unlock'), ('A', 'lock'), ('B', 'trylock')], seq)
         tries = [d for c, v, a, d in ops if v == 'trylock']
+        self.assertTrue(all(a.get('shared') is True for c, v, a, d in ops if v == 'trylock'))
+        self.assertEqual([a['flags'] for c, v, a, d in ops if v == 'open' and c == 'B'], [['rd']])
         self.assertTrue(tries and all(d['outcome'] == 'fail' and d['result']['err'] in ('EAGAIN', 'EACCES') for d in tries),
                         tries)
         logs = [d['result']['lines'] for c, v, a, d in ops if v == 'filer_log']
