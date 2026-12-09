@@ -149,3 +149,27 @@ func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 		}
 	}
 }
+
+// The live soak's verdict requires the daemon leaf's proof
+// (--require-daemon-leaf): its runner makes one, so a history with no
+// proof of it is never judged as a runner's before the daemon leaf.
+func TestSoakVerdictRequiresTheDaemonLeaf(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if c := a.Params["cmd"]; strings.Contains(c, `"$VERDICT"`) {
+				n++
+				if !strings.Contains(c, "--require-daemon-leaf") {
+					t.Errorf("the soak verdict step does not pass --require-daemon-leaf: %s", c)
+				}
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d soak verdict steps, want 1", n)
+	}
+}

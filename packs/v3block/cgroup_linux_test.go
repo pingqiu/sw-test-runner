@@ -1216,6 +1216,28 @@ func TestOwnDaemonLeafRefusalsStartNothing(t *testing.T) {
 			t.Fatalf("the same WORK claimed again: %v, %s", err, errOut)
 		}
 		tok := strings.TrimSpace(out)
+		// The claim's owned cleanup, before any assertion: its teardown,
+		// bounded, whatever the assertions below do.
+		torn := false
+		teardown := func() error {
+			if torn {
+				return nil
+			}
+			torn = true
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			c := exec.CommandContext(ctx, "bash", own, "teardown", work, tok, "nqn.test.none-")
+			c.Env = append(cgroupGuestEnv(), "OWN_LOCK_DIR="+locks)
+			if b, err := c.CombinedOutput(); err != nil {
+				return fmt.Errorf("%v: %s", err, b)
+			}
+			return nil
+		}
+		t.Cleanup(func() {
+			if err := teardown(); err != nil {
+				t.Errorf("the claim's teardown: %v", err)
+			}
+		})
 		if err := os.MkdirAll(work+"/log", 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1226,8 +1248,8 @@ func TestOwnDaemonLeafRefusalsStartNothing(t *testing.T) {
 		if b, _ := os.ReadFile(work + "/owned"); strings.Contains(string(b), "sleeper") {
 			t.Fatalf("a refused spawn recorded a process: %q", b)
 		}
-		if _, errOut, err := run(nil, "teardown", work, tok, "nqn.test.none-"); err != nil {
-			t.Fatalf("teardown: %v, %s", err, errOut)
+		if err := teardown(); err != nil {
+			t.Fatalf("teardown: %v", err)
 		}
 	}
 }

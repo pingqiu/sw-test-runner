@@ -87,8 +87,8 @@ class Run:
         return r
 
     def daemons_end(self, at, **res):
-        """The daemon leaf's clean end (v3_cgroup_daemons_end): empty, ended."""
-        return self.obs('cgroup_daemons_end', at, dict({'outcome': 'ok', 'leaf': DAEMON_LEAF, 'left': None, 'state': 'ended'}, **res),
+        """The daemon leaf's clean end (v3_cgroup_daemons_end): empty, settled."""
+        return self.obs('cgroup_daemons_end', at, dict({'outcome': 'ok', 'leaf': DAEMON_LEAF, 'left': None, 'state': 'settled'}, **res),
                         client='')
 
     def obs(self, verb, at, result, client='c1', **kw):
@@ -182,7 +182,7 @@ class Run:
             shutil.rmtree(d)
 
 
-def _run_cli(self, untyped_share=0.05, gap=300, kinds=KINDS, session_volume='sv'):
+def _run_cli(self, untyped_share=0.05, gap=300, kinds=KINDS, session_volume='sv', extra=()):
     """The judge through main(): its soak-verdict.json and exit status."""
     import contextlib
     import io
@@ -197,7 +197,7 @@ def _run_cli(self, untyped_share=0.05, gap=300, kinds=KINDS, session_volume='sv'
             json.dump(self.checks, fh)
         argv = [hist, '--checks', checks, '--checkers', CHECKERS, '--window', str(self.window), '--gap-limit', str(gap),
                 '--untyped-share', str(untyped_share), '--sampler-streams', ' '.join(kinds) if not isinstance(kinds, str) else kinds,
-                '--session-volume', session_volume, '--json', os.path.join(d, 'soak-verdict.json')]
+                '--session-volume', session_volume, '--json', os.path.join(d, 'soak-verdict.json')] + list(extra)
         for name, rc in self.rcs.items():
             p = os.path.join(d, name + '.rc')
             if rc is not None:
@@ -521,6 +521,55 @@ class V4Teardown(unittest.TestCase):
                 r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_daemons_end']
             out = r.cli()
             self.assertEqual((out['verdict'], out['rc']), (want, rc), (drop, out.get('reasons')))
+
+    # The live soak passes --require-daemon-leaf: its runner makes a
+    # daemon leaf, so a history with no proof of it at all (no start naming
+    # one, no end) is not shown, never legacy. Legacy is only for a re-judge
+    # of a history from before the daemon leaf (no flag).
+    def test_red_required_daemon_leaf_with_both_records_missing_is_invalid(self):
+        for start in ('dropped', 'unnamed'):
+            r = Run()
+            r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_daemons_end']
+            if start == 'dropped':
+                r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_start']
+            else:
+                for x in r.recs:
+                    if x.get('verb') == 'cgroup_start':
+                        x['result'] = {k: w for k, w in x['result'].items() if k != 'daemon_leaf'}
+            v = r.judge(require_daemon_leaf=True)
+            self.assertEqual(v['verdict'], 'INVALID', (start, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not shown', start)
+            out = r.cli(extra=['--require-daemon-leaf'])
+            self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (start, out.get('reasons')))
+        # The clean run with the flag still passes, through the CLI too.
+        r = Run()
+        self.assertEqual(r.judge(require_daemon_leaf=True)['verdict'], 'PASS')
+        out = r.cli(extra=['--require-daemon-leaf'])
+        self.assertEqual((out['verdict'], out['rc']), ('PASS', 0), out.get('reasons'))
+
+    # One daemon leaf per run, its end after its start and settled: two
+    # starts naming different leaves are ambiguous; an end recorded before
+    # the start, or not settled, credits nothing.
+    def test_red_ambiguous_early_or_unsettled_daemon_proof_is_invalid(self):
+        cases = []
+        r = Run()
+        r.obs('cgroup_start', -49, {'outcome': 'ok', 'subtree': '/sys/fs/cgroup/run', 'daemon_leaf': DAEMON_LEAF[:-1] + 'e'}, client='')
+        cases.append(('two named leaves', r))
+        r = Run()
+        r.recs = [x for x in r.recs if x.get('verb') != 'cgroup_daemons_end']
+        r.daemons_end(-52)
+        cases.append(('end before start', r))
+        r = Run()
+        for x in r.recs:
+            if x.get('verb') == 'cgroup_daemons_end':
+                x['result'] = dict(x['result'], state='residue')
+        cases.append(('not settled', r))
+        for name, r in cases:
+            v = r.judge(require_daemon_leaf=True)
+            self.assertEqual(v['verdict'], 'INVALID', (name, text(v)))
+            self.assertEqual(v['conditions']['V4']['status'], 'not met', name)
+            out = r.cli(extra=['--require-daemon-leaf'])
+            self.assertEqual((out['verdict'], out['rc']), ('INVALID', 1), (name, out.get('reasons')))
 
     def test_red_no_cgroup_end_record_is_invalid(self):
         r = Run()
