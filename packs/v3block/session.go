@@ -1934,9 +1934,10 @@ func sessionCycleBound(c sessionConfig) (time.Duration, string, error) {
 		if err != nil {
 			return 0, "", err
 		}
+		// Each fallback delete is preceded by its observation (its baseline).
 		k := sessionSnapshotCap - c.keepLast
-		total += retain + time.Duration(k)*del
-		why += fmt.Sprintf(", retention %ds and up to %d delete(s) of %ds", int(retain/time.Second), k, int(del/time.Second))
+		total += retain + time.Duration(k)*(obs+del)
+		why += fmt.Sprintf(", retention %ds and up to %d delete(s) of %ds, each after an observation of %ds", int(retain/time.Second), k, int(del/time.Second), int(obs/time.Second))
 	}
 	return total, why, nil
 }

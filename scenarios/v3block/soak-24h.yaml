@@ -72,7 +72,7 @@
 #     scenarios/v3block/soak-24h.yaml
 
 name: v3block-soak-24h
-timeout: 28h
+timeout: 29h
 # The always phases share one bound (the engine's cleanup context, from
 # the first always step): the guest leaves (v3_cgroup_end, reads only), the
 # teardown (2m + 3m, then the daemon leaf's end: 10 s to see it empty and
@@ -292,18 +292,19 @@ env:
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
   # The planned duration (no new round after it) and the hard bound above it.
-  # sessionPlanSlack in packs/v3block/session.go allows 8562 s for a round
-  # crossing the plan: three 1840 s steps with kill and wait, and a 3042 s
+  # sessionPlanSlack in packs/v3block/session.go allows 10362 s for a round
+  # crossing the plan: three 1840 s steps with kill and wait, and a 4842 s
   # checkpoint cycle in flight. The cycle includes the 300 s snapshot replay
-  # window declared in packs/v3block/product/actions.json.
-  # 86400 + 8562 = 94962, rounded up to the next 600 s: 95400.
-  # The session bound plus the step's 600 s is 96000 s, within the existing
-  # 27h step timeout and 97200 s sampler cap. The scenario allows 28h.
+  # window declared in packs/v3block/product/actions.json, and an observation
+  # (900 s) before each of its up to two fallback deletes.
+  # 86400 + 10362 = 96762, rounded up to the next 600 s: 97200.
+  # The session bound plus the step's 600 s is 97800 s, within the 28h step
+  # timeout and the 98400 s sampler cap. The scenario allows 29h.
   plan_seconds: "86400"
-  session_seconds: "95400"
+  session_seconds: "97200"
   # The sampler.
   sample_interval_seconds: "60"
-  sample_duration_seconds: "97200"
+  sample_duration_seconds: "98400"
   chunk_path: "/soak"
   # A cgroup run is launched under systemd (INVOCATION_ID), where blockvolume
   # refuses the test-only lock directory: the holders take the host's.
@@ -611,7 +612,7 @@ phases:
         store_unread_stop: "{{ store_unread_stop }}"
       - action: v3_op_session
         node: host
-        timeout: 27h
+        timeout: 28h
         volume: "{{ session_volume }}"
         mount: "{{ work }}/mnt"
         workspace: "{{ workspace }}"
