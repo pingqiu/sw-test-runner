@@ -142,8 +142,9 @@ code is 0 only when every checker passes.
       no judged refusal; PASS only if every limit that occurred was judged at
       least once and none changed anything; FAIL (not exercised) if there was
       no refusal at all, like the other checkers. A negative operation
-      answered ok is a FAIL ("negative not refused"); one answered unknown is
-      listed in a note (unknown is not ok).
+      answered ok or placed as taking effect is a FAIL ("negative not refused").
+      A placement that shows no effect counts as a refusal. Without a placement
+      that proves either, the negative remains UNKNOWN.
       REFUSED_EFFECT: a refusal with a definite, documented change, its
       complete carrying result.effect {part, to, cite}. The effect is a
       state that stays, judged on the same two observations as a refusal:
@@ -1038,7 +1039,7 @@ def c0(recs):
                     continue
             state, why = 'not placed: C6 does not judge this history', []
             if placing_for(inv):
-                _, state, why, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+                _, state, why, _, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
             if state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
             else:
@@ -2159,8 +2160,6 @@ def c5(recs):
     # An observation that contradicts itself (a lease printed expired while
     # still valid) is a product result, whatever the refusals show.
     of = [x for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' for x in PRODUCT.observation_findings(r)]
-    if not refusals:
-        return {'verdict': 'FAIL', 'findings': of + [Coverage('no refused operation in the history: C5 not exercised')]}
     inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}   # a completion carries no args
     limit = limits_of(recs)
     f, notes, gaps = [], [], set()
@@ -2169,14 +2168,31 @@ def c5(recs):
     per = {}   # limit -> [refusals, judged], every refused attempt
     compared = {}   # (earlier seq, later seq) -> the reader's rule that compared the pair (a note)
     attempts_judged = 0   # of those, attempts a later attempt of the same request replaced
+    points = healthy_points(recs)
+    negative_landed, negative_unplaced = [], []
     for inv, comp in ops_:
-        if inv['seq'] in earlier:
-            continue   # the request's answer is its last attempt's
-        if comp is not None and comp['outcome'] not in REFUSALS and (inv.get('args') or {}).get('expect') == 'refused':
-            # ok is a FAIL: the limit let the operation through; unknown is not
-            # ok and stays a note.
-            (f if comp['outcome'] == 'ok' else notes).append('negative not refused: seq %d %s %s (%s) answered %s'
-                                                            % (inv['seq'], inv['verb'], inv.get('volume'), limit[inv['seq']], comp['outcome']))
+        seq = inv['seq']
+        if seq in earlier or comp is None or (inv.get('args') or {}).get('expect') != 'refused':
+            continue
+        outcome = comp['outcome']
+        name = 'seq %d %s %s (%s)' % (seq, inv['verb'], inv.get('volume'), limit[seq])
+        if outcome == 'ok':
+            f.append('negative not refused: %s answered ok' % name)
+        elif outcome == 'unknown':
+            _, _, _, evidence, _, placement = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+            if placement == 'took effect':
+                negative_landed.append('negative not refused: %s answered unknown and took effect' % name)
+            elif placement == 'did not' and not (comp.get('result') or {}).get('reread_unknown'):
+                # A replay that removed an earlier record changed state even
+                # when the target is absent by the time of the observation.
+                tally = per.setdefault(limit[seq], [0, 0])
+                tally[0] += 1
+                tally[1] += 1
+            else:
+                negative_unplaced.append('negative not refused: %s answered unknown' % name)
+            notes.extend(evidence)
+    if not (refusals or f or negative_landed or negative_unplaced or per):
+        return {'verdict': 'FAIL', 'findings': of + [Coverage('no refused operation in the history: C5 not exercised')]}
     for inv, comp in refusals:
         vol = inv.get('volume')
         last = inv['seq'] not in earlier
@@ -2298,14 +2314,14 @@ def c5(recs):
         counts[rule] = counts.get(rule, 0) + 1
     if counts:   # the row had leases to look at: the line is printed, a zero as zero
         notes.append(PRODUCT.compared_note(counts))
-    if of:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': of + bf + f + notes_of(report + notes)}
+    if of or negative_landed:
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': of + negative_landed + bf + f + notes_of(report + notes + negative_unplaced)}
     if bf or not checked:   # a change at a refusal may be the background work: not laid to the refusal
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes}
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes + negative_unplaced}
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes)}
-    if unexplained or undecided:
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + undecided + report + notes}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes + negative_unplaced)}
+    if unexplained or undecided or negative_unplaced:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + undecided + negative_unplaced + report + notes}
     unjudged = [lim for lim, (n, j) in sorted(per.items()) if not j]
     if unjudged or guarded:
         first = ['limit(s) with no judged refusal: %s' % ', '.join(unjudged)] if unjudged else []
@@ -3178,18 +3194,18 @@ def start_effect(recs, ops_, inv, comp):
 
 
 def resolve_unknown(recs, ops_, inv, comp, points, earlier):
-    """The resolution of one unknown operation: the ONE function C6 and C0
-    both call, so they cannot disagree. A lifecycle verb (NEEDS_SETTLED) by
+    """Resolve one unknown operation for C0, C5 and C6. A lifecycle verb (NEEDS_SETTLED) by
     its settled record; a write by reading its block; a verb the product
     places by status (PLACED_BY_OBSERVATION) by the observation after it
     (the one right after it for an attempt a later attempt replaced; else
     the first after the next healthy point, or after it at the end) against
     the one before it where the verb needs one, through the product
     reader's place_by_status (for a snapshot, the checks.json placement row
-    it reads). Returns (name, state, findings, notes, resolved): state is
+    it reads). Returns (name, state, findings, notes, resolved, placement): state is
     'resolved' (it took effect or it did not, or it settled), 'third',
     'unresolved', 'unsettled' or 'unruled' (no rule for its verb); resolved
-    the count of resolutions (0 or 1). A holder start (attach, restart)
+    the count of resolutions (0 or 1). Placement is the observed effect
+    or None when there is only a settlement or no placement. A holder start (attach, restart)
     whose completion records the launcher's exit status is resolved first
     when its bracketing observations show nothing changed (start_effect):
     it did not take effect; the exit record alone is no such evidence."""
@@ -3210,22 +3226,22 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
         effect, why = start_effect(recs, ops_, inv, comp)
         if effect == 'none':
             notes.append('%s placed: did not take effect: its process exited (exit status %d) and %s' % (name, st, why))
-            return name, 'resolved', [], notes, 1
+            return name, 'resolved', [], notes, 1, 'did not'
     if inv['verb'] in PRODUCT.NEEDS_SETTLED:
         # An unknown lifecycle operation is resolved by the settled record;
         # a verb with its own placement rule is still checked by it below
         # for a third state.
         how, why = _settle(recs, ops_, inv, comp)
         if how == 'fail':
-            return name, 'unsettled', ['unsettled: %s: %s' % (name, why)], notes, 0
+            return name, 'unsettled', ['unsettled: %s: %s' % (name, why)], notes, 0, None
         if how == 'resolved':
             settled_ok = True
             if inv['verb'] not in PLACED_BY_OBSERVATION:
-                return name, 'resolved', [], notes, 1
+                return name, 'resolved', [], notes, 1, None
         else:
             notes.append('not settled: %s: %s; placed by its own rule' % (name, why))
     if inv['verb'] not in PLACED_BY_OBSERVATION:
-        return name, 'unruled', [], notes, 0
+        return name, 'unruled', [], notes, 0, None
     done = inv['seq'] if comp is None else comp['seq']
     unseen = False   # no observation (or read) placed it: the history lacks what places it
     if inv['verb'] in getattr(PRODUCT, 'PLACED_RIGHT_AFTER', ()):
@@ -3255,14 +3271,14 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                 how, why = PRODUCT.place_by_status(inv, obs, base)
     if how is None:
         if settled_ok:   # the settled record already resolved it
-            return name, 'resolved', [], notes, 1
+            return name, 'resolved', [], notes, 1, None
         return name, 'unresolved', [Finding('unknown not resolved: %s (due at %s): %s' % (name, at, why),
-                                            'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0
+                                            'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0, None
     if how == 'third':
-        return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0)
+        return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0), None
     if not settled_ok and inv['verb'] in PRODUCT.NOTED:
         notes.append('%s placed %s: %s' % (name, how, why))   # names which rule judged it
-    return name, 'resolved', [], notes, 1
+    return name, 'resolved', [], notes, 1, how
 
 
 @unknown_on_overlap
@@ -3337,7 +3353,7 @@ def c6(recs):
             f.append('third state: %s at healthy seq %d: %s' % (vol, r['seq'], why))
     # None stays unknown.
     for inv, comp in unknowns:
-        name, state, ff, nn, r = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+        name, state, ff, nn, r, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
         f += ff
         notes += nn
         resolved += r
