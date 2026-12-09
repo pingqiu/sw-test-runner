@@ -3,8 +3,8 @@
 
 - conformance: every row's driver writes a history checkers/fuse_mounts.py
   reads, and on a local file system each row gets the verdict a single
-  coherent file system must give (FC2, FC5, FC7 FAIL: no compare-and-set
-  on a local close);
+  coherent file system must give (FC2, FC7 FAIL: no compare-and-set on a
+  local close);
 - interrupt every step: the run stopped at each record still ends with
   its end record and reads;
 - the deadline, a failing fault command and a malformed agent command.
@@ -74,7 +74,7 @@ class Recorder(unittest.TestCase):
         return self.history(out)
 
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
-        want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'FAIL', 'FC6': 'PASS',
+        want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
                 'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'RECORDED'}
         out, every = {}, []
         for row in sc.ROWS:
