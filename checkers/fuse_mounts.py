@@ -711,7 +711,7 @@ def fc8_arm_of(h, la, cut):
     if gap > S:
         return None
     for o in h.ops:
-        if o.verb != 'lock' or o.client != la.client or o is la or not before(o, la) or not o.ok:
+        if o.verb not in ('lock', 'trylock') or o.client != la.client or o is la or not before(o, la) or not o.ok:
             continue
         hd = h.handle_of(o)
         end = next((x for x in hd['ops'] if x.verb in ('unlock', 'close') and before(o, x)), None)
@@ -751,17 +751,7 @@ def fc8_arm(h, arm):
                 r.unknown('FC8 %s: %r on the locked handle was invoked or in flight between the cut and the uncut completion'
                           % (arm, during[0]))
                 continue
-            after = [o for o in hd['ops'] if before(uncut, o)]
-            verbs = [o.verb for o in after]
-            w = verbs.index('write') if 'write' in verbs else None
-            f = verbs.index('fsync', w) if w is not None and 'fsync' in verbs[w:] else None
-            if f is None or 'unlock' not in verbs[f:]:
-                r.unknown('FC8 %s: after the uncut %s did not write, sync and then unlock on its handle' % (arm, la.client))
-                continue
-            if any(o.pending for o in after):
-                r.unknown('FC8 %s: an operation of %s after the uncut pending' % (arm, la.client))
-                continue
-            if h.undeclared(la.t0, max(o.t1 for o in after), {cut.seq}):
+            if h.undeclared(la.t0, uncut.t1, {cut.seq}):   # the cut lasts >= 40 s: 8a's 25 s lie inside it
                 r.unknown('FC8 %s: an undeclared fault overlaps the case' % arm)
                 continue
             r.judge((la.seq, cut.seq))
@@ -772,6 +762,22 @@ def fc8_arm(h, arm):
                            % (arm, la.client, la.seq, cut.seq, lb.client, lb.seq,
                               'is still pending' if lb.pending else 'failed with %s' % lb.err if lb.failed
                               else 'was granted %.1f s after the cut' % ((lb.t1 - cut.t1) / 1e9)))
+                continue
+            # 8b, judged only when 8a holds; its own precondition (FUSE-JUDGE r3 at 6aac8fdb): after the uncut A
+            # writes and syncs under its lock, then unlocks
+            after = [o for o in hd['ops'] if before(uncut, o)]
+            verbs = [o.verb for o in after]
+            w = verbs.index('write') if 'write' in verbs else None
+            f = verbs.index('fsync', w) if w is not None and 'fsync' in verbs[w:] else None
+            if f is None or 'unlock' not in verbs[f:]:
+                r.unknown('FC8 %s: after the uncut %s did not write, sync and then unlock on its handle: 8b not judged'
+                          % (arm, la.client))
+                continue
+            if any(o.pending for o in after):
+                r.unknown('FC8 %s: an operation of %s after the uncut pending: 8b not judged' % (arm, la.client))
+                continue
+            if h.undeclared(la.t0, max(o.t1 for o in after), {cut.seq}):
+                r.unknown('FC8 %s: an undeclared fault overlaps the case: 8b not judged' % arm)
                 continue
             if not [o for o in after if o.failed]:
                 r.f.append('FC8 %s: %s held the lock (seq %d), was cut %.1f s, %s took it (seq %d); every later operation of %s '
@@ -795,7 +801,10 @@ def fc11(h):
     case: A's dlm lock (the first) held at least 6 s and unlocked ok; its
     next lock on the same handle and range (the second) completed ok W s
     after that unlock completed, 12.5 <= W < 16.5; B's non-blocking lock
-    attempts on the same path and range after the second lock completed;
+    attempts, from a mount with -dlm, on the same path and range after the
+    second lock completed; unless one is ok, the first invoked within 0.5 s
+    of that lock, at most 0.5 s apart, the last at least 5 s after it, and
+    each failure EAGAIN or EACCES (anything else: UNKNOWN);
     A's unlock invoked after B's last attempt completed, nothing else of A
     on that handle in between; no fault window. FAIL: an attempt of B,
     invoked after A's second lock completed and completed before A's unlock
@@ -825,6 +834,7 @@ def fc11(h):
             continue
         path, rng = hd['open'].path, l2.args.get('range')
         tries = [o for o in h.ops if o.verb == 'trylock' and o.client != l2.client and before(l2, o)
+                 and 'dlm' in (h.flags(o.client, o) or ())           # a lock without -dlm is local: says nothing
                  and h.handle_of(o)['open'].path == path and o.args.get('range') == rng and o.t0 < u2.t0]
         if not tries:
             continue
@@ -834,8 +844,17 @@ def fc11(h):
         if h.undeclared(l1.t0, u2.t1, set()):
             r.unknown('FC11 %s: a fault window overlaps the case' % path)
             continue
-        r.judge(l2.seq)
+        odd = [o for o in tries if o.failed and o.err not in ('EAGAIN', 'EACCES')]
+        if odd:   # only EAGAIN or EACCES says "held by another"
+            r.unknown('FC11 %s: B\'s attempt %r failed with %s' % (path, odd[0], odd[0].err))
+            continue
         ok = [o for o in tries if o.ok]
+        gaps = [b.t0 - a.t0 for a, b in zip(tries, tries[1:])]
+        if not ok and (tries[0].t0 - l2.t1 > S // 2 or any(g > S // 2 for g in gaps) or tries[-1].t0 - l2.t1 < 5 * S):
+            r.unknown('FC11 %s: B\'s attempts do not cover the sweep (the first within 0.5 s of A\'s second lock, '
+                      'at most 0.5 s apart, the last at least 5 s after it)' % path)
+            continue
+        r.judge(l2.seq)
         log = next((o for o in h.ops if o.verb == 'filer_log' and before(u2, o)), None)
         lost = len(log.res.get('lines') or []) if log is not None and log.ok else None
         rec.append([path, round(w, 3), round((ok[0].t1 - l2.t1) / 1e9, 3) if ok else None, lost])

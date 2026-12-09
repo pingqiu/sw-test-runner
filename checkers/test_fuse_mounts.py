@@ -784,6 +784,31 @@ class FC8(Case):
         v = fc8_case(arm='fresh', sync='fail', before_lock=held).check('FC8')['by_arm']['fresh']
         self.assertEqual(v['cases'], 0, v)
 
+    def test_8a_judged_without_the_after_uncut_steps(self):
+        # 6aac8fdb R4: the after-uncut steps are 8b's precondition only
+        for kw in ({'write': False}, {'unlock': False}, {'write': False, 'unlock': False}):
+            x = self.arm(fc8_case(arm='fresh', b_lock='pending', **kw), 'fresh')
+            self.assertEqual((x['verdict'], x['cases']), ('FAIL', 1), (kw, x))
+        x = self.arm(fc8_case(unlock=False), 'leased')
+        self.assertEqual((x['verdict'], x['cases']), ('UNKNOWN', 1), x)   # 8a held, 8b not judgeable
+
+    def test_an_undeclared_fault_during_the_cut_leaves_8a_unjudged(self):
+        def other_fault(h):
+            h.op('B', 'sub_cut', mechanism='reset', length_s=1)
+            h.op('B', 'sub_restore')
+        x = self.arm(fc8_case(arm='fresh', b_lock='pending', during_cut=other_fault), 'fresh')
+        self.assertEqual((x['verdict'], x['cases']), ('UNKNOWN', 0), x)
+        self.assertIn('an undeclared fault overlaps the case', ' '.join(x['findings']))
+
+    def test_an_earlier_trylock_counts_as_a_held_lock(self):
+        def tried(h):
+            h.open('A', '/m/other', 9, creat=True)
+            h.op('A', 'trylock', handle=9, range=[0, 100])
+            h.op('A', 'unlock', handle=9, range=[0, 100])
+            h.wait(20)
+        v = fc8_case(arm='fresh', sync='fail', before_lock=tried).check('FC8')['by_arm']['fresh']
+        self.assertEqual(v['cases'], 0, v)
+
     def test_cut_shorter_than_40_s(self):
         self.verdict(fc8_case(cut_s=39), 'FC8', 'UNKNOWN', 'not exercised')
 
@@ -837,13 +862,14 @@ class FC8(Case):
 
 # ---- FC-11 ----
 def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fault=False, a_between=False,
-              b_range=(0, 100), lost=0, early_grant=False, a_after=False, first_range=(0, 100), last_late=False):
+              b_range=(0, 100), lost=0, early_grant=False, a_after=False, first_range=(0, 100), last_late=False,
+              b_flags=('dlm',), first_delay=0.25, gap=0.25, err='EAGAIN'):
     """A locks, holds `hold` s, unlocks; w s later locks again; B tries a
     non-blocking lock every 0.25 s (`attempts` times; the one at index
     grant_at is granted); A unlocks; the filer's log is read."""
     h = H()
     h.mount('A', ['dlm'])
-    h.mount('B', ['dlm'])
+    h.mount('B', list(b_flags))
     h.open('A', '/m/k', 1, creat=True)
     h.open('B', '/m/k', 2)
     h.op('A', 'lock', handle=1, range=list(first_range))
@@ -860,7 +886,7 @@ def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fa
     if a_between:
         h.write('A', 1, 'A:2')
     for i in range(attempts):
-        h.wait(0.25)
+        h.wait(first_delay if i == 0 else gap)
         if (last_pending or last_late) and i == attempts - 1:
             t = h.inv('B', 'trylock', handle=2, range=list(b_range))
             if last_late:                     # completes after A's unlock was invoked
@@ -873,7 +899,7 @@ def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fa
         if i == grant_at:
             h.op('B', 'trylock', handle=2, range=list(b_range))
             break
-        h.op('B', 'trylock', 'fail', {'err': 'EAGAIN'}, handle=2, range=list(b_range))
+        h.op('B', 'trylock', 'fail', {'err': err}, handle=2, range=list(b_range))
     if a_after:
         h.write('A', 1, 'A:3')
     h.op('A', 'unlock', handle=1, range=[0, 100])
@@ -912,6 +938,25 @@ class FC11(Case):
 
     def test_another_range_is_not_fc11s(self):
         self.verdict(fc11_case(b_range=(200, 300)), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_B_without_dlm_is_not_fc11s(self):
+        # 6aac8fdb R1: a lock on a mount without -dlm is local; its grant says nothing
+        self.verdict(fc11_case(b_flags=(), grant_at=0), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_B_attempts_must_cover_the_sweep(self):
+        # 6aac8fdb R2: unless one is ok, the first within 0.5 s of A's second lock, at most 0.5 s apart, the last >= 5 s after it
+        for kw in ({'attempts': 1}, {'attempts': 19}, {'first_delay': 0.6}, {'gap': 0.6}):
+            v = fc11_case(**kw).check('FC11')
+            self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), (kw, v))
+            self.assertIn("B's attempts do not cover", ' '.join(v['findings']), kw)
+        self.verdict(fc11_case(attempts=21), 'FC11', 'PASS')
+        self.verdict(fc11_case(attempts=12, gap=0.49), 'FC11', 'PASS')   # the builder adds 2 ms per attempt
+        self.verdict(fc11_case(attempts=2, grant_at=1, gap=0.6), 'FC11', 'FAIL', 'two holders')   # an ok attempt is enough
+
+    def test_only_EAGAIN_or_EACCES_says_held(self):
+        # 6aac8fdb R3
+        self.verdict(fc11_case(err='EIO'), 'FC11', 'UNKNOWN', 'failed with EIO')
+        self.verdict(fc11_case(err='EACCES'), 'FC11', 'PASS')
 
     def test_a_grant_at_the_first_attempt(self):
         self.verdict(fc11_case(grant_at=0), 'FC11', 'FAIL', 'two holders')
