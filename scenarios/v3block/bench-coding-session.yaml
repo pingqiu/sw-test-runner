@@ -126,7 +126,9 @@ env:
   weed_volume_size_mb: "1024"
   weed_volume_max: "0"
   chunk_path: "/bench"
-  lock_dirs_test_only: "true"
+  # A cgroup run is launched under systemd (INVOCATION_ID), where blockvolume
+  # refuses the test-only lock directory: the holders take the host's.
+  lock_dirs_test_only: "false"
   holder_memory_limit_mib: ""
   holder_cpu_profile_dir: ""
   spec_volumes: "v1"

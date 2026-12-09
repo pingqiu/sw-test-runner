@@ -3,6 +3,8 @@ package v3block
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -105,5 +107,68 @@ func TestACgroupRunWithAnUnplacedLaunchIsRefusedAtLoad(t *testing.T) {
 	}
 	if errs := load(fmt.Sprintf(head, "ok") + cg + "      - {action: v3_op_create, node: host, volume: v1}\n"); refused(errs) {
 		t.Errorf("a typed operation in a cgroup run: refused (%v)", errs)
+	}
+}
+
+// A cgroup run is launched under a delegated systemd scope, so every
+// process it starts carries INVOCATION_ID, and blockvolume refuses
+// --volume-lock-dir-test-only under systemd. A scenario that starts a cgroup
+// run with lock_dirs_test_only "true" (its own env, or an -env override,
+// applied before load) is refused at load: each holder start would exit 2.
+// Without a cgroup run, or with "false", it loads. The shipped cgroup-run
+// scenarios load as they are.
+func TestACgroupRunWithTestOnlyLockDirsIsRefusedAtLoad(t *testing.T) {
+	r := tr.NewRegistry()
+	RegisterPack(r)
+	load := func(s *tr.Scenario) []error {
+		t.Helper()
+		return tr.ValidateVars(s, r)
+	}
+	parse := func(y string) *tr.Scenario {
+		t.Helper()
+		s, err := tr.Parse([]byte(y))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	refused := func(errs []error) bool {
+		for _, e := range errs {
+			if strings.Contains(e.Error(), "lock_dirs_test_only") && strings.Contains(e.Error(), "INVOCATION_ID") {
+				return true
+			}
+		}
+		return false
+	}
+	const head = "name: %s\ntimeout: 1m\ntopology: {nodes: {host: {is_local: true}}}\nenv:\n  lock_dirs_test_only: %q\nphases:\n  - name: p\n    actions:\n"
+	cg := "      - {action: v3_cgroup_start, node: host}\n"
+	op := "      - {action: v3_op_create, node: host, volume: v1}\n"
+	for _, c := range []struct {
+		name, lock, steps string
+		want              bool
+	}{
+		{"cgroup run, test-only lock dirs", "true", cg + op, true},
+		{"cgroup run, the host's lock dir", "false", cg + op, false},
+		{"no cgroup run, test-only lock dirs", "true", op, false},
+	} {
+		if got := refused(load(parse(fmt.Sprintf(head, "x", c.lock) + c.steps))); got != c.want {
+			t.Errorf("%s: refused %v, want %v", c.name, got, c.want)
+		}
+	}
+	// The operator's -env override is applied to the scenario's env before
+	// load: an override to "true" is refused, one to "false" loads.
+	s := parse(fmt.Sprintf(head, "x", "false") + cg + op)
+	s.Env["lock_dirs_test_only"] = "true"
+	if !refused(load(s)) {
+		t.Error("an -env override to \"true\" in a cgroup run: not refused")
+	}
+	for _, f := range []string{"soak-24h.yaml", "bench-coding-session.yaml"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "scenarios", "v3block", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := load(parse(string(b))); refused(errs) {
+			t.Errorf("%s as shipped: refused (%v)", f, errs)
+		}
 	}
 }

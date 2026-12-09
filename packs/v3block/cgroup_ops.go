@@ -194,3 +194,25 @@ func cgroupRunPlacesEveryChild(s *tr.Scenario) []error {
 	}
 	return errs
 }
+
+// cgroupRunUsesHostLockDirs refuses, at load, a scenario that starts a
+// cgroup run (v3_cgroup_start) with lock_dirs_test_only "true" in its env
+// (an -env override is applied before load). A cgroup run is launched
+// under a delegated systemd scope, so every process it starts carries
+// INVOCATION_ID, and blockvolume refuses --volume-lock-dir-test-only under
+// systemd: each holder start would exit 2 (invalid_arguments). The run's
+// holders take the host's lock directory instead.
+func cgroupRunUsesHostLockDirs(s *tr.Scenario) []error {
+	if strings.TrimSpace(s.Env["lock_dirs_test_only"]) != "true" {
+		return nil
+	}
+	for _, ph := range s.Phases {
+		for i, act := range ph.Actions {
+			if act.Action == "v3_cgroup_start" {
+				return []error{fmt.Errorf("scenario %q: phase %q, action %d starts a cgroup run with lock_dirs_test_only \"true\": the run is launched under systemd (INVOCATION_ID is set), where blockvolume refuses --volume-lock-dir-test-only, so every holder start would exit 2; set lock_dirs_test_only \"false\" (the host's lock directory)",
+					s.Name, ph.Name, i)}
+			}
+		}
+	}
+	return nil
+}
