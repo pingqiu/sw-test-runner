@@ -1,0 +1,286 @@
+"""The drivers of rows FC-1 to FC-10 (FUSE-CONTRACT r0 section 6), each
+built to meet its row's precondition in FUSE-JUDGE r0 section 3 with a
+margin. Two mounts, A and B. Every row starts by (re)mounting both with
+its flags; paths are /fcN/... under the mounted filer path; every write's
+tag is unique in the run.
+
+P holds the counts and lengths; tests shrink the waits, the rules'
+minimums stay in the judge, not here.
+"""
+SIZE = 4096
+
+ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10']
+
+P = {
+    'reps': {'FC1': 5, 'FC2': 5, 'FC3': 30, 'FC4': 3, 'FC5': 3, 'FC6': 5, 'FC7': 2, 'FC8': 2, 'FC9': 3, 'FC10': 2},
+    'ttl': 60,              # -cacheMetaTtlSec of every mount
+    'fc3_poll_s': 0.05,     # B's reopen interval
+    'fc3_limit_s': 75,      # give up on one repetition (ttl + margin)
+    'fc7_cut_s': 20,        # rule: >= 15
+    'fc8_cut_s': 36,        # rule: >= 30
+    'fc9_cut_s': 10,        # the subscription cut's planned length
+    'fc9_after_s': 2.5,     # rule: >= 2
+    'block_s': 30,          # longest wait for an operation expected to block (B's open/lock under -dlm)
+}
+
+
+class Run:
+    def __init__(self, rec, params=None):
+        self.rec, self.p = rec, dict(P, **(params or {}))
+        self.n = {}
+        self.mounted = set()
+
+    def tag(self, client):
+        self.n[client] = self.n.get(client, 0) + 1
+        return '%s:%d' % (client, self.n[client])
+
+    def mounts(self, flags_a=(), flags_b=None):
+        rec = self.rec
+        for c in sorted(self.mounted):
+            rec.kill(c)
+        rec.fresh_agents()
+        self.mounted = set()
+        for c, fl in (('A', flags_a), ('B', flags_a if flags_b is None else flags_b)):
+            if not rec.mount(c, fl, self.p['ttl']).ok:
+                raise RuntimeError('mount %s did not come up: see recorder.log' % c)
+            self.mounted.add(c)
+
+    def mkdir(self, path):
+        op = self.rec.do('A', 'mkdir', path=path, mode=0o755)
+        if not op.ok and op.result.get('err') != 'EEXIST':
+            raise RuntimeError('mkdir %s: %s' % (path, op.result))
+
+    def create(self, client, path, size=SIZE):
+        """open creat + one whole write + close; the tag written."""
+        rec, t = self.rec, self.tag(client)
+        o = rec.do(client, 'open', path=path, flags=['wr', 'creat'])
+        if o.ok:
+            rec.do(client, 'write', handle=o.result['handle'], tag=t, off=0, len=size)
+            rec.do(client, 'close', handle=o.result['handle'])
+        return t
+
+    def open(self, client, path, flags=('wr',), timeout_s=None):
+        return self.rec.do(client, 'open', timeout_s=timeout_s, path=path, flags=list(flags))
+
+    def h(self, op):
+        return op.result['handle'] if op.ok else None
+
+
+def fc1(r):
+    r.mounts()
+    r.mkdir('/fc1')
+    for i in range(r.p['reps']['FC1']):
+        r.create('A', '/fc1/f%d' % i)
+        r.rec.filer_get('/fc1/f%d' % i)
+
+
+def fc2(r):
+    r.mounts()
+    r.mkdir('/fc2')
+    rec = r.rec
+    for i in range(r.p['reps']['FC2']):
+        path = '/fc2/f%d' % i
+        r.create('A', path)
+        rec.filer_lookup(path)
+        oa, ob = r.open('A', path), r.open('B', path)
+        if not (oa.ok and ob.ok):
+            continue
+        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+        rec.do('B', 'write', handle=r.h(ob), tag=r.tag('B'), off=0, len=SIZE)
+        rec.do('A', 'close', handle=r.h(oa))
+        rec.do('B', 'close', handle=r.h(ob))
+        rec.filer_get(path)
+
+
+def fc3(r):
+    r.mounts()
+    r.mkdir('/fc3')
+    rec = r.rec
+    for i in range(r.p['reps']['FC3']):
+        d = '/fc3/d%d' % i
+        r.mkdir(d)
+        rec.do('B', 'listdir', path=d)
+        path = d + '/n'
+        r.create('A', path)
+        limit = rec.clock.now() + int(r.p['fc3_limit_s'] * 1e9)
+        good = 0
+        while good < 2 and rec.clock.now() < limit:
+            ob = r.open('B', path, ('rd',))
+            if ob.ok:
+                rd = rec.do('B', 'read', handle=r.h(ob), off=0, len=SIZE)
+                rec.do('B', 'close', handle=r.h(ob))
+                if rd.ok and rd.result['segments'] and rd.result['len'] == SIZE and len(rd.result['segments']) == 1:
+                    good += 1
+                    continue
+            rec.sleep(r.p['fc3_poll_s'])
+
+
+def fc4(r):
+    r.mounts()
+    r.mkdir('/fc4')
+    rec = r.rec
+    for i in range(r.p['reps']['FC4']):
+        path = '/fc4/f%d' % i
+        r.create('A', path)
+        ob = r.open('B', path, ('rd',))
+        oa = r.open('A', path)
+        if not (ob.ok and oa.ok):
+            continue
+        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+        rec.do('A', 'close', handle=r.h(oa))
+        for _ in range(3):
+            rec.do('B', 'read', handle=r.h(ob), off=0, len=SIZE)
+            rec.sleep(1)
+        rec.do('B', 'close', handle=r.h(ob))
+
+
+def fc5(r):
+    r.mounts()
+    r.mkdir('/fc5')
+    rec = r.rec
+    for i in range(r.p['reps']['FC5']):
+        path = '/fc5/f%d' % i
+        r.create('A', path)            # the file exists on the filer, so B can remove it
+        oa = r.open('A', path)
+        if not oa.ok:
+            continue
+        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+        rec.do('B', 'unlink', path=path)
+        rec.do('A', 'close', handle=r.h(oa))
+        rec.filer_get(path)
+
+
+def fc6(r):
+    rec = r.rec
+    for i in range(r.p['reps']['FC6']):
+        r.mounts(('writebackCache',), ())
+        r.mkdir('/fc6')
+        path = '/fc6/f%d' % i
+        r.create('A', path)
+        rec.kill('A')
+        r.mounted.discard('A')
+        rec.filer_get(path)
+
+
+def fc7(r):
+    r.mounts(('dlm',))
+    r.mkdir('/fc7')
+    rec = r.rec
+    for i in range(r.p['reps']['FC7']):
+        path = '/fc7/f%d' % i
+        r.create('A', path)
+        rec.filer_lookup(path)
+        oa = r.open('A', path)
+        if not oa.ok:
+            continue
+        t0 = rec.clock.now()
+        if not rec.fault('A', 'cut').ok:
+            continue
+        rec.sleep(r.p['fc7_cut_s'] / 4)
+        ob = r.open('B', path, timeout_s=r.p['block_s'])
+        rest = r.p['fc7_cut_s'] - (rec.clock.now() - t0) / 1e9
+        if rest > 0:
+            rec.sleep(rest)
+        rec.fault('A', 'uncut')
+        rec.wait(ob, r.p['block_s'])
+        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+        if ob.ok:
+            rec.do('B', 'write', handle=r.h(ob), tag=r.tag('B'), off=0, len=SIZE)
+        rec.do('A', 'close', handle=r.h(oa))
+        if ob.ok:
+            rec.do('B', 'close', handle=r.h(ob))
+        rec.filer_get(path)
+
+
+def fc8(r):
+    r.mounts(('dlm',))
+    r.mkdir('/fc8')
+    rec = r.rec
+    rng = [0, SIZE]
+    for i in range(r.p['reps']['FC8']):
+        path = '/fc8/f%d' % i
+        r.create('A', path)
+        oa = r.open('A', path)
+        if not oa.ok or not rec.do('A', 'lock', handle=r.h(oa), range=rng).ok:
+            continue
+        t0 = rec.clock.now()
+        if not rec.fault('A', 'cut').ok:
+            continue
+        rec.sleep(r.p['fc8_cut_s'] / 6)
+        ob = r.open('B', path, timeout_s=r.p['block_s'])
+        lb = rec.start('B', 'lock', handle=r.h(ob), range=rng) if ob.ok else None
+        if lb is not None:
+            rec.wait(lb, r.p['block_s'])
+        rest = r.p['fc8_cut_s'] - (rec.clock.now() - t0) / 1e9
+        if rest > 0:
+            rec.sleep(rest)
+        rec.fault('A', 'uncut')
+        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+        rec.do('A', 'fsync', handle=r.h(oa))
+        rec.do('A', 'unlock', handle=r.h(oa), range=rng)
+        rec.do('A', 'close', handle=r.h(oa))
+        if lb is not None and lb.done.is_set():
+            rec.do('B', 'unlock', handle=r.h(ob), range=rng)
+            rec.do('B', 'close', handle=r.h(ob))
+        rec.fresh_agents()             # a lock still waiting must not hold the next repetition
+
+
+def fc9(r):
+    """Per mechanism (reset, drop), B lists the directory, then B's
+    subscription is cut while B runs nothing; A creates one name and
+    removes another; the subscription is restored; B lists 2.5 s and
+    7.5 s later."""
+    r.mounts()
+    r.mkdir('/fc9')
+    rec = r.rec
+    for mech in ('reset', 'drop'):
+        for i in range(r.p['reps']['FC9']):
+            d = '/fc9/%s%d' % (mech, i)
+            r.mkdir(d)
+            r.create('A', d + '/old1')
+            r.create('A', d + '/old2')
+            rec.do('B', 'listdir', path=d)
+            t0 = rec.clock.now()
+            if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=r.p['fc9_cut_s']).ok:
+                continue
+            r.create('A', d + '/new1')
+            rec.do('A', 'unlink', path=d + '/old1')
+            rest = r.p['fc9_cut_s'] - (rec.clock.now() - t0) / 1e9
+            if rest > 0:
+                rec.sleep(rest)
+            rec.fault('B', 'sub_restore')
+            rec.sleep(r.p['fc9_after_s'])
+            rec.do('B', 'listdir', path=d)
+            rec.sleep(5)
+            rec.do('B', 'listdir', path=d)
+
+
+def fc10(r):
+    r.mounts(('concurrentWriteMerge',))
+    r.mkdir('/fc10')
+    rec = r.rec
+    for i in range(r.p['reps']['FC10']):
+        path = '/fc10/f%d' % i
+        r.create('A', path)
+        oa = r.open('A', path)
+        if not oa.ok:
+            continue
+        rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=SIZE, len=SIZE)
+        rec.do('B', 'chmod', path=path, mode=0o600)
+        rec.do('A', 'close', handle=r.h(oa))
+        rec.filer_get(path)
+        rec.filer_lookup(path)
+
+
+DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
+           'FC10': fc10}
+
+
+def run(rec, rows, params=None):
+    r = Run(rec, params)
+    for row in rows:
+        rec.note('row %s' % row)
+        DRIVERS[row](r)
+    for c in sorted(r.mounted):
+        rec.kill(c)
+    return r

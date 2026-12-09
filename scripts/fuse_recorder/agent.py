@@ -1,0 +1,118 @@
+"""One mount's file-operation agent for the FUSE recorder.
+
+python3 -I agent.py MOUNT_DIR
+
+Started before its mount and never forks, so no other process ever holds
+its FUSE descriptors. It reads one JSON command per line on stdin,
+{"id", "verb", "args"}, runs it under MOUNT_DIR, and answers one line
+{"id", "outcome": "ok"|"fail", "result"}; a failure's result.err is the
+errno name. Paths in args are relative to the mount ("/d/f"). Handle ids
+are the recorder's: an open names the id it is to answer, and later
+commands name it. A command that blocks in the file system blocks this
+agent: the recorder sees no answer, and the operation stays pending.
+"""
+import errno
+import fcntl
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cells  # noqa: E402
+
+OPEN_FLAGS = {'rd': os.O_RDONLY, 'wr': os.O_RDWR, 'creat': os.O_CREAT, 'excl': os.O_EXCL, 'trunc': os.O_TRUNC}
+
+
+class Agent:
+    def __init__(self, root):
+        self.root = root
+        self.fds = {}
+
+    def p(self, path):
+        if not isinstance(path, str) or not path.startswith('/') or '/../' in path + '/':
+            raise ValueError('path %r' % path)
+        return os.path.join(self.root, path.lstrip('/'))
+
+    def fd(self, a):
+        if a.get('handle') not in self.fds:
+            raise ValueError('no handle %r' % a.get('handle'))
+        return self.fds[a['handle']]
+
+    def run(self, verb, a):
+        if verb == 'open':
+            flags = 0
+            for f in a['flags']:
+                flags |= OPEN_FLAGS[f]
+            if a['handle'] in self.fds:
+                raise ValueError('handle %r in use' % a['handle'])
+            self.fds[a['handle']] = os.open(self.p(a['path']), flags, 0o644)
+            return {'handle': a['handle']}
+        if verb == 'write':
+            data, fd, done = cells.encode(a['tag'], a['off'], a['len']), self.fd(a), 0
+            while done < len(data):
+                done += os.pwrite(fd, data[done:], a['off'] + done)
+            return {}
+        if verb == 'read':
+            data = os.pread(self.fd(a), a['len'], a['off'])
+            return {'len': len(data), 'segments': cells.decode(data, a['off'])}
+        if verb == 'fsync':
+            os.fsync(self.fd(a))
+            return {}
+        if verb == 'close':
+            fd = self.fds.pop(a['handle'], None)
+            if fd is None:
+                raise ValueError('no handle %r' % a.get('handle'))
+            os.close(fd)
+            return {}
+        if verb in ('lock', 'unlock'):
+            start, ln = a['range']
+            fcntl.lockf(self.fd(a), fcntl.LOCK_EX if verb == 'lock' else fcntl.LOCK_UN, ln, start)
+            return {}
+        if verb == 'listdir':
+            return {'names': sorted(os.listdir(self.p(a['path'])))}
+        if verb in ('stat', 'lookup'):
+            st = os.lstat(self.p(a['path']))
+            return {'size': st.st_size, 'mode': st.st_mode}
+        if verb == 'unlink':
+            os.unlink(self.p(a['path']))
+            return {}
+        if verb == 'rename':
+            os.rename(self.p(a['path']), self.p(a['to']))
+            return {}
+        if verb == 'rmdir':
+            os.rmdir(self.p(a['path']))
+            return {}
+        if verb == 'chmod':
+            os.chmod(self.p(a['path']), a['mode'])
+            return {}
+        if verb == 'mkdir':
+            os.mkdir(self.p(a['path']), a.get('mode', 0o755))
+            return {}
+        raise ValueError('verb %r' % verb)
+
+    def answer(self, line):
+        msg = json.loads(line)
+        try:
+            res = self.run(msg['verb'], msg.get('args') or {})
+            return {'id': msg['id'], 'outcome': 'ok', 'result': res}
+        except OSError as e:
+            return {'id': msg['id'], 'outcome': 'fail', 'result': {'err': errno.errorcode.get(e.errno, 'E%d' % (e.errno or 0))}}
+        except (ValueError, KeyError, TypeError) as e:
+            # a command the agent cannot run is the recorder's bug, not the file system's answer
+            return {'id': msg['id'], 'outcome': 'bad', 'result': {'detail': '%s: %s' % (type(e).__name__, e)}}
+
+
+def main(argv):
+    if len(argv) != 1 or not os.path.isdir(argv[0]):
+        print('usage: agent.py MOUNT_DIR', file=sys.stderr)
+        return 2
+    ag = Agent(argv[0])
+    for line in sys.stdin:
+        if line.strip():
+            sys.stdout.write(json.dumps(ag.answer(line)) + '\n')
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

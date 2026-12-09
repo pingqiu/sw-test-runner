@@ -1,0 +1,450 @@
+"""The FUSE many-mount recorder: drives several `weed mount` processes on one
+filer path and writes the one history checkers/fuse_mounts.py judges
+(FUSE-JUDGE r0 section 1).
+
+python3 -I recorder.py CONFIG.json OUT_DIR [--rows FC1,FC2,...] [--deadline-s N]
+
+- One clock: every record's mono_ns is this process's monotonic clock. An
+  invocation is stamped before its command is sent; a completion when its
+  answer is read. Overlap is honest: the recorder never orders what it did
+  not wait for.
+- One agent per mount (agent.py), started before any mount: the recorder
+  itself never opens a file under a mount.
+- Mount, kill and faults are operations too. Each command it runs is
+  status-checked: a command that fails is a failed operation (errno name
+  EIO, the command's tail in result.detail), never a silent success.
+- One shared deadline for the whole run. When it passes, or anything
+  raises, the history still ends with its end record; what had no answer
+  stays pending.
+
+CONFIG (JSON):
+  weed            path of the weed binary (absent with "fake")
+  filer           host:port of the filer's HTTP (filer_get, filer_lookup)
+  filer_path      the path every mount mounts
+  mounts          {"A": {"dir": ..., "host": ..., "wrap": [argv prefix]}, ...}
+                  wrap runs the mount in its host (e.g. ip netns exec nsA)
+  Each row gets its own history, OUT_DIR/<row>/history.jsonl, to be
+  judged by that row's checker (fuse_mounts.py --checkers <row>).
+
+  faults          {"cut": argv, "uncut": argv, "sub_cut_reset": argv, "sub_cut_drop": argv,
+                   "sub_restore": argv}, with {mount}, {host}, {filer_host} and
+                  {filer_grpc_port} substituted. sub_cut cuts the mount's path
+                  to the filer's gRPC port only (the volume servers stay
+                  reachable): reset = connections reset (e.g. REJECT with
+                  tcp-reset), drop = packets dropped in silence.
+  filer_grpc_port the filer's gRPC port (default: HTTP port + 10000)
+  mount_timeout_s how long a mount may take to appear in /proc/mounts (60)
+  fake            a directory: no weed at all. Every mount is that
+                  directory, the filer reads it too, faults run their
+                  argv as given (tests use `true`).
+"""
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cells  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore')
+HANDLE_VERBS = ('read', 'write', 'fsync', 'close', 'lock', 'unlock')
+
+
+class Deadline(Exception):
+    pass
+
+
+class RecorderBug(Exception):
+    """A command the agent refused as malformed: the recorder's fault."""
+
+
+class Clock:
+    def now(self):
+        return time.monotonic_ns()
+
+    def sleep(self, s):
+        time.sleep(s)
+
+
+class SkewClock(Clock):
+    """Tests: sleep() moves the clock on without waiting."""
+
+    def __init__(self):
+        self.skew = 0
+
+    def now(self):
+        return time.monotonic_ns() + self.skew
+
+    def sleep(self, s):
+        self.skew += int(s * 1e9)
+
+
+class History:
+    """The history file. Thread-safe: agents' answers are stamped by their
+    reader threads as they arrive."""
+
+    def __init__(self, path, clock, on_record=None):
+        self.fh = open(path, 'w', encoding='utf-8', newline='\n')
+        self.clock, self.lock, self.seq, self.ended = clock, threading.Lock(), 0, False
+        self.on_record = on_record
+
+    def _write(self, r):
+        with self.lock:
+            if self.ended:
+                return None
+            self.seq += 1
+            r['seq'] = self.seq
+            r['mono_ns'] = self.clock.now()
+            self.fh.write(json.dumps(r, sort_keys=True) + '\n')
+            self.fh.flush()
+            seq = self.seq
+        if self.on_record:
+            self.on_record(seq)
+        return seq
+
+    def invoke(self, verb, client, args):
+        r = {'kind': 'invoke', 'op': '%s-%s' % (client or 'filer', verb), 'verb': verb, 'args': args}
+        if client:
+            r['client'] = client
+        return self._write(r)
+
+    def complete(self, of, outcome, result):
+        return self._write({'kind': 'complete', 'of': of, 'outcome': outcome, 'result': result})
+
+    def end(self):
+        with self.lock:
+            if not self.ended:
+                self.seq += 1
+                self.fh.write(json.dumps({'kind': 'end', 'seq': self.seq, 'mono_ns': self.clock.now()}) + '\n')
+                self.ended = True
+                self.fh.close()
+
+
+class Op:
+    def __init__(self, seq, verb=None):
+        self.seq, self.verb, self.done, self.outcome, self.result = seq, verb, threading.Event(), None, None
+
+    ok = property(lambda s: s.outcome == 'ok')
+
+    def finish(self, outcome, result):
+        self.outcome, self.result = outcome, result
+        self.done.set()
+
+
+class Agent:
+    def __init__(self, name, root, hist, log):
+        self.name, self.hist, self.pending, self.lock = name, hist, {}, threading.Lock()
+        self.proc = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'agent.py'), root],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+        self.bug = None
+        self.opened = set()      # handle ids an open of this mount answered
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            msg = json.loads(line)
+            with self.lock:
+                op = self.pending.pop(msg['id'])
+            if msg['outcome'] == 'bad':
+                self.bug = '%s: %s' % (self.name, msg['result']['detail'])
+                op.finish('bad', msg['result'])
+                continue
+            if op.verb == 'open' and msg['outcome'] == 'ok':
+                with self.lock:
+                    self.opened.add(msg['result']['handle'])
+            self.hist.complete(msg['id'], msg['outcome'], msg['result'])
+            op.finish(msg['outcome'], msg['result'])
+
+    def send(self, verb, args, hidden=None):
+        if verb in HANDLE_VERBS:
+            with self.lock:
+                known = args.get('handle') in self.opened
+            if not known:
+                # refused before it is recorded: the history names only handles its opens answered
+                raise RecorderBug('%s %s: handle %r was not answered by an open of %s' % (self.name, verb, args.get('handle'), self.name))
+        seq = self.hist.invoke(verb, self.name, args)
+        if seq is None:
+            raise Deadline('the history has ended')
+        op = Op(seq, verb)
+        with self.lock:
+            self.pending[seq] = op
+        self.proc.stdin.write(json.dumps({'id': seq, 'verb': verb, 'args': dict(args, **(hidden or {}))}) + '\n')
+        self.proc.stdin.flush()
+        return op
+
+    def busy(self):
+        with self.lock:
+            return bool(self.pending)
+
+    def stop(self):
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+
+class Recorder:
+    def __init__(self, cfg, out_dir, clock=None, deadline_s=3600, on_record=None, deadline_ns=None):
+        self.cfg, self.out = cfg, out_dir
+        os.makedirs(out_dir, exist_ok=True)
+        self.clock = clock or Clock()
+        self.deadline = deadline_ns if deadline_ns is not None else self.clock.now() + int(deadline_s * 1e9)
+        self.hist = History(os.path.join(out_dir, 'history.jsonl'), self.clock, on_record)
+        self.log = open(os.path.join(out_dir, 'recorder.log'), 'a', encoding='utf-8')
+        self.fake = cfg.get('fake')
+        self.handles, self.procs, self.agents = 0, {}, {}
+        self.commit = 'fake' if self.fake else self._weed_commit()
+        for name, m in sorted(cfg['mounts'].items()):
+            self.agents[name] = Agent(name, self.fake or m['dir'], self.hist, self.log)
+
+    # --- lifecycle ---
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        for name in list(self.procs):
+            self._kill_proc(name)
+        self.hist.end()
+        for a in self.agents.values():
+            a.stop()
+        self.log.close()
+
+    def note(self, msg):
+        self.log.write('%d %s\n' % (self.clock.now(), msg))
+        self.log.flush()
+
+    def remaining(self):
+        left = (self.deadline - self.clock.now()) / 1e9
+        if left <= 0:
+            raise Deadline('the run deadline passed')
+        return left
+
+    def sleep(self, s):
+        if s > self.remaining():
+            raise Deadline('a %.1f s wait passes the run deadline' % s)
+        self.clock.sleep(s)
+
+    def wait(self, op, timeout_s=None):
+        """Wait for op's answer, by the shared deadline; with timeout_s,
+        give up after that long and leave it pending (op.done not set)."""
+        limit = None if timeout_s is None else self.clock.now() + int(timeout_s * 1e9)
+        while not op.done.is_set():
+            self.remaining()
+            if limit is not None and self.clock.now() >= limit:
+                return op
+            op.done.wait(0.05)
+        if op.outcome == 'bad':
+            raise RecorderBug(op.result.get('detail'))
+        return op
+
+    def fresh_agents(self):
+        """Replace an agent that still waits on an answer: a blocked call
+        would hold every later command. Its pending operations stay
+        pending in the history."""
+        for name, a in sorted(self.agents.items()):
+            if a.busy():
+                self.note('agent %s replaced with operations pending' % name)
+                a.stop()
+                self.agents[name] = Agent(name, self.fake or self.cfg['mounts'][name]['dir'], self.hist, self.log)
+
+    # --- mount operations ---
+    def start(self, client, verb, **args):
+        """Send a file operation; returns at once."""
+        hidden = None
+        if verb == 'open':
+            self.handles += 1
+            hidden = {'handle': self.handles}
+        return self.agents[client].send(verb, args, hidden)
+
+    def do(self, client, verb, timeout_s=None, **args):
+        return self.wait(self.start(client, verb, **args), timeout_s)
+
+    def _cmd(self, seq, argv, timeout_s):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=min(timeout_s, self.remaining()))
+        except subprocess.TimeoutExpired:
+            return self._done(seq, 'fail', {'err': 'ETIMEDOUT', 'detail': ' '.join(argv)})
+        except OSError as e:
+            return self._done(seq, 'fail', {'err': 'EIO', 'detail': '%s: %s' % (argv[0], e)})
+        self.note('cmd %s rc=%d %s' % (argv, r.returncode, (r.stdout + r.stderr)[-400:]))
+        if r.returncode != 0:
+            return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'rc=%d %s' % (r.returncode, (r.stderr or r.stdout)[-200:])})
+        return self._done(seq, 'ok', {})
+
+    def _done(self, seq, outcome, result):
+        self.hist.complete(seq, outcome, result)
+        op = Op(seq)
+        op.finish(outcome, result)
+        return op
+
+    def mount(self, client, flags=(), ttl=60):
+        m = self.cfg['mounts'][client]
+        seq = self.hist.invoke('mount', client, {'flags': list(flags), 'weed_commit': self.commit,
+                                                 'cache_meta_ttl_sec': ttl, 'host': m.get('host', client)})
+        if self.fake:
+            return self._done(seq, 'ok', {})
+        argv = list(m.get('wrap', [])) + [self.cfg['weed'], 'mount', '-filer=' + self.cfg['filer'], '-dir=' + m['dir'],
+                                          '-filer.path=' + self.cfg['filer_path'], '-cacheMetaTtlSec=%d' % ttl]
+        argv += ['-' + f for f in flags]
+        logf = open(os.path.join(self.out, 'mount-%s.log' % client), 'a')
+        self.note('mount %s: %s' % (client, argv))
+        self.procs[client] = subprocess.Popen(argv, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                              start_new_session=True)
+        wait_s = self.cfg.get('mount_timeout_s', 60)
+        limit = self.clock.now() + int(min(wait_s, self.remaining()) * 1e9)
+        while self.clock.now() < limit:
+            if self.procs[client].poll() is not None:
+                return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'weed mount exited %d' % self.procs[client].returncode})
+            if mounted(m['dir']):
+                return self._done(seq, 'ok', {})
+            time.sleep(0.2)
+        self._kill_proc(client)
+        return self._done(seq, 'fail', {'err': 'ETIMEDOUT', 'detail': 'not mounted in %s s' % wait_s})
+
+    def _kill_proc(self, client):
+        p = self.procs.pop(client, None)
+        if p is None:
+            return 'not running'
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait(timeout=30)
+        d = self.cfg['mounts'][client]['dir']
+        r = subprocess.run(['fusermount', '-uz', d], capture_output=True, text=True)
+        if r.returncode != 0 and mounted(d):
+            return 'fusermount -uz %s: rc=%d %s' % (d, r.returncode, r.stderr[-200:])
+        return None
+
+    def kill(self, client):
+        seq = self.hist.invoke('kill', client, {})
+        if self.fake:
+            return self._done(seq, 'ok', {})
+        err = self._kill_proc(client)
+        return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', {})
+
+    def fault(self, client, verb, mechanism=None, length_s=None):
+        """cut, uncut, sub_restore; sub_cut with its mechanism (reset or
+        drop) and planned length, both recorded."""
+        assert verb in FAULTS
+        m = self.cfg['mounts'][client]
+        args, key = {}, verb
+        if verb == 'sub_cut':
+            assert mechanism in ('reset', 'drop') and length_s is not None
+            args, key = {'mechanism': mechanism, 'length_s': length_s}, 'sub_cut_' + mechanism
+        seq = self.hist.invoke(verb, client, args)
+        host, _, port = self.cfg.get('filer', ':8888').partition(':')
+        sub = {'mount': client, 'host': m.get('host', client), 'filer_host': host,
+               'filer_grpc_port': str(self.cfg.get('filer_grpc_port', int(port or 8888) + 10000))}
+        argv = [a.format(**sub) for a in self.cfg['faults'][key]]
+        return self._cmd(seq, argv, 60)
+
+    # --- the filer, asked directly ---
+    def filer_get(self, path):
+        seq = self.hist.invoke('filer_get', None, {'path': path})
+        try:
+            data = self._filer_read(path)
+        except FileNotFoundError:
+            return self._done(seq, 'fail', {'err': 'ENOENT'})
+        except OSError as e:
+            return self._done(seq, 'fail', {'err': 'EIO', 'detail': str(e)[-200:]})
+        return self._done(seq, 'ok', {'len': len(data), 'segments': cells.decode(data)})
+
+    def filer_lookup(self, path):
+        seq = self.hist.invoke('filer_lookup', None, {'path': path})
+        try:
+            meta = self._filer_meta(path)
+        except FileNotFoundError:
+            return self._done(seq, 'fail', {'err': 'ENOENT'})
+        except (OSError, ValueError) as e:
+            return self._done(seq, 'fail', {'err': 'EIO', 'detail': str(e)[-200:]})
+        return self._done(seq, 'ok', meta)
+
+    def _url(self, path, query=''):
+        full = self.cfg['filer_path'].rstrip('/') + path
+        return 'http://%s%s%s' % (self.cfg['filer'], urllib.parse.quote(full), query)
+
+    def _filer_read(self, path):
+        if self.fake:
+            with open(os.path.join(self.fake, path.lstrip('/')), 'rb') as f:
+                return f.read()
+        try:
+            with urllib.request.urlopen(self._url(path), timeout=min(30, self.remaining())) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise FileNotFoundError(path)
+            raise OSError('HTTP %d' % e.code)
+
+    def _filer_meta(self, path):
+        if self.fake:
+            st = os.lstat(os.path.join(self.fake, path.lstrip('/')))
+            return {'size': st.st_size, 'mode': st.st_mode}
+        try:
+            with urllib.request.urlopen(self._url(path, '?metadata=true'), timeout=min(30, self.remaining())) as r:
+                e = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise FileNotFoundError(path)
+            raise OSError('HTTP %d' % e.code)
+        return {'size': e.get('FileSize', 0), 'mode': e.get('Mode', 0)}
+
+    def _weed_commit(self):
+        r = subprocess.run([self.cfg['weed'], 'version'], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0 or not r.stdout.strip():
+            raise RuntimeError('weed version: rc=%d %s' % (r.returncode, r.stderr[-200:]))
+        return r.stdout.strip().splitlines()[0]
+
+
+def mounted(d):
+    d = os.path.realpath(d)
+    with open('/proc/mounts') as f:
+        return any(ln.split()[1] == d and ln.split()[2].startswith('fuse') for ln in f if len(ln.split()) > 2)
+
+
+def main(argv):
+    import scenarios
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    ap.add_argument('config')
+    ap.add_argument('out_dir')
+    ap.add_argument('--rows', default=','.join(scenarios.ROWS))
+    ap.add_argument('--deadline-s', type=float, default=3600)
+    a = ap.parse_args(argv)
+    with open(a.config, encoding='utf-8') as f:
+        cfg = json.load(f)
+    rows = [r.strip() for r in a.rows.split(',') if r.strip()]
+    bad = [r for r in rows if r not in scenarios.ROWS]
+    if not rows or bad:
+        print('recorder: unknown or empty --rows: %s' % (bad or a.rows), file=sys.stderr)
+        return 2
+    # one history per row (OUT_DIR/FCn/history.jsonl), judged by that row's checker: a case built for one row is
+    # not judged by another (FC5's unlink before A's close, FC10's append, would be judged by FC1)
+    clock = Clock()
+    deadline = clock.now() + int(a.deadline_s * 1e9)
+    for row in rows:
+        out = os.path.join(a.out_dir, row)
+        with Recorder(cfg, out, clock=clock, deadline_ns=deadline) as rec:
+            try:
+                scenarios.run(rec, [row])
+            except (Deadline, RecorderBug) as e:
+                rec.note('stopped: %s: %s' % (type(e).__name__, e))
+                print('recorder: %s stopped: %s' % (row, e), file=sys.stderr)
+                return 1
+        print(os.path.join(out, 'history.jsonl'))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
