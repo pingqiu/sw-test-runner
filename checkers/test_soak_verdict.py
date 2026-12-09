@@ -595,7 +595,7 @@ class V4Teardown(unittest.TestCase):
         r = Run()
         for x in r.recs:
             if x.get('verb') == 'cgroup_end':
-                x['result'] = {k: w for k, w in x['result'].items() if not k.startswith('op_leaf')}
+                x['result'] = {k: w for k, w in x['result'].items() if k not in ('op_leaves', 'op_leaf_ends', 'op_leaves_left')}
         cases.append(('no account', r, 'op_leaves_left'))
         r = Run()
         drop = next(x for x in r.recs if x.get('verb') == 'op_leaf_end')
@@ -651,7 +651,7 @@ class V4Teardown(unittest.TestCase):
         r.recs = [x for x in r.recs if x.get('verb') != 'op_leaf_end']
         for x in r.recs:
             if x.get('verb') == 'cgroup_end':
-                x['result'] = {k: w for k, w in x['result'].items() if not k.startswith('op_leaf')}
+                x['result'] = {k: w for k, w in x['result'].items() if k not in ('op_leaves', 'op_leaf_ends', 'op_leaves_left')}
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
 

@@ -143,7 +143,12 @@ Validity conditions (the soak model's text, then how it is read here):
       so in V4's daemon_leaf field, unless --require-daemon-leaf (the live
       soak's) makes the proof required: then exactly one leaf is named, and
       its end is ok, settled, empty, of that leaf and recorded after the
-      start that named it.
+      start that named it. And the operation leaves (each typed
+      operation's command in a leaf of its own), under the same flag or
+      once the cgroup end carries their account or an end is recorded: the
+      last cgroup_end carries op_leaves, op_leaf_ends and op_leaves_left,
+      and one op_leaf_end per end (else not shown); none left, every leaf
+      ended, every end ok and, at rc, with nothing killed (else not met).
   V5  Typed observation. Every terminal state the run observes is typed;
       untyped terminal states above the declared share (--untyped-share)
       make the run UNKNOWN. The terminal states counted: every unit_restart
@@ -409,6 +414,9 @@ CGROUP_END_VERB = 'cgroup_end'
 # and that leaf's end after the ownership teardown.
 CGROUP_START_VERB = 'cgroup_start'
 CGROUP_DAEMONS_END_VERB = 'cgroup_daemons_end'
+# One typed operation's leaf ended (at its rc, its deadline or a failed
+# launch): the runner places each operation's command in a leaf of its own.
+OP_LEAF_END_VERB = 'op_leaf_end'
 # The product's answer that the chunk store has no space (result.code), and
 # how long after the first one the run may go on: the filer's metadata path
 # stalls some 16 minutes after the store fills.
@@ -441,6 +449,7 @@ class Reading:
         self.cgroup_ends = []         # cgroup_end records (the owned cgroup proof)
         self.cgroup_starts = []       # cgroup_start records (the daemon leaf they name)
         self.daemons_ends = []        # cgroup_daemons_end records (the daemon leaf's end)
+        self.op_leaf_ends = []        # op_leaf_end records (each operation leaf's end)
         self.ident_all = {}           # (sample kind, field, value) -> the seconds of every sample naming it (IDENT_FIELDS)
         self.ident_read = {}          # (sample kind, field, value) -> the seconds of its readable samples
         self.v2_targets = {}          # seq -> the target a product invoke names (args.name: the snapshot, for a delete)
@@ -516,6 +525,8 @@ class Reading:
                 self.cgroup_starts.append(r)
             if verb == CGROUP_DAEMONS_END_VERB:
                 self.daemons_ends.append(r)
+            if verb == OP_LEAF_END_VERB:
+                self.op_leaf_ends.append(r)
             if verb == SAMPLE_VERB and sec is not None:
                 k = res.get('kind')
                 s = self.series.setdefault(k, set())
@@ -1216,6 +1227,45 @@ def judge_v4(start_rcs, teardown_rcs, reasons, rd=None, require_daemon_leaf=Fals
                     failed = True
                     f.append("%s seq %s: %s: the run's daemons are not shown cleared (the next run is INVALID until it is cleaned)"
                              % (CGROUP_DAEMONS_END_VERB, r.get('seq'), '; '.join(why)))
+    # The operation leaves (each typed operation's command in a leaf of its
+    # own, ended at its rc or its deadline). Required under the live soak's
+    # flag, or once the cgroup end carries the account or an end is
+    # recorded: the last cgroup_end carries the account (op_leaves,
+    # op_leaf_ends, op_leaves_left) and one op_leaf_end per end it counts
+    # (else not shown); no leaf is left, every leaf made is ended, and
+    # every end is ok and, at rc, killed nothing (a straggler that outlived
+    # its command), else not met. A kill at the deadline is the
+    # operation's own unknown: not V4's.
+    if rd is not None and not rd.parse_error:
+        last = rd.cgroup_ends[-1] if rd.cgroup_ends else None
+        lres = last.get('result') if last is not None and isinstance(last.get('result'), dict) else {}
+        if require_daemon_leaf or 'op_leaves_left' in lres or rd.op_leaf_ends:
+            made, ended_n, left = lres.get('op_leaves'), lres.get('op_leaf_ends'), lres.get('op_leaves_left', _ABSENT)
+            if last is None or left is _ABSENT or not _int(made) or not _int(ended_n):
+                missing = True
+                f.append("no %s carries the operation leaves' account (op_leaves, op_leaf_ends, op_leaves_left): "
+                         "the typed operations' leaves are not shown ended" % CGROUP_END_VERB)
+            else:
+                if left not in (None, []):
+                    failed = True
+                    f.append("%s seq %s: operation leaves still held at the run's end %r" % (CGROUP_END_VERB, last.get('seq'), left))
+                if ended_n != made:
+                    failed = True
+                    f.append('%s seq %s: %d ends of %d operation leaves made' % (CGROUP_END_VERB, last.get('seq'), ended_n, made))
+                if len(rd.op_leaf_ends) < ended_n:
+                    missing = True
+                    f.append('%d %s record(s) for the %d ends %s counts: an end is not shown'
+                             % (len(rd.op_leaf_ends), OP_LEAF_END_VERB, ended_n, CGROUP_END_VERB))
+            for r in rd.op_leaf_ends:
+                res = r.get('result') if isinstance(r.get('result'), dict) else {}
+                why = []
+                if res.get('outcome') != 'ok':
+                    why.append('outcome %r%s' % (res.get('outcome'), (' (%s)' % res['reason']) if res.get('reason') else ''))
+                if res.get('at') == 'rc' and res.get('killed') != 0:
+                    why.append('killed %s at rc %r: a process outlived its command' % (res.get('killed'), res.get('killed_procs')))
+                if why:
+                    failed = True
+                    f.append('%s seq %s (%s): %s' % (OP_LEAF_END_VERB, r.get('seq'), res.get('leaf'), '; '.join(why)))
     for role, files in (('start', start_rcs), ('teardown', teardown_rcs)):
         if not files:
             missing = True

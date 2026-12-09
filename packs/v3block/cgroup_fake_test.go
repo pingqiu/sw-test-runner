@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 // fakeCgroups is an injected cgroup v2 filesystem for the tests that run
@@ -120,6 +122,11 @@ func cgroupDaemonsForget() {
 	}
 	cgroupDaemons.Unlock()
 	os.Unsetenv(cgroupDaemonEnv)
+	// The operation leaves' maker and account are the run's too.
+	declared.SetOpLeaves(nil)
+	cgroupOps.Lock()
+	cgroupOps.record, cgroupOps.stops = nil, nil
+	cgroupOps.Unlock()
 }
 
 // leafFault is one leaf's injected fault.

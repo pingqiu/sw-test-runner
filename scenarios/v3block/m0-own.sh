@@ -187,6 +187,7 @@ daemon_leaf() {
   local cg=${SWT_DAEMON_CGROUP:-}
   [ -n "$cg" ] || return 0
   case "$cg" in /sys/fs/cgroup/*) ;; *) echo "the daemon leaf $cg is not below /sys/fs/cgroup"; return 1 ;; esac
+  [ -z "${OWN_TEST_LEAF_DELAY:-}" ] || sleep "$OWN_TEST_LEAF_DELAY"
   echo "$BASHPID" 2> /dev/null > "$cg/cgroup.procs" || { echo "this shell cannot be moved into the daemon leaf $cg"; return 1; }
   [ "$(sed -n 's/^0:://p' "/proc/$BASHPID/cgroup" 2> /dev/null)" = "${cg#/sys/fs/cgroup}" ] || { echo "this shell is not in the daemon leaf $cg after its move"; return 1; }
 }
@@ -416,7 +417,14 @@ pause)
   # clock and a builtin read: no fork in between), so "alive" proves the
   # process ran after C.
   # Stopped or traced (T, t), a zombie or dead (Z, X) is not running: "unseen".
-  "$launcher" bash -c 'pid=$1 st=$2 bound=$3 proc=$4 ack=$5
+  # The helper outlives this call: in a cgroup run it is born in the
+  # daemon leaf (this subshell moves there first; a refused move answers
+  # "refused WHY" and stops nothing), and it is recorded in the ledger as
+  # pause-helper, so the teardown ends it after the processes it pauses.
+  ( daemon_leaf > "$ack.why" || { why=$(cat "$ack.why"); rm -f "$ack.why"; printf 'refused %s
+' "$why" > "$ack.tmp" && mv "$ack.tmp" "$ack"; exit 0; }
+  rm -f "$ack.why"
+  exec "$launcher" bash -c 'pid=$1 st=$2 bound=$3 proc=$4 ack=$5
     startof() { local s; s=$(cat "$proc/$pid/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "${20}"; }
     alive() { local s; read -r s < "$proc/$pid/stat" 2> /dev/null || return 1; s=${s##*) }; set -- $s; [ "${20:-}" = "$st" ] && case "$1" in Z|X|T|t) false ;; *) true ;; esac; }
     say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
@@ -430,7 +438,9 @@ pause)
       if alive; then cont "continued $c alive"; else cont "continued $c unseen"; fi
     else
       cont "gone"
-    fi' _ "$pid" "$st" "$bound" "$PROC" "$ack" > /dev/null 2>&1 < /dev/null &
+    fi' _ "$pid" "$st" "$bound" "$PROC" "$ack" ) > /dev/null 2>&1 < /dev/null &
+  hp=$!
+  hst=$(start_of "$hp") && echo "$hp $hst pause-helper" >> "$w/owned"
   sleep "${OWN_ACK_DELAY:-0}"
   i=0
   while [ ! -e "$ack" ] && [ "$i" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do
@@ -708,7 +718,9 @@ cut)
   nsid=$(ns_recorded "$w" "$ns")
   nsfile=${OWN_NETNS_DIR:-/var/run/netns}/$ns
   rcpt="$w/log/cut-failsafe.$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n').armed"
-  fpid=$(setsid python3 -c 'import os,subprocess,sys,time
+  # The fail-safe outlives this call: in a cgroup run it is forked from a
+  # shell already in the daemon leaf (a refused move adds no cut).
+  fpid=$(daemon_leaf > "$rcpt.why" || exit 97; rm -f "$rcpt.why"; setsid python3 -c 'import os,subprocess,sys,time
 if os.environ.get("OWN_TEST_FAILSAFE_FAIL"):
     sys.exit(1)
 fd = os.open(sys.argv[5], os.O_RDONLY)
@@ -720,7 +732,9 @@ with open(r + ".tmp", "w") as f:
     f.write("%d\n" % os.getpid())
 os.rename(r + ".tmp", r)
 time.sleep(int(sys.argv[1]))
-subprocess.run(["nsenter", "--net=/proc/self/fd/%d" % fd, "nft", "delete", "table", "inet", sys.argv[3]], pass_fds=(fd,))' "$fsec" "$ns" "$table" "$rcpt" "$nsfile" "$nsid" > /dev/null 2>&1 < /dev/null & echo $!)
+subprocess.run(["nsenter", "--net=/proc/self/fd/%d" % fd, "nft", "delete", "table", "inet", sys.argv[3]], pass_fds=(fd,))' "$fsec" "$ns" "$table" "$rcpt" "$nsfile" "$nsid" > /dev/null 2>&1 < /dev/null & echo $!) || {
+    why=$(cat "$rcpt.why" 2> /dev/null); rm -f "$rcpt.why"
+    cut_json refused "the fail-safe cannot be placed in the daemon leaf: ${why:-unknown}: no cut added"; exit 2; }
   fst=$(start_of "$fpid") && echo "$fpid $fst cut-failsafe" >> "$w/owned" || {
     kill "$fpid" 2> /dev/null; fpid=0; cut_json refused "the fail-safe could not be armed and recorded: no cut added"; exit 2; }
   for i in $(seq 1 100); do [ -s "$rcpt" ] && break; [ "$(proc_state "$fpid" "$fst")" = running ] || break; sleep 0.05; done
@@ -1146,6 +1160,7 @@ teardown)
       unreadable) echo "m0-own: identity of $name (pid $pid) unreadable: not certified" >&2; rc=1; return ;;
     esac
     kill "$pid" 2>/dev/null
+    kill -CONT "$pid" 2>/dev/null
     for i in $(seq 1 60); do [ "$(proc_state "$pid" "$st")" = running ] || break; sleep 0.5; done
     [ "$(proc_state "$pid" "$st")" = running ] && kill -9 "$pid" 2>/dev/null && sleep 1
     case "$(proc_state "$pid" "$st")" in
@@ -1158,9 +1173,13 @@ teardown)
   # and every controller of this run is certified gone: until then another
   # run must not take the slots (or the host, for an exclusive run).
   holders=()
+  # A pause helper is ended after the processes it pauses (a paused process
+  # is ended by the stop below, which also continues it).
+  helpers=()
   while read -r pid st name; do
     [ -n "$pid" ] || continue
     [ "$name" = claim-holder ] && { holders+=("$pid $st"); continue; }
+    [ "$name" = pause-helper ] && { helpers+=("$pid $st"); continue; }
     if [ "$units_known" = 0 ]; then
       echo "m0-own: $name (pid $pid) not signalled: this run's units are not known, so its unit may start it again" >&2; rc=1; continue
     fi
@@ -1171,6 +1190,10 @@ teardown)
     esac
     stop_owned "$pid" "$st" "$name"
   done <<< "$list"
+  for hl in "${helpers[@]}"; do
+    read -r hp hs <<< "$hl"
+    stop_owned "$hp" "$hs" pause-helper
+  done
   # The kernel removes a deleted controller asynchronously: wait (bounded)
   # until none of this run's prefix is left before calling one a leftover.
   left=""
