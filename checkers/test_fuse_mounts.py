@@ -854,20 +854,25 @@ class FC9(Case):
 
 
 # ---- FC-10 ----
-def fc10_case(arm='before', flags=(), close='ok', seen=None, mode=0o600, chmod='ok', other=None, path='/m/x'):
-    """A creates the file (A:1), opens it for append and writes A:2 after
-    it; B chmods to 0600 before or after A's close; then filer_get and
-    filer_lookup."""
+def fc10_case(arm='before', flags=(), close='ok', seen=None, mode=0o600, chmod='ok', other=None, path='/m/x',
+              b_flags=None, pre=0o644, chmod_before_write=False):
+    """A creates the file (A:1), the filer shows its mode (pre), A opens it
+    for append and writes A:2 after it; B chmods to 0600 before or after
+    A's close; then filer_get and filer_lookup."""
     h = H()
     h.mount('A', flags)
-    h.mount('B', flags)
+    h.mount('B', flags if b_flags is None else b_flags)
     h.open('A', path, 1, creat=True)
     h.write('A', 1, 'A:1')
     h.close('A', 1)
+    if pre is not None:
+        h.op(None, 'filer_lookup', result={'size': L, 'mode': pre}, path=path)
     h.op('A', 'open', result={'handle': 2}, path=path, flags=['wr', 'append'])
-    h.write('A', 2, 'A:2', off=L)
     ch = lambda: h.op('B', 'chmod', chmod, {'err': 'EAGAIN'} if chmod == 'fail' else None, path=path, mode=0o600)
-    if arm == 'before':
+    if chmod_before_write:
+        ch()
+    h.write('A', 2, 'A:2', off=L)
+    if arm == 'before' and not chmod_before_write:
         ch()
     if other:
         other(h)
@@ -906,6 +911,18 @@ class FC10(Case):
                 r['args']['flags'] = ['wr']
         self.assertEqual(self.verdict(h, 'FC10', 'UNKNOWN', 'not exercised')['cases'], 0)
 
+    def test_preconditions_made_exact_are_not_cases(self):
+        # FUSE-JUDGE r1 at 09:58Z: the chmod after A's write; both mounts carry exactly the arm's flags;
+        # a filer_lookup before A's open shows a mode other than m
+        for name, h in [('chmod before the write', fc10_case(chmod_before_write=True)),
+                        ('writebackCache on both', fc10_case(flags=('writebackCache',))),
+                        ('merge and dlm', fc10_case(flags=('concurrentWriteMerge', 'dlm'))),
+                        ('B without the merge flag', fc10_case(flags=('concurrentWriteMerge',), b_flags=())),
+                        ('no lookup before the open', fc10_case(pre=None)),
+                        ('the mode already m', fc10_case(pre=0o600))]:
+            v = h.check('FC10')
+            self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), (name, v))
+
     def test_a_failed_chmod_is_not_a_case(self):
         v = self.verdict(fc10_case(chmod='fail'), 'FC10', 'UNKNOWN', 'not exercised')
         self.assertEqual(v['cases'], 0)
@@ -942,6 +959,7 @@ class FC10(Case):
             h.open('A', p, 10 * i + 1, creat=True)
             h.write('A', 10 * i + 1, 'A:%d' % (10 * i + 1))
             h.close('A', 10 * i + 1)
+            h.op(None, 'filer_lookup', result={'size': L, 'mode': 0o644}, path=p)
             h.op('A', 'open', result={'handle': 10 * i + 2}, path=p, flags=['wr', 'append'])
             h.write('A', 10 * i + 2, 'A:%d' % (10 * i + 2), off=L)
             ch = lambda: h.op('B', 'chmod', path=p, mode=0o600)

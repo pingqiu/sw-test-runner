@@ -290,9 +290,10 @@ def fc10_chmod(r, path):
 
 def fc10(r):
     """FUSE-JUDGE r1 FC-10: in each mode (default, -concurrentWriteMerge) and
-    arm (B's chmod before A's close, or right after it): A creates the file,
-    opens it for append and writes one tag after the old content; B chmods;
-    A closes; then filer_get and filer_lookup."""
+    arm (B's chmod before A's close, or right after it): A creates the file
+    (0644 under the default umask), the filer's mode is read, A opens it for
+    append and writes one tag after the old content; B chmods to 0600 after
+    that write; A closes; then filer_get and filer_lookup."""
     rec = r.rec
     for mode in ((), ('concurrentWriteMerge',)):
         r.mounts(mode)
@@ -301,6 +302,7 @@ def fc10(r):
             for i in range(r.p['reps']['FC10']):
                 path = '/fc10/%s-%s-%d' % ('merge' if mode else 'default', arm, i)
                 r.create('A', path)
+                rec.filer_lookup(path)      # the mode before the chmod: a chmod that changes nothing proves nothing
                 oa = r.open('A', path, ('wr', 'append'))
                 if not oa.ok:
                     continue

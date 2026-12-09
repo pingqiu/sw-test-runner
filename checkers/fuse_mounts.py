@@ -834,8 +834,12 @@ FC10_ARMS = [(arm, mode) for mode in ('default', 'concurrentWriteMerge') for arm
 
 def fc10_cases(h):
     """Each FC-10 case: (arm, mode, A's append handle, its close, B's chmod,
-    the old tag), for A's handles opened for append with one write. A
-    chmod that failed, or overlaps A's close, is not a case."""
+    the old tag), for A's handles opened for append with one write. Not a
+    case: a chmod that failed, overlaps A's close, or was invoked before
+    A's write completed; mounts that do not both carry exactly the arm's
+    flags (none, or concurrentWriteMerge alone); no ok filer_lookup before
+    A's open showing a mode other than the chmod's (a chmod that changes
+    nothing proves nothing)."""
     out = []
     for c in closes(h):
         hd = h.handle_of(c)
@@ -847,13 +851,17 @@ def fc10_cases(h):
         prev = [x for x in closes(h) if x.ok and x is not c and h.handle_of(x)['open'].path == path and before(x, op)]
         old = whole_writer(h, h.handle_of(prev[-1]), prev[-1]) if prev else None
         fl = h.flags(c.client, c)
+        pre = [o for o in h.ops if o.verb == 'filer_lookup' and o.path == path and before(o, op)]
         for ch in h.ops:
-            if ch.verb != 'chmod' or ch.client == c.client or ch.path != path or not before(op, ch) or not ch.ok:
+            if ch.verb != 'chmod' or ch.client == c.client or ch.path != path or not before(ws[0], ch) or not ch.ok:
                 continue
             arm = 'before' if before(ch, c) else 'after' if before(c, ch) else None
-            if arm is None or fl is None or old in (None, 'unsure'):
+            fb = h.flags(ch.client, ch)
+            if arm is None or fl is None or old in (None, 'unsure') or fl != fb or fl not in (set(), {'concurrentWriteMerge'}):
                 continue
-            out.append((arm, 'concurrentWriteMerge' if 'concurrentWriteMerge' in fl else 'default', hd, c, ch, old))
+            if not pre or not pre[-1].ok or (pre[-1].res['mode'] & 0o7777) == ch.args['mode']:
+                continue
+            out.append((arm, 'concurrentWriteMerge' if fl else 'default', hd, c, ch, old))
     return out
 
 
