@@ -306,7 +306,9 @@ env:
   sample_interval_seconds: "60"
   sample_duration_seconds: "97200"
   chunk_path: "/soak"
-  lock_dirs_test_only: "true"
+  # A cgroup run is launched under systemd (INVOCATION_ID), where blockvolume
+  # refuses the test-only lock directory: the holders take the host's.
+  lock_dirs_test_only: "false"
   workspace: "repo"
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
