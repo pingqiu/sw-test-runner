@@ -1,0 +1,2 @@
+mode	package	seconds	source
+full	./packs/v3block	1950	measured: the WSL guard's row (scripts/gotest-durations.tsv), the largest of four whole-package runs on WSL, 2026-12
