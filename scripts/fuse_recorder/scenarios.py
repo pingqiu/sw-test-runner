@@ -23,6 +23,8 @@ P = {
     'fc9_after_s': 2.5,     # rule: >= 2
     'fc9_poll_s': 0.25,     # B's listing interval after the restore (or, in the control, after A's changes)
     'fc9_poll_max_s': 20,   # B stops listing a directory after this long
+    'b_list_poll_s': 0.25,  # FC3/FC9: B's listing interval until it shows the directory before the case
+    'b_list_max_s': 30,     # FC3/FC9: B stops waiting for that listing after this long
     'block_s': 30,          # longest wait for an operation expected to block (B's open/lock under -dlm)
 }
 
@@ -95,6 +97,23 @@ def fc2(r):
         rec.filer_get(path)
 
 
+def b_lists(r, d, names):
+    """B lists d every b_list_poll_s until the listing is ok and shows
+    exactly names, for up to b_list_max_s. A new directory, or a change
+    made right after a cut, reaches B's mount over its metadata
+    subscription: listing at once can answer ENOENT or the earlier names,
+    and then no case meets its precondition."""
+    rec = r.rec
+    limit = rec.clock.now() + int(r.p['b_list_max_s'] * 1e9)
+    while True:
+        ls = rec.do('B', 'listdir', path=d)
+        if ls.ok and sorted(ls.result.get('names') or []) == sorted(names):
+            return
+        if rec.clock.now() >= limit:
+            return
+        rec.sleep(r.p['b_list_poll_s'])
+
+
 def fc3(r):
     """Two arms: plain, then delayed, every repetition of which runs under
     one sub_delay window of B opened before its first listdir."""
@@ -107,7 +126,7 @@ def fc3(r):
         for i in range(r.p['reps']['FC3']):
             d = '/fc3/%s%d' % (arm, i)
             r.mkdir(d)
-            rec.do('B', 'listdir', path=d)
+            b_lists(r, d, [])
             path = d + '/n'
             r.create('A', path)
             limit = rec.clock.now() + int(r.p['fc3_limit_s'] * 1e9)
@@ -267,7 +286,7 @@ def fc9(r):
             r.mkdir(d)
             r.create('A', d + '/old1')
             r.create('A', d + '/old2')
-            rec.do('B', 'listdir', path=d)
+            b_lists(r, d, ['old1', 'old2'])
             t0 = rec.clock.now()
             if not rec.fault('B', 'sub_cut', mechanism=mech, length_s=length).ok:
                 continue
