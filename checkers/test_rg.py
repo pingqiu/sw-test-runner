@@ -1223,7 +1223,8 @@ class RGConserved(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(setattr, hc, 'HOLDER_LOGS', getattr(hc, 'HOLDER_LOGS', None))
 
-    def history(self, hours=8, extra_at=None, missing_at=None, maint='0', snapshot_every=1, logs=True, delete_at=None, uploaded=3, flat_at=None):
+    def history(self, hours=8, extra_at=None, missing_at=None, maint='0', snapshot_every=1, logs=True, delete_at=None, uploaded=3, flat_at=None, changed=True, retain=False,
+                per_retain=0, receipts_before=0):
         """sv: attached with the pass off (maint), each 5 min tick one
         session snapshot (a receipt) and one cut-phase line logged a minute
         before the sample (uploaded + 1 root + 1 segment); its listed
@@ -1233,7 +1234,8 @@ class RGConserved(unittest.TestCase):
         window's growth: the count falls); flat_at: that hour's sample no
         higher than the one before (no receipt of its snapshot)."""
         ticks = int(hours * 12)
-        grow = uploaded + 2 + (1 if snapshot_every else 0)
+        manifest = 1 if changed else 0   # a root and a segment per changed image
+        grow = uploaded + 2 * manifest + (1 if snapshot_every else 0) + (per_retain if retain else 0)
 
         def objects(t):
             i = int(round(t * 12))
@@ -1249,19 +1251,23 @@ class RGConserved(unittest.TestCase):
         h.start()
         h.recs[-1]['result'].update(interval_seconds=300, sweep_budget_seconds=60)
         h.op(500, 'sv', verb='attach', args={'chunk_maintenance_interval': maint, 'chunk_capture_interval': '0'})
+        for k in range(receipts_before):   # earlier snapshot requests on the volume (receipts held before the samples)
+            h.op(600, 'sv', verb='snapshot', args={'name': 'old-%d' % k})
         lines = []
         for i in range(1, ticks + 1):
             ns = int(i / 12.0 * H) + 1000
             if snapshot_every and i % snapshot_every == 0:
                 verb = 'snapshot_delete' if delete_at is not None and i == int(delete_at * 12) else 'snapshot'
                 h.op(ns - 120 * 10**9, 'sv', verb=verb, args={'name': 'cp-%d' % i})
+            if retain:
+                h.op(ns - 100 * 10**9, 'sv', verb='retain', args={'timeout_seconds': 60})
             wall = (WALL0 + ns - 60 * 10**9) // 10**9
             stamp = __import__('time').strftime('%Y/%m/%d %H:%M:%S', __import__('time').gmtime(wall))
             lines.append('%s level=INFO storage: cut phases phase_scope=publication work_scope=attempt volume="sv" holder="host-a" epoch=1 '
                          'h=%d noop=false candidates=%d compared=0 staged=0 uploaded=%d manifest_read_ms=0.000 segment_writes_ms=0.000 '
-                         'commit_check_ms=0.000 root_reads=0 segment_reads=0 root_writes=1 segment_writes=1 manifest_bytes_written=0 '
+                         'commit_check_ms=0.000 root_reads=0 segment_reads=0 root_writes=%d segment_writes=%d manifest_bytes_written=0 '
                          'candidates_ms=0.000 compare_prepare_ms=0.000 upload_ms=0.000 commit_ms=0.000 head_write_ms=0.000 '
-                         'settle_ms=0.000 total_ms=1.000 err=""' % (stamp, i, uploaded, uploaded))
+                         'settle_ms=0.000 total_ms=1.000 err=""' % (stamp, i, uploaded, uploaded, manifest, manifest))
         scratch = RGHist().run(hours, volumes=('v01', 'sv'), per_owner={'sv': {'objects': objects}}, **self.base)
         merge_in(h, [r for r in scratch.recs if r['verb'] == 'resource_sample'])
         for r in h.recs:
@@ -1303,6 +1309,31 @@ class RGConserved(unittest.TestCase):
         short = [f for f in v['findings'] if f.startswith('SHORTFALL: objects sv')]
         self.assertEqual(len(short), 1, v['findings'])
         self.assertIn('grew 0', short[0])
+
+    def test_ok_retains_on_an_unchanged_image_pass(self):
+        # A retain is a HEAD transition and writes no receipt: an unchanged
+        # image grows by its snapshot's receipt alone, retains or not.
+        v = rg(self.history(uploaded=0, changed=False, retain=True))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_an_object_per_retain_fails_as_a_leak(self):
+        # A planted object per retain: no receipt explains it.
+        v = rg(self.history(retain=True, per_retain=1))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('LEAK: objects sv')], v['findings'])
+
+    def test_past_the_receipt_trim_removal_and_shortfall_are_not_judged(self):
+        # Once the volume's receipt requests reach the product's trim (4096
+        # held), an old receipt may be deleted: a fall or a shortfall after
+        # that point is not judged, and the note says from where.
+        v = rg(self.history(receipts_before=4096 - 30, missing_at=5, flat_at=4))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v['findings'])   # that span is not vouched for
+        # A run that stays below the trim keeps PASS.
+        self.assertEqual(rg(self.history(receipts_before=4096 - 200))['verdict'], 'PASS')
+        self.assertIn('receipt trim', ' '.join(self.sv_findings(v)))
+        # Below it, the same plants fail.
+        v = rg(self.history(receipts_before=0, missing_at=5, flat_at=4))
+        self.assertEqual(v['verdict'], 'FAIL', v)
 
     def test_a_reuse_below_the_logged_count_passes(self):
         # Fewer new objects than logged writes (an EnsureObject that reused an
