@@ -2981,7 +2981,7 @@
   },
   {
     "id": "soak-24h.yaml: env session_seconds",
-    "value": "94800s",
+    "value": "95400s",
     "basis": "unmeasured"
   },
   {

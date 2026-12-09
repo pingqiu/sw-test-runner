@@ -292,16 +292,15 @@ env:
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
   # The planned duration (no new round after it) and the hard bound above it.
-  # session_seconds is plan_seconds plus the slack v3_op_session derives and
-  # checks (a round started just before the plan, three steps each to 1800 s
-  # with their kill and wait, and the checkpoint cycle in flight: 8262 s from
-  # the declared runner deadlines), rounded up to the next 600 s: 86400 +
-  # 8262 = 94662, so 94800. The session step's timeout covers session_seconds
-  # and the step's own 600 s (95400 s), rounded up to the next hour: 27h. The
-  # scenario's timeout is that plus an hour: 28h. The sampler's cap
-  # (sample_duration_seconds) is the session step's timeout: 97200 s.
+  # sessionPlanSlack in packs/v3block/session.go allows 8562 s for a round
+  # crossing the plan: three 1840 s steps with kill and wait, and a 3042 s
+  # checkpoint cycle in flight. The cycle includes the 300 s snapshot replay
+  # window declared in packs/v3block/product/actions.json.
+  # 86400 + 8562 = 94962, rounded up to the next 600 s: 95400.
+  # The session bound plus the step's 600 s is 96000 s, within the existing
+  # 27h step timeout and 97200 s sampler cap. The scenario allows 28h.
   plan_seconds: "86400"
-  session_seconds: "94800"
+  session_seconds: "95400"
   # The sampler.
   sample_interval_seconds: "60"
   sample_duration_seconds: "97200"
