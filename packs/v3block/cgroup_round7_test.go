@@ -21,6 +21,7 @@ func TestCgroupStartRefusalNamesTheSubtreeItMade(t *testing.T) {
 	f := newFakeCgroups()
 	t.Cleanup(func() { f.end(f.root) })
 	f.holdE = errors.New("/proc/1/fd: permission denied") // the last step: after D is made and the runner moved
+	t.Cleanup(cgroupDaemonsForget)
 	d, err := cgroupStart(f, time.Second)
 	var stop *tr.RunStopError
 	if !errors.As(err, &stop) {
@@ -55,6 +56,7 @@ func TestCgroupStartRefusalNamesTheSubtreeItMade(t *testing.T) {
 	// A refusal before anything is made names no D.
 	g := newFakeCgroups()
 	g.notV2 = true
+	t.Cleanup(cgroupDaemonsForget)
 	if d, err := cgroupStart(g, time.Second); err == nil || d != "" {
 		t.Fatalf("a refusal before any subtree: D %q, error %v", d, err)
 	}

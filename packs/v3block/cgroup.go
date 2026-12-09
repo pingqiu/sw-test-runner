@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -58,6 +59,17 @@ import (
 //     a receipt is a diagnostic. Failed cleanup is a run stop: an
 //     unreadable cgroup.events, a leaf missing or replaced, an unwritable
 //     cgroup.kill, or a leaf not seen empty within the bound.
+//   - The daemon leaf: a process a step starts to outlive the step (a
+//     daemon of the ownership script, m0-own.sh spawn, or its claim
+//     holder) cannot stay in the step's tool leaf, which ends with the
+//     step. The start check makes one more leaf, D/daemons-<token>, held
+//     and counted live as every leaf is, and names it to the runner's
+//     children in SWT_DAEMON_CGROUP (never to a guest command). The
+//     ownership script moves the shell that starts such a process into
+//     it first, so the process is born there. It is ended after the
+//     run's ownership teardown (v3_cgroup_daemons_end): seen empty within
+//     the bound, else its members are named (a run stop) and the leaf's
+//     cgroup.kill ends them; then it is removed.
 //   - Leftovers (a receipt not marked ended, a live leaf at the run's end,
 //     after a runner restart) are never opened for effects: a run stop
 //     naming each, for a human.
@@ -204,6 +216,40 @@ func cgroupIsLive(p string) bool {
 	cgroupLive.Lock()
 	defer cgroupLive.Unlock()
 	return cgroupLive.m[p]
+}
+
+// cgroupDaemonEnv names the run's daemon leaf (its path) to the runner's
+// children, which the ownership script reads (m0-own.sh daemon_leaf).
+const cgroupDaemonEnv = "SWT_DAEMON_CGROUP"
+
+// cgroupDaemons is the run's daemon leaf, held from the start check to
+// v3_cgroup_daemons_end.
+var cgroupDaemons struct {
+	sync.Mutex
+	l *cgroupLeaf
+}
+
+// cgroupDaemonPath is the daemon leaf's path, "" when the run holds none.
+func cgroupDaemonPath() string {
+	cgroupDaemons.Lock()
+	defer cgroupDaemons.Unlock()
+	if cgroupDaemons.l == nil {
+		return ""
+	}
+	return cgroupDaemons.l.path
+}
+
+// cgroupGuestEnv is the environment a guest command starts with: the
+// runner's, without the daemon leaf's name (a guest is ended with its own
+// leaf; nothing points it at a leaf that outlives it).
+func cgroupGuestEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, cgroupDaemonEnv+"=") {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // cgroupToolSeq numbers the run's tool leaves (D/t<seq>-<token>).
@@ -658,7 +704,77 @@ func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
 	if _, err := h.Holders(h.Root()); err != nil {
 		return refuse("the holder census cannot read every process (run the runner as root): %v", err)
 	}
+	// One daemon leaf per run: a start check again in the same D keeps
+	// the one it holds.
+	cgroupDaemons.Lock()
+	held := cgroupDaemons.l
+	cgroupDaemons.Unlock()
+	if held != nil && path.Dir(held.path) == d {
+		return d, nil
+	}
+	dl, err := cgroupNewLeaf(h, d, "daemons-"+cgroupToken(), "")
+	if err != nil {
+		return refuse("the daemon leaf: %v", err)
+	}
+	if err := os.Setenv(cgroupDaemonEnv, dl.path); err != nil {
+		dl.dir.Close()
+		_ = h.Rmdir(dl.path)
+		cgroupLiveSet(dl.path, false)
+		return refuse("naming the daemon leaf to the runner's children: %v", err)
+	}
+	cgroupDaemons.Lock()
+	cgroupDaemons.l = dl
+	cgroupDaemons.Unlock()
 	return d, nil
+}
+
+// cgroupDaemonsEnd ends the run's daemon leaf after the ownership
+// teardown: it is seen empty (cgroup.events through the held fd) within
+// bound, else its members are named, a run stop, and its cgroup.kill ends
+// them; then the leaf is removed and no longer named to children. No
+// daemon leaf (no start check in this process, or ended already) is a run
+// stop: whatever it held is unknown.
+func cgroupDaemonsEnd(bound time.Duration) (left []string, e cgroupEnd, err error) {
+	cgroupDaemons.Lock()
+	l := cgroupDaemons.l
+	cgroupDaemons.l = nil
+	cgroupDaemons.Unlock()
+	if l == nil {
+		return nil, e, cgroupStop("no daemon leaf: the run's cgroup start check made none, or it was ended already: what it held is unknown")
+	}
+	os.Unsetenv(cgroupDaemonEnv)
+	var stops []error
+	empty := false
+	for end := time.Now().Add(bound); ; time.Sleep(50 * time.Millisecond) {
+		ev, rerr := l.dir.ReadAt("cgroup.events")
+		if pop, ok := cgroupPopulated(ev); rerr == nil && ok && !pop {
+			empty = true
+			break
+		}
+		if time.Now().After(end) {
+			break
+		}
+	}
+	if !empty {
+		pids, perr := l.h.Procs(l.path)
+		if perr != nil {
+			stops = append(stops, fmt.Errorf("the daemon leaf %s is not empty %v after the teardown and its members cannot be read: %v", l.path, bound, perr))
+		}
+		for _, p := range pids {
+			left = append(left, fmt.Sprintf("%d %s", p, l.h.Describe(p)))
+		}
+		if perr == nil {
+			stops = append(stops, fmt.Errorf("the daemon leaf %s still holds %d process(es) %v after the teardown: %s; its cgroup.kill ends them", l.path, len(pids), bound, strings.Join(left, ", ")))
+		}
+	}
+	e, kerr := l.teardown(bound)
+	if kerr != nil {
+		stops = append(stops, kerr)
+	}
+	if len(stops) > 0 {
+		return left, e, cgroupStop("%v", errors.Join(stops...))
+	}
+	return left, e, nil
 }
 
 // cgroupEndProbe ends the start check's probe on a refusal: its leaf's

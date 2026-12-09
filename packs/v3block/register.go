@@ -85,6 +85,7 @@ func RegisterPack(r *tr.Registry) {
 	// check first, and the always-run end of the guest leaves first in the teardown.
 	r.RegisterFunc("v3_cgroup_start", tr.TierDevOps, v3CgroupStart)
 	r.RegisterFunc("v3_cgroup_end", tr.TierDevOps, v3CgroupEnd)
+	r.RegisterFunc("v3_cgroup_daemons_end", tr.TierDevOps, v3CgroupDaemonsEnd)
 	// The soak's capacity preflight (capacity.go): refuses a run whose capacities are below its declared budgets.
 	r.RegisterFunc("v3_capacity_preflight", tr.TierDevOps, v3CapacityPreflight)
 	// The overload judge's producers: the step window (loadstep.go), the probe

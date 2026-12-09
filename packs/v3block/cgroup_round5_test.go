@@ -33,6 +33,7 @@ func toolFakes(t *testing.T) (*fakeCgroups, string, chan struct{}) {
 		}
 		return -1, "", errors.New("signal: killed")
 	}
+	t.Cleanup(cgroupDaemonsForget)
 	d, err := cgroupStart(f, time.Second)
 	if err != nil {
 		t.Fatal(err)

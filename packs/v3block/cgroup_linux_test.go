@@ -405,6 +405,7 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 			endTree(t.Name(), d)
 		}
 	})
+	t.Cleanup(cgroupDaemonsForget)
 	d, err = cgroupStart(hh, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -413,7 +414,8 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	kids, _ := h.Children(d)
 	procs, _ := h.Procs(d)
 	sort.Strings(kids)
-	if now != d+"/supervisor" || strings.Join(kids, " ") != d+"/supervisor" || len(procs) != 0 {
+	// D holds the supervisor (the runner alone) and the run's daemon leaf.
+	if now != d+"/supervisor" || strings.Join(kids, " ") != cgroupDaemonPath()+" "+d+"/supervisor" || len(procs) != 0 {
 		t.Fatalf("D %s: self %s, children %v, D's processes %v", d, now, kids, procs)
 	}
 	// A child the runner starts now is born in a tool leaf of its own,
@@ -423,7 +425,7 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	if err != nil || !strings.HasPrefix(path.Base(cg), "t") || h.Root()+path.Dir(cg) != d {
 		t.Fatalf("a child of the runner is in %q (%v), not a tool leaf of D", out, err)
 	}
-	if kids, _ := h.Children(d); strings.Join(kids, " ") != d+"/supervisor" {
+	if kids, _ := h.Children(d); strings.Join(kids, " ") != cgroupDaemonPath()+" "+d+"/supervisor" {
 		t.Fatalf("the tool leaf is left after its wait: D's children %v", kids)
 	}
 	if err := cgroupEscapes(hh, d, nil); err != nil {
@@ -692,6 +694,7 @@ func TestCgroupToolLeafEndsWithItsToolOnTheKernel(t *testing.T) {
 		}
 		endTree(t.Name(), outside)
 	})
+	t.Cleanup(cgroupDaemonsForget)
 	d, err = cgroupStart(hh, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -848,6 +851,7 @@ func kernelRunStarted(t *testing.T) (cgroupOS, string, string) {
 			endTree(t.Name(), d)
 		}
 	})
+	t.Cleanup(cgroupDaemonsForget)
 	d, err = cgroupStart(hh, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -944,7 +948,7 @@ func TestCgroupToolOrphanHoldingPipesOnTheKernel(t *testing.T) {
 				t.Fatalf("%s: the orphan %d survived the command's end", c.name, orphan)
 			}
 		}
-		if live := cgroupLiveBelow(d); len(live) != 0 {
+		if live := toolLeavesLive(d); len(live) != 0 {
 			t.Fatalf("%s: leaves left live after the command: %v", c.name, live)
 		}
 	}
@@ -986,7 +990,7 @@ func TestCgroupToolOrphanAfterCancelOnTheKernel(t *testing.T) {
 				t.Fatalf("%s: the orphan %d survived the cancelled command's end", c.name, orphan)
 			}
 		}
-		if live := cgroupLiveBelow(d); len(live) != 0 {
+		if live := toolLeavesLive(d); len(live) != 0 {
 			t.Fatalf("%s: leaves left live after the command: %v", c.name, live)
 		}
 	}
@@ -1032,7 +1036,7 @@ func TestCgroupStepSpawnedDaemonOutlivesItsStepOnTheKernel(t *testing.T) {
 	defer unix.Close(pfd)
 	t.Cleanup(func() {
 		// The ledger's own end, as the run's teardown phase does.
-		_ = exec.Command("bash", own, "teardown", work, tok, "nqn.test.none").Run()
+		_ = exec.Command("bash", own, "teardown", work, tok, "nqn.test.none-").Run()
 		endLiveLeaves(t.Name(), d)
 	})
 	if pidfdExited(pfd, 2*time.Second) {
@@ -1045,4 +1049,134 @@ func TestCgroupStepSpawnedDaemonOutlivesItsStepOnTheKernel(t *testing.T) {
 	if err := cgroupEscapes(h, d, nil); err != nil {
 		t.Fatalf("the census with the daemon running: %v", err)
 	}
+}
+
+// The daemon leaf's whole life on the kernel: the claim's holder (a slot
+// taken) and a spawned daemon are born in it and outlive their steps; the
+// ownership teardown stops them; v3_cgroup_daemons_end's end then sees the
+// leaf empty, removes it and stops naming it to children; a second end
+// finds none, a run stop.
+func TestCgroupDaemonLeafEndsAfterTheTeardownOnTheKernel(t *testing.T) {
+	h, d, tmp := kernelRunStarted(t)
+	own, err := filepath.Abs(ownScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dl := cgroupDaemonPath()
+	if dl == "" || os.Getenv(cgroupDaemonEnv) != dl || !cgroupIsLive(dl) {
+		t.Fatalf("the start check made no live daemon leaf named to children: %q, env %q", dl, os.Getenv(cgroupDaemonEnv))
+	}
+	node := &infra.Node{IsLocal: true}
+	work := tmp + "/work"
+	c := runNodeBounded(t, "claim", node, context.Background(), d, "OWN_LOCK_DIR="+tmp+"/locks bash "+own+" claim "+work+" 7 false", 30*time.Second)
+	if c.err != nil || c.code != 0 {
+		t.Fatalf("claim: code %d, error %v, %s", c.code, c.err, c.errOut)
+	}
+	tok := strings.TrimSpace(c.out)
+	torn := false
+	t.Cleanup(func() {
+		if !torn {
+			_ = exec.Command("bash", own, "teardown", work, tok, "nqn.test.none-").Run()
+		}
+	})
+	if pids, err := h.Procs(dl); err != nil || len(pids) != 1 {
+		t.Fatalf("the claim's holder is not alone in the daemon leaf after its step: %v %v", pids, err)
+	}
+	if err := os.MkdirAll(work+"/log", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := runNodeBounded(t, "spawn", node, context.Background(), d, "bash "+own+" spawn "+work+" "+tok+" sleeper -- sleep 300", 30*time.Second)
+	if s.err != nil || s.code != 0 {
+		t.Fatalf("spawn: code %d, error %v, %s", s.code, s.err, s.errOut)
+	}
+	if err := cgroupEscapes(h, d, nil); err != nil {
+		t.Fatalf("the census with the daemons running: %v", err)
+	}
+	// A guest command (born in its own leaf) is never told the daemon leaf.
+	g, err := cgroupNewLeaf(h, d, "g-env-"+cgroupToken(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp, err := h.Start(g.dir, []string{"sh", "-c", `echo "${` + cgroupDaemonEnv + `:-none}"`}, tmp+"/guest.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = gp.Wait()
+	if _, err := g.teardown(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(cgReadFile(tmp + "/guest.env")); got != "none" {
+		t.Fatalf("a guest's environment names the daemon leaf: %q", got)
+	}
+	td := runNodeBounded(t, "teardown", node, context.Background(), d, "bash "+own+" teardown "+work+" "+tok+" nqn.test.none-", 60*time.Second)
+	torn = true
+	if td.err != nil || td.code != 0 {
+		t.Fatalf("teardown: code %d, error %v, %s", td.code, td.err, td.errOut)
+	}
+	left, e, err := cgroupDaemonsEnd(10 * time.Second)
+	if err != nil || len(left) != 0 {
+		t.Fatalf("the daemon leaf's end after the teardown: left %v, %+v, %v", left, e, err)
+	}
+	if _, err := os.Stat(dl); !errors.Is(err, fs.ErrNotExist) || cgroupIsLive(dl) || os.Getenv(cgroupDaemonEnv) != "" {
+		t.Fatalf("the daemon leaf %s is still there, live or named: %v", dl, err)
+	}
+	if _, _, err := cgroupDaemonsEnd(time.Second); !isStop(err) {
+		t.Fatalf("a second end: %v, want a run stop", err)
+	}
+}
+
+// Control: a process the teardown left in the daemon leaf is named (a run
+// stop) and ended by the leaf's cgroup.kill; the leaf is removed.
+func TestCgroupDaemonLeafLeftoverIsNamedAndEndedOnTheKernel(t *testing.T) {
+	_, _, _ = kernelRunStarted(t)
+	dl := cgroupDaemonPath()
+	fd, err := unix.Open(dl, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := exec.Command("sleep", "300")
+	m.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
+	err = m.Start()
+	unix.Close(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mDone := make(chan struct{})
+	go func() { _ = m.Wait(); close(mDone) }()
+	t.Cleanup(func() {
+		select {
+		case <-mDone:
+		case <-time.After(10 * time.Second):
+			failStop(t.Name(), "the leftover's waiter did not return")
+		}
+	})
+	left, _, err := cgroupDaemonsEnd(time.Second)
+	if !isStop(err) || len(left) != 1 || !strings.HasPrefix(left[0], strconv.Itoa(m.Process.Pid)+" ") || !strings.Contains(err.Error(), "still holds 1 process") {
+		t.Fatalf("a leftover in the daemon leaf: left %v, %v; want it named in a run stop", left, err)
+	}
+	select {
+	case <-mDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the leftover survived the daemon leaf's end")
+	}
+	if _, err := os.Stat(dl); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the daemon leaf %s is still there: %v", dl, err)
+	}
+}
+
+func isStop(err error) bool {
+	var stop *tr.RunStopError
+	return errors.As(err, &stop)
+}
+
+// toolLeavesLive are the live leaves below d but the run's daemon leaf,
+// which lives from the start check to v3_cgroup_daemons_end.
+func toolLeavesLive(d string) []string {
+	var out []string
+	for _, l := range cgroupLiveBelow(d) {
+		if l != cgroupDaemonPath() {
+			out = append(out, l)
+		}
+	}
+	return out
 }

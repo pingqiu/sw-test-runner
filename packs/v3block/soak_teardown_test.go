@@ -138,5 +138,14 @@ func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 		if e.Action != "v3_cgroup_end" || !e.IgnoreError || e.Params["log_dir"] != session.Params["log_dir"] || e.Params["mount"] != session.Params["mount"] {
 			t.Errorf("%s: guest-leaves is not v3_cgroup_end over the session's log_dir and mount: %s %+v", file, e.Action, e.Params)
 		}
+		// The daemon leaf (the processes the ownership script starts to
+		// outlive their step) is ended last in the teardown, right after
+		// the ownership teardown that stops them; ignore_error, the run
+		// still FAILs on a stop.
+		tda := s.Phases[td].Actions
+		if n := len(tda); n < 2 || tda[n-1].Action != "v3_cgroup_daemons_end" || !tda[n-1].IgnoreError || tda[n-1].Node != "host" ||
+			tda[n-2].Action != "exec" || !strings.Contains(tda[n-2].Params["cmd"], `"$OWN" teardown`) {
+			t.Errorf("%s: the teardown does not end with v3_cgroup_daemons_end (ignore_error) right after the ownership teardown", file)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package v3block
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -63,5 +64,47 @@ func TestCgroupEndSettlesLeftoverLeavesAndCensus(t *testing.T) {
 	f.readE["/w/log/groups/0002-test.leaf"] = errors.New("input/output error")
 	if _, err := v3CgroupEnd(context.Background(), actx, act); !errors.As(err, &stop) {
 		t.Fatalf("an unreadable receipt: %v", err)
+	}
+}
+
+// The run's daemon leaf is live through v3_cgroup_end (the guest leaves'
+// end, before the teardown): it is not a leftover there, and its members
+// are not escapes. v3_cgroup_daemons_end ends it after the teardown (empty:
+// ok, the leaf removed and no longer named); a second end finds none, a
+// run stop. A guest command's environment never names it.
+func TestCgroupDaemonLeafLivesThroughTheGuestLeavesEnd(t *testing.T) {
+	f, d := newFakeCgroupsStarted()
+	useFakeCgroups(t, f)
+	t.Cleanup(cgroupDaemonsForget)
+	dl, err := cgroupNewLeaf(f, d, "daemons-tok", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgroupDaemons.Lock()
+	cgroupDaemons.l = dl
+	cgroupDaemons.Unlock()
+	t.Setenv(cgroupDaemonEnv, dl.path)
+	for _, kv := range cgroupGuestEnv() {
+		if strings.HasPrefix(kv, cgroupDaemonEnv+"=") {
+			t.Fatalf("a guest's environment names the daemon leaf: %s", kv)
+		}
+	}
+	f.member(dl.path, 4242)
+	act := tr.Action{Action: "v3_cgroup_end", Node: "host", Params: map[string]string{"log_dir": "/w/log", "mount": "/mnt/bench"}}
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	if _, err := v3CgroupEnd(context.Background(), actx, act); err != nil {
+		t.Fatalf("the guest leaves' end with the daemon leaf live and a daemon in it: %v", err)
+	}
+	f.byPath[dl.path].pids = map[int]bool{} // the ownership teardown stopped it
+	end := tr.Action{Action: "v3_cgroup_daemons_end", Node: "host"}
+	if _, err := v3CgroupDaemonsEnd(context.Background(), actx, end); err != nil {
+		t.Fatalf("the daemon leaf's end, empty: %v", err)
+	}
+	if cgroupIsLive(dl.path) || cgroupDaemonPath() != "" || os.Getenv(cgroupDaemonEnv) != "" {
+		t.Fatalf("the daemon leaf is still live or named after its end")
+	}
+	var stop *tr.RunStopError
+	if _, err := v3CgroupDaemonsEnd(context.Background(), actx, end); !errors.As(err, &stop) || !strings.Contains(err.Error(), "no daemon leaf") {
+		t.Fatalf("a second end: %v, want a run stop", err)
 	}
 }

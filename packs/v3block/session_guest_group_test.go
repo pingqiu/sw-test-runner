@@ -339,6 +339,7 @@ func TestCgroupStartCheckRefuses(t *testing.T) {
 	} {
 		f := newFakeCgroups()
 		c.set(f)
+		t.Cleanup(cgroupDaemonsForget)
 		d, err := cgroupStart(f, time.Second)
 		var stop *tr.RunStopError
 		if !errors.As(err, &stop) || !strings.Contains(err.Error(), c.want) {
@@ -350,6 +351,7 @@ func TestCgroupStartCheckRefuses(t *testing.T) {
 		f.end(f.root)
 	}
 	f := newFakeCgroups()
+	t.Cleanup(cgroupDaemonsForget)
 	d, err := cgroupStart(f, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -357,12 +359,18 @@ func TestCgroupStartCheckRefuses(t *testing.T) {
 	self, _ := f.SelfCgroup()
 	kids, _ := f.Children(d)
 	procs, _ := f.Procs(d)
-	if self != d+"/supervisor" || len(procs) != 0 || strings.Join(kids, " ") != d+"/supervisor" || len(f.killed()) != 1 || f.adopted == nil {
+	if self != d+"/supervisor" || len(procs) != 0 || strings.Join(kids, " ") != cgroupDaemonPath()+" "+d+"/supervisor" || len(f.killed()) != 1 || f.adopted == nil {
 		t.Fatalf("D %s, self %s, D's children %v, D's procs %v, kills %v, the runner's children placed %v", d, self, kids, procs, f.killed(), f.adopted != nil)
 	}
 	// Again (the runner already there): the same D, nothing moved.
+	t.Cleanup(cgroupDaemonsForget)
+	dl := cgroupDaemonPath()
 	if d2, err := cgroupStart(f, time.Second); err != nil || d2 != d {
 		t.Fatalf("again: D %q, error %v", d2, err)
+	}
+	// One daemon leaf per run: the one held is kept.
+	if kids, _ := f.Children(d); cgroupDaemonPath() != dl || strings.Join(kids, " ") != dl+" "+d+"/supervisor" {
+		t.Fatalf("again: the daemon leaf %q (was %q), D's children %v", cgroupDaemonPath(), dl, kids)
 	}
 }
 

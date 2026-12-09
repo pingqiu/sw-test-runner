@@ -37,6 +37,33 @@ func v3CgroupStart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	return map[string]string{"value": d}, nil
 }
 
+// v3_cgroup_daemons_end: the always-run end of the run's daemon leaf (the
+// leaf the ownership script starts the run's daemons in, cgroup.go), after
+// the ownership teardown: seen empty within the bound, else its members
+// named and ended by its cgroup.kill, a run stop; the leaf removed. No
+// daemon leaf is a run stop. One observe record cgroup_daemons_end when
+// the run has a history.
+func v3CgroupDaemonsEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	path := cgroupDaemonPath()
+	left, e, err := cgroupDaemonsEnd(cgroupKillBound)
+	res := map[string]any{"outcome": tr.OutcomeOK, "leaf": path, "left": left, "state": e.State}
+	if err != nil {
+		res["outcome"], res["reason"] = tr.OutcomeUnknown, err.Error()
+	}
+	if actx.History != nil {
+		if herr := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "cgroup_daemons_end", Result: res}); herr != nil {
+			if err != nil {
+				return nil, &tr.RunStopError{Err: errors.Join(err, fmt.Errorf("its cgroup_daemons_end record: %w", herr))}
+			}
+			return nil, herr
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"value": tr.OutcomeOK}, nil
+}
+
 // v3_cgroup_end: the always-run end of the run's guest leaves, before the
 // teardown. It opens nothing for effects: a leaf is ended only by the step
 // that created it and holds it by fd. What is left is a run stop naming
@@ -73,8 +100,12 @@ func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	d, derr := cgroupRunD(h)
 	var left []string
 	if derr == nil {
-		left = cgroupLiveBelow(d)
-		for _, l := range left {
+		dl := cgroupDaemonPath()
+		for _, l := range cgroupLiveBelow(d) {
+			if l == dl {
+				continue // the daemon leaf: ended after the teardown (v3_cgroup_daemons_end)
+			}
+			left = append(left, l)
 			stops = append(stops, fmt.Errorf("the leaf %s is still live at the run's end: left for a human, never opened by the run's end", l))
 		}
 		if err := cgroupEscapes(h, d, []string{mount}); err != nil {

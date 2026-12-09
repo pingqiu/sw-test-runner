@@ -700,6 +700,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "cgroup.go: cgroupDaemonsEnd 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
     "value": "100ms",
     "basis": "unmeasured"
@@ -1845,7 +1850,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots \u003e /dev/null 2\u003e\u00261 \u003c /dev/null \u0026",
+    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots ) \u003e /dev/null 2\u003e\u00261 \u003c /dev/null \u0026",
     "value": "2,1",
     "basis": "unmeasured"
   },

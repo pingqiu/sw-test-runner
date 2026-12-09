@@ -200,6 +200,7 @@ func TestCgroupStartCheckEndsItsProbeOnRefusal(t *testing.T) {
 		return leafFault{eventsUnreadable: strings.Contains(leaf, "/probe-")}
 	}
 	t.Cleanup(func() { f.end(f.root) })
+	t.Cleanup(cgroupDaemonsForget)
 	_, err := cgroupStart(f, time.Second)
 	var stop *tr.RunStopError
 	if !errors.As(err, &stop) || len(f.started) != 1 {
