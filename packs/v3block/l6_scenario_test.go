@@ -171,11 +171,11 @@ func TestL6ScenarioWiresTheFailoverStorm(t *testing.T) {
 			load(step, mid[0], "{{ baseline_duration }}")
 			continue
 		}
-		if len(mid) != 6 {
-			t.Fatalf("step %s window: %d actions, want load, cut, load (the hold), heal, load, unit read", step, len(mid))
+		if len(mid) != 7 {
+			t.Fatalf("step %s window: %d actions, want load, cut, load (the hold), heal, load, unit read, publish read", step, len(mid))
 		}
-		if mid[5].Action != "v3_unit_restarts" {
-			t.Errorf("step %s: %s before the stop, want v3_unit_restarts (the cut holders' unit restarts inside the step's window)", step, mid[5].Action)
+		if mid[5].Action != "v3_unit_restarts" || mid[6].Action != "v3_master_publishes" {
+			t.Errorf("step %s: %s, %s before the stop, want v3_unit_restarts then v3_master_publishes (the cut holders' unit restarts and re-admissions inside the step's window)", step, mid[5].Action, mid[6].Action)
 		}
 		load(step, mid[0], "{{ pre_seconds }}s")
 		load(step, mid[2], "{{ hold_seconds }}s")
@@ -288,17 +288,25 @@ func TestL6JudgesOnlyAJudgeableRun(t *testing.T) {
 			}
 		}
 	}
-	// Every unit read is named, and the gate requires exactly those.
+	// Every unit read is named and followed by the master's publish read
+	// (v3_master_publishes: the relaunched holders' re-admissions, NH's
+	// V1 end), and the gate requires exactly those.
 	var reads []string
 	for _, step := range []string{"step-1x", "step-2x"} {
-		for _, a := range s.Phases[idx[step]].Actions {
+		acts := s.Phases[idx[step]].Actions
+		for i, a := range acts {
 			if a.Action == "v3_unit_restarts" {
 				reads = append(reads, a.Params["read"])
+				if i+1 >= len(acts) || acts[i+1].Action != "v3_master_publishes" || acts[i+1].Node != "host" {
+					t.Errorf("%s: the unit read %q is not followed by v3_master_publishes on the host", step, a.Params["read"])
+					continue
+				}
+				reads = append(reads, acts[i+1].Params["read"])
 			}
 		}
 	}
-	if strings.Join(reads, " ") != "1x 2x" {
-		t.Errorf("unit reads named %q, want 1x and 2x", reads)
+	if strings.Join(reads, " ") != "1x publishes-1x 2x publishes-2x" {
+		t.Errorf("unit reads named %q, want 1x, publishes-1x, 2x and publishes-2x", reads)
 	}
 	jacts := s.Phases[idx["judge"]].Actions
 	if jacts[0].Action != "v3_judgeable" || jacts[0].Node != "host" {

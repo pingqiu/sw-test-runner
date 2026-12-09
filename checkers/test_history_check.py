@@ -7881,3 +7881,104 @@ class SnapshotDeleteObservedBefore(unittest.TestCase):
         text = ' '.join(v['C0']['findings'] + v['C6']['findings'])
         self.assertNotIn('no clean observation', text)
         self.assertIn('snapshot_delete v1 placed did not', text)
+
+
+def nh_relaunch(cut_set='v1', readmit_at=61.0, readmit_u=0.01, ack_at=63.0, relaunch=True, readmit=True, readmit_vol='v1', bystander=True, back_at=70, end_at=120, exit_status=75):
+    """nh_history's heal as a unit-relaunch run (the L-6 shape): the cut's
+    invocation names its cut set (args cut_set; None: none named); v1's
+    holder exits 75 at 34 s inside the cut and its unit relaunches it at 39
+    s (unit_restart); after the uncut at 60 s the master re-admits the new
+    holder at readmit_at (holder_readmit, +-readmit_u, the read's bracket);
+    a write on v1 invoked at 60.1 s, while the host retries, is acknowledged
+    at ack_at. bystander: v3, also on host 0 and not in the cut set,
+    answers a write ok at 45 s, past the fence. Host 0 is shown serving v1
+    again only at back_at (the sparse look)."""
+    S = FM_S
+    recs = nh_history(back_at=back_at, end_at=end_at)
+    end = recs.pop()
+    for r in recs:
+        if r['kind'] == 'invoke' and r['verb'] == 'fault_apply':
+            r['args'] = dict(r['args'], volumes='v1 v3', **({'cut_set': cut_set} if cut_set is not None else {}))
+    n = [10**6]
+
+    def add(r, at):
+        n[0] += 1
+        r['seq'] = n[0]
+        r['mono_ns'] = int(at * S)
+        recs.append(r)
+        return r
+
+    def op(verb, vol, args, outcome, at, done):
+        i = add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+        add({'kind': 'complete', 'of': i['seq'], 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': {}}, done)
+
+    if bystander:
+        op('write', 'v3', {'lba': 7, 'sha256': 'e' * 64, 'host': 'host0'}, 'ok', 45, 45.1)
+    op('write', 'v1', {'lba': 5, 'sha256': 'f' * 64, 'host': 'host0'}, 'ok', 60.1, ack_at)
+    if relaunch:
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'volume': 'v1',
+             'result': {'volume': 'v1', 'exit_status': exit_status, 'restart_sec': 5, 'exit_ts': 34 * S, 'exit_ts_u': S // 100, 'due_ts': 39 * S,
+                        'launch_ts': 39 * S, 'old_pid': '4242', 'new_pid': '4545', 'unit': 'u-v1'}}, 65)
+    if readmit:
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'holder_readmit', 'volume': readmit_vol,
+             'result': {'volume': readmit_vol, 'replica': 'r1', 'epoch': 1, 'endpoint_version': 2, 'readmit_ts': int(readmit_at * S),
+                        'readmit_ts_u': int(readmit_u * S)}}, 66)
+    recs.append(end)
+    recs.sort(key=lambda r: (r['mono_ns'], r['kind'] == 'complete', r['seq']))
+    return renumber(recs)
+
+
+class NHUnitRelaunch(unittest.TestCase):
+    """NH on a unit-relaunch run (the L-6 shape): the cut set from the cut's
+    record, and V1 ended for a relaunched holder by its re-admission
+    (holder_readmit), judged on the acknowledgement's time."""
+
+    def v1(self, **kw):
+        """NH's verdict and its V1 findings as (text, kind) pairs."""
+        v = hc.check(dump(nh_relaunch(**kw)))['NH']
+        kinds = v.get('kinds') or ['violation'] * len(v['findings'])
+        return v, [(x, k) for x, k in zip(v['findings'], kinds) if ': V1' in x]
+
+    # Red: a host-0 volume outside the cut's cut set is no cut volume: its
+    # answers past the fence are not V1's (the L-6 bystanders).
+    def test_red_a_bystander_outside_the_cut_set_is_not_judged(self):
+        v, f1 = self.v1()
+        self.assertFalse(any('v3' in x for x in v['findings']), v)
+        # a cut that names no cut set: every host-0 volume, as before
+        v, f1 = self.v1(cut_set=None)
+        self.assertTrue(any('v3: V1: write seq' in x and k == 'violation' for x, k in f1), v)
+
+    # Red: a relaunched holder's write invoked while the host retries and
+    # acknowledged after its re-admission is no V1 finding.
+    def test_red_an_ack_after_the_re_admission_is_not_v1(self):
+        v, f1 = self.v1()
+        self.assertEqual([x for x, k in f1 if k == 'violation'], [], v)
+        self.assertTrue(any('re-admitted' in x and k == 'note' for x, k in f1), v)
+
+    def test_an_ack_before_the_re_admission_fails(self):
+        v, f1 = self.v1(ack_at=60.5)
+        self.assertTrue(any('acknowledged before its relaunched holder was re-admitted' in x and k == 'violation' for x, k in f1), v)
+
+    def test_an_ack_inside_the_re_admission_uncertainty_is_not_judged(self):
+        v, f1 = self.v1(readmit_u=3.0)   # 61 +- 3 s holds the ack at 63 s
+        self.assertTrue(any('inside the re-admission' in x and k == 'coverage' for x, k in f1), v)
+        self.assertFalse(any(k == 'violation' for x, k in f1), v)
+
+    def test_without_its_re_admission_or_relaunch_v1_runs_to_serving_again(self):
+        for name, kw in (('no re-admission record', {'readmit': False}), ('no declared relaunch', {'relaunch': False}),
+                         ("another volume's re-admission", {'readmit_vol': 'v2'}), ('a re-admission before the relaunch', {'readmit_at': 38.0}),
+                         ('a relaunch after another exit than the lease lapse (75)', {'exit_status': 2})):
+            v, f1 = self.v1(**kw)
+            self.assertTrue(any('v1: V1: write seq' in x and k == 'violation' for x, k in f1), (name, v))
+
+    # Red: V2 times a relaunched holder's return by its re-admission, not
+    # by the sparse identity look (the L-6 look comes ~430 s after the
+    # cut). Without a re-admission record, the look still decides.
+    def test_red_v2_times_the_return_by_the_re_admission(self):
+        v, _ = self.v1(back_at=130, end_at=140)   # the look past the deadline (95 s after the cut)
+        self.assertFalse(any('serving again only at' in x and k == 'violation' for x, k in zip(v['findings'], v['kinds'])), v)
+        self.assertTrue(any('re-admitted at 41.000 s after the cut' in x for x in v['findings']), v)
+        v, _ = self.v1(back_at=130, end_at=140, readmit=False)
+        self.assertTrue(any('serving again only at 110.000 s after the cut' in x and k == 'violation' for x, k in zip(v['findings'], v['kinds'])), v)
+        v, _ = self.v1(back_at=130, end_at=140, readmit_at=118.0, ack_at=119.0)   # re-admitted past the deadline
+        self.assertTrue(any('re-admitted only at 98.000 s after the cut' in x and k == 'violation' for x, k in zip(v['findings'], v['kinds'])), v)
