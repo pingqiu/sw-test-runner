@@ -25,9 +25,10 @@ with ENOENT). An invocation with no completion is pending.
 - `stat`, `lookup`, `listdir`, `filer_lookup` complete with result.size and
   result.mode, or result.names. `filer_get` and `filer_lookup` ask the
   filer directly (no client).
-- `rename` names its source in args.path and its destination in args.to;
-  `mkdir` (args.path) is recorded and judged by no row except as a name
-  created in FC9.
+- Name operations, each through a mount: `unlink` and `rmdir` (args.path),
+  `mkdir` (args.path, args.mode), `rename` (args.path, args.to), `chmod`
+  (args.path, args.mode). In FC9 a mkdir creates a name and an rmdir
+  removes one.
 - Fault operations of a mount: cut, uncut, kill, sub_cut, sub_restore;
   below them the runner's own fault_apply / fault_restore (by fault_key).
   A fault window runs from the fault's invoke to the ok completion of
@@ -53,11 +54,13 @@ import sys
 
 KINDS = {'invoke', 'complete', 'end'}
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
-               'chmod', 'mkdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'}
+               'chmod', 'mkdir', 'rmdir', 'lock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
 HANDLE_VERBS = {'read', 'write', 'fsync', 'close', 'lock', 'unlock'}
 SPECIAL = {'zeros', 'undecodable'}
+NAME_OPS = {'unlink': ('path',), 'rmdir': ('path',), 'mkdir': ('path', 'mode'), 'rename': ('path', 'to'),
+            'chmod': ('path', 'mode')}
 S = 1000000000
 
 
@@ -167,8 +170,9 @@ def validate(ops):
         if o.verb == 'write' and not (isinstance(a.get('tag'), str) and ':' in a['tag'] and isinstance(a.get('off'), int)
                                       and isinstance(a.get('len'), int)):
             raise Malformed('%s: a write needs tag, off and len' % where)
-        if o.verb == 'rename' and not (isinstance(a.get('path'), str) and isinstance(a.get('to'), str)):
-            raise Malformed('%s: a rename needs path and to' % where)
+        need = NAME_OPS.get(o.verb, ())
+        if any(not isinstance(a.get(k), str if k != 'mode' else int) for k in need):
+            raise Malformed('%s: a %s needs %s' % (where, o.verb, ' and '.join(need)))
         if o.verb == 'sub_cut' and not (a.get('mechanism') in ('reset', 'drop') and isinstance(a.get('length_s'), (int, float))):
             raise Malformed('%s: a sub_cut needs mechanism (reset or drop) and length_s' % where)
         if o.verb in HANDLE_VERBS:
@@ -586,10 +590,11 @@ def fc7(h):
 
 def fc8(h):
     """The operations judged are those of A on the locked handle invoked
-    after the uncut and after B's lock was acknowledged. A failure during
-    the cut is not counted: a failure the cut link causes does not tell A
-    about the lock (reading put to the judge's author; r0 to say).
-    Precondition: after the uncut A writes, syncs, then unlocks."""
+    after the uncut's completion (so after B's lock, which completed
+    during the cut). A failure while the link is cut is a failure of the
+    link, not news of the lock. Preconditions: A invoked no operation on
+    that handle between the cut and the uncut's completion; after the
+    uncut A writes, syncs, then unlocks."""
     r = Row(h)
     for la in h.ops:
         if la.verb != 'lock' or not la.ok:
@@ -605,6 +610,10 @@ def fc8(h):
                   and h.handle_of(o)['open'].path == hd['open'].path and o.args.get('range') == la.args.get('range')
                   and 'dlm' in (h.flags(o.client, o) or ())]
             if not lb:
+                continue
+            during = [o for o in hd['ops'] if cut.t0 <= o.t0 <= uncut.t1]
+            if during:
+                r.unknown('FC8: %r on the locked handle was invoked between the cut and the uncut completion' % during[0])
                 continue
             after = [o for o in hd['ops'] if before(uncut, o)]
             verbs = [o.verb for o in after]
@@ -637,7 +646,7 @@ def dir_changes(h, b, d, cut, rest):
         if o.client == b or not o.ok or not (before(cut, o) and before(o, rest)):
             continue
         ch = []
-        if o.verb == 'unlink':
+        if o.verb in ('unlink', 'rmdir'):
             ch = [(o.path, 'removed')]
         elif o.verb == 'mkdir' or (o.verb == 'open' and 'creat' in (o.args.get('flags') or [])):
             ch = [(o.path, 'created')]
@@ -668,7 +677,7 @@ def fc9_mechanism(h, mech):
                 r.unknown('FC9 %s: %r ran between the cut and the restore' % (mech, busy[0]))
                 continue
             for d in sorted({o.path for o in h.ops if o.verb == 'listdir' and o.client == b and o.ok and before(o, cut)}):
-                edge = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink', 'rename', 'mkdir') and touches(o, d)
+                edge = [o for o in h.ops if o.client != b and o.verb in ('open', 'unlink', 'rmdir', 'rename', 'mkdir') and touches(o, d)
                         and overlaps(o, cut.t1, rest.t0) and not (before(cut, o) and before(o, rest))]
                 if edge:
                     r.unknown('FC9 %s %s: %r overlaps the cut\'s edges' % (mech, d, edge[0]))
