@@ -850,7 +850,7 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
     elif outcome in ('refused', 'refused_effect'):
         hit = 'not_ok' in classes or (outcome in classes and code in codes)
     elif outcome == 'unknown':
-        hit = 'not_ok' in classes or 'unknown' in classes
+        hit = 'not_ok' in classes or ('unknown' in classes and (not codes or code in codes))
     else:
         hit = False
     if hit:

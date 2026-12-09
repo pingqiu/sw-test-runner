@@ -52,8 +52,8 @@ func TestVolumeSetChunkOutcome(t *testing.T) {
 	}{
 		{"ok", `{"name":"s1"}`, 0, "ok"},
 		// Refused only where the product states nothing was applied.
-		{"detach aborted, retryable, applied nothing", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "refused"},
-		{"usage, before the request", `{"code":"bad_request","message":"x","retryable":false}`, 2, "refused"},
+		{"detach aborted after execution started", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "unknown"},
+		{"bad request can follow a remote write", `{"code":"bad_request","message":"x","retryable":false}`, 2, "unknown"},
 		// The product's own unknown stays unknown whatever its flag says.
 		{"outcome unknown, retryable", `{"code":"outcome_unknown","message":"x","retryable":true}`, 1, "unknown"},
 		{"outcome unknown, not retryable", `{"code":"outcome_unknown","message":"x","retryable":false}`, 1, "unknown"},

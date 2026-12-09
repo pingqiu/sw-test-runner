@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 // Every function that decides an outcome, one row per cell.
@@ -49,8 +51,8 @@ func TestChunkOutcome(t *testing.T) {
 	}{
 		{"ok", `{"name":"s1"}`, 0, "ok"},
 		// Refused only where the product states nothing was applied.
-		{"detach aborted, retryable, applied nothing", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "refused"},
-		{"usage, before the request", `{"code":"bad_request","message":"x","retryable":false}`, 2, "refused"},
+		{"detach aborted after execution started", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "unknown"},
+		{"bad request can follow a remote write", `{"code":"bad_request","message":"x","retryable":false}`, 2, "unknown"},
 		// The product's own unknown stays unknown whatever its flag says.
 		{"outcome unknown, retryable", `{"code":"outcome_unknown","message":"x","retryable":true}`, 1, "unknown"},
 		{"outcome unknown, not retryable", `{"code":"outcome_unknown","message":"x","retryable":false}`, 1, "unknown"},
@@ -79,18 +81,15 @@ func TestChunkOutcomePerOperation(t *testing.T) {
 	// and the HEAD update refused after the reservation committed.
 	const beforeReservation = "layout: delete reservation: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = reserve volume deletion: workspace: deletion refused before persistence: workspace delete: live until 2026-11-26T10:00:00Z: lease live"
 	const afterReservation = "layout: a holder is acting on the volume: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = workspace delete: live until 2026-11-26T10:00:00Z: lease live"
-	// Restore: the foreign-source refusal answers before any write (its
-	// record removed) with its own code, restore_source_not_own; the
-	// not_admitted forms follow the record write (the "layout store not
-	// ready: " wrap).
+	// A restore can answer after writing a pending record, even if it
+	// rolls that record back before answering.
 	const foreignRefused = `rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"v10-s1\"`
 	const foreignAfterRecord = `rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: snapshot names another volume's chunks: \"v10-s1\"`
 	const deletingAfterRecord = "rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: volume is being deleted"
 	all := []opPath{chunkDetach, chunkSnapshot, chunkSnapDelHolder, chunkSnapDelStore, chunkRestore, chunkRelease, chunkVolumeDelete}
 	refused := map[string]map[opPath]string{ // code -> op -> message, for the refused cells
-		"layout_refused":          {chunkSnapDelHolder: "layout: a snapshot has dependents"},
-		"snapshot_has_dependents": {chunkSnapDelStore: "layout: a snapshot has dependents"},
-		"volume_deleting":         {chunkSnapDelStore: "layout: volume is being deleted"},
+		"snapshot_has_dependents": {},
+		"volume_deleting":         {},
 		"conflict":                {chunkSnapDelStore: "layout: HEAD generation moved"},
 		"target_exists":           {chunkRestore: "create volume: t is bound to another restore request"},
 		"target_live":             {chunkRelease: "layout: the dependent's target is live"},
@@ -681,5 +680,120 @@ func TestOutcomeRowExitNarrowsARefusalOnly(t *testing.T) {
 	bad := head + `{"action": "cut", "path": "ops chunk cut", "code": "busy", "outcome": "unknown", "exit": 4, "cite": "x.go:1", "why": "w"}]}`
 	if _, err := loadOutcomes([]byte(bad)); err == nil || !strings.Contains(err.Error(), "exit narrows a refusal only") {
 		t.Errorf("an exit on an unknown row: err %v, want refused at load", err)
+	}
+}
+
+func TestProductOutcomeRowsDecodeTheirNamedAnswers(t *testing.T) {
+	for _, row := range outcomes.Rows {
+		t.Run(row.Action+"/"+row.Path+"/"+row.Code+"/"+row.MessageContains, func(t *testing.T) {
+			exit := 1
+			if row.Exit != nil {
+				exit = *row.Exit
+			}
+			body, err := json.Marshal(map[string]any{"code": row.Code, "message": row.MessageContains})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, code, _, effect := declared.DecodeErrorBody(outcomes.lookupFunc(), row.Action, row.Path, string(body), exit)
+			want := row.Outcome
+			if row.PendingPin {
+				want = tr.OutcomeUnknown
+			}
+			if got != want || code != row.Code || (effect != nil) != (want == tr.OutcomeRefusedEffect) {
+				t.Fatalf("decoded %s %s effect=%v, want %s %s (cite %s)", got, code, effect, want, row.Code, row.Cite)
+			}
+		})
+	}
+}
+
+func TestProductPostExecutionAnswersAreNotRefusals(t *testing.T) {
+	for _, tc := range []struct{ action, path, code string }{
+		{"detach", "ops chunk detach", "detach_aborted"},
+		{"snapshot_delete", "POST /chunk/snapshot/delete", "layout_refused"},
+		{"snapshot_delete", "POST /chunk/snapshot/delete", "not_found"},
+		{"snapshot", "ops chunk snapshot", "snapshot_limit"},
+		{"delete", "ops chunk volume-delete", "bad_request"},
+		{"snapshot_delete", "ops chunk snapshot-delete", "snapshot_has_dependents"},
+		{"snapshot_delete", "ops chunk snapshot-delete", "volume_deleting"},
+		{"snapshot_delete", "POST /chunk/snapshot/delete", "layout_busy"},
+		{"snapshot_delete", "ops chunk snapshot-delete", "layout_busy"},
+		{"snapshot", "ops chunk snapshot", "head_conflict"},
+		{"snapshot", "ops chunk snapshot", "no_progress"},
+	} {
+		t.Run(tc.code+"/"+tc.path, func(t *testing.T) {
+			if got := outcomes.lookup(opPath{tc.action, tc.path}, tc.code, ""); got != tr.OutcomeUnknown {
+				t.Fatalf("decoded %s, want unknown", got)
+			}
+		})
+	}
+}
+
+func TestAuditedAnswersDoNotTriggerAnImplicitResend(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		path   opPath
+		code   string
+		exit   int
+	}{
+		{"v3_op_cut", opPath{"cut", "ops chunk cut"}, "cut_busy", 4},
+		{"v3_op_snapshot", chunkSnapshot, "snapshot_limit", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelHolder, "layout_busy", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelStore, "layout_busy", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelHolder, "not_found", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelStore, "snapshot_has_dependents", 1},
+		{"v3_op_snapshot_delete", chunkSnapDelStore, "volume_deleting", 1},
+		{"v3_op_stop", chunkDetach, "detach_aborted", 1},
+		{"v3_op_restore", chunkRestore, "restore_source_not_own", 1},
+		{"v3_op_retain_policy", opPath{"retain_policy", "ops chunk retain"}, "volume_not_found", 1},
+		{"v3_op_release", chunkRelease, "target_live", 1},
+		{"v3_op_delete", chunkVolumeDelete, "bad_request", 1},
+		{"v3_op_create", opPath{"create", "v3ctl create"}, "AlreadyExists", 1},
+	} {
+		t.Run(tc.action+"/"+tc.path.path+"/"+tc.code, func(t *testing.T) {
+			cls, _ := outcomes.lookupFunc()(tc.path.action, tc.path.path, tc.code, "diagnostic", tc.exit)
+			answer := map[string]string{"value": cls, "code": tc.code, "detail": tc.code + ": diagnostic"}
+			resends := func(x *declared.Executor) bool {
+				again, _, why := x.Rerun(tc.action, nil, 1, 0, answer)
+				budget, _ := x.Replay(tc.action, nil, answer)
+				return again || why == "place" || budget > 0
+			}
+			if resends(blockActions) {
+				t.Fatal("the audited answer can trigger another attempt")
+			}
+			for _, action := range blockActions.File.Actions {
+				if action.Action != tc.action {
+					continue
+				}
+				// A seeded policy that authorizes this answer must fail the
+				// same check. Keep it out of the production declaration.
+				action.Retry = &declared.Retry{
+					WhileCode: tc.code, MaxAttempts: 2,
+					Replay: &declared.SameRequestReplay{Code: tc.code, WithinSeconds: 30, EverySeconds: 1},
+				}
+				file := *blockActions.File
+				file.Actions = []declared.Action{action}
+				executor := *blockActions
+				executor.File = &file
+				if !resends(&executor) {
+					t.Fatal("seeded resend escaped detection")
+				}
+				return
+			}
+			t.Fatal("action missing from the declaration")
+		})
+	}
+}
+
+func TestRefusedOutcomeRowsCiteTheProductCommit(t *testing.T) {
+	productCommit := regexp.MustCompile(`(?i)\bproduct(?: commit)?(?: seaweedfs)? [0-9a-f]{7,40}\b`)
+	for _, row := range outcomes.Rows {
+		if row.Outcome != tr.OutcomeRefused && row.Outcome != tr.OutcomeRefusedEffect {
+			continue
+		}
+		t.Run(row.Action+"/"+row.Path+"/"+row.Code, func(t *testing.T) {
+			if !productCommit.MatchString(row.Cite) {
+				t.Fatalf("citation must name the product commit read: %q", row.Cite)
+			}
+		})
 	}
 }

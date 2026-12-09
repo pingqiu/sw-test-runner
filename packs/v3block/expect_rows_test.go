@@ -35,6 +35,7 @@ type xRow struct {
 	Facts      []string `json:"facts"`
 	Rule       string   `json:"rule"`
 	OutcomeRow []string `json:"outcome_row"`
+	Limit      string   `json:"limit"`
 	Proposed   *bool    `json:"proposed"`
 	Why        string   `json:"why"`
 }
@@ -65,11 +66,11 @@ func xRows(t *testing.T) map[string]xRow {
 	return out
 }
 
-// xExpectParam is the expect param a row gives a proposal: refused for a
-// refusal class (with or without a documented effect), none otherwise (a
-// random run never declares not_ok).
+// xExpectParam gives a named negative probe its historical intent marker
+// even when the product answer needs observation before it can be placed.
 func xExpectParam(r xRow) string {
-	if r.Expect == "refused" || r.Expect == "refused_effect" {
+	if r.Expect == "refused" || r.Expect == "refused_effect" ||
+		(r.Expect == "unknown" && r.Limit != "" && strings.HasPrefix(r.ID, "neg.")) {
 		return tr.OutcomeRefused
 	}
 	return ""
@@ -91,7 +92,7 @@ var xRequired = []string{
 	"fault.inop_write", "fault.outage_write", "fault.after_store_pause",
 }
 
-var xExpects = map[string]bool{"ok": true, "refused": true, "refused_effect": true, "observe": true, "ok|unknown": true, "ok|not_ok": true,
+var xExpects = map[string]bool{"ok": true, "refused": true, "refused_effect": true, "unknown": true, "observe": true, "ok|unknown": true, "ok|not_ok": true,
 	"layout_busy|queue_full then ok": true}
 
 var xEnv = map[string]bool{"layout_busy": true, "queue_full": true, "remote_full": true, "remote_unavailable": true, "cut_stalled": true}
@@ -138,11 +139,11 @@ func TestExpectRowsCiteARuleAndMatchOutcomes(t *testing.T) {
 		if len(r.Env) > 0 && r.Bound == "" {
 			t.Errorf("%s: env %v without its bound", id, r.Env)
 		}
-		refusal := xExpectParam(r) != ""
-		if refusal && r.proposed() && len(r.Codes) == 0 {
+		typedNegative := xExpectParam(r) != ""
+		if typedNegative && r.proposed() && len(r.Codes) == 0 {
 			t.Errorf("%s: a refusal row without codes", id)
 		}
-		if !refusal && len(r.Codes) > 0 {
+		if !typedNegative && len(r.Codes) > 0 {
 			t.Errorf("%s: codes %v on a row whose class is %q", id, r.Codes, r.Expect)
 		}
 		covered := map[string]bool{}
