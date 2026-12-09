@@ -15,7 +15,7 @@ set -euo pipefail
 EXPECT=${1:?expected hostname}
 COMMIT=${2:?weed commit}
 OUT=${3:?out dir}
-ROWS=${4:-FC1,FC2,FC3,FC4,FC5,FC6,FC7,FC8,FC9,FC10}
+ROWS=${4:-FC1,FC2,FC3,FC4,FC5,FC6,FC7,FC8,FC9,FC10,FC11}
 DEADLINE_S=${5:-2400}
 
 GO_VER=1.27.4
@@ -117,11 +117,12 @@ done
 curl -fs "http://$NET.1:8888/" >/dev/null || { echo "filer did not come up"; exit 1; }
 echo probe > "$WORK/probe" && curl -fs -F "file=@$WORK/probe" "http://$NET.1:8888/probe/" >/dev/null && curl -fs "http://$NET.1:8888/probe/probe" | grep -q probe
 
-python3 - "$HERE/config.example.json" "$WORK/weed" "$OUT/config.json" <<'PY'
+python3 - "$HERE/config.example.json" "$WORK/weed" "$OUT/config.json" "$OUT/server.log" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1]))
 cfg.pop('_comment', None)
 cfg['weed'] = sys.argv[2]
+cfg['server_log'] = sys.argv[4]   # FC-11 reads the filer's "lost to another session" lines from it
 json.dump(cfg, open(sys.argv[3], 'w'), indent=1)
 PY
 

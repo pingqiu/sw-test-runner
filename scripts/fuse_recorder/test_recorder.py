@@ -26,8 +26,10 @@ if LINUX:
     import scenarios as sc  # noqa: E402
 import fuse_mounts as fm  # noqa: E402
 
-FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1},
-        'fc3_limit_s': 5, 'block_s': 0.5}
+FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1,
+                 'FC11': 1},
+        'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
+        'fc8_b_after_s': 0.1, 'fc8_after_s': 0.1, 'fc11_w': [0.1], 'fc11_hold_s': 0.1, 'fc11_try_s': 0.3}
 
 
 FAULT_KEYS = ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop', 'sub_delay',
@@ -78,7 +80,7 @@ class Recorder(unittest.TestCase):
 
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
         want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
-                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS'}
+                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN'}
         out, every = {}, []
         for row in sc.ROWS:
             shutil.rmtree(self.root)
@@ -94,6 +96,8 @@ class Recorder(unittest.TestCase):
         self.assertEqual({k: v['verdict'] for k, v in out['FC10']['by_arm'].items()},
                          {k: 'PASS' for k in ('before default', 'after default', 'before concurrentWriteMerge',
                                               'after concurrentWriteMerge')})
+        # FC11: W is 0.1 s here (the rule wants 13 to 16 s): no case
+        self.assertTrue(any('not exercised' in f for f in out['FC11']['findings']), out['FC11'])
         # FC8: on one local file B's lock waits for A's, so B is never granted: the row is not exercised
         self.assertTrue(any('not exercised' in f for f in out['FC8']['findings']), out['FC8'])
         # FC9: a no-cut control first, right at once on one local directory; after a restore B polls past 2.5 s
@@ -247,7 +251,7 @@ class Recorder(unittest.TestCase):
         cfgp = os.path.join(self.d, 'cfg.json')
         with open(cfgp, 'w') as f:
             json.dump(config(self.root), f)
-        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC11']), 2)
+        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC12']), 2)
         self.assertEqual(rc.main([cfgp, self.out, '--rows', '']), 2)
 
 
@@ -312,6 +316,61 @@ class LaggingB:
 
     def sleep(self, s):
         self.t += int(s * 1e9)
+
+
+@unittest.skipUnless(LINUX, 'the recorder runs on Linux only')
+class LockRows(unittest.TestCase):
+    """FUSE-JUDGE r3: FC-8's two arms and FC-11's attempts, on the fake (one
+    local file, so A's fcntl lock really excludes B's)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.root = os.path.join(self.d, 'fs')
+        os.mkdir(self.root)
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def run_rows(self, rows, cfg=None):
+        out = os.path.join(self.d, 'out')
+        with rc.Recorder(cfg or config(self.root), out, clock=rc.SkewClock(), deadline_s=120) as rec:
+            sc.run(rec, rows, FAST)
+        recs = [json.loads(x) for x in open(os.path.join(out, 'history.jsonl'))]
+        done = {x['of']: x for x in recs if x['kind'] == 'complete'}
+        return [(x.get('client'), x['verb'], x['args'], done.get(x['seq'])) for x in recs if x['kind'] == 'invoke']
+
+    def test_fc11_B_tries_while_A_holds_then_the_filer_log_is_read(self):
+        log = os.path.join(self.d, 'server.log')
+        with open(log, 'w') as f:
+            f.write('I posix reassert k sid 1: 1 lock(s) lost to another session\n')   # before the row: not FC-11's
+        cfg = config(self.root)
+        cfg['server_log'] = log
+        ops = self.run_rows(['FC11'], cfg)
+        seq = [(c, v) for c, v, a, d in ops if v in ('lock', 'unlock', 'trylock', 'filer_log')]
+        i = seq.index(('A', 'lock'))
+        self.assertEqual(seq[i:i + 4], [('A', 'lock'), ('A', 'unlock'), ('A', 'lock'), ('B', 'trylock')], seq)
+        tries = [d for c, v, a, d in ops if v == 'trylock']
+        self.assertTrue(tries and all(d['outcome'] == 'fail' and d['result']['err'] in ('EAGAIN', 'EACCES') for d in tries),
+                        tries)
+        logs = [d['result']['lines'] for c, v, a, d in ops if v == 'filer_log']
+        self.assertEqual(logs, [['I posix reassert k sid 1: 1 lock(s) lost to another session'], []])
+        self.assertEqual(seq[-2:], [('A', 'unlock'), (None, 'filer_log')], seq)
+
+    def test_filer_log_without_a_server_log_fails(self):
+        ops = self.run_rows(['FC11'])
+        d = [d for c, v, a, d in ops if v == 'filer_log'][0]
+        self.assertEqual((d['outcome'], d['result']['err']), ('fail', 'ENOENT'))
+
+    def test_fc8_fresh_then_leased_B_not_waited_for(self):
+        ops = self.run_rows(['FC8'])
+        paths = [a['path'] for c, v, a, d in ops if v == 'open' and c == 'A' and 'wr' in a['flags'] and 'creat' not in a['flags']]
+        self.assertEqual(paths, ['/fc8/fresh0', '/fc8/leased0'])
+        cuts = [i for i, (c, v, a, d) in enumerate(ops) if v == 'cut']
+        b_lock = [i for i, (c, v, a, d) in enumerate(ops) if v == 'lock' and c == 'B']
+        uncuts = [i for i, (c, v, a, d) in enumerate(ops) if v == 'uncut']
+        self.assertEqual(len(cuts), 2)
+        for c, b, u in zip(cuts, b_lock, uncuts):
+            self.assertTrue(c < b < u, (c, b, u))
 
 
 @unittest.skipUnless(LINUX, 'the recorder runs on Linux only')

@@ -220,6 +220,7 @@ class Recorder:
         self.log = open(os.path.join(out_dir, 'recorder.log'), 'a', encoding='utf-8')
         self.fake = cfg.get('fake')
         self.handles, self.procs, self.agents, self.sub_mech = 0, {}, {}, {}
+        self.log_off = 0                # filer_log: where the previous read of the server's log ended
         self.commit = '0000000' if self.fake else self._weed_commit()
         for name, m in sorted(cfg['mounts'].items()):
             self.agents[name] = Agent(name, self.fake or m['dir'], self.hist, self.log)
@@ -405,6 +406,24 @@ class Recorder:
         except (OSError, ValueError) as e:
             return self._done(seq, 'fail', {'err': 'EIO', 'detail': str(e)[-200:]})
         return self._done(seq, 'ok', meta)
+
+    def filer_log(self, pattern):
+        """The lines of the filer's own log (config server_log) containing
+        pattern, written since the previous filer_log: FC-11 records the
+        filer's "lock(s) lost to another session" lines after each case."""
+        seq = self.hist.invoke('filer_log', None, {'pattern': pattern})
+        path = self.cfg.get('server_log')
+        if not path:
+            return self._done(seq, 'fail', {'err': 'ENOENT', 'detail': 'no server_log in the config'})
+        try:
+            with open(path, 'rb') as f:
+                f.seek(self.log_off)
+                data = f.read()
+        except OSError as e:
+            return self._done(seq, 'fail', {'err': 'EIO', 'detail': str(e)[-200:]})
+        self.log_off += len(data)
+        lines = [ln[:300] for ln in data.decode('utf-8', 'replace').splitlines() if pattern in ln]
+        return self._done(seq, 'ok', {'lines': lines[-50:]})
 
     def _url(self, path, query=''):
         full = self.cfg['filer_path'].rstrip('/') + path

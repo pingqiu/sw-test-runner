@@ -676,19 +676,38 @@ class FC7(Case):
 
 
 # ---- FC-8 ----
-def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100), write=True, do_sync=None, during_cut=None):
+def fc8_case(sync='ok', cut_s=42, unlock=True, b_range=(0, 100), write=True, do_sync=None, during_cut=None,
+             arm='leased', grant_s=18, b_after_s=5, b_lock='ok', before_lock=None):
+    """FUSE-JUDGE r3: A locks; arm 'leased' waits 7 s before the cut,
+    'fresh' cuts at once (A has held no lock before). B's blocking lock is
+    invoked b_after_s into the cut and completes per b_lock: 'ok' at
+    grant_s after the cut, 'fail', or 'pending' (never)."""
     h = H()
     h.mount('A', ['dlm'])
     h.mount('B', ['dlm'])
+    if before_lock:
+        before_lock(h)
     h.open('A', '/m/k', 1)
     h.op('A', 'lock', handle=1, range=[0, 100])
+    if arm == 'leased':
+        h.wait(7)
+    elif not isinstance(arm, str):
+        h.wait(arm)                                  # a gap given in seconds
     h.op('A', 'cut')
-    h.wait(cut_s / 2)
+    h.wait(b_after_s)
     h.open('B', '/m/k', 2)
-    h.op('B', 'lock', handle=2, range=list(b_range))
+    lb = h.inv('B', 'lock', handle=2, range=list(b_range))
     if during_cut:
         during_cut(h)
-    h.wait(cut_s / 2)
+    if b_lock == 'ok' and grant_s < cut_s:
+        h.wait(grant_s - b_after_s)
+        h.done(lb)
+        h.wait(cut_s - grant_s)
+    elif b_lock == 'fail':
+        h.done(lb, 'fail', err='EINTR')
+        h.wait(cut_s - b_after_s)
+    else:
+        h.wait(cut_s - b_after_s)
     h.op('A', 'uncut')
     if write:
         h.write('A', 1, 'A:1')
@@ -696,15 +715,80 @@ def fc8_case(sync='ok', cut_s=31, unlock=True, b_range=(0, 100), write=True, do_
         h.op('A', 'fsync', sync, {'err': 'EIO'} if sync == 'fail' else None, handle=1)
     if unlock:
         h.op('A', 'unlock', handle=1, range=[0, 100])
+    if b_lock == 'ok' and grant_s >= cut_s:
+        h.wait(grant_s - cut_s)
+        h.done(lb)
     return h
 
 
+def lock_and_release(gap_s):
+    """A locks and unlocks another file, then waits gap_s before the case's lock."""
+    def f(h):
+        h.open('A', '/m/other', 9, creat=True)
+        h.op('A', 'lock', handle=9, range=[0, 100])
+        h.op('A', 'unlock', handle=9, range=[0, 100])
+        h.close('A', 9)
+        h.wait(gap_s)
+    return f
+
+
 class FC8(Case):
+    def arm(self, h, arm):
+        return h.check('FC8')['by_arm'][arm]
+
     def test_planted_A_never_told(self):
-        self.verdict(fc8_case(), 'FC8', 'FAIL', 'was never told')
+        v = self.verdict(fc8_case(), 'FC8', 'FAIL', 'was never told')
+        self.assertEqual(v['by_arm']['leased']['numbers']['cut_to_grant_s'], [18.004])   # the builder's records are 1 ms apart
+        self.assertEqual(v['by_arm']['fresh']['verdict'], 'UNKNOWN')
 
     def test_control_A_told_at_fsync(self):
-        self.verdict(fc8_case(sync='fail'), 'FC8', 'PASS')
+        self.assertEqual(self.arm(fc8_case(sync='fail'), 'leased')['verdict'], 'PASS')
+
+    def test_planted_8a_pending_is_a_fail_not_a_missing_case(self):
+        # FUSE-JUDGE r3 8a with rule 2's exception: B's lock still pending when the uncut is invoked
+        x = self.arm(fc8_case(arm='fresh', b_lock='pending', sync='fail'), 'fresh')
+        self.assertEqual((x['verdict'], x['cases']), ('FAIL', 1), x)
+        self.assertIn('is still pending: not released within 25 s', ' '.join(x['findings']))
+        self.assertNotIn('never told', ' '.join(x['findings']))   # 8b is judged only when 8a holds
+
+    def test_8a_granted_too_late_or_failed(self):
+        x = self.arm(fc8_case(arm='fresh', grant_s=26), 'fresh')
+        self.assertIn('was granted 26.0 s after the cut', ' '.join(x['findings']))
+        self.assertEqual(x['numbers']['cut_to_grant_s'], [26.004])
+        x = self.arm(fc8_case(arm='fresh', grant_s=50, sync='fail'), 'fresh')
+        self.assertEqual(x['verdict'], 'FAIL', x)
+        x = self.arm(fc8_case(arm='fresh', b_lock='fail', sync='fail'), 'fresh')
+        self.assertIn('failed with EINTR', ' '.join(x['findings']))
+        self.assertEqual(x['numbers']['cut_to_grant_s'], [None])
+
+    def test_8a_released_at_25_s_passes(self):
+        self.assertEqual(self.arm(fc8_case(arm='fresh', grant_s=24.9, sync='fail'), 'fresh')['verdict'], 'PASS')
+
+    def test_the_arms(self):
+        # leased: the cut at least 6 s after A's lock; fresh: within 1 s, and A held no lock in the 30 s before
+        for gap, leased, fresh in ((7, 1, 0), (6.1, 1, 0), (5.5, 0, 0), (0, 0, 1), (0.5, 0, 1), (3, 0, 0), (1.5, 0, 0)):
+            v = fc8_case(arm=gap if gap != 7 else 'leased', sync='fail').check('FC8')['by_arm']
+            self.assertEqual((v['leased'].get('cases'), v['fresh'].get('cases')), (leased, fresh), gap)
+
+    def test_fresh_needs_30_s_without_a_lock(self):
+        v = fc8_case(arm='fresh', sync='fail', before_lock=lock_and_release(20)).check('FC8')['by_arm']['fresh']
+        self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), v)
+        v = fc8_case(arm='fresh', sync='fail', before_lock=lock_and_release(31)).check('FC8')['by_arm']['fresh']
+        self.assertEqual((v['verdict'], v['cases']), ('PASS', 1), v)
+
+    def test_a_lock_never_released_before_is_not_fresh(self):
+        def held(h):
+            h.open('A', '/m/other', 9, creat=True)
+            h.op('A', 'lock', handle=9, range=[0, 100])
+            h.wait(40)
+        v = fc8_case(arm='fresh', sync='fail', before_lock=held).check('FC8')['by_arm']['fresh']
+        self.assertEqual(v['cases'], 0, v)
+
+    def test_cut_shorter_than_40_s(self):
+        self.verdict(fc8_case(cut_s=39), 'FC8', 'UNKNOWN', 'not exercised')
+
+    def test_B_lock_later_than_10_s_into_the_cut(self):
+        self.verdict(fc8_case(b_after_s=10.5), 'FC8', 'UNKNOWN', 'not exercised')
 
     def test_missing_unlock(self):
         self.verdict(fc8_case(unlock=False), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
@@ -715,9 +799,6 @@ class FC8(Case):
     def test_sync_without_write_or_write_without_sync(self):
         self.verdict(fc8_case(write=False, do_sync=True), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
         self.verdict(fc8_case(do_sync=False), 'FC8', 'UNKNOWN', 'did not write, sync and then unlock')
-
-    def test_cut_too_short(self):
-        self.verdict(fc8_case(cut_s=20), 'FC8', 'UNKNOWN', 'not exercised')
 
     def test_an_operation_on_the_handle_during_the_cut(self):
         # a failure while the link is cut is the link's, not news of the lock: the precondition does not hold
@@ -730,13 +811,14 @@ class FC8(Case):
         h.mount('B', ['dlm'])
         h.open('A', '/m/k', 1)
         h.op('A', 'lock', handle=1, range=[0, 100])
+        h.wait(7)
         w = h.inv('A', 'write', handle=1, tag='A:0', off=0, len=L)
         h.op('A', 'cut')
         h.done(w)                                   # completes after the cut was invoked
-        h.wait(16)
+        h.wait(5)
         h.open('B', '/m/k', 2)
         h.op('B', 'lock', handle=2, range=[0, 100])
-        h.wait(16)
+        h.wait(37)
         h.op('A', 'uncut')
         h.write('A', 1, 'A:1')
         h.op('A', 'fsync', handle=1)
@@ -751,6 +833,105 @@ class FC8(Case):
 
     def test_another_range_is_not_fc8s(self):
         self.verdict(fc8_case(b_range=(200, 300)), 'FC8', 'UNKNOWN', 'not exercised')
+
+
+# ---- FC-11 ----
+def fc11_case(w=14, hold=6.5, grant_at=None, attempts=24, last_pending=False, fault=False, a_between=False,
+              b_range=(0, 100), lost=0, early_grant=False, a_after=False, first_range=(0, 100), last_late=False):
+    """A locks, holds `hold` s, unlocks; w s later locks again; B tries a
+    non-blocking lock every 0.25 s (`attempts` times; the one at index
+    grant_at is granted); A unlocks; the filer's log is read."""
+    h = H()
+    h.mount('A', ['dlm'])
+    h.mount('B', ['dlm'])
+    h.open('A', '/m/k', 1, creat=True)
+    h.open('B', '/m/k', 2)
+    h.op('A', 'lock', handle=1, range=list(first_range))
+    h.wait(hold)
+    h.op('A', 'unlock', handle=1, range=list(first_range))
+    if fault:
+        h.op('B', 'sub_cut', mechanism='reset', length_s=1)
+        h.op('B', 'sub_restore')
+    if early_grant:
+        h.op('B', 'trylock', handle=2, range=[0, 100])
+        h.op('B', 'unlock', handle=2, range=[0, 100])
+    h.wait(w)
+    h.op('A', 'lock', handle=1, range=[0, 100])
+    if a_between:
+        h.write('A', 1, 'A:2')
+    for i in range(attempts):
+        h.wait(0.25)
+        if (last_pending or last_late) and i == attempts - 1:
+            t = h.inv('B', 'trylock', handle=2, range=list(b_range))
+            if last_late:                     # completes after A's unlock was invoked
+                u = h.inv('A', 'unlock', handle=1, range=[0, 100])
+                h.done(t, 'fail', err='EAGAIN')
+                h.done(u)
+                h.op(None, 'filer_log', result={'lines': []}, pattern='lost to another session')
+                return h
+            break
+        if i == grant_at:
+            h.op('B', 'trylock', handle=2, range=list(b_range))
+            break
+        h.op('B', 'trylock', 'fail', {'err': 'EAGAIN'}, handle=2, range=list(b_range))
+    if a_after:
+        h.write('A', 1, 'A:3')
+    h.op('A', 'unlock', handle=1, range=[0, 100])
+    h.op(None, 'filer_log', result={'lines': ['lost to another session'] * lost}, pattern='lost to another session')
+    return h
+
+
+class FC11(Case):
+    def test_control_B_never_granted(self):
+        v = self.verdict(fc11_case(), 'FC11', 'PASS')
+        self.assertEqual(v['numbers']['cases'], [['/m/k', 14.002, None, 0]])   # the builder's records are 1 ms apart
+
+    def test_planted_grant_while_A_holds(self):
+        v = self.verdict(fc11_case(grant_at=8, lost=1), 'FC11', 'FAIL', 'two holders')
+        path, w, grant, lost = v['numbers']['cases'][0]
+        self.assertEqual((path, w, lost), ('/m/k', 14.002, 1))
+        self.assertAlmostEqual(grant, 2.25, places=1)
+
+    def test_W_outside_13_to_16(self):
+        for w in (12.4, 16.6):
+            self.verdict(fc11_case(w=w), 'FC11', 'UNKNOWN', 'not exercised')
+        for w in (12.6, 16.4):
+            self.verdict(fc11_case(w=w), 'FC11', 'PASS')
+
+    def test_first_lock_held_less_than_6_s(self):
+        self.verdict(fc11_case(hold=5.9), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_an_attempt_pending_at_the_unlock(self):
+        self.verdict(fc11_case(last_pending=True), 'FC11', 'UNKNOWN', 'not completed before')
+
+    def test_a_fault_window_is_not_fc11s(self):
+        self.verdict(fc11_case(fault=True), 'FC11', 'UNKNOWN', 'a fault window overlaps')
+
+    def test_an_operation_of_A_before_its_unlock(self):
+        self.verdict(fc11_case(a_between=True), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_another_range_is_not_fc11s(self):
+        self.verdict(fc11_case(b_range=(200, 300)), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_a_grant_at_the_first_attempt(self):
+        self.verdict(fc11_case(grant_at=0), 'FC11', 'FAIL', 'two holders')
+
+    def test_A_writes_before_its_unlock(self):
+        self.verdict(fc11_case(a_after=True), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_an_attempt_completing_after_A_unlock_was_invoked(self):
+        self.verdict(fc11_case(last_late=True), 'FC11', 'UNKNOWN', 'not completed before')
+
+    def test_the_first_lock_on_another_range(self):
+        self.verdict(fc11_case(first_range=(0, 50)), 'FC11', 'UNKNOWN', 'not exercised')
+
+    def test_a_filer_log_without_lines_is_malformed(self):
+        h = fc11_case()
+        h.op(None, 'filer_log', result={}, pattern='x')
+        self.verdict(h, 'FC11', 'UNKNOWN', 'an ok filer_log without a lines list')
+
+    def test_a_grant_before_the_second_lock_does_not_count(self):
+        self.verdict(fc11_case(early_grant=True), 'FC11', 'PASS')
 
 
 # ---- FC-9 ----
@@ -1148,7 +1329,7 @@ class Reader(Case):
         run = lambda *a: subprocess.run([sys.executable, '-I', os.path.join(HERE, 'fuse_mounts.py'), p] + list(a),
                                         capture_output=True, text=True)
         self.assertEqual(run('--checkers', 'FC1,FC4').returncode, 0)
-        self.assertEqual(run('--checkers', 'FC11').returncode, 2)
+        self.assertEqual(run('--checkers', 'FC12').returncode, 2)
         self.assertEqual(run('--checkers', '').returncode, 2)
         self.assertEqual(run().returncode, 1)   # FC2 and others not exercised: UNKNOWN
 

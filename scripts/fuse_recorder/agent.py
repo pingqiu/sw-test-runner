@@ -64,9 +64,10 @@ class Agent:
                 raise ValueError('no handle %r' % a.get('handle'))
             os.close(fd)
             return {}
-        if verb in ('lock', 'unlock'):
+        if verb in ('lock', 'trylock', 'unlock'):
             start, ln = a['range']
-            fcntl.lockf(self.fd(a), fcntl.LOCK_EX if verb == 'lock' else fcntl.LOCK_UN, ln, start)
+            how = {'lock': fcntl.LOCK_EX, 'trylock': fcntl.LOCK_EX | fcntl.LOCK_NB, 'unlock': fcntl.LOCK_UN}[verb]
+            fcntl.lockf(self.fd(a), how, ln, start)   # trylock: EAGAIN or EACCES while another holds it
             return {}
         if verb == 'listdir':
             return {'names': sorted(os.listdir(self.p(a['path'])))}
