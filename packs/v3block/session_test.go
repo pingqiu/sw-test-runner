@@ -2346,3 +2346,47 @@ func TestSessionFallbackNotFoundIsSettledByTheNextObservation(t *testing.T) {
 		t.Fatalf("cp1 deleted %d times: still listed after an unknown answer, it is deleted again", n)
 	}
 }
+
+// A session in mode every records its own cycle bound (cycle_bound_seconds,
+// sessionCycleBound rounded up to the second) in its first record
+// (session_isolation) and in session_end, beside plan_slack_seconds: the
+// soak verdict's checkpoint-coverage line allows a gap of that bound plus
+// one interval, and never judges against a number of its own. Mode
+// per_step records none (null in session_end, with its reason).
+func TestSessionRecordsItsCycleBound(t *testing.T) {
+	params := sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "10", "setup_steps": "clone", "rounds": "0"})
+	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, &tr.ActionContext{Vars: map[string]string{"work": "/w", "runner_src": "/r"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, _, err := sessionCycleBound(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64((bound + sessionSecond - 1) / sessionSecond)
+	release := make(chan struct{})
+	l := sessionStart(t, &sessionNode{block: map[string]chan struct{}{"clone": release}}, nil, params)
+	l.period()
+	l.tick()
+	l.expect("started 1")
+	l.expect("done cp1")
+	close(release)
+	r := l.wait()
+	for _, verb := range []string{"session_isolation", "session_end"} {
+		rec := sessionLast(t, r.recs, verb)
+		if rec["cycle_bound_seconds"] != want {
+			t.Errorf("%s cycle_bound_seconds %v, want %v (the session's cycle bound)", verb, rec["cycle_bound_seconds"], want)
+		}
+		if rec["interval_seconds"] != float64(10) || rec["checkpoint"] != "every" {
+			t.Errorf("%s: interval_seconds %v, checkpoint %v", verb, rec["interval_seconds"], rec["checkpoint"])
+		}
+	}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sessionLast(t, recs, "session_end")
+	if v, ok := end["cycle_bound_seconds"]; !ok || v != nil {
+		t.Errorf("per_step: session_end cycle_bound_seconds %v (present %v), want null", v, ok)
+	}
+}

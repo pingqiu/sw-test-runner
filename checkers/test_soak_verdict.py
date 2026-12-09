@@ -2325,3 +2325,130 @@ class RgShortRow(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def session_stream(r, plan_h=24, interval=30, bound=60, stop_h=None, cap_from_h=None, gap_from=None, gap_s=None,
+                   recorded=True, stopped_by='planned duration', every_nth_in_flight=40, end=True):
+    """A session in mode every on r's clock: its first record
+    (session_isolation, with its recorded cycle bound unless recorded is
+    false), its first step at 1 s, a tick each interval to the plan's end:
+    an ok checkpoint_cycle, a tick skipped in flight every
+    every_nth_in_flight-th, the snapshot cap from cap_from_h on, nothing
+    after stop_h (the session stopped), no ok in (gap_from, gap_from +
+    gap_s). session_end rewritten with the session's fields."""
+    first = {'network': 'isolated', 'outcome': 'ok', 'checkpoint': 'every', 'interval_seconds': interval,
+             'plan_seconds': plan_h * H}
+    if recorded:
+        first['cycle_bound_seconds'] = bound
+    r.obs('session_isolation', 0.5, first)
+    r.obs('session_step', 1, {'kind': 'step', 'step': 'clone'})
+    k = 0
+    while True:
+        k += 1
+        t = 1 + k * interval
+        if t > 1 + plan_h * H or (stop_h is not None and t > stop_h * H):
+            break
+        if cap_from_h is not None and t >= cap_from_h * H:
+            r.obs('checkpoint_skipped', t, {'every': k, 'reason': 'snapshot cap', 'interval_seconds': interval})
+        elif every_nth_in_flight and k % every_nth_in_flight == 0:
+            r.obs('checkpoint_skipped', t, {'every': k, 'reason': 'in flight', 'interval_seconds': interval})
+        elif gap_from is not None and gap_from < t < gap_from + gap_s:
+            continue
+        else:
+            r.obs('checkpoint_cycle', t + 5, {'name': 'cp%d' % k, 'trigger': 'every', 'every': k, 'outcome': 'ok'})
+    for x in list(r.recs):
+        if x.get('verb') == 'session_end':
+            if not end:
+                r.recs.remove(x)
+                continue
+            res = {'outcome': 'ok', 'stopped_by': stopped_by, 'checkpoint': 'every', 'interval_seconds': interval,
+                   'plan_seconds': plan_h * H, 'plan_slack_seconds': 600}
+            res['cycle_bound_seconds'] = bound if recorded else None
+            x['result'] = res
+    return r
+
+
+NO_COVERAGE = {'status': None, 'findings': [], 'reported': {}}
+
+
+class CheckpointCoverage(unittest.TestCase):
+    """The session's checkpoint coverage (mode every): an ok checkpoint is a
+    checkpoint_cycle whose outcome is ok; G is the session's recorded cycle
+    bound plus one interval. FAIL on a span longer than G with no ok
+    checkpoint (first step to first, between two, last to the plan's end),
+    on the snapshot cap skipped on more than two consecutive ticks, or on a
+    stop other than the planned duration; UNKNOWN without the recorded
+    bound or without session_end."""
+
+    def run24(self, **kw):
+        return session_stream(Run(window=24 * H + 120, interval=600), **kw)
+
+    def judge(self, r):
+        return r.judge(gap=900)
+
+    def test_green_a_healthy_stream_at_117_an_hour_passes(self):
+        v = self.judge(self.run24())
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'PASS', cov)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(cov['reported']['ok_per_hour']['median'], 117, cov['reported'])
+        self.assertEqual(cov['reported']['covered_share'], 1.0, cov['reported'])
+        self.assertEqual(cov['reported']['skips_by_reason'], {'in flight': 72}, cov['reported'])
+
+    def test_red_a_session_that_ends_at_1_2_h_of_24_fails(self):
+        # Soak 4a: the session stopped at hour 1.2.
+        v = self.judge(self.run24(stop_h=1.2, stopped_by='unknown'))
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'FAIL', cov)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertEqual(round(cov['reported']['covered_share'], 2), 0.05, cov['reported'])
+        self.assertEqual(cov['reported']['ok_per_hour']['least'], 0, cov['reported'])
+        joined = ' '.join(cov['findings'])
+        self.assertIn('stopped_by', joined)
+        self.assertIn('no ok checkpoint', joined)
+
+    def test_red_a_stream_stopped_at_the_cap_at_hour_18_7_fails(self):
+        # Soak 3: every checkpoint skipped for the snapshot cap from 18.7 h.
+        v = self.judge(self.run24(cap_from_h=18.7))
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'FAIL', cov)
+        joined = ' '.join(cov['findings'])
+        self.assertIn('snapshot cap', joined)
+        self.assertIn('no ok checkpoint', joined)
+        self.assertEqual(round(cov['reported']['covered_share'], 2), 0.78, cov['reported'])
+
+    def test_red_one_gap_of_g_plus_a_minute_fails(self):
+        # G = 60 + 30 = 90 s; ticks at 1 + 30k: no ok strictly between
+        # the ok at tick 300 (9001 s) and 9001 + 150.
+        v = self.judge(self.run24(gap_from=9001 + 5, gap_s=150))
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'FAIL', cov)
+        self.assertIn('150 s', ' '.join(cov['findings']))
+
+    def test_two_cap_skips_in_a_row_are_inside(self):
+        r = self.run24()
+        caps = 0
+        for x in r.recs:
+            if x.get('verb') == 'checkpoint_cycle' and x['result']['every'] in (500, 501):
+                x['verb'] = 'checkpoint_skipped'
+                x['result'] = {'every': x['result']['every'], 'reason': 'snapshot cap'}
+                caps += 1
+        self.assertEqual(caps, 2)
+        v = self.judge(r)
+        self.assertEqual(v.get('checkpoint_coverage', NO_COVERAGE)['status'], 'PASS', v.get('checkpoint_coverage', NO_COVERAGE))
+
+    def test_without_the_recorded_bound_it_is_unknown(self):
+        v = self.judge(self.run24(recorded=False))
+        cov = v.get('checkpoint_coverage', NO_COVERAGE)
+        self.assertEqual(cov['status'], 'UNKNOWN', cov)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('cycle_bound_seconds', ' '.join(cov['findings']))
+
+    def test_without_session_end_it_is_unknown(self):
+        v = self.judge(self.run24(end=False))
+        self.assertEqual(v.get('checkpoint_coverage', NO_COVERAGE)['status'], 'UNKNOWN', v.get('checkpoint_coverage', NO_COVERAGE))
+
+    def test_a_session_not_in_mode_every_is_not_judged_here(self):
+        v = Run().judge()
+        self.assertEqual(v.get('checkpoint_coverage', NO_COVERAGE)['status'], 'not judged', v.get('checkpoint_coverage', NO_COVERAGE))
+        self.assertEqual(v['verdict'], 'PASS', text(v))
