@@ -475,9 +475,23 @@ def fc3(h):
     return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
 
 
+def mkdir_to_listed(h, b, d, ls):
+    """(ms from A's ok mkdir of d to B's first ok listdir of d, the ENOENT
+    answers of B's listdir of d between them), or None with no such
+    mkdir before ls."""
+    mk = [o for o in h.ops if o.verb == 'mkdir' and o.client != b and o.path == d and o.ok and before(o, ls)]
+    if not mk:
+        return None
+    b_ls = [o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == d and before(mk[-1], o) and not o.pending]
+    first = next((o for o in b_ls if o.ok), None)
+    if first is None:
+        return None
+    return (first.t1 - mk[-1].t1) / 1e6, len([o for o in b_ls if before(o, first) and o.failed and o.err == 'ENOENT'])
+
+
 def fc3_arm(h, arm):
     r = Row(h)
-    delays, enoent, old = [], 0, 0
+    delays, enoent, old, listed, listed_enoent = [], 0, 0, [], 0
     for c in closes(h):
         hd = h.handle_of(c)
         cr = hd['open']
@@ -497,6 +511,10 @@ def fc3_arm(h, arm):
             if (arm == 'delayed') != bool(win):
                 continue
             named = {win} if win else set()
+            ml = mkdir_to_listed(h, b, parent, ls[-1])
+            if ml is not None:
+                listed.append(ml[0])
+                listed_enoent += ml[1]
             if tag in (None, 'unsure'):
                 r.unknown('FC3 %s %s: A\'s write not acknowledged before its close' % (arm, path))
                 continue
@@ -526,6 +544,8 @@ def fc3_arm(h, arm):
             if first_good is not None:
                 delays.append((first_good.t0 - c.t1) / 1e6)
     r.numbers = {'repetitions': len(delays), 'not_found': enoent, 'other_content': old}
+    if listed:   # FUSE-JUDGE r2: the new directory reaches B's listing over its stream (contract M2)
+        r.numbers.update({'mkdir_to_listed_ms': listed, 'listdir_not_found': listed_enoent})
     if len(delays) >= 30:
         r.numbers.update({'delay_ms_p50': pct(delays, 50), 'delay_ms_p99': pct(delays, 99), 'delay_ms_max': max(delays)})
     elif delays:
@@ -755,6 +775,29 @@ def touches(o, d):
     return any((p or '').rsplit('/', 1)[0] == d for p in (o.path, o.args.get('to')))
 
 
+def live_stream(h, b, d, cut):
+    """FUSE-JUDGE r2 (exact at 83e90360): B's stream was live when the cut
+    began. Before the cut, and with no other cut of B after them, A made
+    three changes in d (a mkdir each), each invoked after B's listdir
+    showed the one before, B's listdir showed each within 1 s of A's
+    completion, and all three lie inside 10 s (from the first mkdir's
+    invoke to the third listing's completion): at most one distrust falls
+    among them, so one pair reached B by an event."""
+    shown = []
+    for p in h.ops:
+        if p.verb != 'mkdir' or p.client == b or not p.ok or p.path.rsplit('/', 1)[0] != d or not before(p, cut):
+            continue
+        if any(x.verb == 'sub_cut' and x.client == b and x is not cut and before(p, x) and before(x, cut) for x in h.ops):
+            continue
+        name = p.path.rsplit('/', 1)[1]
+        ls = next((o for o in h.ops if o.verb == 'listdir' and o.client == b and o.path == d and o.ok and before(p, o)
+                   and name in (o.res.get('names') or [])), None)
+        if ls is not None and before(ls, cut) and ls.t1 - p.t1 <= S:
+            shown.append((p, ls))
+    return any(before(l1, p2) and before(l2, p3) and l3.t1 - p1.t0 <= 10 * S
+               for p1, l1 in shown for p2, l2 in shown for p3, l3 in shown)
+
+
 def fc9_mechanism(h, mech):
     r = Row(h)
     stale, ages = [], []
@@ -774,6 +817,9 @@ def fc9_mechanism(h, mech):
                     continue
                 created, removed = dir_changes(h, b, d, cut, rest)
                 if not created and not removed:
+                    continue
+                if not live_stream(h, b, d, cut):
+                    r.notes.append("FC9 %s %s: B's stream not shown live before the cut (seq %d): not a case" % (mech, d, cut.seq))
                     continue
                 seen, failed = [], False
                 for ls in h.ops:

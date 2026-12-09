@@ -251,5 +251,112 @@ class Recorder(unittest.TestCase):
         self.assertEqual(rc.main([cfgp, self.out, '--rows', '']), 2)
 
 
+class Op:
+    def __init__(self, verb, ok, result):
+        self.verb, self.ok, self.result = verb, ok, result
+
+
+class LaggingB:
+    """A stub run: A's directories and names reach B's listing only after
+    lag listings of B (the metadata subscription delivering late). Keeps
+    every operation in order, and whether B's listing was right when each
+    fault was invoked."""
+    def __init__(self, lag, name_lag=None):
+        self.lag, self.t, self.log, self.names, self.seen = lag, 0, [], {}, {}
+        self.name_lag, self.name_seen = dict(name_lag or {}), {}
+        self.p = dict(sc.P, **{'reps': {'FC3': 1, 'FC9': 1}, 'fc9_cuts': [['reset', 3]]})
+        self.rec = self
+        self.clock = type('Clock', (), {'now': lambda c: self.t})()
+
+    def mounts(self, *a):
+        pass
+
+    def mkdir(self, d):
+        self.log.append(('mkdir', {'path': d}))
+        self.names[d] = []
+        parent, n = d.rsplit('/', 1)
+        if parent in self.names:
+            self.names[parent].append(n)
+
+    def create(self, c, path):
+        d, n = path.rsplit('/', 1)
+        self.names[d].append(n)
+        return Op('open', True, {'handle': 1})
+
+    def open(self, c, path, flags):
+        return Op('open', False, {'err': 'ENOENT'})
+
+    def h(self, op):
+        return 1
+
+    def do(self, c, verb, **a):
+        if verb == 'unlink':
+            d, n = a['path'].rsplit('/', 1)
+            self.names[d].remove(n)
+        if verb != 'listdir':
+            self.log.append((verb, a))
+            return Op(verb, True, {})
+        k = self.seen[a['path']] = self.seen.get(a['path'], 0) + 1
+        names = []
+        for n in self.names[a['path']]:   # a name in name_lag shows only after that many listings
+            self.name_seen[n] = self.name_seen.get(n, 0) + 1
+            if self.name_seen[n] > self.name_lag.get(n, 0):
+                names.append(n)
+        op = Op('listdir', True, {'names': names}) if k > self.lag else Op('listdir', False, {'err': 'ENOENT'})
+        self.log.append(('listdir', a, op.ok, op.result.get('names')))
+        return op
+
+    def fault(self, c, verb, **a):
+        self.log.append((verb, a))
+        return Op(verb, True, {})
+
+    def sleep(self, s):
+        self.t += int(s * 1e9)
+
+
+@unittest.skipUnless(LINUX, 'the recorder runs on Linux only')
+class BListsBeforeTheCase(unittest.TestCase):
+    """B's first listing of a directory A just made can answer ENOENT (in
+    the run of record every delayed FC3 repetition and four of twelve FC9
+    cuts): B lists until the listing is right before the case starts."""
+
+    def last_listing_before(self, log, verb):
+        i = next(i for i, x in enumerate(log) if x[0] == verb)
+        return [x for x in log[:i] if x[0] == 'listdir'][-1]
+
+    def test_fc9_lists_the_old_names_before_the_cut(self):
+        r = LaggingB(lag=3)
+        sc.fc9(r)
+        i = next(i for i, x in enumerate(r.log) if x[0] == 'sub_cut')
+        ls = [x for x in r.log[:i] if x[0] == 'listdir']
+        self.assertTrue(any(x[2] and sorted(x[3]) == ['old1', 'old2'] for x in ls), r.log)
+
+    def test_fc9_shows_the_stream_live_by_three_probes_before_the_cut(self):
+        # FUSE-JUDGE r2: each probe after B showed the one before, each within 1 s, inside 10 s; a slow triple is made again
+        r = LaggingB(lag=0, name_lag={'probe2': 12})
+        sc.fc9(r)
+        i = next(i for i, x in enumerate(r.log) if x[0] == 'sub_cut')
+        made = [x[1]['path'].rsplit('/', 1)[1] for x in r.log[:i] if x[0] == 'mkdir' and 'probe' in x[1]['path']]
+        self.assertEqual(made, ['probe%d' % k for k in range(1, 7)], r.log)
+        for n in ('probe4', 'probe5', 'probe6'):
+            j = next(j for j, x in enumerate(r.log) if x[0] == 'mkdir' and x[1]['path'].endswith('/' + n))
+            shown = next(x for x in r.log[j:] if x[0] == 'listdir' and n in (x[3] or []))
+            self.assertLess(r.log.index(shown), i)
+
+    def test_fc3_lists_the_empty_directory_before_the_create(self):
+        r = LaggingB(lag=3)
+        sc.fc3(r)
+        for arm in ('plain0', 'delayed0'):
+            ls = [x for x in r.log if x[0] == 'listdir' and x[1]['path'] == '/fc3/' + arm]
+            self.assertEqual((ls[-1][2], ls[-1][3]), (True, []), (arm, r.log))
+
+    def test_b_stops_waiting_after_its_limit(self):
+        r = LaggingB(lag=10 ** 6)
+        r.mkdir('/d')
+        sc.b_lists(r, '/d', [])
+        n = len([x for x in r.log if x[0] == 'listdir'])
+        self.assertEqual(n, int(sc.P['b_list_max_s'] / sc.P['b_list_poll_s']) + 1)
+
+
 if __name__ == '__main__':
     unittest.main()
