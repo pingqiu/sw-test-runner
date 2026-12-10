@@ -1436,3 +1436,18 @@ class RGReceipts(unittest.TestCase):
         v = rg(self.history(receipts_before=4096))
         self.assertTrue(self.sv_unbounded(v), v['findings'])
         self.assertIn('4096', self.text(v))
+
+    def test_requests_not_answered_ok_subtract_nothing(self):
+        # Answered ok, not invoked: a refused request writes no receipt, so 120/h with every request
+        # refused is growth.
+        h = self.history()
+        for r in h.recs:
+            if r['kind'] == 'complete' and r.get('verb') == 'snapshot':
+                r['outcome'] = 'refused'
+        v = rg(h)
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_other_verbs_subtract_nothing(self):
+        # Only the receipt verbs (snapshot, snapshot_delete) write receipts: 120/h beside ok writes is growth.
+        v = rg(self.history(verb='v3_op_write'))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
