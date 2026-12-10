@@ -261,6 +261,10 @@ func forcedRow(o GenOp) string {
 		return "pair.io"
 	case "lease":
 		return "observe.lease"
+	case "busy-observe":
+		// The observation a typed busy snapshot delete owes its volume
+		// before any other operation on it (observeAfterBusy).
+		return "observe.volume"
 	case "intent-retry":
 		return "snapdel.intent_pending"
 	case "tail":
