@@ -291,6 +291,17 @@ func (m *blockModel) busyAnswer(o GenOp) bool {
 	return c == "layout_busy" || c == "queue_full"
 }
 
+// busyPlaced is a busy answer whose outcome rows (every path of the verb)
+// declare placement first_observation: by the description it took no
+// effect (layout_busy for a snapshot delete; queue_full declares none).
+func (m *blockModel) busyPlaced(o GenOp) bool {
+	if m.answerCode == nil {
+		return false
+	}
+	verb := strings.TrimPrefix(o.Action, "v3_op_")
+	return outcomes.placedFirstObservation(verb, m.answerCode(o.No, verb, o.Volume))
+}
+
 // intentBusyBound is the runner's retry budget for a pending-intent
 // snapshot delete: the most busy answers (layout_busy, queue_full) the
 // generator re-issues before the volume leaves the run as unknown. It is

@@ -84,8 +84,11 @@ import (
 // pending-intent row (snapdel.intent_pending), and its busy answer
 // (unknown) on the operation path (a version-1 HEAD seen) is re-issued
 // forced ("intent-retry") at once, up to the row's bound, instead of
-// taking the volume out.
-const GenVersion = "m1-gen/15"
+// taking the volume out. m1-gen/16: a snapshot delete answered with a
+// typed busy code (layout_busy, queue_full) on the operation path keeps its
+// volume in the run, the name live, ordinary or pending-intent (after the
+// pending-intent bound, no more re-issues), instead of taking it out.
+const GenVersion = "m1-gen/16"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -102,8 +105,8 @@ const GenVersion = "m1-gen/15"
 // the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
 // m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
 // before: a spare draws nothing). m2-gen/14: as m1-gen/13. m2-gen/15: as
-// m1-gen/14. m2-gen/16: as m1-gen/15.
-const GenVersionFaults = "m2-gen/16"
+// m1-gen/14. m2-gen/16: as m1-gen/15. m2-gen/17: as m1-gen/16.
+const GenVersionFaults = "m2-gen/17"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -984,9 +987,9 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// busy answer (the completion's typed code layout_busy or
 		// queue_full: retryable, nothing dropped) is re-issued forced, the
 		// same delete, at once, until it answers ok, within the runner's
-		// retry budget (intentBusyBound); the budget's last busy answer
-		// takes the volume out as for any unknown (not judged a stuck
-		// intent: how many cleaning passes completed is not recorded). No
+		// retry budget (intentBusyBound); after the budget's last busy
+		// answer nothing more is re-issued and the volume stays in the run
+		// (a typed busy answer took no effect: below). No
 		// wait between: on the operation path (a version-1 HEAD,
 		// core/host/volume/chunk_control.go:1133-1137) the holder resumes
 		// the same operation for holderDeleteResume, 30 s (:1213), kicking
@@ -1004,6 +1007,25 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 			return
 		}
 		v.intentBusy, v.intentName = 0, ""
+		// The bound ends the re-issues; the volume stays when the answer's
+		// rows declare it took no effect, as below.
+		if m.busyPlaced(o) {
+			return
+		}
+	}
+	if outcome == "unknown" && o.Negative == "" && o.Action == "v3_op_snapshot_delete" && v.headV1 && m.busyPlaced(o) {
+		// An ordinary snapshot delete answered busy with a code whose
+		// outcome rows declare placement first_observation (layout_busy;
+		// queue_full declares none) on the operation path took no effect:
+		// its operation id is fresh and never sent again, nothing else runs
+		// it (outcomes.json's first_observation rows; C6 places it 'did
+		// not' by the next observation), and after a holder restart the
+		// product keeps deletes busy for up to one maintenance interval,
+		// retryable, no loss (core/frontend/durable/provider_chunk.go
+		// :1196-1198, :1422-1437 at product faf420c1). The volume stays in
+		// the run with the name live, so a later proposal deletes it again;
+		// taking it out left the name never deleted (V2's stuck intent).
+		return
 	}
 	if outcome == "unknown" || (outcome == "ok" && o.Negative != "") {
 		v.state = stUnknown
