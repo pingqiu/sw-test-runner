@@ -3253,9 +3253,13 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
         # the history (coverage); a third state stays a violation.
         unseen = how is None
     else:
-        due = None if replaced else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
+        # A typed answer the product's description places by the first
+        # observation after it (placed_by_first_observation: it cannot take
+        # effect later): that observation, healthy point or not.
+        first = not replaced and getattr(PRODUCT, 'placed_by_first_observation', lambda i, c: False)(inv, comp)
+        due = None if (replaced or first) else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
         after = done if due is None else due
-        at = ('its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
+        at = ('its typed %s answer' % (comp.get('result') or {}).get('code') if first else 'its re-issue' if replaced else 'the end')             if due is None else 'healthy point seq %d' % due
         if inv['verb'] == 'write':
             how, why = _place_write(recs, inv, done, after)
             unseen = how is None and why.startswith('no ok read of ')
@@ -3271,6 +3275,18 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                 how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
             else:
                 how, why = PRODUCT.place_by_status(inv, obs, base)
+            if first:
+                if how == 'took effect':
+                    how, why = 'third', ('placed took effect after a typed %s answer, which the product description says cannot '
+                                         'take effect later (outcomes.json first_observation row): %s'
+                                         % ((comp.get('result') or {}).get('code'), why))
+                again = next(((i, c) for i, c in ops_ if i['seq'] > done and i['verb'] == inv['verb'] and i.get('volume') == inv.get('volume')
+                              and (i.get('args') or {}).get('name') == (inv.get('args') or {}).get('name')), None)
+                if again is not None:
+                    ai, ac = again
+                    code = ((ac or {}).get('result') or {}).get('code')
+                    notes.append('%s: its re-issue seq %d answered %s%s (noted; it decides nothing)'
+                                 % (name, ai['seq'], (ac or {}).get('outcome', 'nothing'), ' ' + code if code else ''))
     if how is None:
         if settled_ok:   # the settled record already resolved it
             return name, 'resolved', [], notes, 1, None

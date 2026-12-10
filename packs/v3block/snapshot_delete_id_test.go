@@ -95,3 +95,40 @@ func TestSnapshotDeleteNeverReusesAnOperationID(t *testing.T) {
 		}
 	}
 }
+
+// The outcome table's first_observation rows are exactly the two typed
+// layout_busy rows of a snapshot delete (the holder's route and the CLI),
+// each cited at a product commit: the history checker places their answer
+// by the first observation of the volume after it, healthy point or not
+// (checkers/product_block.py placed_by_first_observation), and that is
+// sound only while TestSnapshotDeleteNeverReusesAnOperationID holds. The
+// loader refuses the field on a refused row and any other value. Red
+// controls: a placement on a refused row, an unknown placement value.
+func TestFirstObservationRowsAreTheTypedBusyDeletes(t *testing.T) {
+	tab, err := loadOutcomes(outcomesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range tab.Rows {
+		if r.Placement == "" {
+			continue
+		}
+		got = append(got, r.Action+" "+r.Path+" "+r.Code)
+		if !strings.Contains(r.Cite, "read at product commit ") || !strings.Contains(r.Cite, "RunSnapshotDeleteOperation") {
+			t.Errorf("%s %q: its cite does not name the product commit and the delete operation's callers: %s", r.Action, r.Path, r.Cite)
+		}
+	}
+	want := []string{"snapshot_delete POST /chunk/snapshot/delete layout_busy", "snapshot_delete ops chunk snapshot-delete layout_busy"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("first_observation rows %q, want %q", got, want)
+	}
+	for _, bad := range []string{
+		`{"action": "a", "path": "p", "code": "c", "outcome": "refused", "cite": "x.go:1", "placement": "first_observation"}`,
+		`{"action": "a", "path": "p", "code": "c", "outcome": "unknown", "cite": "x.go:1", "placement": "right_after"}`,
+	} {
+		if _, err := loadOutcomes([]byte(`{"product": "block", "read_at": "x", "about": "a", "phrases": [], "rows": [` + bad + `]}`)); err == nil {
+			t.Errorf("loaded: %s", bad)
+		}
+	}
+}
