@@ -4152,14 +4152,16 @@ class AcrossMasterRestart(unittest.TestCase):
         self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0, holder='r2@1')))
         self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0, epoch=2)))
 
-    def test_red_granted_to_expired_with_the_expiry_equal_or_later_is_no_change(self):
-        for restart in (True, False):
-            self.assertEqual(self.pair(self.E, ('granted', 'expired'), restart=restart), (1, []), restart)
-            self.assertEqual(self.pair(self.W + 29 * self.S, ('granted', 'expired'), restart=restart), (1, []), restart)
+    # 2c (r0.2): granted -> expired across a blockmaster restart with its wall time recorded, the later
+    # expiry within the restart's window [W, W + TTL + slack]: no change (4a's one pair: W + 29.93 s).
+    # It only accepts: anything else is today's rules, unchanged.
+    def test_red_granted_to_expired_inside_the_restarts_window_is_no_change(self):
+        self.assertEqual(self.pair(self.W + 29 * self.S, ('granted', 'expired')), (1, []))
+        self.assertEqual(self.pair(self.W + 32 * self.S, ('granted', 'expired')), (1, []))   # the window's end itself
 
-    def test_granted_to_expired_with_the_expiry_earlier_is_a_change(self):
-        for restart in (True, False):
-            self.assertTrue(self.changed(self.pair(self.E - self.S, ('granted', 'expired'), restart=restart)), restart)
+    def test_granted_to_expired_past_the_window_is_todays_rule_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 33 * self.S, ('granted', 'expired'))))
+        self.assertTrue(self.changed(self.pair(self.W + 32 * self.S + 1, ('granted', 'expired'))))
 
     def test_within_the_ceiling_with_or_without_a_step_is_no_change(self):
         for states in (('revoking', 'expired'), ('revoking', 'revoking'), ('expired', 'expired')):

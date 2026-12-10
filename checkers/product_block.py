@@ -735,6 +735,17 @@ def _raced(obs, head_gen, require_pre):
 HOLDER_KEPT = ('write', 'read', 'flush', 'cut', 'snapshot', 'snapshot_delete', 'restore', 'release', 'create',
                'verify', 'verify_orphans', 'maintenance', 'observe', 'cpu_profile', 'heap_profile', 'retain', 'retain_policy')
 _cleaning = None
+# C5's maintenance form (r0, 2026-12-10; checks.json observation.maintenance_pass):
+# a difference between two observations is maintenance-shaped when only HEAD
+# and the listing changed, HEAD's generation rose with every field of
+# MAINTENANCE_EQUAL equal, no name was added and names were removed only
+# under the row's prefixes, one holder process ran with maintenance proven,
+# and the count covers the rise with every counted write in the row's
+# causes. Such a difference is no change of the judged state.
+MAINTENANCE_KEYS = {'product', 'equal_fields', 'fields_cite', 'causes', 'causes_cite', 'removes_prefixes', 'removes_cite',
+                    'count_cite', 'limit', 'why'}
+MAINTENANCE_EQUAL = ('epoch', 'holder', 'state', 'claim_id', 'position', 'current', 'snapshots')   # head_diag's keys but activity
+_maintenance = None
 
 
 _DECIMAL = re.compile(r'[1-9][0-9]*|0')
@@ -946,6 +957,48 @@ def stable_head_read(obs):
     return isinstance(hr, dict) and _int(hr.get('attempts')) is not None and hr['attempts'] >= 1 and hr.get('unstable') is not True
 
 
+def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_causes):
+    """Why the difference between two observations is not maintenance-shaped
+    (checks.json observation.maintenance_pass), or None when it is, past the
+    checks background_attribution makes first (one holder process, the
+    generation risen with epoch, holder and state equal, unknown_outcome
+    unmoved, the count covered). maintenance: a pass proven between them;
+    counted_causes: every cause a counter moved in, inner and outer."""
+    if _maintenance is None:
+        return 'no maintenance_pass row'
+    if 'head' not in diff or set(diff) - {'head', 'files'}:
+        return 'changed parts %s, not HEAD and the listing alone' % ', '.join(diff)
+    if not maintenance:
+        return 'no maintenance pass proven'
+    other = sorted(set(counted_causes) - set(_maintenance['causes']))
+    if other:
+        return 'HEAD writes counted in %s, not a maintenance cause (%s)' % (', '.join(other), ', '.join(_maintenance['causes']))
+    for side, obs in (('earlier', before), ('later', after)):
+        why = _head_recorded(obs.get('result') or {})
+        if why is not None:
+            return 'the %s observation (seq %d): %s' % (side, obs['seq'], why)
+    db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
+    changed = sorted(k for k in HEAD_DIAG_KEYS if k != 'activity' and db.get(k) != da.get(k))
+    if changed:
+        return 'HEAD %s changed' % ', '.join(changed)
+    if 'files' in diff:
+        fb, fa = sa.get('files'), sb.get('files')
+        if not (isinstance(fb, tuple) and isinstance(fa, tuple)):
+            return 'the listing not recorded in both'
+        added = sorted(set(fa) - set(fb))
+        if added:
+            return 'the listing gained %s' % ', '.join(added)
+        outside = sorted(n for n in set(fb) - set(fa) if not n.startswith(tuple(_maintenance['removes_prefixes'])))
+        if outside:
+            return 'the listing lost %s, outside %s' % (', '.join(outside), ', '.join(_maintenance['removes_prefixes']))
+    return None
+
+
+def maintenance_limit():
+    """The limit printed whenever C5 lays a difference to maintenance."""
+    return _maintenance['limit'] if _maintenance else ''
+
+
 def background_attribution(before, after, sa, sb, diff):
     """C5's baseline: whether the change between two observations of a volume
     with no runner operation on it between them (before, after; compared
@@ -1099,8 +1152,17 @@ def background_attribution(before, after, sa, sb, diff):
     # layout_head_counts.go:44-60), so a write applied before the earlier HEAD read can be counted after
     # it, a stable read included, and stand in for a foreign write; and neither HEAD (layout/head.go:
     # 181-214, no writer of a generation) nor the observation records which writer made a generation.
+    # The maintenance form (r0): a covered rise whose whole difference is
+    # maintenance-shaped is no change of the judged state; which writer made
+    # each generation stays unrecorded (the row's limit, printed).
+    unshaped = maintenance_unshaped(before, after, sa, sb, diff, maintenance, set(writes) | set(inner_w))
+    if unshaped is None:
+        removed = len(set(sa.get('files') or ()) - set(sb.get('files') or ())) if 'files' in diff else 0
+        return ('observations seq %d, %d: HEAD generation +%d, %d name(s) removed; %s; %s' % (
+            before['seq'], after['seq'], d, removed, '; '.join(actors), inner_txt)), None
     return None, ('%s (no publication-bound evidence credits it): %s proven; %s and %s, for a generation rise of %d; the holder counts a HEAD '
-                  'write after it applies, and nothing records which writer made a generation' % (NOT_BOUND, '; '.join(actors), inner_txt, outer, d))
+                  'write after it applies, and nothing records which writer made a generation; not maintenance-shaped: %s'
+                  % (NOT_BOUND, '; '.join(actors), inner_txt, outer, d, unshaped))
 
 
 def cleaning_pass(before, after, sa, sb, diff, builds):
@@ -1190,9 +1252,10 @@ def cleaning_pass(before, after, sa, sb, diff, builds):
 
 
 def background_note(vol, lines):
-    """C5's note for one volume's baseline pairs attributed to the holder's
-    background work (background_attribution): the count and each pair."""
-    return 'baseline: %s changed with no runner operation, attributed to the holder: %d (%s)' % (vol, len(lines), '; '.join(lines))
+    """C5's note for one volume's baseline pairs laid to the holder's
+    maintenance (background_attribution, the maintenance form): the count,
+    each pair, and the row's limit."""
+    return 'baseline: %s: maintenance between observations: %d (%s); %s' % (vol, len(lines), '; '.join(lines), maintenance_limit())
 
 
 def cleaning_note(vol, lines):
@@ -1296,7 +1359,7 @@ def placement_rows(checks):
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, _format_level, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
+    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, _maintenance, _format_level, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
@@ -1342,6 +1405,19 @@ def bind(checks):
             raise ValueError('cleaning_pass: keys %s; builds a non-empty list of {%s} (a 40-hex commit, once each); removes_prefix a directory ("<name>/"); '
                              'the cites, not_judged and why non-empty' % (sorted(CLEANING_KEYS), ', '.join(sorted(CLEANING_BUILD_KEYS))))
         _cleaning = dict(cl, builds={b['build']: b['release'] for b in builds})
+    _maintenance = None
+    mp = (checks.get('observation') or {}).get('maintenance_pass')
+    if mp is not None:
+        if (not isinstance(mp, dict) or set(mp) != MAINTENANCE_KEYS or not re.fullmatch(r'[0-9a-f]{8,40}', str(mp['product']))
+                or mp['equal_fields'] != list(MAINTENANCE_EQUAL)
+                or not isinstance(mp['causes'], list) or not mp['causes'] or not set(mp['causes']) <= set(BACKGROUND_HEAD_CAUSES) - {RETIRE_CAUSE}
+                or not isinstance(mp['removes_prefixes'], list) or not mp['removes_prefixes']
+                or not all(isinstance(x, str) and len(x) >= 2 and x.endswith('/') for x in mp['removes_prefixes'])
+                or not all(isinstance(mp[k], str) and mp[k] for k in ('fields_cite', 'causes_cite', 'removes_cite', 'count_cite', 'limit', 'why'))):
+            raise ValueError('maintenance_pass: keys %s; product a hex commit; equal_fields exactly %s; causes a non-empty subset of %s; '
+                             'removes_prefixes directories ("<name>/"); the cites, limit and why non-empty'
+                             % (sorted(MAINTENANCE_KEYS), list(MAINTENANCE_EQUAL), sorted(set(BACKGROUND_HEAD_CAUSES) - {RETIRE_CAUSE})))
+        _maintenance = dict(mp)
     _format_level = None
     fl = checks.get('format_level')
     if fl is not None:
@@ -1383,8 +1459,9 @@ def bind(checks):
         rsteps = set()
         for st in r.get('restart_steps') or []:
             if (not isinstance(st, dict) or set(st) != RESTART_STEP_KEYS or not st['cite'] or not st['why'] or st['from'] not in renews
-                    or st['to'] not in renews or renews[st['from']] or renews[st['to']] or st['from'] == st['to']):
-                raise ValueError('across_master_restart row %r: restart step %r: {from, to, cite, why}, two different states that do not renew' % (r.get('fact'), st))
+                    or st['to'] not in renews or renews[st['from']] or (renews[st['to']] and st['from'] != r['expired_state']) or st['from'] == st['to']):
+                raise ValueError('across_master_restart row %r: restart step %r: {from, to, cite, why}, two different states, the first one that does '
+                                 'not renew, the second one too unless the first is the expired state (a run-out lease the restart re-arms)' % (r.get('fact'), st))
             rsteps.add((st['from'], st['to']))
         _restart_allow[r['fact']] = {
             'ttl': r['ttl_seconds'] * 10**9, 'slack': r['slack_seconds'] * 10**9, 'field': r['state_field'], 'renews': renews,
@@ -2302,16 +2379,30 @@ def restart_expiry(before, after, restart_wall_ns):
     (granted), a state the row does not list, a value not recorded, or a
     master restart between in a history that records no restart's wall
     time at all (restart_wall_ns 'unrecorded': a history from before the
-    field)."""
+    field). Two pairs with a renewing state are compared (the C5 background
+    form r0.1, rule 2): the expired state -> a renewing one listed in the
+    row's restart_steps, across a master restart with its wall time
+    recorded (the restart re-arms a run-out lease to its start + ttl), as
+    above: monotone and at most the restart's wall time + ttl + slack;
+    and a renewing state -> the expired state across such a restart, the
+    later expiry not earlier and within the restart's window [wall time,
+    wall time + ttl + slack] (2c: it only accepts; anything else is None,
+    left to the rules above and the outage rule, unchanged)."""
     if not isinstance(before, Workspace) or not isinstance(after, Workspace) or restart_wall_ns == 'unrecorded':
         return None
     for fact, row in _restart_allow.items():
         bs, as_ = dict(before[1]).get(row['field']), dict(after[1]).get(row['field'])
-        if row['renews'].get(bs, True) or row['renews'].get(as_, True):
+        rearm = (bs == row['expired'] and row['renews'].get(as_) is True and (bs, as_) in row['restart_steps']
+                 and isinstance(restart_wall_ns, int) and not isinstance(restart_wall_ns, bool))
+        ran_out = (row['renews'].get(bs) is True and as_ == row['expired']
+                   and isinstance(restart_wall_ns, int) and not isinstance(restart_wall_ns, bool))
+        if not (rearm or ran_out) and (row['renews'].get(bs, True) or row['renews'].get(as_, True)):
             return None
         b, a = (before.clock or {}).get(fact), (after.clock or {}).get(fact)
         if b is None or a is None:
             return None
+        if ran_out:
+            return True if a >= b and restart_wall_ns <= a <= restart_wall_ns + row['ttl'] + row['slack'] else None
         if a < b:
             return False
         if restart_wall_ns is not None:

@@ -2155,6 +2155,7 @@ def c5(recs):
     earlier = superseded(recs)
     refusals = [(inv, comp) for inv, comp in ops_ if comp is not None and comp['outcome'] in REFUSALS]
     restarts = master_restarts(recs)
+    maintained = 0   # the C5 background form: refusal pairs judged across maintenance
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
     levels = format_levels(recs)
@@ -2250,6 +2251,16 @@ def c5(recs):
             notes.append('not judged: %s: observations seq %d, %d record no %s (its effect)' % (name, before['seq'], after['seq'], effect['part']))
             continue
         span = '(observations seq %d, %d)' % (before['seq'], after['seq'])
+        # Maintenance by content (rule 1): with no other operation on the
+        # volume between, a maintenance-shaped difference is no change of
+        # the judged state: the refusal changed nothing, the limit printed.
+        if effect is None and diff and hasattr(PRODUCT, 'background_attribution') and not any(
+                r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs):
+            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff)
+            if bg is not None:
+                notes.append('%s (%s) %s: changed nothing: maintenance between observations: %s; %s' % (name, lim, comp['outcome'], bg, PRODUCT.maintenance_limit()))
+                maintained += 1
+                diff = []
         # The product reader may lay a part's change to the subject's own
         # background work it can account for (the architect's rule (b) on
         # #201): such a part leaves the diff, explained (a note) or not
@@ -2298,6 +2309,8 @@ def c5(recs):
             attempts_judged += 1
         f += found
     report = ['limit %s: %d of %d refusal(s) judged' % (lim, j, n) for lim, (n, j) in sorted(per.items())]
+    if maintained:
+        report.append('refusal pairs judged across maintenance: %d' % maintained)
     if gaps:
         notes.append('not compared (recorded by no observation): %s' % ', '.join(p for p in STATE_PARTS if p in gaps))
     replaced = sum(1 for inv, _ in refusals if inv['seq'] in earlier)
