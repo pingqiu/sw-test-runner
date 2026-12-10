@@ -21,6 +21,30 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
 
+AT_FDCWD, RENAME_NOREPLACE = -100, 1
+RENAMEAT2_NR = {'x86_64': 316, 'aarch64': 276}   # the syscall, for a libc without the renameat2 wrapper
+
+
+def renameat2_noreplace(old, new):
+    """rename(2) with RENAME_NOREPLACE: EEXIST when new exists. A kernel or
+    file system without the flag answers EINVAL or ENOSYS, raised as is:
+    never a plain rename in its place."""
+    import ctypes
+    import platform
+    libc = ctypes.CDLL(None, use_errno=True)
+    o, n = os.fsencode(old), os.fsencode(new)
+    if hasattr(libc, 'renameat2'):
+        rc = libc.renameat2(AT_FDCWD, o, AT_FDCWD, n, RENAME_NOREPLACE)
+    else:
+        nr = RENAMEAT2_NR.get(platform.machine())
+        if nr is None:
+            raise OSError(errno.ENOSYS, 'renameat2 on %s' % platform.machine())
+        rc = libc.syscall(nr, AT_FDCWD, o, AT_FDCWD, n, RENAME_NOREPLACE)
+    if rc != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+
+
 OPEN_FLAGS = {'rd': os.O_RDONLY, 'wr': os.O_RDWR, 'creat': os.O_CREAT, 'excl': os.O_EXCL, 'trunc': os.O_TRUNC, 'append': os.O_APPEND}
 
 
@@ -46,8 +70,13 @@ class Agent:
                 flags |= OPEN_FLAGS[f]
             if a['handle'] in self.fds:
                 raise ValueError('handle %r in use' % a['handle'])
+            before = time.time_ns()
             self.fds[a['handle']] = os.open(self.p(a['path']), flags, 0o644)
-            return {'handle': a['handle']}
+            res = {'handle': a['handle']}
+            if 'creat' in a['flags']:
+                # this host's clock around the call: the mount gives a file it creates an inode from the second
+                res.update({'create_ns_before': before, 'create_ns_after': time.time_ns()})
+            return res
         if verb == 'write':
             data, fd, done = cells.encode(a['tag'], a['off'], a['len'], a.get('placed', False)), self.fd(a), 0
             while done < len(data):
@@ -86,7 +115,10 @@ class Agent:
             os.unlink(self.p(a['path']))
             return {}
         if verb == 'rename':
-            os.rename(self.p(a['path']), self.p(a['to']))
+            if a.get('noreplace'):
+                renameat2_noreplace(self.p(a['path']), self.p(a['to']))
+            else:
+                os.rename(self.p(a['path']), self.p(a['to']))
             return {}
         if verb == 'rmdir':
             os.rmdir(self.p(a['path']))

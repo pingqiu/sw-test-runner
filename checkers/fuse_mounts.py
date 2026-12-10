@@ -1311,9 +1311,221 @@ def fc12(h):
     return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
 
 
-CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
-            'FC10': fc10, 'FC11': fc11, 'FC12': fc12}
+# ---- FC-13 (FUSE-JUDGE r5, r15 section 19): publish with RENAME_NOREPLACE ----
 
+FC13_ARMS = ('overlap', 'after_fresh', 'after_delayed')
+FC13_NOT_SENT = ('EINVAL', 'ENOSYS')   # r15 MUST 1: the condition never reached the filer
+
+
+def private_writer(h, path, client, op):
+    """The tag client wrote whole to path through a handle closed ok before
+    op, or None."""
+    tag = None
+    for hd in h.handles.values():
+        if hd['open'].path != path or hd['open'].client != client:
+            continue
+        cl = [o for o in hd['ops'] if o.verb == 'close']
+        if not cl or not cl[0].ok or not before(cl[0], op):
+            continue
+        tag = whole_writer(h, hd, cl[0])
+    return tag if tag not in (None, 'unsure') else None
+
+
+def fc13_arm(h, first, second):
+    """The arm of a pair of no-replace renames onto one name, or None.
+    overlap: neither completed before the other was invoked. after: the
+    second invoked after the first completed ok; delayed when the second's
+    client listed the shared directory before the first rename and a
+    sub_delay of its own covers that listing and its rename; fresh when that
+    client never listed the shared directory before its rename and no
+    sub_delay of its covers it."""
+    if not before(first, second) and not before(second, first):
+        return 'overlap'
+    if not (before(first, second) and first.ok):
+        return None
+    d = second.args['to'].rsplit('/', 1)[0]
+    lists = [o for o in h.ops if o.verb == 'listdir' and o.client == second.client and o.path == d and before(o, second)]
+    w = delay_window(h, second.client, lists[0].t0 if lists else second.t0, second.t1 if second.t1 is not None else h.end)
+    if lists and w and before(lists[-1], first):
+        return 'after_delayed'
+    if not lists and w is None:
+        return 'after_fresh'
+    return None
+
+
+def fc13(h):
+    """FUSE-JUDGE r5 FC-13, with r15 section 19. PASS: exactly one rename
+    ok and the other failed with EEXIST; the shared name holds the whole of
+    the winner's tag; the loser's private file is still there, whole. A
+    rename answered EINVAL or ENOSYS is no case (the condition was not
+    sent); EIO is a FAIL (the rename ran unchecked)."""
+    rows = {a: Row(h) for a in FC13_ARMS}
+    by_to = {}
+    for o in h.ops:
+        if o.verb == 'rename' and o.args.get('noreplace') is True:
+            by_to.setdefault(o.args['to'], []).append(o)
+    for to, rs in sorted(by_to.items()):
+        if len(rs) != 2 or rs[0].client == rs[1].client:
+            continue
+        first, second = sorted(rs, key=lambda o: o.t0)
+        arm = fc13_arm(h, first, second)
+        if arm is None:
+            continue
+        r, name = rows[arm], 'FC13 %s %s' % (arm, to)
+        if any('writebackCache' in (h.flags(o.client, o) or {'?'}) or h.flags(o.client, o) is None for o in rs):
+            continue
+        lk = [o for o in h.ops if o.verb == 'filer_lookup' and o.path == to and before(o, first)]
+        if not lk or not (lk[-1].failed and lk[-1].err == 'ENOENT'):
+            r.unknown('%s: no filer_lookup before the renames showing the shared name absent' % name)
+            continue
+        tags = {o.seq: private_writer(h, o.path, o.client, o) for o in rs}
+        if not all(tags.values()):
+            r.unknown('%s: a private file not written whole and closed ok before its rename' % name)
+            continue
+        if any(o.pending for o in rs):
+            r.unknown('%s: a rename pending' % name)
+            continue
+        if any(o.failed and o.err in FC13_NOT_SENT for o in rs):
+            r.unknown('%s: a rename answered %s: the no-replace condition was not sent (no case)'
+                      % (name, next(o.err for o in rs if o.failed and o.err in FC13_NOT_SENT)))
+            continue
+        last = max(rs, key=lambda o: o.t1)
+        gets = {p: next((o for o in h.ops if o.verb == 'filer_get' and o.path == p and before(last, o)), None)
+                for p in (to, rs[0].path, rs[1].path)}
+        if any(h.filer_unanswered(g) for g in gets.values()):
+            r.unknown('%s: no answered filer_get of the shared and both private names after the renames' % name)
+            continue
+        if h.undeclared(min(o.t0 for o in rs), max(g.t1 for g in gets.values()),
+                        {s for s, _, _ in h.faults if h.by_seq[s].verb == 'sub_delay'} if arm == 'after_delayed' else ()):
+            r.unknown('%s: an undeclared fault overlaps the case' % name)
+            continue
+        r.judge((to, first.seq, second.seq))
+        oks = [o for o in rs if o.ok]
+        bad = [o for o in rs if o.failed and o.err != 'EEXIST']
+        if len(oks) != 1 or bad:
+            r.f.append('%s: %s; want exactly one ok and the other EEXIST'
+                       % (name, ', '.join('%s %s' % (o.client, 'ok' if o.ok else 'failed with %s' % o.err) for o in rs)))
+            continue
+        win, lose = oks[0], next(o for o in rs if o is not oks[0])
+        if not h.whole(gets[to], tags[win.seq]):
+            r.f.append('%s: %s won; the shared name holds %s, want the whole of %s (filer_get seq %d)'
+                       % (name, win.client, content(h, gets[to]), tags[win.seq], gets[to].seq))
+        if not h.whole(gets[lose.path], tags[lose.seq]):
+            r.f.append('%s: %s lost; its private file %s holds %s, want it still there with the whole of %s'
+                       % (name, lose.client, lose.path, content(h, gets[lose.path]), tags[lose.seq]))
+    by = {a: rows[a].result('FC13 %s' % a) for a in FC13_ARMS}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
+
+
+# ---- FC-15 (FUSE-JUDGE r7, split in r9; r15 section 19): an append to a removed or recreated file ----
+
+FC15_ARMS = ('removed', 'recreated_later', 'recreated_same_second')
+
+
+def create_seconds(o):
+    """(before, after) whole seconds of an open-with-creat answered ok, from
+    the creating host's stamps; None without them."""
+    b, a = o.res.get('create_ns_before'), o.res.get('create_ns_after')
+    if not isinstance(b, int) or not isinstance(a, int):
+        return None
+    return b // 10 ** 9, a // 10 ** 9
+
+
+def fc15(h):
+    """FUSE-JUDGE r7 FC-15 (r9, r15 section 19). A holds an O_APPEND handle
+    with one acknowledged record; B unlinks the file (removed) or unlinks
+    and creates it again with its own whole tag (recreated); A writes and
+    fsyncs a second record. PASS: that record is not acknowledged; removed:
+    the name absent at the end; recreated: the file exactly B's content.
+    recreated is split by the creating mounts' stamps: same_second when all
+    four fall in one second, later when the first create's are before B's;
+    a pair that straddles a second is no case. same_second with no case
+    showing A's record after B's content is UNKNOWN (the limit not shown)."""
+    rows = {a: Row(h) for a in FC15_ARMS}
+    for hd in h.handles.values():
+        oa = hd['open']
+        if 'append' not in (oa.args.get('flags') or ()) or 'creat' in (oa.args.get('flags') or ()):
+            continue
+        path, a = oa.path, oa.client
+        recs = fc12_records(hd)
+        if len(recs) != 2 or recs[0][1] is None or not recs[0][1].ok or not recs[0][0].ok:
+            continue
+        (w1, f1), (w2, f2) = recs
+        mk = [o for o in h.ops if o.verb == 'open' and o.ok and o.path == path and 'creat' in o.args['flags'] and before(o, oa)]
+        un = [o for o in h.ops if o.verb == 'unlink' and o.ok and o.path == path and o.client != a and before(f1, o) and before(o, w2)]
+        if not mk or not un:
+            continue
+        b = un[0].client
+        if any('writebackCache' in (h.flags(c, oa) or {'?'}) or h.flags(c, oa) is None for c in (a, b)):
+            continue
+        made = [o for o in h.ops if o.verb == 'open' and o.ok and o.client == b and o.path == path
+                and 'creat' in o.args['flags'] and before(un[0], o) and before(o, w2)]
+        if made:
+            hb = h.handles[made[0].res['handle']]
+            cl = [o for o in hb['ops'] if o.verb == 'close']
+            btag = whole_writer(h, hb, cl[0]) if cl and cl[0].ok and before(cl[0], w2) else None
+            s1, s2 = create_seconds(mk[-1]), create_seconds(made[0])
+            if btag in (None, 'unsure') or s1 is None or s2 is None:
+                rows['recreated_later'].unknown('FC15 recreated %s: B\'s content not written whole and closed before A\'s write, '
+                                                'or a create without its host stamps' % path)
+                continue
+            if len({s1[0], s1[1], s2[0], s2[1]}) == 1:
+                arm = 'recreated_same_second'
+            elif s1[1] < s2[0]:
+                arm = 'recreated_later'
+            else:
+                rows['recreated_same_second'].unknown('FC15 recreated %s: the create seconds are not decided (stamps %s and %s straddle a second)'
+                                                      % (path, s1, s2))
+                continue
+        else:
+            arm, btag = 'removed', None
+            lk0 = [o for o in h.ops if o.verb == 'filer_lookup' and o.path == path and before(un[0], o) and before(o, w2)]
+            if not lk0 or not (lk0[0].failed and lk0[0].err == 'ENOENT'):
+                rows['removed'].unknown('FC15 removed %s: no filer_lookup after the unlink showing the name absent' % path)
+                continue
+        r, name = rows[arm], 'FC15 %s %s' % (arm, path)
+        if w2.pending or (f2 is not None and f2.pending):
+            r.unknown('%s: A\'s second write or its fsync pending' % name)
+            continue
+        last = [o for o in hd['ops']] + [un[0]] + (made or [])
+        lk = next((o for o in h.ops if o.verb == 'filer_lookup' and o.path == path and all(before(x, o) for x in last)), None)
+        g = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path and all(before(x, o) for x in last)), None)
+        if lk is None or lk.pending or (lk.failed and lk.err != 'ENOENT') or (lk.ok and h.filer_unanswered(g)):
+            r.unknown('%s: no answered filer_lookup (and filer_get, the name present) after everything' % name)
+            continue
+        if h.undeclared(mk[-1].t0, (g or lk).t1):
+            r.unknown('%s: an undeclared fault overlaps the case' % name)
+            continue
+        r.judge(oa.seq)
+        a_tag = w2.args['tag']
+        acked = w2.ok and f2 is not None and f2.ok
+        if acked:
+            r.f.append('%s: A\'s record %s after %s\'s unlink was acknowledged (fsync seq %d ok); want it refused'
+                       % (name, a_tag, b, f2.seq))
+        if arm == 'removed':
+            if lk.ok:
+                r.f.append('%s: the name is present at the end (filer_lookup seq %d), want it absent' % (name, lk.seq))
+            continue
+        segs = g.res.get('segments', []) if g is not None and g.ok else []
+        has_a = any(seg[2] == a_tag for seg in segs)
+        if has_a:
+            r.numbers["A's record in B's file"] = r.numbers.get("A's record in B's file", 0) + 1
+        if lk.failed or not h.whole(g, btag):
+            r.f.append('%s: the file holds %s, want exactly the whole of B\'s %s' % (name, content(h, g) if g is not None else 'nothing', btag))
+    if rows['recreated_same_second'].judged and not rows['recreated_same_second'].f:
+        # r15 MUST 3: the arm is for #2006's same-second limit; a run that never shows it says nothing of it
+        rows['recreated_same_second'].unknown("FC15 recreated_same_second: 0 of %d cases show A's record after B's content: "
+                                              'the limit is not shown' % rows['recreated_same_second'].judged)
+    by = {a: rows[a].result('FC15 %s' % a) for a in FC15_ARMS}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
+
+
+CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
+            'FC10': fc10, 'FC11': fc11, 'FC12': fc12, 'FC13': fc13, 'FC15': fc15}
 
 def planned(lines):
     """Each row record's cases_planned, by row (read_history has checked them)."""

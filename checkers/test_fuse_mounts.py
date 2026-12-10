@@ -1613,5 +1613,201 @@ class FC12(Case):
         self.verdict(fc12_case(get=False), 'FC12', 'UNKNOWN', 'no answered filer_get')
 
 
+
+# ---- FC-13 (FUSE-JUDGE r5, r15 section 19): publish with RENAME_NOREPLACE ----
+
+def fc13_case(arm='overlap', outcomes=('ok', 'EEXIST'), shared=None, loser_priv=True, absent_before=True,
+              b_listed=None, delay=None, flags=()):
+    """A and B write private files (tags A:1, B:1) and rename them onto
+    /fc13/s/shared with noreplace. outcomes: A's and B's rename (ok or an
+    errno name). overlap: both invoked before either completes; after_*: B's
+    invoked after A's completed. shared: the shared name's content (default
+    the winner's whole tag); loser_priv: the loser's private file still
+    whole. b_listed / delay default by arm."""
+    if b_listed is None:
+        b_listed = arm == 'after_delayed'
+    if delay is None:
+        delay = arm == 'after_delayed'
+    h = H()
+    h.mount('A', flags)
+    h.mount('B', flags)
+    to, pa, pb = '/fc13/s/shared', '/fc13/pa/f', '/fc13/pb/f'
+    if absent_before:
+        h.op(None, 'filer_lookup', 'fail', {'err': 'ENOENT'}, path=to)
+    else:
+        h.lookup(to)
+    for c, path in (('A', pa), ('B', pb)):
+        hd = h.hid()
+        h.open(c, path, hd, creat=True)
+        h.write(c, hd, '%s:1' % c)
+        h.close(c, hd)
+    if delay:
+        h.op('B', 'sub_delay', delay_ms=200)
+    if b_listed:
+        h.op('B', 'listdir', result={'names': []}, path='/fc13/s')
+    out = {}
+
+    def done(s, c):
+        o = outcomes[0 if c == 'A' else 1]
+        h.done(s, 'ok') if o == 'ok' else h.done(s, 'fail', err=o)
+        out[c] = o
+    if arm == 'overlap':
+        sa = h.inv('A', 'rename', path=pa, to=to, noreplace=True)
+        sb = h.inv('B', 'rename', path=pb, to=to, noreplace=True)
+        done(sa, 'A')
+        done(sb, 'B')
+    else:
+        done(h.inv('A', 'rename', path=pa, to=to, noreplace=True), 'A')
+        done(h.inv('B', 'rename', path=pb, to=to, noreplace=True), 'B')
+    if delay:
+        h.op('B', 'sub_restore')
+    win = [c for c in 'AB' if out[c] == 'ok']
+    h.get(to, res=shared if shared is not None else whole('%s:1' % win[0]) if win else None, err=None if (shared or win) else 'ENOENT')
+    for c, path in (('A', pa), ('B', pb)):
+        if c in win:
+            h.get(path, err='ENOENT')
+        elif loser_priv:
+            h.get(path, '%s:1' % c)
+        else:
+            h.get(path, err='ENOENT')
+    return h
+
+
+class FC13(Case):
+    def arm(self, h, key, want, has=None):
+        v = h.check('FC13')
+        a = v['by_arm'][key]
+        self.assertEqual(a['verdict'], want, v)
+        if has:
+            self.assertTrue(any(has in f for f in a['findings']), (has, a))
+        return a
+
+    def test_control_one_winner_the_other_eexist_in_every_arm(self):
+        for arm in ('overlap', 'after_fresh', 'after_delayed'):
+            self.assertEqual(self.arm(fc13_case(arm), arm, 'PASS')['cases'], 1)
+        self.arm(fc13_case('overlap', outcomes=('EEXIST', 'ok')), 'overlap', 'PASS')
+
+    def test_planted_both_renames_ok(self):
+        self.arm(fc13_case('overlap', outcomes=('ok', 'ok')), 'overlap', 'FAIL', 'want exactly one ok and the other EEXIST')
+
+    def test_planted_eio_is_a_fail_the_rename_ran_unchecked(self):
+        self.arm(fc13_case('after_fresh', outcomes=('ok', 'EIO')), 'after_fresh', 'FAIL', 'B failed with EIO')
+
+    def test_einval_or_enosys_is_no_case(self):
+        for err in ('EINVAL', 'ENOSYS'):
+            self.arm(fc13_case('after_delayed', outcomes=('ok', err)), 'after_delayed', 'UNKNOWN',
+                     'the no-replace condition was not sent')
+
+    def test_planted_the_shared_name_not_the_winners(self):
+        self.arm(fc13_case('after_delayed', shared=whole('B:1')), 'after_delayed', 'FAIL', 'want the whole of A:1')
+
+    def test_planted_the_losers_private_file_gone(self):
+        self.arm(fc13_case('overlap', loser_priv=False), 'overlap', 'FAIL', 'want it still there')
+
+    def test_the_shared_name_present_before_is_no_case(self):
+        self.arm(fc13_case('overlap', absent_before=False), 'overlap', 'UNKNOWN', 'showing the shared name absent')
+
+    def test_a_listing_without_the_delay_is_neither_after_arm(self):
+        v = fc13_case('after_fresh', b_listed=True).check('FC13')
+        self.assertEqual([a['cases'] for a in v['by_arm'].values()], [0, 0, 0], v)
+
+    def test_writeback_cache_is_no_case(self):
+        v = fc13_case('overlap', flags=('writebackCache',)).check('FC13')
+        self.assertEqual(v['by_arm']['overlap']['cases'], 0, v)
+
+
+# ---- FC-15 (FUSE-JUDGE r7, r9; r15 section 19): an append to a removed or recreated file ----
+
+S0 = 1796900000 * 10 ** 9
+
+
+def fc15_case(arm='removed', second_ok=False, end_present=None, b_secs=None, file_res=None, a_secs=(0, 0), gap=False):
+    """A creates /fc15/f (stamps a_secs, whole seconds past S0), opens it
+    with append, writes and fsyncs A:2; B unlinks it; removed: a
+    filer_lookup shows it absent; recreated: B creates it (stamps b_secs)
+    and writes B:1 whole. Then A writes A:3; its fsync ok when second_ok.
+    End: filer_lookup (present when end_present, default: recreated) and
+    filer_get (file_res, default B:1 whole)."""
+    h = H()
+    h.mount('A')
+    h.mount('B')
+    path, h0, ha = '/fc15/f', h.hid(), h.hid()
+    h.op('A', 'open', result={'handle': h0, 'create_ns_before': S0 + a_secs[0] * 10 ** 9,
+                              'create_ns_after': S0 + a_secs[1] * 10 ** 9 + 500}, path=path, flags=['wr', 'creat'])
+    h.write('A', h0, 'A:1')
+    h.close('A', h0)
+    h.op('A', 'open', result={'handle': ha}, path=path, flags=['wr', 'append'])
+    h.write('A', ha, 'A:2')
+    h.op('A', 'fsync', handle=ha)
+    h.op('B', 'unlink', path=path)
+    if arm == 'removed':
+        h.op(None, 'filer_lookup', 'fail', {'err': 'ENOENT'}, path=path)
+    else:
+        hb = h.hid()
+        b = b_secs or (0, 0)
+        h.op('B', 'open', result={'handle': hb, 'create_ns_before': S0 + b[0] * 10 ** 9 + 600,
+                                  'create_ns_after': S0 + b[1] * 10 ** 9 + 900}, path=path, flags=['wr', 'creat'])
+        h.write('B', hb, 'B:1')
+        h.close('B', hb)
+    h.write('A', ha, 'A:3')
+    h.op('A', 'fsync', 'ok' if second_ok else 'fail', handle=ha)
+    h.close('A', ha)
+    present = (arm != 'removed') if end_present is None else end_present
+    if present:
+        h.lookup(path)
+        h.get(path, res=file_res or whole('B:1'))
+    else:
+        h.op(None, 'filer_lookup', 'fail', {'err': 'ENOENT'}, path=path)
+        h.get(path, err='ENOENT')
+    return h
+
+
+class FC15(Case):
+    def arm(self, h, key, want, has=None):
+        v = h.check('FC15')
+        a = v['by_arm'][key]
+        self.assertEqual(a['verdict'], want, v)
+        if has:
+            self.assertTrue(any(has in f for f in a['findings']), (has, a))
+        return a
+
+    def test_control_removed_refused_and_absent(self):
+        self.assertEqual(self.arm(fc15_case('removed'), 'removed', 'PASS')['cases'], 1)
+
+    def test_planted_removed_fsync_ok_and_name_back(self):
+        h = fc15_case('removed', second_ok=True, end_present=True, file_res=whole('A:3'))
+        self.arm(h, 'removed', 'FAIL', 'was acknowledged')
+        self.arm(h, 'removed', 'FAIL', 'the name is present at the end')
+
+    def test_control_recreated_later(self):
+        self.arm(fc15_case('recreated', b_secs=(2, 2)), 'recreated_later', 'PASS')
+
+    def test_planted_recreated_later_record_after_bs_content(self):
+        h = fc15_case('recreated', b_secs=(2, 2), second_ok=True, file_res={'segments': [[0, L, 'B:1'], [L, L, 'A:3']]})
+        a = self.arm(h, 'recreated_later', 'FAIL', 'want exactly the whole of B\'s B:1')
+        self.assertEqual(a['numbers'], {"A's record in B's file": 1})
+
+    def test_same_second_limit_shown_is_a_fail(self):
+        h = fc15_case('recreated', b_secs=(0, 0), second_ok=True, file_res={'segments': [[0, L, 'B:1'], [L, L, 'A:3']]})
+        self.arm(h, 'recreated_same_second', 'FAIL', 'was acknowledged')
+
+    def test_same_second_with_the_limit_never_shown_is_unknown(self):
+        # r15 MUST 3: not a PASS, the page's prediction recorded as not met
+        self.arm(fc15_case('recreated', b_secs=(0, 0)), 'recreated_same_second', 'UNKNOWN', 'the limit is not shown')
+
+    def test_a_pair_that_straddles_a_second_is_no_case(self):
+        v = fc15_case('recreated', a_secs=(0, 1), b_secs=(1, 1)).check('FC15')
+        self.assertEqual(v['by_arm']['recreated_same_second']['cases'], 0, v)
+        self.assertEqual(v['by_arm']['recreated_later']['cases'], 0, v)
+        self.assertTrue(any('not decided' in f for f in v['findings']), v)
+
+    def test_a_create_without_host_stamps_is_no_case(self):
+        h = fc15_case('recreated', b_secs=(2, 2))
+        for r in h.recs:
+            r.get('result', {}).pop('create_ns_before', None)
+        v = h.check('FC15')
+        self.assertEqual(sum(a['cases'] for a in v['by_arm'].values()), 0, v)
+
+
 if __name__ == '__main__':
     unittest.main()

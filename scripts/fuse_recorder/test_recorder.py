@@ -30,7 +30,8 @@ if LINUX:
 import fuse_mounts as fm  # noqa: E402
 
 FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1,
-                 'FC11': 1, 'FC12': 1},
+                 'FC11': 1, 'FC12': 1, 'FC13': 1, 'FC15': 1},
+        'fc15_same_second_reps': 1,
         'fc12_cut_s': 0.1, 'fc12_reply_wait_s': 5, 'fc12_after_reply': 2, 'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
         'fc8_b_after_s': 0.1, 'fc8_after_s': 0.1, 'fc11_w': [0.1], 'fc11_hold_s': 0.1, 'fc11_try_s': 0.3}
 
@@ -151,7 +152,8 @@ class Recorder(unittest.TestCase):
 
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
         want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
-                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN'}
+                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN',
+                'FC13': 'PASS', 'FC15': 'FAIL'}
         out, every = {}, []
         for row in sc.ROWS:
             shutil.rmtree(self.root)
@@ -184,6 +186,16 @@ class Recorder(unittest.TestCase):
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual(out['FC10']['cases'], 4)
+        # FC13: on one local directory renameat2's RENAME_NOREPLACE is the kernel's own: one rename wins in every arm
+        self.assertEqual({a: (v['verdict'], v['cases']) for a, v in out['FC13']['by_arm'].items()},
+                         {'overlap': ('PASS', 1), 'after_fresh': ('PASS', 1), 'after_delayed': ('PASS', 1)}, out['FC13'])
+        # FC15: a local file's open handle outlives its unlink, so A's second fsync is ok: the checker must say FAIL
+        self.assertEqual(out['FC15']['by_arm']['removed']['verdict'], 'FAIL', out['FC15'])
+        self.assertTrue(any('was acknowledged' in f for f in out['FC15']['by_arm']['removed']['findings']), out['FC15'])
+        # the test clock's sleeps pass no wall time, so the agent's create stamps do not split recreated by second
+        # here (the checker tests do); each recreated case is judged in one arm or named as not decided
+        rec = [out['FC15']['by_arm'][a] for a in ('recreated_later', 'recreated_same_second')]
+        self.assertEqual(sum(a['cases'] for a in rec) + sum('not decided' in f for a in rec for f in a['findings']), 2, out['FC15'])
         # FC12: on one local directory O_APPEND writes land at the end, so clean, cut, cut_reply and handover pass in every mode
         # (the fake applies no fault and no handover; their records keep the arm's order). The kill arm needs the
         # kill invoked before A's fsync completed: a local fsync may answer first, and then the case is no case of
@@ -202,7 +214,8 @@ class Recorder(unittest.TestCase):
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
         self.assertEqual(sorted((a['mechanism'], a['length_s']) for a in subs), [('drop', 10), ('none', 10), ('reset', 3), ('reset', 10)])
-        self.assertEqual([r['args'] for r in recs if r.get('verb') == 'sub_delay'], [{'delay_ms': 200}])
+        # one sub_delay each: FC3's delayed arm and FC13's after_delayed arm
+        self.assertEqual([r['args'] for r in recs if r.get('verb') == 'sub_delay'], [{'delay_ms': 200}, {'delay_ms': 200}])
         walls = [r for r in recs if r.get('kind') == 'complete' and 'wall_ns' in r['result']]
         self.assertEqual(len(walls), len([r for r in recs if r.get('verb') in rc.FAULTS]))
         mounts = [r['args'] for r in recs if r.get('verb') == 'mount']
@@ -452,6 +465,43 @@ class Params(unittest.TestCase):
                 json.dump(config(os.path.join(d, 'fs')), f)
             self.assertEqual(rc.main([cfgp, os.path.join(d, 'out'), '--rows', 'FC12', '--params', '{"repz": 1}']), 2)
             self.assertEqual(rc.main([cfgp, os.path.join(d, 'out'), '--rows', 'FC12', '--params', 'nope']), 2)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+@unittest.skipUnless(LINUX, 'renameat2 is Linux only')
+class RenameNoReplace(unittest.TestCase):
+    def test_a_noreplace_rename_onto_an_existing_name_is_eexist_and_keeps_both(self):
+        import agent
+        d = tempfile.mkdtemp()
+        try:
+            a = agent.Agent(d)
+            for n in ('x', 'y'):
+                with open(os.path.join(d, n), 'w') as f:
+                    f.write(n)
+            r = json.loads(json.dumps(a.answer(json.dumps({'id': 1, 'verb': 'rename', 'args': {'path': '/x', 'to': '/y', 'noreplace': True}}))))
+            self.assertEqual((r['outcome'], r['result']['err']), ('fail', 'EEXIST'))
+            self.assertEqual(sorted(os.listdir(d)), ['x', 'y'])
+            with open(os.path.join(d, 'y')) as f:
+                self.assertEqual(f.read(), 'y')
+            r = a.answer(json.dumps({'id': 2, 'verb': 'rename', 'args': {'path': '/x', 'to': '/z', 'noreplace': True}}))
+            self.assertEqual(r['outcome'], 'ok')
+            self.assertEqual(sorted(os.listdir(d)), ['y', 'z'])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_an_open_that_creates_carries_the_hosts_create_stamps(self):
+        import agent
+        d = tempfile.mkdtemp()
+        try:
+            a = agent.Agent(d)
+            before = time.time_ns()
+            r = a.answer(json.dumps({'id': 1, 'verb': 'open', 'args': {'path': '/n', 'flags': ['wr', 'creat'], 'handle': 1}}))
+            res = r['result']
+            self.assertLessEqual(before, res['create_ns_before'])
+            self.assertLessEqual(res['create_ns_before'], res['create_ns_after'])
+            r = a.answer(json.dumps({'id': 2, 'verb': 'open', 'args': {'path': '/n', 'flags': ['wr'], 'handle': 2}}))
+            self.assertNotIn('create_ns_before', r['result'])
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
