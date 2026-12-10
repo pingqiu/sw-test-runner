@@ -3195,6 +3195,12 @@ def placed_by_first_observation(inv, comp):
     return (inv.get('verb'), code) in _first_observation
 
 
+def first_observation_readable(obs):
+    """The declared first-observation row places a delete by its snapshot listing."""
+    names = (obs.get('result') or {}).get('snapshots')
+    return isinstance(names, list) and all(isinstance(name, str) for name in names)
+
+
 def place_snapshot_delete(name, base, obs):
     """An unknown snapshot_delete, placed by HEAD's snapshot names (the
     observation's snapshots field) after it against the observation before

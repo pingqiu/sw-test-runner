@@ -72,7 +72,14 @@ Validity conditions (the soak model's text, then how it is read here):
           result.code is one of the row's codes;
         - or when its code is one of the row's env classes (env, and any
           code named in expect) within its bound (ENV bounds):
-          layout_busy / queue_full only once the same operation settles
+          for a standalone snapdel.free layout_busy, an earlier successful
+          delete with no observed list-advance explains the busy answer
+          when first-observation placement proves it did not take effect.
+          Count it as intent pending. A counted list-advance shows the
+          consumer ran, and the ordinary busy rule decides. Use that rule
+          also without the prior delete or a readable listing. A restarted holder with dirty data may
+          wait for a cut attempt or one maintenance interval before cleaning.
+          Otherwise layout_busy / queue_full only once the same operation settles
           them (BUSY_CODES: a busy answer is inside only when a later ok
           answers the same operation, the same volume, verb and target
           (args.name, the snapshot) and request id when one is given, the
@@ -485,6 +492,7 @@ class Reading:
         self.op_leaf_ends = []        # op_leaf_end records (each operation leaf's end)
         self.ident_all = {}           # (sample kind, field, value) -> the seconds of every sample naming it (IDENT_FIELDS)
         self.ident_read = {}          # (sample kind, field, value) -> the seconds of its readable samples
+        self.v2_volume_records = {}   # volume -> observations and operations for typed busy placement
         self.v2_targets = {}          # seq -> the target a product invoke names (args.name: the snapshot, for a delete)
         self.ends = {}                # end verb -> (second, record)
         self.gen_stops = []           # gen_stop records
@@ -538,6 +546,20 @@ class Reading:
         sec = t // S if isinstance(t, int) else None
         kind, verb = r.get('kind'), r.get('verb')
         res = r.get('result') if isinstance(r.get('result'), dict) else {}
+        volume = r.get('volume')
+        if isinstance(volume, str) and volume and type(r.get('seq')) is int:
+            # Keep the fields the placement and intent rules read. In a 24 h
+            # history the file listings and chunk diagnostics dominate each observation.
+            if kind == 'observe' and verb == 'observe':
+                record = dict(r, result={k: res[k] for k in ('snapshots', 'holder_pre', 'holder') if k in res})
+            elif kind == 'invoke':
+                record = r
+            elif kind == 'complete':
+                record = dict(r, result={'code': res.get('code')})
+            else:
+                record = None
+            if record is not None:
+                self.v2_volume_records.setdefault(volume, []).append(record)
         if kind == 'observe' and verb in CK_VERBS and isinstance(t, int) and not isinstance(t, bool):
             self.ck.append((t, verb, res))
         if sec is not None:
@@ -930,6 +952,47 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
     return 'fail', ''
 
 
+def busy_delete_intent(records, invoke_seq, complete_seq):
+    """Decide a standalone typed busy delete using the latest acknowledged delete."""
+    ops = list(hc.operations(records))
+    inv, comp = next(((i, c) for i, c in ops if i['seq'] == invoke_seq), (None, None))
+    uses_first = getattr(hc.PRODUCT, 'placed_by_first_observation', None)
+    if inv is None or uses_first is None or not uses_first(inv, comp) or hc.overlaps(records):
+        return None
+    prior = max((c['seq'] for i, c in ops if i['verb'] == 'snapshot_delete' and c is not None
+                 and c['outcome'] == 'ok' and c['seq'] < invoke_seq), default=None)
+    if prior is None:
+        return None
+    readable = hc.PRODUCT.first_observation_readable
+    if hc._observation(records, inv['volume'], complete_seq, readable) is None:
+        return None
+
+    # The counters are cumulative within one holder process. A value already
+    # seen before the previous delete does not establish that the consumer ran after it.
+    seen = {}
+    for r in records:
+        if r['seq'] >= complete_seq:
+            break
+        if r['kind'] != 'observe' or r['verb'] != 'observe':
+            continue
+        for key in ('holder_pre', 'holder'):
+            holder = r['result'].get(key)
+            if not isinstance(holder, dict) or not isinstance(holder.get('process_id'), str) or not holder['process_id']:
+                continue
+            writes = holder.get('head_writes')
+            n = writes.get('list-advance', 0) if isinstance(writes, dict) else None
+            if type(n) is not int or n < 0:
+                continue
+            process = holder['process_id']
+            previous = seen.get(process, 0)
+            if r['seq'] > prior and n > previous:
+                # One list-advance can consume a page without freeing the slot.
+                return None
+            seen[process] = max(previous, n)
+    placement = hc.resolve_unknown(records, ops, inv, comp, (), set())[-1]
+    return 'pending' if placement == 'did not' else None
+
+
 def judge_v2(rd, expectations, reasons, session_volume=None):
     # Exempt positively: only the session's declared volume (its setup and
     # checkpoints) runs without rows. Every other product invoke is the
@@ -992,6 +1055,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
     counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
     fails, stuck, missing = [], [], {}
     busy = {}
+    intent_pending = 0
     pending = {}  # (volume, verb, target) -> [(line, request)] busy answers inside their bound, credited only when settled
     settles = {}
     for t, of, cseq, outcome, code in rd.v2_completions:
@@ -1049,6 +1113,13 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
                 missing[x][rid] += 1
             continue
         got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles)
+        if (code == 'layout_busy' and verb == 'snapshot_delete' and rid == 'snapdel.free'
+                and (code in (row.get('env') or []) or code in expect_words(row)[1])):
+            intent = busy_delete_intent(rd.v2_volume_records.get(vol, ()), of, cseq)
+            if intent == 'pending':
+                counts['inside'] += 1
+                intent_pending += 1
+                continue
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
@@ -1070,6 +1141,9 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
             stuck.append(line + ': L2 stuck intent: never cleared (the runner re-issues a busy answer at most %d times; '
                          'an exhausted sequence with no clearing answer is not credited as inside)' % BUSY_MAX_ANSWERS)
     out['rows'] = counts
+    out['busy_intent_pending'] = intent_pending
+    if intent_pending:
+        reasons.append('V2 busy, intent pending: %d' % intent_pending)
     out['facts_missing'] = {x: sum(v.values()) for x, v in missing.items()}
     out['row_fails'] = fails[:MAX_LISTED]
     out['row_unknowns'] = []

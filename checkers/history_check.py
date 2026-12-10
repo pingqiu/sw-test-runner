@@ -2730,9 +2730,10 @@ def _place_write(recs, inv, done, after):
     return None, 'no ok read of %s lba %d after seq %d' % (vol, lba, after)
 
 
-def _observation(recs, vol, after):
+def _observation(recs, vol, after, readable=None):
     for r in recs:
-        if r['seq'] > after and r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
+        if (r['seq'] > after and r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol
+                and (readable is None or readable(r))):
             return r
     return None
 
@@ -3295,7 +3296,8 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
             how, why = _place_write(recs, inv, done, after)
             unseen = how is None and why.startswith('no ok read of ')
         else:
-            obs = _observation(recs, inv['volume'], after)
+            readable = getattr(PRODUCT, 'first_observation_readable', None) if first else None
+            obs = _observation(recs, inv['volume'], after, readable)
             base = _baseline(recs, inv['volume'], inv['seq']) if inv['verb'] in PRODUCT.NEEDS_BASELINE else None
             if obs is None:
                 how, why, unseen = None, 'no observation of %s after %s' % (inv['volume'], at), True
