@@ -11,6 +11,7 @@
 """
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -50,9 +51,11 @@ class ExampleConfig(unittest.TestCase):
         with open(os.path.join(HERE, 'config.example.json')) as f:
             cfg = json.load(f)
         self.assertEqual(set(cfg['faults']), set(FAULT_KEYS))
-        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888', 'delay_ms': '200'}
+        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888', 'delay_ms': '200',
+               'volume_port': '8080'}
         for argv in cfg['faults'].values():
-            self.assertNotIn('{', ' '.join(a.format(**sub) for a in argv))
+            # no placeholder left unfilled; nft's own braces ({{ }} in the config) stay
+            self.assertIsNone(re.search(r'\{[a-z_]+\}', ' '.join(a.format(**sub) for a in argv)))
         for k in ('weed', 'filer', 'filer_path', 'mounts'):
             self.assertIn(k, cfg)
 
