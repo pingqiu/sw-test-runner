@@ -1375,3 +1375,64 @@ class RGConserved(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue([f for f in v['findings'] if f.startswith('UNBOUNDED: objects v01')], v['findings'])
         self.assertFalse([f for f in v['findings'] if 'UNBOUNDED: objects sv' in f], v['findings'])
+
+
+class RGReceipts(unittest.TestCase):
+    """A volume with its maintenance pass on is judged by the objects slope on
+    its objects minus the operation receipts the history accounts for: one per
+    snapshot or snapshot_delete request on it answered ok before the sample
+    (RESOURCE_CONSERVED receipt_verbs), capped at receipt_trim (the product
+    trims old receipts once a volume holds 4096). The bound stays 20/h. Soak
+    4d's sv to h1.94: objects 281 -> 508, receipts 11 -> 230, everything else
+    flat (the pass removes what it should)."""
+
+    base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
+
+    def history(self, hours=8, per_tick=10, extra_per_h=0, receipts_before=0, verb='snapshot'):
+        ticks = int(hours * 12)
+
+        def objects(t):
+            i = int(round(t * 12))
+            return 281 + per_tick * i + int(extra_per_h * i / 12)
+        h = RGHist()
+        h.start()
+        h.recs[-1]['result'].update(interval_seconds=300, sweep_budget_seconds=60)
+        h.op(500, 'sv', verb='attach', args={'chunk_maintenance_interval': '1h', 'chunk_capture_interval': '0'})
+        for k in range(receipts_before):
+            h.op(600, 'sv', verb='snapshot', args={'name': 'old-%d' % k})
+        for i in range(1, ticks + 1):
+            ns = int(i / 12.0 * H) + 1000
+            for j in range(per_tick):
+                h.op(ns - 120 * 10**9 + j, 'sv', verb=verb, args={'name': 'cp-%d-%d' % (i, j)})
+        scratch = RGHist().run(hours, volumes=('v01', 'sv'), per_owner={'sv': {'objects': objects}}, **self.base)
+        merge_in(h, [r for r in scratch.recs if r['verb'] == 'resource_sample'])
+        h.end()
+        return h
+
+    def sv_unbounded(self, v):
+        return [f for f in v['findings'] if 'UNBOUNDED' in str(f) and 'objects sv' in str(f)]
+
+    def text(self, v):
+        return ' | '.join(str(f) for f in v['findings'])
+
+    def test_red_receipts_alone_are_not_growth(self):
+        # 120 objects an hour, every one a receipt of an ok request: not above 20/h.
+        v = rg(self.history())
+        self.assertEqual(self.sv_unbounded(v), [], v['findings'])
+        self.assertIn('receipts subtracted', self.text(v))
+
+    def test_red_snapshot_deletes_write_receipts_too(self):
+        v = rg(self.history(verb='snapshot_delete'))
+        self.assertEqual(self.sv_unbounded(v), [], v['findings'])
+
+    def test_a_leak_beside_the_receipts_still_fails(self):
+        # The control: 30 objects an hour no request accounts for, above the 20/h bound.
+        v = rg(self.history(extra_per_h=30))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_the_subtraction_is_capped_at_the_trim(self):
+        # Past its 4096th request the product trims old receipts: the subtraction stops growing,
+        # so the receipts written after it count as growth again (120/h).
+        v = rg(self.history(receipts_before=4096))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+        self.assertIn('4096', self.text(v))
