@@ -533,7 +533,12 @@ code is 0 only when every checker passes.
       4 h windows) and the max are reported; UNBOUNDED (FAIL) when the
       whole-span slope is above the bound AND the last 8 h's slope is still
       above half of it (a series that levels off has a late slope near 0;
-      one early high window cannot excuse a steady leak). Rule drain: the
+      one early high window cannot excuse a steady leak). A volume's objects
+      with its maintenance pass on are judged less the operation receipts
+      the history accounts for (one per RESOURCE_CONSERVED receipt_verbs
+      request on it answered ok before the sample, capped at receipt_trim:
+      the product keeps receipts until it holds that many), printed as
+      "receipts subtracted: n". Rule drain: the
       judged span is cut into 4 h windows counted back from its last point
       (a part shorter than 4 h at its start is no window); the floor and top
       are the span's min and max, and every window holds a point within the
@@ -6493,8 +6498,33 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
     return f, notes, (trim_why if not f else None)
 
 
+def _rg_receipts(recs, vol, cons):
+    """The completion times (mono_ns, sorted) of the receipt requests on vol
+    answered ok (RESOURCE_CONSERVED receipt_verbs): each wrote one operation
+    receipt the product keeps until the volume holds receipt_trim of them."""
+    inv = {r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('volume') == vol and r.get('verb') in cons['receipt_verbs']}
+    return sorted(r['mono_ns'] for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
+
+
+def _rg_minus_receipts(pts_ns, done, trim):
+    """[(mono_ns, objects - receipts)]: each sample less the ok receipt
+    requests completed at or before it, capped at trim (from the trim-th the
+    product deletes old receipts, so the subtraction stops growing)."""
+    out, k = [], 0
+    for ns, v in sorted(pts_ns):
+        while k < len(done) and done[k] <= ns:
+            k += 1
+        out.append((ns, v - min(k, trim)))
+    return out
+
+
 def rg(recs):
-    """RG, resource growth over a soak's samples (see RG above)."""
+    """RG, resource growth over a soak's samples (see RG above). For a
+    volume with its maintenance pass on, the objects series judged by the
+    slope is its objects minus the receipts the history accounts for
+    (_rg_minus_receipts): one per receipt request answered ok before the
+    sample, capped at receipt_trim. Answered ok, not invoked: any other
+    receipt stays in the judged series, the conservative side."""
     need = ('RESOURCE_SAMPLE_VERB', 'RESOURCE_SERIES', 'RESOURCE_CAP')
     if not all(hasattr(PRODUCT, n) for n in need):
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('the product names no resource sample reader: RG not judged')]}
@@ -6592,6 +6622,20 @@ def rg(recs):
             else:
                 judged[name].append(owner)
             continue
+        if cons and name == cons['series'] and owner is not None:
+            # The pass is on: its operation receipts stay until the product
+            # trims them; they are not judged as growth.
+            done = _rg_receipts(recs, owner, cons)
+            if done:
+                raw = sorted((r['mono_ns'], (r.get('result') or {}).get(cons['series'])) for r in samples
+                             if (r.get('result') or {}).get('kind') == 'volume' and (r.get('result') or {}).get('volume') == owner
+                             and isinstance((r.get('result') or {}).get(cons['series']), int))
+                adj = _rg_minus_receipts(raw, done, cons['receipt_trim'])
+                pts = [(ns / 3.6e12, v) for ns, v in adj]
+                last = sum(1 for d in done if d <= raw[-1][0]) if raw else 0
+                notes.append(Note('%s %s: receipts subtracted: %d (one per ok %s request; the product trims at %d%s)' % (
+                    name, owner, min(last, cons['receipt_trim']), ' or '.join(cons['receipt_verbs']), cons['receipt_trim'],
+                    ': capped' if last > cons['receipt_trim'] else '')))
         pts.sort()
         post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
         span = post[-1][0] - post[0][0] if post else 0.0
