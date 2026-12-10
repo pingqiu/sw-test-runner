@@ -65,7 +65,7 @@ import sys
 KINDS = {'invoke', 'complete', 'end', 'row'}
 COMMIT = re.compile(r'^[0-9a-f]{7,40}$')
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
-               'chmod', 'mkdir', 'rmdir', 'lock', 'trylock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore',
+               'chmod', 'mkdir', 'rmdir', 'lock', 'trylock', 'unlock', 'cut', 'uncut', 'cut_reply', 'uncut_reply', 'kill', 'sub_cut', 'sub_restore',
                'sub_delay', 'handover'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
@@ -232,7 +232,7 @@ class History:
                 self.handles[o.args['handle']]['ops'].append(o)
         # fault windows: [first op's seq, lo, hi]
         self.faults = []
-        ends = {'cut': 'uncut', 'sub_cut': 'sub_restore', 'sub_delay': 'sub_restore', 'kill': 'mount',
+        ends = {'cut': 'uncut', 'cut_reply': 'uncut_reply', 'sub_cut': 'sub_restore', 'sub_delay': 'sub_restore', 'kill': 'mount',
                 'fault_apply': 'fault_restore'}
         self.by_seq = {o.seq: o for o in ops}
         open_ = {}   # (client or fault_key, ending verb) -> index in self.faults
@@ -1078,7 +1078,7 @@ def fc10(h):
 
 FC12_MODES = {frozenset(): 'default', frozenset({'concurrentWriteMerge'}): 'concurrentWriteMerge',
               frozenset({'dlm'}): 'dlm'}
-FC12_ARMS = [(arm, mode) for mode in FC12_MODES.values() for arm in ('clean', 'kill', 'cut', 'handover')]
+FC12_ARMS = [(arm, mode) for mode in FC12_MODES.values() for arm in ('clean', 'kill', 'cut', 'cut_reply', 'handover')]
 
 
 def fc12_records(hd):
@@ -1138,7 +1138,7 @@ def fc12_cases(h):
                               and all(before(x, o) for x in last)), None)
                 lo, hi = min(a['open'].t0, b['open'].t0), (g.t1 if g is not None and g.t1 is not None else h.end)
                 clients = {a['open'].client, b['open'].client}
-                acts = [o for o in h.ops if o.verb in ('kill', 'cut', 'handover') and o.client in clients and overlaps(o, lo, hi)]
+                acts = [o for o in h.ops if o.verb in ('kill', 'cut', 'cut_reply', 'handover') and o.client in clients and overlaps(o, lo, hi)]
                 kinds = {o.verb for o in acts}
                 if len(kinds) > 1:
                     continue
@@ -1156,7 +1156,9 @@ def fc12_arm_miss(h, arm, acts, a, b):
     completion and the invocation of the first mount's next fsync. kill:
     invoked after an fsync of the killed mount was invoked and before it
     completed. cut: an fsync of the cut mount invoked between the cut's ok and
-    the uncut's invocation."""
+    the uncut's invocation. cut_reply (r8): the drop ok; an fsync of the mount
+    invoked after it, completed before the lift is invoked; and a completed
+    fsync of the mount before the drop (its connection to the filer exists)."""
     if arm == 'clean':
         return None
     act = acts[0]
@@ -1179,12 +1181,35 @@ def fc12_arm_miss(h, arm, acts, a, b):
         if any(f.t0 < act.t0 and (f.t1 is None or act.t0 < f.t1) for f in fsyncs):
             return None
         return 'the kill is not across an fsync of %s' % act.client
+    if arm == 'cut_reply':
+        if fc12_reply_fsync(h, act, fsyncs) is None:
+            return 'no fsync of %s invoked inside the drop and completed before the lift' % act.client
+        if not any(f.ok and f.t1 < act.t0 for f in fsyncs):
+            return 'no fsync of %s completed ok before the drop: no connection to the filer shown' % act.client
+        return None
     uncut = next((o for o in h.ops if o.verb == 'uncut' and o.client == act.client and o.t0 > act.t0), None)
     if not act.ok or uncut is None:
         return 'the cut did not complete ok or has no uncut'
     if any(act.t1 < f.t0 < uncut.t0 for f in fsyncs):
         return None
     return 'no fsync of %s invoked inside the cut' % act.client
+
+
+def named_drop(h, named):
+    return next(h.by_seq[s] for s in sorted(named) if h.by_seq[s].verb == 'cut_reply')
+
+
+def fc12_reply_fsync(h, drop, fsyncs):
+    """The fsync across a cut_reply drop: the first fsync of the mount
+    invoked after the drop completed ok, if it completed before the lift was
+    invoked; else None."""
+    lift = next((o for o in h.ops if o.verb == 'uncut_reply' and o.client == drop.client and o.t0 > drop.t0), None)
+    if not drop.ok or lift is None:
+        return None
+    f = next((o for o in fsyncs if o.t0 > drop.t1), None)
+    if f is None or f.pending or f.t1 is None or not f.t1 < lift.t0:
+        return None
+    return f
 
 
 def fc12(h):
@@ -1243,6 +1268,13 @@ def fc12(h):
             at.setdefault(tag, off)
             pos += ln
         else:
+            if arm == 'cut_reply':
+                # a recorded number (r8): did the record across the drop reach the file
+                hd = a if a['open'].client == named_drop(h, named).client else b
+                f = fc12_reply_fsync(h, named_drop(h, named), [o for o in hd['ops'] if o.verb == 'fsync'])
+                w = next((w for w, wf in fc12_records(hd) if wf is f), None)
+                key = 'record across the drop in the file' if w is not None and w.args['tag'] in seen else 'record across the drop absent'
+                r.numbers[key] = r.numbers.get(key, 0) + 1
             twice = sorted(t for t, n in seen.items() if n > 1)
             missing = sorted(acked - set(seen))
             if twice:

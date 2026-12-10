@@ -188,6 +188,9 @@ step "preflight: each fault command does what it says"
 expect baseline 8888 yes; expect baseline 18888 yes; expect baseline 8080 yes
 fault cut; expect cut 8888 no; expect cut 8080 no
 fault uncut; expect uncut 8888 yes; expect uncut 8080 yes
+# replies from the filer's gRPC port dropped: a connect there gets no SYN-ACK; the rest stays reachable
+fault cut_reply; expect cut_reply 18888 no; expect cut_reply 8888 yes; expect cut_reply 8080 yes
+fault uncut_reply; expect uncut_reply 18888 yes
 for m in reset drop; do
     fault "sub_cut_$m"; expect "sub_cut_$m" 18888 no; expect "sub_cut_$m" 8888 yes; expect "sub_cut_$m" 8080 yes
     fault "sub_restore_$m"; expect "sub_restore_$m" 18888 yes

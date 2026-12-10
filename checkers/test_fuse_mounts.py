@@ -1398,7 +1398,7 @@ class Reader(Case):
 # ---- FC-12 (FUSE-JUDGE r6): appends of two mounts through O_APPEND handles ----
 
 def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_opens_late=False, handover_ok=True,
-              a_fsyncs_first=False, across=True):
+              a_fsyncs_first=False, across=True, lift_early=False, reply_present=True):
     """A and B append to /fc12/f, which A created with tag A:1. Two records
     each, A then B. kill and cut: A's second record's fsync is across the
     fault and fails; after a kill A writes no more. handover: after A's first
@@ -1440,6 +1440,24 @@ def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_op
         rec('B', hb, 'B:2')
         h.op('A', 'fsync', 'fail' if fail_fsync == 'A:3' else 'ok', handle=ha)
         written.insert(len(written) - 1, 'A:3')
+    elif arm == 'cut_reply':
+        # the filer's replies to A dropped across A:3's fsync (EIO), lifted after
+        # it (or, lift_early, before it completed); then A writes two records,
+        # the first refused (the handle settles), the second acknowledged
+        h.write('A', ha, 'A:3')
+        h.op('A', 'cut_reply')
+        f = h.inv('A', 'fsync', handle=ha)
+        if lift_early:
+            h.op('A', 'uncut_reply')
+        h.done(f, 'fail')
+        if not lift_early:
+            h.op('A', 'uncut_reply')
+        if reply_present:
+            written.append('A:3')
+        h.write('A', ha, 'A:4')
+        h.op('A', 'fsync', 'fail', handle=ha)
+        rec('A', ha, 'A:5')
+        rec('B', hb, 'B:2')
     elif arm in ('kill', 'cut') and not across:
         # the fault across nothing: every fsync of A completed before the kill, or none inside the cut
         rec('A', ha, 'A:3')
@@ -1479,7 +1497,7 @@ def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_op
 
 class FC12(Case):
     def arm(self, h, key, want, has=None):
-        """One arm's verdict: the row is the worst of its twelve arms."""
+        """One arm's verdict: the row is the worst of its fifteen arms."""
         v = h.check('FC12')
         a = v['by_arm'][key]
         self.assertEqual(a['verdict'], want, v)
@@ -1534,6 +1552,26 @@ class FC12(Case):
 
     def test_a_cut_with_no_fsync_inside_is_no_case(self):
         self.arm(fc12_case(arm='cut', across=False), 'cut default', 'UNKNOWN', 'no fsync of A invoked inside the cut')
+
+    def test_cut_reply_with_the_record_across_the_drop_placed_once(self):
+        a = self.arm(fc12_case(arm='cut_reply'), 'cut_reply default', 'PASS')
+        self.assertEqual(a['numbers'], {'record across the drop in the file': 1})
+
+    def test_cut_reply_with_the_record_across_the_drop_absent(self):
+        a = self.arm(fc12_case(arm='cut_reply', reply_present=False), 'cut_reply default', 'PASS')
+        self.assertEqual(a['numbers'], {'record across the drop absent': 1})
+
+    def test_cut_reply_record_across_the_drop_twice_fails(self):
+        h = fc12_case(arm='cut_reply', place=['A:2', 'B:1', 'A:3', 'A:3', 'A:5', 'B:2'])
+        self.arm(h, 'cut_reply default', 'FAIL', 'record A:3 is in the file 2 times')
+
+    def test_cut_reply_lifted_before_the_fsync_completed_is_no_case(self):
+        self.arm(fc12_case(arm='cut_reply', lift_early=True), 'cut_reply default', 'UNKNOWN',
+                 'no fsync of A invoked inside the drop and completed before the lift')
+
+    def test_cut_reply_without_a_connection_before_the_drop_is_no_case(self):
+        self.arm(fc12_case(arm='cut_reply', fail_fsync='A:2'), 'cut_reply default', 'UNKNOWN',
+                 'no fsync of A completed ok before the drop')
 
     def test_opens_not_both_before_the_writes_is_no_case(self):
         self.verdict(fc12_case(b_opens_late=True), 'FC12', 'UNKNOWN', 'not exercised')

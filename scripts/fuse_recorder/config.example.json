@@ -1,5 +1,5 @@
 {
-  "_comment": "Two mounts, each in its own network namespace (its 'host'), reaching a filer at 10.200.0.1. cut drops all of the namespace's traffic but loopback; sub_cut touches only the filer's gRPC port (volume servers stay reachable). reset: new packets are rejected with a TCP reset and the open sockets are destroyed (ss -K needs CONFIG_INET_DIAG_DESTROY); drop: packets vanish both ways. Mounts enter only the network namespace (nsenter --net), so their FUSE mounts are seen by the agents; ip netns exec would hide them in a private mount namespace. sub_delay adds {delay_ms} ms each way on the mount's path to the filer's gRPC port only: on the namespace's veth v<mount> towards the port and on its host-side peer v<mount>p back from it (tc prio + netem + u32 filter; needs sch_netem); sub_restore_delay removes both. A sub_cut with mechanism none (FC9's control) runs no command. Run as root.",
+  "_comment": "Two mounts, each in its own network namespace (its 'host'), reaching a filer at 10.200.0.1. cut drops all of the namespace's traffic but loopback; cut_reply drops only what the filer's gRPC port sends to the namespace (requests still leave, on connections that exist; uploads to volume servers are untouched); uncut_reply lifts it. sub_cut touches only the filer's gRPC port (volume servers stay reachable). reset: new packets are rejected with a TCP reset and the open sockets are destroyed (ss -K needs CONFIG_INET_DIAG_DESTROY); drop: packets vanish both ways. Mounts enter only the network namespace (nsenter --net), so their FUSE mounts are seen by the agents; ip netns exec would hide them in a private mount namespace. sub_delay adds {delay_ms} ms each way on the mount's path to the filer's gRPC port only: on the namespace's veth v<mount> towards the port and on its host-side peer v<mount>p back from it (tc prio + netem + u32 filter; needs sch_netem); sub_restore_delay removes both. A sub_cut with mechanism none (FC9's control) runs no command. Run as root.",
   "weed": "/usr/local/bin/weed",
   "filer": "10.200.0.1:8888",
   "filer_grpc_port": 18888,
@@ -12,6 +12,8 @@
   "faults": {
     "cut": ["ip", "netns", "exec", "{host}", "iptables", "-I", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
     "uncut": ["ip", "netns", "exec", "{host}", "iptables", "-D", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
+    "cut_reply": ["ip", "netns", "exec", "{host}", "iptables", "-I", "INPUT", "-p", "tcp", "-s", "{filer_host}", "--sport", "{filer_grpc_port}", "-j", "DROP"],
+    "uncut_reply": ["ip", "netns", "exec", "{host}", "iptables", "-D", "INPUT", "-p", "tcp", "-s", "{filer_host}", "--sport", "{filer_grpc_port}", "-j", "DROP"],
     "sub_cut_reset": ["ip", "netns", "exec", "{host}", "sh", "-ec",
       "iptables -I OUTPUT -p tcp -d {filer_host} --dport {filer_grpc_port} -j REJECT --reject-with tcp-reset; ss -K dst {filer_host} dport = :{filer_grpc_port}"],
     "sub_restore_reset": ["ip", "netns", "exec", "{host}", "iptables", "-D", "OUTPUT", "-p", "tcp", "-d", "{filer_host}", "--dport", "{filer_grpc_port}", "-j", "REJECT", "--reject-with", "tcp-reset"],

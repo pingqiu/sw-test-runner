@@ -68,7 +68,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore', 'sub_delay')
+FAULTS = ('cut', 'uncut', 'cut_reply', 'uncut_reply', 'sub_cut', 'sub_restore', 'sub_delay')
 COMMIT = re.compile(r'\b[0-9a-f]{7,40}\b')
 HANDLE_VERBS = ('read', 'write', 'fsync', 'close', 'lock', 'unlock')
 
@@ -394,7 +394,8 @@ class Recorder:
         return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', {})
 
     def fault(self, client, verb, mechanism=None, length_s=None, delay_ms=None):
-        """cut, uncut; sub_cut with its mechanism (reset, drop, or none: the
+        """cut, uncut; cut_reply, uncut_reply (only the filer's replies
+        dropped); sub_cut with its mechanism (reset, drop, or none: the
         control, which applies nothing) and planned length; sub_delay with
         its delay; sub_restore ends either, running the command of what it
         ends."""

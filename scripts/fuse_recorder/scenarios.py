@@ -17,6 +17,8 @@ P = {
     'fc12_records': 4,      # records per writer per case (a record: one write and its fsync, rule 5a)
     'fc12_fault_at': 2,     # the kill and cut arms: A's fsync of this record (0-based) is the one across the fault
     'fc12_cut_s': 20,       # the cut arm: the cut lasts this long, A's fsync invoked right after it starts
+    'fc12_reply_wait_s': 180,  # cut_reply: how long A's fsync across the drop may take (it outlasts the mount's wait)
+    'fc12_after_reply': 3,  # cut_reply: A's records right after the lift (FUSE-JUDGE r8 predicts the first refused)
     'ttl': 60,              # -cacheMetaTtlSec of every mount
     'fc3_poll_s': 0.05,     # B's reopen interval
     'fc3_limit_s': 75,      # give up on one repetition (ttl + margin)
@@ -439,7 +441,7 @@ def fc10(r):
 
 
 FC12_MODES = ((), ('concurrentWriteMerge',), ('dlm',))
-FC12_ARMS = ('clean', 'kill', 'cut', 'handover')
+FC12_ARMS = ('clean', 'kill', 'cut', 'cut_reply', 'handover')
 
 
 def fc12_record(r, client, o):
@@ -456,6 +458,9 @@ def fc12_case(r, mode, arm, path):
     fc12_records records, A then B in turn. kill: A's mount is killed after
     the fsync of record fc12_fault_at is invoked, and A writes no more.
     cut: A's link is cut, that fsync invoked, uncut after fc12_cut_s.
+    cut_reply (r8): the filer's replies to A are dropped, that fsync invoked
+    and waited for (up to fc12_reply_wait_s), the drop lifted after it
+    completed, then A writes fc12_after_reply records.
     handover: after A's first acknowledged record A's mount is handed over
     with the handle open; then A writes its next record without an fsync,
     B writes a record and fsyncs, A fsyncs. A filer_get after everything."""
@@ -478,6 +483,17 @@ def fc12_case(r, mode, arm, path):
             rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
             fc12_record(r, 'B', ob)
             rec.do('A', 'fsync', handle=r.h(oa))
+            continue
+        if a_alive and arm == 'cut_reply' and k == r.p['fc12_fault_at']:
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
+            drop = rec.fault('A', 'cut_reply')
+            f = rec.start('A', 'fsync', handle=r.h(oa))
+            rec.wait(f, r.p['fc12_reply_wait_s'])
+            if drop.ok:
+                rec.fault('A', 'uncut_reply')  # after the fsync completed, or the checker calls it no case
+            for _ in range(r.p['fc12_after_reply']):
+                fc12_record(r, 'A', oa)
+            fc12_record(r, 'B', ob)
             continue
         if a_alive and arm in ('kill', 'cut') and k == r.p['fc12_fault_at']:
             rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
