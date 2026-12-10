@@ -1388,7 +1388,7 @@ class RGReceipts(unittest.TestCase):
 
     base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
 
-    def history(self, hours=8, per_tick=10, extra_per_h=0, receipts_before=0, verb='snapshot'):
+    def history(self, hours=8, per_tick=10, extra_per_h=0, receipts_before=0, verb='snapshot', head_version=1):
         ticks = int(hours * 12)
 
         def objects(t):
@@ -1398,6 +1398,8 @@ class RGReceipts(unittest.TestCase):
         h.start()
         h.recs[-1]['result'].update(interval_seconds=300, sweep_budget_seconds=60)
         h.op(500, 'sv', verb='attach', args={'chunk_maintenance_interval': '1h', 'chunk_capture_interval': '0'})
+        if head_version is not None:   # the volume's observation: its HEAD's version
+            h._add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'sv', 'mono_ns': 550, 'result': {'head_version': head_version}})
         for k in range(receipts_before):
             h.op(600, 'sv', verb='snapshot', args={'name': 'old-%d' % k})
         for i in range(1, ticks + 1):
@@ -1451,3 +1453,19 @@ class RGReceipts(unittest.TestCase):
         # Only the receipt verbs (snapshot, snapshot_delete) write receipts: 120/h beside ok writes is growth.
         v = rg(self.history(verb='v3_op_write'))
         self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    # A snapshot delete writes a receipt only on a version-1 HEAD; on version 0 it is v1.0's name-only
+    # delete and writes none (seaweed-block core/host/volume/chunk_control.go:1155-1158,
+    # core/frontend/chunkstore/snapshot_delete_target.go:10-17).
+    def test_red_deletes_on_a_version_0_head_subtract_nothing(self):
+        v = rg(self.history(verb='snapshot_delete', head_version=0))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_red_deletes_with_no_observation_of_the_head_subtract_nothing(self):
+        v = rg(self.history(verb='snapshot_delete', head_version=None))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_snapshots_on_a_version_0_head_still_subtract(self):
+        # A snapshot writes its receipt changed image or not, at either version.
+        v = rg(self.history(verb='snapshot', head_version=0))
+        self.assertEqual(self.sv_unbounded(v), [], v['findings'])
