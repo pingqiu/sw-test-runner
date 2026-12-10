@@ -8003,3 +8003,107 @@ class SnapshotDeleteTypedBusyFirstObservation(unittest.TestCase):
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
         self.assertIn('not resolved', self.text(v))
         self.assertNotIn('placed did not', self.text(v))
+
+
+def diag(position=7, activity=None):
+    """A whole head_diag (every compared field present and of its type): no snapshot."""
+    return {'claim_id': 'c1', 'activity': activity or {'kind': 'idle'}, 'position': position, 'current': None, 'snapshots': None}
+
+
+def mobs(pre, post, position=7, state='granted', activity=None):
+    """An observation's extra parts for the maintenance form: the holder's counters before and after HEAD, a
+    whole head_diag, no snapshot names, the workspace answer with its lease state."""
+    return {'workspace': {'exit': 0, 'text': ws_text(state=state)}, 'dirs': ['v1-0123abcd'], 'snapshots': [],
+            'holder_pre': pre, 'holder': post, 'chunk_stats': {'CutSeq': 3}, 'head_diag': diag(position, activity)}
+
+
+POOL = FILES + ['pool/0/1-a', 'pool/0/2-b']
+MAINT_LIMIT = 'which writer made each generation is not recorded'
+MKILL4 = ('kill', '', {'process': 'blockmaster', 'pid': 7, 'signal': 'KILL'}, 'ok')
+MRESTART4 = ('restart', '', {'process': 'blockmaster'}, 'ok')
+
+
+class C5BackgroundForm(unittest.TestCase):
+    """The C5 background form r0 (2026-12-10). Rule 1: a difference that is maintenance-shaped (only HEAD and
+    the listing changed; the generation rose with every other compared HEAD field equal; no name added and
+    names removed only under the cleaning prefix; one holder process with maintenance proven; the count
+    covered, inner <= rise <= inner + 1, every counted write in a maintenance cause, unknown_outcome
+    unmoved) is no change of the judged state: a baseline pair is counted with no finding, a refusal pair is
+    judged changed nothing, each with the limit printed. Rule 2: a blockmaster kill or restart between a
+    baseline pair's observations leaves the lease state word uncompared (named); a refusal pair with one
+    between and the lease state changed is not judged (counted)."""
+
+    BEFORE = mobs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+    AFTER = mobs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))   # clean-begin +1, clean-end +1
+
+    def c5(self, first, second, gen=(20, 22), files=(POOL, FILES), between=()):
+        # a refused write on v1 judged unchanged, then the baseline pair under test
+        steps = (('obs', 'v1', gen[0], files[0], first), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', gen[0], files[0], first)) \
+            + tuple(between) + (('obs', 'v1', gen[1], files[1], second),)
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def text(self, v):
+        return ' | '.join(str(x) for x in v['findings'])
+
+    def test_red_1_a_maintenance_shaped_baseline_pair_is_counted_not_unknown(self):
+        v = self.c5(self.BEFORE, self.AFTER)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('maintenance between observations: 1', self.text(v))
+        self.assertIn(MAINT_LIMIT, self.text(v))
+
+    def test_2_the_position_changed_stays_a_finding(self):
+        v = self.c5(self.BEFORE, mobs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6), position=8))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_3_a_rise_of_inner_plus_two_is_not_covered(self):
+        v = self.c5(self.BEFORE, self.AFTER, gen=(20, 24))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('not covered', self.text(v))
+
+    def test_4_a_counted_write_in_another_cause_stays_unknown(self):
+        after = mobs(holder_rec(passes=2, clean=6, commit=3), holder_rec(passes=2, clean=6, commit=3))
+        v = self.c5(self.BEFORE, after, gen=(20, 23))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_5_a_name_added_to_the_listing_stays_a_finding(self):
+        v = self.c5(self.BEFORE, self.AFTER, files=(POOL, FILES + ['pool/0/9-new']))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_red_6_a_maintenance_shaped_refusal_pair_is_judged_unchanged(self):
+        steps = (('obs', 'v1', 20, POOL, self.BEFORE), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 22, FILES, self.AFTER))
+        v = hc.check(dump(history(*(BASE + steps))))['C5']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('1 of 1 refusal(s) judged', self.text(v))
+        self.assertIn(MAINT_LIMIT, self.text(v))
+
+    def test_7_a_refusal_pair_with_no_maintenance_proven_is_as_today(self):
+        same = mobs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        steps = (('obs', 'v1', 20, FILES, same), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 22, FILES, same))
+        v = hc.check(dump(history(*(BASE + steps))))['C5']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn(MAINT_LIMIT, self.text(v))
+
+    def test_red_8_a_lease_flip_across_a_master_outage_is_not_compared(self):
+        before = mobs(holder_rec(), holder_rec(), state='expired')
+        after = mobs(holder_rec(), holder_rec(), state='granted')
+        v = self.c5(before, after, gen=(20, 20), files=(FILES, FILES), between=(MKILL4, MRESTART4))
+        self.assertNotIn('changed with no operation on it', self.text(v))
+        self.assertIn('workspace lease state not compared: master outage seq', self.text(v))
+
+    def test_9_a_lease_flip_with_no_master_outage_is_a_finding(self):
+        before = mobs(holder_rec(), holder_rec(), state='expired')
+        after = mobs(holder_rec(), holder_rec(), state='granted')
+        v = self.c5(before, after, gen=(20, 20), files=(FILES, FILES))
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_red_10_a_refusal_with_a_master_outage_and_the_lease_changed_is_not_judged(self):
+        before = mobs(holder_rec(), holder_rec(), state='expired')
+        after = mobs(holder_rec(), holder_rec(), state='granted')
+        steps = (('obs', 'v1', 20, FILES, before), ('write', 'v1', NEG, 'refused'), MKILL4, MRESTART4, ('obs', 'v1', 20, FILES, after))
+        v = hc.check(dump(history(*(BASE + steps))))['C5']
+        self.assertNotEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('not judged', self.text(v))
+        self.assertIn('master outage seq', self.text(v))
