@@ -1661,17 +1661,12 @@ class V2Composed(unittest.TestCase):
 
 
 class V2EnvBounds(unittest.TestCase):
-    def test_4d_v01_busy_delete_requires_pending_intent_evidence(self):
-        # Soak 4d v01: prior delete 16073, busy reply 18024, listing 18211.
-        for case, prior, old_advances, advances, listing, row, want in (
-                ('pending', True, 0, 0, ['v01-s13'], 'snapdel.free', 'pending'),
-                ('old advance counted again', True, 1, 1, ['v01-s13'], 'snapdel.free', 'pending'),
-                ('list advanced', True, 0, 1, ['v01-s13'], 'snapdel.free', 'ordinary'),
-                ('list advanced then same delete settles', True, 0, 1, ['v01-s13'], 'snapdel.free', 'settled'),
-                ('name missing from first readable listing', True, 0, 0, [], 'snapdel.free', 'ordinary'),
-                ('no prior delete', False, 0, 0, ['v01-s13'], 'snapdel.free', 'old'),
-                ('no readable listing', True, 0, 0, None, 'snapdel.free', 'old'),
-                ('explicit reissue row', True, 0, 0, ['v01-s13'], 'snapdel.intent_pending', 'old')):
+    def test_a_busy_delete_outside_the_startup_wait_keeps_the_ordinary_rule(self):
+        # The earlier "intent pending" rule is gone: a busy delete with an earlier
+        # ok delete and no list-advance, but no startup-wait evidence (no cut and
+        # dirty counters recorded), is judged by the ordinary rule: never cleared,
+        # a stuck intent; settled by an ok for the same delete, inside.
+        for case, settle in (('never cleared', False), ('settled', True)):
             with self.subTest(case=case):
                 r = Run()
                 with open(REAL_TABLE, encoding='utf-8') as fh:
@@ -1681,35 +1676,23 @@ class V2EnvBounds(unittest.TestCase):
                         if rec.get('kind') == 'invoke':
                             rec['args']['expect_row'] = 'write.attached'
                         rec['volume'] = 'other'
-                if old_advances:
-                    r.obs('observe', 1628, {'snapshots': ['v01-s12'], 'holder': {
-                        'process_id': 'holder-after-restart', 'head_writes': {'list-advance': old_advances}}},
-                        volume='v01')
-                if prior:
-                    r.op('snapshot_delete', 'v01', {'name': 'v01-s12', 'via': 'holder'}, 'ok', {}, 1629,
-                         opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+                r.op('snapshot_delete', 'v01', {'name': 'v01-s12', 'via': 'holder'}, 'ok', {}, 1629,
+                     opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
                 r.obs('observe', 1793, {'snapshots': ['v01-s13'], 'holder': {
-                    'process_id': 'holder-after-restart', 'head_writes': {'list-advance': advances}}},
-                    volume='v01')
+                    'process_id': 'h1', 'head_writes': {'list-advance': 0}}}, volume='v01')
                 r.op('snapshot_delete', 'v01', {'name': 'v01-s13', 'via': 'holder'}, 'unknown',
-                     {'code': 'layout_busy'}, 1794, dt=30, opname='SnapshotRemoval.DeleteSnap', row=row)
-                r.obs('observe', 1845, {'show_error': {'code': 'unavailable'}}, volume='v01')
-                if listing is not None:
-                    r.obs('observe', 1846, {'snapshots': listing}, volume='v01')
-                if want == 'settled':
+                     {'code': 'layout_busy'}, 1794, dt=30, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+                r.obs('observe', 1846, {'snapshots': ['v01-s13']}, volume='v01')
+                if settle:
                     r.op('snapshot_delete', 'v01', {'name': 'v01-s13', 'via': 'holder'}, 'ok', {}, 1847,
-                         opname='SnapshotRemoval.DeleteSnap', row=row)
-                v = r.judge()
-                v2 = v['conditions']['V2']
-                if want == 'pending':
-                    self.assertEqual(v2.get('busy_intent_pending', 0), 1, text(v))
-                    self.assertEqual(v2['row_unknowns'], [], text(v))
+                         opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+                v2 = r.judge()['conditions']['V2']
+                self.assertNotIn('busy_intent_pending', v2)
+                self.assertEqual(v2.get('busy_startup_wait', 0), 0, v2)
+                if settle:
+                    self.assertEqual(v2['row_unknowns'], [], v2)
                 else:
-                    self.assertEqual(v2.get('busy_intent_pending', 0), 0, text(v))
-                    if want == 'settled':
-                        self.assertEqual(v2['row_unknowns'], [], text(v))
-                    else:
-                        self.assertIn('L2 stuck intent: never cleared', ' '.join(v2['row_unknowns']))
+                    self.assertIn('L2 stuck intent: never cleared', ' '.join(v2['row_unknowns']))
 
     def test_4d_v01_busy_delete_in_the_holders_startup_wait_is_inside(self):
         # The architect's form (sec. 6): a busy snapshot delete is inside its row,

@@ -72,13 +72,12 @@ Validity conditions (the soak model's text, then how it is read here):
           result.code is one of the row's codes;
         - or when its code is one of the row's env classes (env, and any
           code named in expect) within its bound (ENV bounds):
-          for a standalone snapdel.free layout_busy, an earlier successful
-          delete with no observed list-advance explains the busy answer
-          when first-observation placement proves it did not take effect.
-          Count it as intent pending. A counted list-advance shows the
-          consumer ran, and the ordinary busy rule decides. Use that rule
-          also without the prior delete or a readable listing. A restarted holder with dirty data may
-          wait for a cut attempt or one maintenance interval before cleaning.
+          a snapshot delete answered layout_busy by a holder in its startup
+          wait (busy_startup_wait: the same holder process before and after,
+          no cut attempt, dirty chunks before, no pass and no list-advance
+          across it, placed "did not") is inside with no time bound and no
+          answer cap: a restarted holder with dirty data holds every pass
+          until its first cut attempt or one maintenance interval.
           Otherwise layout_busy / queue_full only once the same operation settles
           them (BUSY_CODES: a busy answer is inside only when a later ok
           answers the same operation, the same volume, verb and target
@@ -1012,47 +1011,6 @@ def busy_startup_wait(records, invoke_seq, complete_seq):
     return hc.resolve_unknown(records, ops, inv, comp, (), set())[-1] == 'did not'
 
 
-def busy_delete_intent(records, invoke_seq, complete_seq):
-    """Decide a standalone typed busy delete using the latest acknowledged delete."""
-    ops = list(hc.operations(records))
-    inv, comp = next(((i, c) for i, c in ops if i['seq'] == invoke_seq), (None, None))
-    uses_first = getattr(hc.PRODUCT, 'placed_by_first_observation', None)
-    if inv is None or uses_first is None or not uses_first(inv, comp) or hc.overlaps(records):
-        return None
-    prior = max((c['seq'] for i, c in ops if i['verb'] == 'snapshot_delete' and c is not None
-                 and c['outcome'] == 'ok' and c['seq'] < invoke_seq), default=None)
-    if prior is None:
-        return None
-    readable = hc.PRODUCT.first_observation_readable
-    if hc._observation(records, inv['volume'], complete_seq, readable) is None:
-        return None
-
-    # The counters are cumulative within one holder process. A value already
-    # seen before the previous delete does not establish that the consumer ran after it.
-    seen = {}
-    for r in records:
-        if r['seq'] >= complete_seq:
-            break
-        if r['kind'] != 'observe' or r['verb'] != 'observe':
-            continue
-        for key in ('holder_pre', 'holder'):
-            holder = r['result'].get(key)
-            if not isinstance(holder, dict) or not isinstance(holder.get('process_id'), str) or not holder['process_id']:
-                continue
-            writes = holder.get('head_writes')
-            n = writes.get('list-advance', 0) if isinstance(writes, dict) else None
-            if type(n) is not int or n < 0:
-                continue
-            process = holder['process_id']
-            previous = seen.get(process, 0)
-            if r['seq'] > prior and n > previous:
-                # One list-advance can consume a page without freeing the slot.
-                return None
-            seen[process] = max(previous, n)
-    placement = hc.resolve_unknown(records, ops, inv, comp, (), set())[-1]
-    return 'pending' if placement == 'did not' else None
-
-
 def judge_v2(rd, expectations, reasons, session_volume=None):
     # Exempt positively: only the session's declared volume (its setup and
     # checkpoints) runs without rows. Every other product invoke is the
@@ -1115,7 +1073,6 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
     counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
     fails, stuck, missing = [], [], {}
     busy = {}
-    intent_pending = 0
     startup_wait = 0
     startup_names = {}   # (volume, name) -> a later ok delete of it was seen
     pending = {}  # (volume, verb, target) -> [(line, request)] busy answers inside their bound, credited only when settled
@@ -1189,13 +1146,6 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
             startup_names.setdefault((vol, rd.v2_targets.get(of)), False)
             continue
         got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles)
-        if (code == 'layout_busy' and verb == 'snapshot_delete' and rid == 'snapdel.free'
-                and (code in (row.get('env') or []) or code in expect_words(row)[1])):
-            intent = busy_delete_intent(rd.v2_volume_records.get(vol, ()), of, cseq)
-            if intent == 'pending':
-                counts['inside'] += 1
-                intent_pending += 1
-                continue
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
@@ -1217,13 +1167,10 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
             stuck.append(line + ': L2 stuck intent: never cleared (the runner re-issues a busy answer at most %d times; '
                          'an exhausted sequence with no clearing answer is not credited as inside)' % BUSY_MAX_ANSWERS)
     out['rows'] = counts
-    out['busy_intent_pending'] = intent_pending
     out['busy_startup_wait'] = startup_wait
     if startup_wait:
         reasons.append('V2 busy, holder in its startup wait: %d; names never deleted by the end of the run: %d'
                        % (startup_wait, sum(1 for v in startup_names.values() if not v)))
-    if intent_pending:
-        reasons.append('V2 busy, intent pending: %d' % intent_pending)
     out['facts_missing'] = {x: sum(v.values()) for x, v in missing.items()}
     out['row_fails'] = fails[:MAX_LISTED]
     out['row_unknowns'] = []
