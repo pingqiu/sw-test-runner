@@ -181,11 +181,11 @@ func TestKilledTargetWindowCoversSoak4dControllerRemoval(t *testing.T) {
 	if got != 196*time.Second {
 		t.Fatalf("window %s, want D 1 s + 90 x (2 s + 100 ms) + R 6 s = 196 s", got)
 	}
-	// The form's N is the kernel's own count: 4d's kernel log shows 90
-	// failed reconnect attempts before "Removing controller" (fabrics.c
-	// max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo, reconnect_delay)).
+	// The form's N for 180/2: 90, as the kernel's fabrics.c computes it
+	// (max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo, reconnect_delay)); the
+	// 4d kernel log's own count is to be confirmed against it.
 	if terms["n"] != 90 {
-		t.Fatalf("N %v, want the kernel's 90 attempts", terms["n"])
+		t.Fatalf("N %v, want 90", terms["n"])
 	}
 }
 

@@ -900,12 +900,12 @@
     "basis": "measured: 28ms at soak 4d write 136972 kill after its invoke (one record), run soak-4d"
   },
   {
-    "id": "declared.go: faultKilledTargetDetect 100 * time.Millisecond",
+    "id": "declared.go: faultKilledTargetAttempt 100 * time.Millisecond",
     "value": "100ms",
     "basis": "unmeasured"
   },
   {
-    "id": "declared.go: faultKilledTargetDetect 6 * time.Second",
+    "id": "declared.go: faultKilledTargetSeen 6 * time.Second",
     "value": "6s",
     "basis": "unmeasured"
   },

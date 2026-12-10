@@ -389,15 +389,16 @@ var effectiveConnect = declared.EffectiveConnect
 //     path's drain (the leaf emptied 5.77 s after cgroup.kill) stands in,
 //     until a step's reconnect_window record measures it.
 //
-// The kernel's N: fabrics.c max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo,
-// reconnect_delay); 4d's kernel log shows 90 failed attempts for 180/2.
+// The form gives N = 90 for 180/2 (the kernel's fabrics.c computes
+// max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo, reconnect_delay)); the 4d
+// kernel log's own count of failed attempts is to be confirmed against it.
 // The failfast branch's one-attempt slack is unmeasured (no fast_faults
 // record of a kill to a failed I/O yet).
-const (
-	faultKilledTargetDetect  = 1 * time.Second
-	faultKilledTargetAttempt = 100 * time.Millisecond
-	faultKilledTargetSeen    = 6 * time.Second
-)
+const faultKilledTargetDetect = 1 * time.Second
+
+const faultKilledTargetAttempt = 100 * time.Millisecond
+
+const faultKilledTargetSeen = 6 * time.Second
 
 func killedTargetWindow(eff map[string]int) (time.Duration, map[string]any, error) {
 	const maxSeconds = 1<<31 - 1
