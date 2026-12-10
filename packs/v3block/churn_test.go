@@ -94,8 +94,12 @@ func churnCtx(t *testing.T, f *churnFake) (*tr.ActionContext, string) {
 	actx, p := deadlineCtx(t, &fakeNode{})
 	actx.Vars["run_tag"] = "t1"
 	old := churnHandler
+	oldDelete := churnLoadDelete
 	churnHandler = f.handler
-	t.Cleanup(func() { churnHandler = old })
+	churnLoadDelete = f.handler("v3_op_snapshot_delete")
+	t.Cleanup(func() {
+		churnHandler, churnLoadDelete = old, oldDelete
+	})
 	return actx, p
 }
 
@@ -158,6 +162,74 @@ func codeOfRec(r *tr.HistoryRecord) string {
 	}
 	s, _ := r.Result["code"].(string)
 	return s
+}
+
+func TestL1SnapshotChurnSendsOverlappingDeletesAndDrainObserves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		creates := &churnFake{latency: 12 * time.Millisecond}
+		result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			old := churnHandler
+			churnHandler = func(name string) tr.ActionHandlerFunc {
+				if name == "v3_op_snapshot" {
+					return creates.handler(name)
+				}
+				return old(name)
+			}
+			defer func() { churnHandler = old }()
+			if _, err := v3SnapshotChurn(ctx, actx, act); err != nil {
+				return nil, err
+			}
+			drain := tr.Action{Node: act.Node, Params: map[string]string{
+				"mode": "drain", "step": "2x", "volumes": "v1", "source": "snapshot",
+			}}
+			return v3SnapshotChurn(ctx, actx, drain)
+		}, eqCase{
+			params: map[string]string{"step": "2x", "volumes": "v1", "source": "snapshot",
+				"duration": "25ms", "rate": "50", "rate_factor": "2", "max_inflight": "8"},
+			rules: []eqRule{
+				{"ops chunk show", []eqAnswer{{out: `{"head":{"Gen":1,"Snapshots":{"s1":{}}}}`}}},
+				{"ops chunk snapshot-delete ", []eqAnswer{{}}},
+			},
+		}, true)
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		openCreates := 0
+		var loadDeletes, drainDeletes int
+		var drained, observed bool
+		for _, r := range result.records {
+			switch {
+			case r.Verb == "delete_preflight":
+				t.Fatalf("delete withheld: %v", r.Result)
+			case r.Kind == tr.HistoryObserve && r.Verb == "drain_start":
+				drained = true
+			case r.Kind == tr.HistoryObserve && r.Verb == "observe":
+				if !drained {
+					t.Fatal("the concurrent load ran a delete preflight")
+				}
+				_, observed = sessionNames(r.Result["snapshots"])
+			case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot":
+				openCreates++
+			case r.Kind == tr.HistoryComplete && r.Verb == "snapshot":
+				openCreates--
+			case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete":
+				if drained {
+					drainDeletes++
+					if !observed || openCreates != 0 {
+						t.Fatal("drain sent a delete without a clean listing")
+					}
+				} else {
+					loadDeletes++
+					if openCreates == 0 {
+						t.Fatal("the load serialized the delete and creates")
+					}
+				}
+			}
+		}
+		if loadDeletes != 1 || drainDeletes != 1 || result.ret["value"] != "1" {
+			t.Fatalf("want one deletion in load and one in drain, got %d, %d, %v", loadDeletes, drainDeletes, result.ret)
+		}
+	})
 }
 
 // The open loop starts operations at the target rate across all volumes,

@@ -102,6 +102,10 @@ var (
 	// churnHandler is the typed operation the churn runs: a scripted step's
 	// handler (read when called, so a test's installed handlers count).
 	churnHandler = func(name string) tr.ActionHandlerFunc { return driven(name) }
+	// Only the concurrent churn load uses the plain delete handler: C6 does
+	// not place overlapping operations, and the overload judge reads the
+	// product's typed answers instead.
+	churnLoadDelete = blockActions.Handler("v3_op_snapshot_delete")
 )
 
 type churnConfig struct {
@@ -265,7 +269,10 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 			return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
 		}
 	}
-	create, del := churnHandler("v3_op_snapshot"), churnHandler("v3_op_snapshot_delete")
+	create, del := churnHandler("v3_op_snapshot"), churnLoadDelete
+	if cfg.drain {
+		del = churnHandler("v3_op_snapshot_delete")
+	}
 	if create == nil || del == nil {
 		return nil, errors.New("v3_snapshot_churn: no handler for v3_op_snapshot or v3_op_snapshot_delete")
 	}
