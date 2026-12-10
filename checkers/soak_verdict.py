@@ -72,13 +72,12 @@ Validity conditions (the soak model's text, then how it is read here):
           result.code is one of the row's codes;
         - or when its code is one of the row's env classes (env, and any
           code named in expect) within its bound (ENV bounds):
-          for a standalone snapdel.free layout_busy, an earlier successful
-          delete with no observed list-advance explains the busy answer
-          when first-observation placement proves it did not take effect.
-          Count it as intent pending. A counted list-advance shows the
-          consumer ran, and the ordinary busy rule decides. Use that rule
-          also without the prior delete or a readable listing. A restarted holder with dirty data may
-          wait for a cut attempt or one maintenance interval before cleaning.
+          a snapshot delete answered layout_busy by a holder in its startup
+          wait (busy_startup_wait: the same holder process before and after,
+          no cut attempt, dirty chunks before, no pass and no list-advance
+          across it, placed "did not") is inside with no time bound and no
+          answer cap: a restarted holder with dirty data holds every pass
+          until its first cut attempt or one maintenance interval.
           Otherwise layout_busy / queue_full only once the same operation settles
           them (BUSY_CODES: a busy answer is inside only when a later ok
           answers the same operation, the same volume, verb and target
@@ -552,6 +551,11 @@ class Reading:
             # history the file listings and chunk diagnostics dominate each observation.
             if kind == 'observe' and verb == 'observe':
                 record = dict(r, result={k: res[k] for k in ('snapshots', 'holder_pre', 'holder') if k in res})
+                # The startup-wait rule (busy_startup_wait) reads the cut and
+                # dirty counters only.
+                cs = res.get('chunk_stats')
+                if isinstance(cs, dict):
+                    record['result']['chunk_stats'] = {k: cs[k] for k in ('CutsOK', 'CutsNoop', 'CutsFailed', 'DirtyChunks') if k in cs}
             elif kind == 'invoke':
                 record = r
             elif kind == 'complete':
@@ -952,45 +956,59 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
     return 'fail', ''
 
 
-def busy_delete_intent(records, invoke_seq, complete_seq):
-    """Decide a standalone typed busy delete using the latest acknowledged delete."""
+def busy_startup_wait(records, invoke_seq, complete_seq):
+    """Whether a snapshot delete answered layout_busy was answered by a holder
+    in its startup wait (the architect's form, sec. 6): the readable
+    observation of the volume just before its invoke and the first readable
+    one after its completion name the same holder process; in both that
+    process made no cut attempt (chunk_stats CutsOK + CutsNoop + CutsFailed =
+    0) and the one before shows DirtyChunks > 0; passes_ok did not rise and no
+    list-advance was counted across it; and it is placed "did not" by the
+    first readable observation after it (runner #376's row). The product: a
+    holder that starts with dirty chunks holds every maintenance pass until
+    its first cut attempt or one maintenance interval from its own start
+    (core/frontend/durable/provider_chunk.go:1196-1198, :1422-1437 at
+    faf420c1); a delete asks for a pass for 30 s, then answers busy
+    (core/host/volume/chunk_control.go:1183-1209); the slot stays taken until
+    a pass retires the intent (catalog_snapshot_delete_intent.go:38-40). Such
+    an answer is inside with no time bound and no answer cap."""
     ops = list(hc.operations(records))
     inv, comp = next(((i, c) for i, c in ops if i['seq'] == invoke_seq), (None, None))
-    uses_first = getattr(hc.PRODUCT, 'placed_by_first_observation', None)
-    if inv is None or uses_first is None or not uses_first(inv, comp) or hc.overlaps(records):
-        return None
-    prior = max((c['seq'] for i, c in ops if i['verb'] == 'snapshot_delete' and c is not None
-                 and c['outcome'] == 'ok' and c['seq'] < invoke_seq), default=None)
-    if prior is None:
-        return None
-    readable = hc.PRODUCT.first_observation_readable
-    if hc._observation(records, inv['volume'], complete_seq, readable) is None:
-        return None
-
-    # The counters are cumulative within one holder process. A value already
-    # seen before the previous delete does not establish that the consumer ran after it.
-    seen = {}
+    if inv is None or comp is None or inv['verb'] != 'snapshot_delete' or (comp.get('result') or {}).get('code') != 'layout_busy':
+        return False
+    readable = getattr(hc.PRODUCT, 'first_observation_readable', None)
+    if readable is None or hc.overlaps(records):
+        return False
+    vol = inv['volume']
+    before = None
     for r in records:
-        if r['seq'] >= complete_seq:
+        if r['seq'] >= invoke_seq:
             break
-        if r['kind'] != 'observe' or r['verb'] != 'observe':
-            continue
-        for key in ('holder_pre', 'holder'):
-            holder = r['result'].get(key)
-            if not isinstance(holder, dict) or not isinstance(holder.get('process_id'), str) or not holder['process_id']:
-                continue
-            writes = holder.get('head_writes')
-            n = writes.get('list-advance', 0) if isinstance(writes, dict) else None
-            if type(n) is not int or n < 0:
-                continue
-            process = holder['process_id']
-            previous = seen.get(process, 0)
-            if r['seq'] > prior and n > previous:
-                # One list-advance can consume a page without freeing the slot.
-                return None
-            seen[process] = max(previous, n)
-    placement = hc.resolve_unknown(records, ops, inv, comp, (), set())[-1]
-    return 'pending' if placement == 'did not' else None
+        if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol and readable(r):
+            before = r
+    after = hc._observation(records, vol, complete_seq, readable)
+    if before is None or after is None:
+        return False
+
+    def facts(r):
+        res = r.get('result') or {}
+        h, cs = res.get('holder'), res.get('chunk_stats')
+        if not isinstance(h, dict) or not isinstance(cs, dict):
+            return None
+        pid, passes, writes = h.get('process_id'), h.get('passes_ok'), h.get('head_writes')
+        adv = writes.get('list-advance', 0) if isinstance(writes, dict) else None
+        cuts = [cs.get(k) for k in ('CutsOK', 'CutsNoop', 'CutsFailed')]
+        dirty = cs.get('DirtyChunks')
+        vals = [passes, adv, dirty] + cuts
+        if not isinstance(pid, str) or not pid or any(type(x) is not int or x < 0 for x in vals):
+            return None
+        return pid, passes, adv, sum(cuts), dirty
+    b, a = facts(before), facts(after)
+    if b is None or a is None:
+        return False
+    if b[0] != a[0] or b[3] != 0 or a[3] != 0 or b[4] <= 0 or a[1] > b[1] or a[2] > b[2]:
+        return False
+    return hc.resolve_unknown(records, ops, inv, comp, (), set())[-1] == 'did not'
 
 
 def judge_v2(rd, expectations, reasons, session_volume=None):
@@ -1055,7 +1073,8 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
     counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
     fails, stuck, missing = [], [], {}
     busy = {}
-    intent_pending = 0
+    startup_wait = 0
+    startup_names = {}   # (volume, name) -> a later ok delete of it was seen
     pending = {}  # (volume, verb, target) -> [(line, request)] busy answers inside their bound, credited only when settled
     settles = {}
     for t, of, cseq, outcome, code in rd.v2_completions:
@@ -1073,7 +1092,16 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
         # same volume does not restart the bound).
         key = (vol, verb, rd.v2_targets.get(of))
         req = rd.v2_requests.get(of)
-        if code in BUSY_CODES:
+        # A busy snapshot delete from a holder in its startup wait (sec. 6) is
+        # inside with no time bound and no answer cap: it neither starts nor
+        # extends a busy sequence.
+        waiting = (verb == 'snapshot_delete' and code == 'layout_busy'
+                   and busy_startup_wait(rd.v2_volume_records.get(vol, ()), of, cseq))
+        if verb == 'snapshot_delete' and outcome == 'ok' and (vol, rd.v2_targets.get(of)) in startup_names:
+            startup_names[(vol, rd.v2_targets.get(of))] = True
+        if waiting:
+            state = (0, 0)
+        elif code in BUSY_CODES:
             st = busy.get(key)
             if st is None:
                 st = busy[key] = [0, t if t is not None else 0]
@@ -1112,14 +1140,12 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
                 missing.setdefault(x, {}).setdefault(rid, 0)
                 missing[x][rid] += 1
             continue
+        if waiting:
+            counts['inside'] += 1
+            startup_wait += 1
+            startup_names.setdefault((vol, rd.v2_targets.get(of)), False)
+            continue
         got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles)
-        if (code == 'layout_busy' and verb == 'snapshot_delete' and rid == 'snapdel.free'
-                and (code in (row.get('env') or []) or code in expect_words(row)[1])):
-            intent = busy_delete_intent(rd.v2_volume_records.get(vol, ()), of, cseq)
-            if intent == 'pending':
-                counts['inside'] += 1
-                intent_pending += 1
-                continue
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
@@ -1141,9 +1167,10 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
             stuck.append(line + ': L2 stuck intent: never cleared (the runner re-issues a busy answer at most %d times; '
                          'an exhausted sequence with no clearing answer is not credited as inside)' % BUSY_MAX_ANSWERS)
     out['rows'] = counts
-    out['busy_intent_pending'] = intent_pending
-    if intent_pending:
-        reasons.append('V2 busy, intent pending: %d' % intent_pending)
+    out['busy_startup_wait'] = startup_wait
+    if startup_wait:
+        reasons.append('V2 busy, holder in its startup wait: %d; names never deleted by the end of the run: %d'
+                       % (startup_wait, sum(1 for v in startup_names.values() if not v)))
     out['facts_missing'] = {x: sum(v.values()) for x, v in missing.items()}
     out['row_fails'] = fails[:MAX_LISTED]
     out['row_unknowns'] = []
