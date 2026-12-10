@@ -8124,12 +8124,56 @@ class C5BackgroundForm(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('changed with no operation on it', self.text(v))
 
+    # The product the soak runs (faf420c1) cleans a fourth directory: unreachable list pages under lists/
+    # (chunkstore/clean_b.go:81-85, :129-130; layout/list_page.go:15 ListDir "lists").
+    def test_red_5b_a_pass_that_loses_a_list_page_is_shaped(self):
+        v = self.c5(self.BEFORE, self.AFTER, files=(FILES + ['lists/p-0001'], FILES))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('maintenance between observations: 1', self.text(v))
+
+    def test_5c_a_name_lost_outside_the_rows_prefixes_stays_a_finding(self):
+        v = self.c5(self.BEFORE, self.AFTER, files=(FILES + ['meta/x'], FILES))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertIn('outside', self.text(v))
+
+    def test_5d_clean_writes_with_no_pass_proven_are_not_shaped(self):
+        # clean-begin +1, clean-end +1 counted, but passes_ok and last_pass unmoved: no pass proven
+        # Another actor is proven (a holder cut: CutSeq 3 -> 4), so the pair reaches the shape check.
+        after = mobs(holder_rec(passes=1, clean=6), holder_rec(passes=1, clean=6))
+        after['chunk_stats'] = {'CutSeq': 4}
+        v = self.c5(self.BEFORE, after)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertNotIn('maintenance between observations', self.text(v))
+
     def test_red_6_a_maintenance_shaped_refusal_pair_is_judged_unchanged(self):
         steps = (('obs', 'v1', 20, POOL, self.BEFORE), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 22, FILES, self.AFTER))
         v = hc.check(dump(history(*(BASE + steps))))['C5']
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertIn('1 of 1 refusal(s) judged', self.text(v))
         self.assertIn(MAINT_LIMIT, self.text(v))
+
+    def test_6b_a_refusal_pair_with_another_operation_on_its_volume_is_not_judged_by_rule_1(self):
+        # A cut on v1 invoked while the refused write is in flight (so the pair stays valid): two actors in
+        # the pair, rule 1 does not lay the difference to maintenance.
+        steps = (('obs', 'v1', 20, POOL, self.BEFORE), ('write', 'v1', NEG, 'refused'), ('cut', 'v1', {'timeout_seconds': 60}, 'ok'),
+                 ('obs', 'v1', 22, FILES, self.AFTER))
+        recs = history(*(BASE + steps))
+        i = next(k for k, r in enumerate(recs) if r['kind'] == 'invoke' and r['verb'] == 'write')
+        recs[i:i + 4] = [recs[i], recs[i + 2], recs[i + 1], recs[i + 3]]   # write invoke, cut invoke, write complete, cut complete
+        renum = {}
+        for n, r in enumerate(recs):
+            renum[r['seq']] = r['seq'] = r['mono_ns'] = n + 1
+            if r['kind'] == 'observe':
+                r['from_mono_ns'] = n
+        for r in recs:
+            if 'of' in r:
+                r['of'] = renum.get(r['of'], r['of'])
+        v = hc.check(dump(recs))['C5']
+        self.assertIn('1 of 1 refusal(s) judged', self.text(v))
+        self.assertNotIn('changed nothing: maintenance', self.text(v))
+        self.assertNotIn('refusal pairs judged across maintenance', self.text(v))
 
     def test_7_a_refusal_pair_with_no_maintenance_proven_is_as_today(self):
         same = mobs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
