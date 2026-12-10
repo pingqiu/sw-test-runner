@@ -168,8 +168,11 @@ type pairWin struct {
 }
 
 // probeLeaseLooks bounds the tail's lease observations for one release
-// probe; past it the probe is dropped and its direction stays owed.
-const probeLeaseLooks = 20
+// probe; past it the probe is dropped and its direction stays owed. The tail
+// delete's bound: a source the probe itself just stopped may take the TTL
+// plus the skew margin (up to 50 s) before its lapse counts, past 20 looks
+// at about 2 s a look.
+const probeLeaseLooks = tailLeaseLooks
 
 // probeLeaseLook is the tail's observation of a release probe's source
 // whose lease is not yet seen expired (the reserve probe waits for it).
