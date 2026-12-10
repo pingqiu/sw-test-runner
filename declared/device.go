@@ -442,11 +442,11 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 // device runs a device action: one bounded operation per item.
 func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Action, expect string) (map[string]string, error) {
 	if x.DeviceReconnectWindow != nil {
-		window, err := x.DeviceReconnectWindow(actx, act)
+		window, terms, err := x.DeviceReconnectWindow(actx, act)
 		if err != nil {
 			return nil, err
 		}
-		s.reconnectWindow = window
+		s.reconnectWindow, s.reconnectTerms = window, terms
 	}
 	if expect == ExpectNotOK {
 		if a.NotOKWhen == nil {
@@ -601,7 +601,27 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	}
 	t0 = time.Now()
 	stdout, stderr, code, rt, err := runDetachedTimed(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll(), s.reconnectWindow)
+	elapsed := time.Since(t0)
 	timed(pn.IOWait, t0)
+	// A step under a reconnect window records the window's terms, its
+	// bound and how the I/O ended against it: the runner's bound
+	// (runner_bound: the kernel had not answered), the I/O failing
+	// (io_failed: the kernel gave up, elapsed measured from the launch) or
+	// answering ok. Its own field: the outcome stays the I/O's.
+	window := func(res map[string]any, ended string) map[string]any {
+		if s.reconnectWindow <= 0 {
+			return res
+		}
+		if res == nil {
+			res = map[string]any{}
+		}
+		w := map[string]any{"bound_ns": s.reconnectWindow.Nanoseconds(), "elapsed_ns": elapsed.Nanoseconds(), "ended": ended}
+		for k, v := range s.reconnectTerms {
+			w[k] = v
+		}
+		res["reconnect_window"] = w
+		return res
+	}
 	if pn.IOWait != "" {
 		// The wait's parts (io_wait split, named from io_wait without _ns).
 		b := strings.TrimSuffix(pn.IOWait, "_ns")
@@ -630,17 +650,17 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 			v, _ := s.expand(tpl)
 			res[k] = v
 		}
-		return tr.OutcomeUnknown, res
+		return tr.OutcomeUnknown, window(res, "runner_bound")
 	}
 	s.vals["exit"], s.vals["stderr_first_line"] = fmt.Sprint(code), FirstLine(stderr)
 	out := strings.TrimSpace(stdout)
 	if code != 0 || (io.OKStdout != "" && !regexp.MustCompile(io.OKStdout).MatchString(out)) {
 		msg, _ := s.expand(io.Failure)
-		return tr.OutcomeUnknown, map[string]any{"detail": msg}
+		return tr.OutcomeUnknown, window(map[string]any{"detail": msg}, "io_failed")
 	}
 	s.vals["io.stdout"] = out
 	if len(io.Result) == 0 && io.AfterOK == nil && io.Parts == nil {
-		return tr.OutcomeOK, nil
+		return tr.OutcomeOK, window(nil, "io_ok")
 	}
 	res := map[string]any{}
 	for k, tpl := range io.Result {
@@ -675,7 +695,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 			res[k] = v
 		}
 	}
-	return tr.OutcomeOK, res
+	return tr.OutcomeOK, window(res, "io_ok")
 }
 
 // afterRead runs one after_ok read under its own deadline (scaled like the

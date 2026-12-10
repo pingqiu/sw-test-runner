@@ -8,6 +8,7 @@ package v3block
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -114,33 +115,139 @@ func TestInOperationFaultWriteCanAnswerAfterReconnectAt170Seconds(t *testing.T) 
 		on("runner-io launch", ok("launched 40002 777")).
 		on("runner-io poll", ok("running"), ok("done\n0\n\n\n1 170000000001\n")).
 		on("runner-io kill", ok("killed"))
-	actx, _ := deadlineCtx(t, dev)
+	actx, hp := deadlineCtx(t, dev)
 	t.Cleanup(func() { _ = actx.History.Close() })
+	seedEffective(t, actx.History, "v1", soak4dConnect)
 	out, err := blockActions.Handler("v3_op_write")(context.Background(), actx, tr.Action{Action: "v3_op_write", Params: map[string]string{
 		"volume": "v1", "lbas": "0", "round": "fault", declared.ExpectRowParam: "fault.inop_write",
 	}})
 	if err != nil || out["value"] != tr.OutcomeOK {
 		t.Fatalf("write did not reach its 170 s reconnect: %v, %v", out, err)
 	}
-	if outer != 210*time.Second {
-		t.Fatalf("whole operation budget %s, want 180 s I/O plus 30 s for the other steps", outer)
+	if outer != 226*time.Second {
+		t.Fatalf("whole operation budget %s, want the 196 s derived window plus 30 s for the other steps", outer)
 	}
-	if cleanupFloor != 180*time.Second {
-		t.Fatalf("operation leaf cleanup floor %s, want 180 s", cleanupFloor)
+	if cleanupFloor != 196*time.Second {
+		t.Fatalf("operation leaf cleanup floor %s, want the 196 s derived window", cleanupFloor)
+	}
+	// The completion carries the window's terms and how the I/O ended
+	// against it, in its own field (the outcome is the I/O's).
+	_ = actx.History.Close()
+	var w map[string]any
+	for _, r := range historyRecords(t, hp) {
+		if r.Kind == tr.HistoryComplete {
+			w, _ = r.Result["reconnect_window"].(map[string]any)
+		}
+	}
+	if w == nil || w["ended"] != "io_ok" || w["n"] != float64(90) || w["bound_ns"] != float64(196e9) || w["branch"] != "removal" || w["r_ns"] != float64(6e9) {
+		t.Fatalf("reconnect_window record %v", w)
 	}
 }
 
-func TestReconnectFloorFollowsTheFaultWritesConnectProfile(t *testing.T) {
-	actx := &tr.ActionContext{}
-	a := tr.Action{Action: "v3_op_write", Params: map[string]string{
-		declared.ExpectRowParam: "fault.inop_write", guest.Connect.SelectVar: "fast_faults",
-	}}
-	if got, err := faultDeviceReconnectWindow(actx, a); err != nil || got != 60*time.Second {
-		t.Fatalf("fault write with 60 s connect: %v, %v", got, err)
+// soak4dConnect is the documented connect as the kernel showed it on soak
+// 4d (actions.json guest.connect default; fast_io_fail_tmo off, kato the
+// kernel default).
+var soak4dConnect = map[string]int{"ctrl_loss_tmo": 180, "reconnect_delay": 2, "fast_io_fail_tmo": -1, "keep_alive_tmo": 5}
+
+// seedEffective makes volume's readback in h show eff (the seam over
+// declared.EffectiveConnect).
+func seedEffective(t *testing.T, h *tr.History, volume string, eff map[string]int) {
+	t.Helper()
+	old := effectiveConnect
+	effectiveConnect = func(gh *tr.History, v string) (map[string]int, bool) {
+		if gh == h && v == volume {
+			return maps.Clone(eff), true
+		}
+		return old(gh, v)
 	}
-	delete(a.Params, declared.ExpectRowParam)
-	if got, err := faultDeviceReconnectWindow(actx, a); err != nil || got != 0 {
-		t.Fatalf("ordinary write got a reconnect floor: %v, %v", got, err)
+	t.Cleanup(func() { effectiveConnect = old })
+}
+
+// Soak 4d, write 136972: the target holder killed 28 ms after the invoke,
+// error recovery at once, 90 failed reconnects at 2 s, the guest's
+// controller removed (the I/O failed) 186.9 s after the invoke. The
+// runner's window must cover that removal and the runner seeing it; the
+// window equal to ctrl_loss_tmo (180 s) killed the write 6.9 s early.
+func TestKilledTargetWindowCoversSoak4dControllerRemoval(t *testing.T) {
+	h := &tr.History{}
+	seedEffective(t, h, "v21", soak4dConnect)
+	got, terms, err := faultDeviceReconnectWindow(&tr.ActionContext{History: h}, tr.Action{Action: "v3_op_write", Params: map[string]string{
+		"volume": "v21", declared.ExpectRowParam: "fault.inop_write",
+	}})
+	removal := 186900 * time.Millisecond
+	if err != nil || got < removal+faultKilledTargetSeen {
+		t.Fatalf("window %s (%v), want at least the 186.9 s removal plus the runner seeing it (%s)", got, err, faultKilledTargetSeen)
+	}
+	if got != 196*time.Second {
+		t.Fatalf("window %s, want D 1 s + 90 x (2 s + 100 ms) + R 6 s = 196 s", got)
+	}
+	// The form's N for 180/2: 90, as the kernel's fabrics.c computes it
+	// (max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo, reconnect_delay)); the
+	// 4d kernel log's own count is to be confirmed against it.
+	if terms["n"] != 90 {
+		t.Fatalf("N %v, want 90", terms["n"])
+	}
+}
+
+// Every input of the derived window, one case each: what is derived, which
+// branch wins, and every way it is refused rather than guessed.
+func TestKilledTargetWindowGuards(t *testing.T) {
+	h := &tr.History{}
+	write := func(params map[string]string) tr.Action {
+		p := map[string]string{"volume": "v1", declared.ExpectRowParam: "fault.inop_write"}
+		maps.Copy(p, params)
+		return tr.Action{Action: "v3_op_write", Params: p}
+	}
+	with := func(kv ...any) map[string]int {
+		m := maps.Clone(soak4dConnect)
+		for i := 0; i+1 < len(kv); i += 2 {
+			if kv[i+1] == nil {
+				delete(m, kv[i].(string))
+			} else {
+				m[kv[i].(string)] = kv[i+1].(int)
+			}
+		}
+		return m
+	}
+	for name, c := range map[string]struct {
+		eff    map[string]int // nil: no readback of the volume
+		params map[string]string
+		want   time.Duration
+		refuse string
+	}{
+		"an ordinary write: no window":                      {soak4dConnect, map[string]string{declared.ExpectRowParam: ""}, 0, ""},
+		"another action under the row: no window":           {soak4dConnect, map[string]string{}, -1, ""},
+		"no readback of the volume: not derived":            {nil, nil, 0, "no guest connect readback"},
+		"ctrl_loss_tmo off: not derived":                    {with("ctrl_loss_tmo", -1), nil, 0, "ctrl_loss_tmo"},
+		"ctrl_loss_tmo not shown: not derived":              {with("ctrl_loss_tmo", nil), nil, 0, "ctrl_loss_tmo"},
+		"reconnect_delay 0: not derived":                    {with("reconnect_delay", 0), nil, 0, "reconnect_delay"},
+		"reconnect_delay not shown: not derived":            {with("reconnect_delay", nil), nil, 0, "reconnect_delay"},
+		"fast_io_fail_tmo off: the removal":                 {soak4dConnect, nil, 196 * time.Second, ""},
+		"fast_io_fail_tmo past the removal: the removal":    {with("fast_io_fail_tmo", 300), nil, 196 * time.Second, ""},
+		"fast_faults (5 s, ctrl 60, delay 10): failfast":    {with("fast_io_fail_tmo", 5, "ctrl_loss_tmo", 60, "reconnect_delay", 10), nil, 22100 * time.Millisecond, ""},
+		"ctrl_loss_tmo not a multiple: N rounds up":         {with("ctrl_loss_tmo", 61, "reconnect_delay", 10), nil, 1*time.Second + 7*10100*time.Millisecond + 6*time.Second, ""},
+		"180 / 7: N = 26, not 25.7 or 25":                   {with("reconnect_delay", 7), nil, 1*time.Second + 26*7100*time.Millisecond + 6*time.Second, ""},
+		"kato does not enter the killed-target kind's form": {with("keep_alive_tmo", 60), nil, 196 * time.Second, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if c.eff != nil {
+				seedEffective(t, h, "v1", c.eff)
+			}
+			a := write(c.params)
+			if c.want < 0 {
+				a.Action, c.want = "v3_op_read", 0
+			}
+			got, _, err := faultDeviceReconnectWindow(&tr.ActionContext{History: h}, a)
+			if c.refuse != "" {
+				if err == nil || !strings.Contains(err.Error(), c.refuse) {
+					t.Fatalf("got %s %v, want refused naming %q", got, err, c.refuse)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("got %s %v, want %s", got, err, c.want)
+			}
+		})
 	}
 }
 
@@ -475,5 +582,63 @@ func TestDisconnectIsRecorded(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("%d disconnect records for the failed one", n)
+	}
+}
+
+// The two ways a killed-target write ends against its window, each in the
+// completion's reconnect_window: the runner's bound expiring before the
+// kernel answered (runner_bound) and the kernel failing the I/O
+// (io_failed), with the derived terms and the elapsed time.
+func TestKilledTargetWindowRecordsHowTheIOEnded(t *testing.T) {
+	oldDeadline, oldPoll := blockActions.Deadline, blockActions.Poll
+	t.Cleanup(func() { blockActions.Deadline, blockActions.Poll = oldDeadline, oldPoll })
+	blockActions.Poll = 5 * time.Millisecond
+	declared.SetOpLeaves(func(string, time.Duration) (declared.OpLeaf, error) {
+		return declared.OpLeaf{Dir: "/test/leaf", End: func(string) {}}, nil
+	})
+	t.Cleanup(func() { declared.SetOpLeaves(nil) })
+	for name, c := range map[string]struct {
+		poll     []fakeAnswer
+		deadline time.Duration
+		ended    string
+	}{
+		"the runner's bound expires first": {[]fakeAnswer{ok("running")}, 200 * time.Millisecond, "runner_bound"},
+		"the kernel fails the I/O":         {[]fakeAnswer{ok("running"), ok("done\n5\n\n\n1 1\n")}, 0, "io_failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			blockActions.Deadline = func(d time.Duration) time.Duration {
+				if c.deadline > 0 {
+					return c.deadline
+				}
+				return d
+			}
+			dev := (&fakeNode{}).
+				on("sha256sum", ok(declared.RepeatSHA("v1|fault|0|", 4096)+"\n")).
+				on("subsysnqn", ok(oneDevice)).
+				on("runner-io launch", ok("launched 40002 777")).
+				on("runner-io poll", c.poll...).
+				on("runner-io kill", ok("killed"))
+			actx, hp := deadlineCtx(t, dev)
+			seedEffective(t, actx.History, "v1", soak4dConnect)
+			out, err := blockActions.Handler("v3_op_write")(context.Background(), actx, tr.Action{Action: "v3_op_write", Params: map[string]string{
+				"volume": "v1", "lbas": "0", "round": "fault", declared.ExpectRowParam: "fault.inop_write",
+			}})
+			if err != nil || out["value"] != tr.OutcomeUnknown {
+				t.Fatalf("%v %v", out, err)
+			}
+			_ = actx.History.Close()
+			var w map[string]any
+			for _, r := range historyRecords(t, hp) {
+				if r.Kind == tr.HistoryComplete {
+					w, _ = r.Result["reconnect_window"].(map[string]any)
+				}
+			}
+			if w == nil || w["ended"] != c.ended || w["n"] != float64(90) || w["kind"] != "killed_target" {
+				t.Fatalf("reconnect_window %v", w)
+			}
+			if e, _ := w["elapsed_ns"].(float64); e <= 0 {
+				t.Fatalf("elapsed %v", w["elapsed_ns"])
+			}
+		})
 	}
 }

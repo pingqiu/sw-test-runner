@@ -140,6 +140,8 @@ func readbackDesc(res string) string {
 // a value it does not show, a failing command, and a resolver
 // that declares no read-back (refused at load).
 func TestReadbackIsTheResolvers(t *testing.T) {
+	var last *tr.History
+	var lastVolume string
 	start := func(rb answer) (string, map[string]any, *ruleNode) {
 		n := (&ruleNode{}).on("ss -Hltnp", answer{}, answer{out: held}).on("setsid sh -c", answer{out: "5555\n"}).
 			on("/proc/5555", answer{out: "start 77\n"}).on("curl ", answer{out: `{"Name":"s1","Epoch":3}`}).on("looprb", rb)
@@ -151,11 +153,21 @@ func TestReadbackIsTheResolvers(t *testing.T) {
 			t.Fatal(err)
 		}
 		rs := readRecords(t, p)
+		last, lastVolume = actx.History, rs[len(rs)-1].Volume
 		return out["value"], rs[len(rs)-1].Result, n
 	}
 	v, res, n := start(answer{out: "unit u7\nval o_file 1\nval p_file never\nend\n"})
 	if v != tr.OutcomeOK || !strings.Contains(strings.Join(n.calls, "\n"), "looprb s1 'o_file p_file'") {
 		t.Fatalf("green: %v %v, calls %q", v, res, n.calls)
+	}
+	// The effective values are kept for the volume, as integers (a value
+	// text the resolver maps, as its integer), for the bounds derived from
+	// them (EffectiveConnect).
+	if got, ok := EffectiveConnect(last, lastVolume); !ok || len(got) != 2 || got["o"] != 1 || got["p"] != -1 {
+		t.Fatalf("green: effective values kept for %q: %v %v", lastVolume, got, ok)
+	}
+	if _, ok := EffectiveConnect(last, lastVolume+"-other"); ok {
+		t.Fatal("another volume has effective values it never read")
 	}
 	if eff, _ := res["eff"].(map[string]any); eff == nil || eff["unit"] != "u7" {
 		t.Fatalf("green: the read is not recorded: %v", res)
