@@ -102,6 +102,10 @@ var (
 	// churnHandler is the typed operation the churn runs: a scripted step's
 	// handler (read when called, so a test's installed handlers count).
 	churnHandler = func(name string) tr.ActionHandlerFunc { return driven(name) }
+	// Only the concurrent churn load uses the plain delete handler: C6 does
+	// not place overlapping operations, and the overload judge reads the
+	// product's typed answers instead.
+	churnLoadDelete = blockActions.Handler("v3_op_snapshot_delete")
 )
 
 type churnConfig struct {
@@ -265,7 +269,10 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 			return nil, fmt.Errorf("v3_snapshot_churn: %w", err)
 		}
 	}
-	create, del := churnHandler("v3_op_snapshot"), churnHandler("v3_op_snapshot_delete")
+	create, del := churnHandler("v3_op_snapshot"), churnLoadDelete
+	if cfg.drain {
+		del = churnHandler("v3_op_snapshot_delete")
+	}
 	if create == nil || del == nil {
 		return nil, errors.New("v3_snapshot_churn: no handler for v3_op_snapshot or v3_op_snapshot_delete")
 	}
@@ -471,13 +478,6 @@ type churnOp struct {
 	snap   churnSnap
 }
 
-// Capacity cuts and snapshot creates may overlap. A delete holds exclusive
-// access through its observation and request so neither can stale that
-// volume's baseline while it is being read.
-func churnVolumeGate(h *tr.History, volume string) *sync.RWMutex {
-	return h.Gate("v3block churn volume " + volume)
-}
-
 // next is the next operation: the next volume in turn, its oldest snapshot
 // to delete when no delete of it is in flight, else a create of a new one.
 func (c *churner) next() churnOp {
@@ -506,19 +506,10 @@ func (c *churner) do(ctx context.Context, op churnOp) {
 	}
 	c.mu.Unlock()
 	h, action, verb := c.create, "v3_op_snapshot", "snapshot"
-	gate := churnVolumeGate(local.History, op.vol.name)
 	if op.delete {
 		h, action, verb = c.del, "v3_op_snapshot_delete", "snapshot_delete"
-		gate.Lock()
-	} else {
-		gate.RLock()
 	}
 	out, err := h(ctx, &local, tr.Action{Action: action, Node: c.node, Params: map[string]string{"volume": op.vol.name, "name": op.snap.name}})
-	if op.delete {
-		gate.Unlock()
-	} else {
-		gate.RUnlock()
-	}
 	code := ""
 	if err == nil && out["value"] != tr.OutcomeOK && out["outcome"] != "not_sent" && op.delete {
 		code, err = c.log.code(verb, op.snap.name)
@@ -534,10 +525,6 @@ func (c *churner) do(ctx context.Context, op churnOp) {
 	}
 	switch {
 	case !op.delete && out["value"] == tr.OutcomeOK:
-		op.vol.toDelete = append(op.vol.toDelete, op.snap)
-	case op.delete && out["outcome"] == "not_sent":
-		// No product call was made. Keep the name eligible on a later slot
-		// without using any of its product busy retry allowance.
 		op.vol.toDelete = append(op.vol.toDelete, op.snap)
 	case op.delete && slices.Contains(churnBusyCodes, code):
 		op.snap.busy++

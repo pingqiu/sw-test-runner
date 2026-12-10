@@ -8,7 +8,7 @@
  },
  "volume_baseline": {
    "nonchanging_verbs": ["read", "write"],
-   "why": "A device read or write does not change the root, holder or state used for placement. A definite refusal also changed nothing. Any other operation on the volume may invalidate its observation."
+   "why": "A device read or write does not change the root, holder or state used for placement. A definite refusal also changed nothing. Any other operation on the volume may invalidate its observation. Only the concurrent v3_snapshot_churn load loop skips the runner delete preflight: C6 does not place overlapping histories, and the overload judge reads those deletes' typed answers."
  },
  "c3_exemption": {"name": "release probe", "direction": "target_to_source", "verb": "release", "answer": "refused", "forced": "probe", "per_run": 1,
    "cite": "docs/standalone-deployment.md:915 (the release of a live restore target is refused: the probe's declared answer); per_run is the runner's own bound, one probe per run",

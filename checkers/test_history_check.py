@@ -7636,6 +7636,21 @@ class SnapshotDeletePlacement(unittest.TestCase):
         self.assertEqual(current['C6']['verdict'], 'PASS', current['C6'])
         self.assertIn('snapshot_delete v1 placed did not', self.text(current))
 
+    def test_c6_leaves_an_overlapping_churn_delete_unknown(self):
+        before = ('obs', 'v1', dict(live(), snapshots=['churn-2x-1']))
+        create = ('snapshot', 'v1', {'name': 'churn-2x-2'}, 'ok', {})
+        delete = ('snapshot_delete', 'v1', {'name': 'churn-2x-1', 'via': 'holder'},
+                  'unknown', {'code': 'layout_busy'})
+        after = ('obs', 'v1', dict(live(), snapshots=['churn-2x-1', 'churn-2x-2']))
+        before, create_inv, create_end, del_inv, del_end, after, end = m2(before, create, delete, after)
+        history = renumber([before, create_inv, del_inv, create_end, del_end, after, end])
+        for r in history:
+            r['mono_ns'] = r['seq']
+        result = hc.check(dump(history))['C6']
+        self.assertEqual(result['verdict'], 'UNKNOWN', result)
+        self.assertEqual(result['judged'], 0, result)
+        self.assertTrue(any('operations overlap on v1' in f for f in result['findings']), result)
+
     def test_gone_without_retention_evidence_is_not_resolved(self):
         # the automatic-retention twin: the same names before and after whether this request took effect
         # or the holder's retention retired s1; nothing recorded excludes retention: not resolved

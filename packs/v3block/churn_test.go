@@ -18,7 +18,6 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
-	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // churnFake stands in for the typed snapshot create and delete: each call
@@ -95,8 +94,12 @@ func churnCtx(t *testing.T, f *churnFake) (*tr.ActionContext, string) {
 	actx, p := deadlineCtx(t, &fakeNode{})
 	actx.Vars["run_tag"] = "t1"
 	old := churnHandler
+	oldDelete := churnLoadDelete
 	churnHandler = f.handler
-	t.Cleanup(func() { churnHandler = old })
+	churnLoadDelete = f.handler("v3_op_snapshot_delete")
+	t.Cleanup(func() {
+		churnHandler, churnLoadDelete = old, oldDelete
+	})
 	return actx, p
 }
 
@@ -161,88 +164,72 @@ func codeOfRec(r *tr.HistoryRecord) string {
 	return s
 }
 
-func TestL1ChurnDeletesWhileCapacityCutsTheSameVolume(t *testing.T) {
-	fixture := testkit.NewFixture(t)
-	capacity := &capFake{latency: map[string]time.Duration{"cut": 800 * time.Millisecond}}
-	cutStarted := make(chan struct{})
-	cutDone := make(chan struct{})
-	run := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-		old := churnHandler
-		churnHandler = func(name string) tr.ActionHandlerFunc {
-			switch name {
-			case "v3_op_write", "v3_op_cut":
-				return capacity.handler(name)
-			default:
+func TestL1SnapshotChurnSendsOverlappingDeletesAndDrainObserves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		creates := &churnFake{latency: 12 * time.Millisecond}
+		result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			old := churnHandler
+			churnHandler = func(name string) tr.ActionHandlerFunc {
+				if name == "v3_op_snapshot" {
+					return creates.handler(name)
+				}
 				return old(name)
 			}
+			defer func() { churnHandler = old }()
+			if _, err := v3SnapshotChurn(ctx, actx, act); err != nil {
+				return nil, err
+			}
+			drain := tr.Action{Node: act.Node, Params: map[string]string{
+				"mode": "drain", "step": "2x", "volumes": "v1", "source": "snapshot",
+			}}
+			return v3SnapshotChurn(ctx, actx, drain)
+		}, eqCase{
+			params: map[string]string{"step": "2x", "volumes": "v1", "source": "snapshot",
+				"duration": "25ms", "rate": "50", "rate_factor": "2", "max_inflight": "8"},
+			rules: []eqRule{
+				{"ops chunk show", []eqAnswer{{out: `{"head":{"Gen":1,"Snapshots":{"s1":{}}}}`}}},
+				{"ops chunk snapshot-delete ", []eqAnswer{{}}},
+			},
+		}, true)
+		if result.err != nil {
+			t.Fatal(result.err)
 		}
-		defer func() { churnHandler = old }()
-		actx.History.OnInvoke(func(r tr.HistoryRecord) {
-			if r.Verb == "cut" {
-				select {
-				case <-cutStarted:
-				default:
-					close(cutStarted)
+		openCreates := 0
+		var loadDeletes, drainDeletes int
+		var drained, observed bool
+		for _, r := range result.records {
+			switch {
+			case r.Verb == "delete_preflight":
+				t.Fatalf("delete withheld: %v", r.Result)
+			case r.Kind == tr.HistoryObserve && r.Verb == "drain_start":
+				drained = true
+			case r.Kind == tr.HistoryObserve && r.Verb == "observe":
+				if !drained {
+					t.Fatal("the concurrent load ran a delete preflight")
+				}
+				_, observed = sessionNames(r.Result["snapshots"])
+			case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot":
+				openCreates++
+			case r.Kind == tr.HistoryComplete && r.Verb == "snapshot":
+				openCreates--
+			case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete":
+				if drained {
+					drainDeletes++
+					if !observed || openCreates != 0 {
+						t.Fatal("drain sent a delete without a clean listing")
+					}
+				} else {
+					loadDeletes++
+					if openCreates == 0 {
+						t.Fatal("the load serialized the delete and creates")
+					}
 				}
 			}
-		})
-		var capacityErr error
-		capCtx, stopCapacity := testkit.Deadline(t, ctx, 10*time.Second)
-		fixture.OwnWorker(stopCapacity, cutDone, 2*time.Second)
-		go func() {
-			defer close(cutDone)
-			_, capacityErr = v3CapacityLoad(capCtx, actx, tr.Action{Action: "v3_capacity_load", Node: act.Node, Params: capParams(map[string]string{
-				"step": "baseline", "volumes": "v1", "duration": "500ms", "inflight": "1", "cut_every": "1",
-			})})
-		}()
-		defer func() {
-			stopCapacity()
-			join, cancel := testkit.Deadline(t, context.Background(), 2*time.Second)
-			defer cancel()
-			if err := fixture.Join(join, cutDone); err != nil {
-				t.Error(err)
-			} else if capacityErr != nil {
-				t.Error(capacityErr)
-			}
-		}()
-		select {
-		case <-cutStarted:
-		case <-cutDone:
-			t.Fatal("capacity never started its cut")
-		case <-capCtx.Done():
-			t.Fatal(capCtx.Err())
 		}
-		return v3SnapshotChurn(ctx, actx, act)
-	}, eqCase{
-		params: map[string]string{"step": "1x", "volumes": "v1", "source": "snapshot", "duration": "2s", "rate": "5", "max_inflight": "1"},
-		rules: []eqRule{
-			{"ops chunk show", []eqAnswer{{out: `{"head":{"Gen":1,"Snapshots":{"s1":{}}}}`}}},
-			{"ops chunk snapshot ", []eqAnswer{{}}},
-			{"ops chunk snapshot-delete ", []eqAnswer{{}}},
-		},
-	}, true)
-	if run.err != nil {
-		t.Fatal(run.err)
-	}
-	var cutDoneSeq, baselineSeq, deleteSeq uint64
-	for _, r := range run.records {
-		switch {
-		case r.Kind == tr.HistoryComplete && r.Verb == "cut":
-			cutDoneSeq = r.Seq
-		case r.Kind == tr.HistoryObserve && r.Verb == "observe" && r.Result["snapshots"] != nil:
-			baselineSeq = r.Seq
-		case r.Verb == "delete_preflight":
-			t.Fatalf("churn abandoned a delete while a capacity cut was open: %v", r.Result)
-		case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete" && deleteSeq == 0:
-			deleteSeq = r.Seq
-			if cutDoneSeq == 0 || baselineSeq <= cutDoneSeq || deleteSeq <= baselineSeq {
-				t.Fatalf("want cut completion, readable baseline, delete in order, got %d, %d, %d", cutDoneSeq, baselineSeq, deleteSeq)
-			}
+		if loadDeletes != 1 || drainDeletes != 1 || result.ret["value"] != "1" {
+			t.Fatalf("want one deletion in load and one in drain, got %d, %d, %v", loadDeletes, drainDeletes, result.ret)
 		}
-	}
-	if deleteSeq == 0 {
-		t.Fatal("churn sent no deletes")
-	}
+	})
 }
 
 // The open loop starts operations at the target rate across all volumes,

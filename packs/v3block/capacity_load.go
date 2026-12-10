@@ -378,16 +378,10 @@ func (c *capLoad) do(ctx context.Context, v *capVol, action string, params map[s
 	}
 	c.mu.Unlock()
 	h := c.write
-	var gate *sync.RWMutex
 	if action == "v3_op_cut" {
 		h = c.cut
-		gate = churnVolumeGate(local.History, v.name)
-		gate.RLock()
 	}
 	out, err := h(ctx, &local, tr.Action{Action: action, Node: c.node, Params: params})
-	if gate != nil {
-		gate.RUnlock()
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if action == "v3_op_cut" {

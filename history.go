@@ -89,7 +89,6 @@ type History struct {
 	// tokens are the named one-holder tokens a driver keeps on this
 	// history (Token): owned by it, they end with it.
 	tokens map[string]chan struct{}
-	gates  map[string]*sync.RWMutex
 	// Index recorded evidence by (volume, verb) so a driver need not reread
 	// the whole history before an operation.
 	completed    map[string]map[string]int64
@@ -158,22 +157,6 @@ func (h *History) Token(name string) chan struct{} {
 		h.tokens[name] = t
 	}
 	return t
-}
-
-// Gate returns a shared/exclusive lock owned by this history. The caller
-// names the scope and chooses which operations need exclusive access.
-func (h *History) Gate(name string) *sync.RWMutex {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.gates == nil {
-		h.gates = make(map[string]*sync.RWMutex)
-	}
-	gate := h.gates[name]
-	if gate == nil {
-		gate = &sync.RWMutex{}
-		h.gates[name] = gate
-	}
-	return gate
 }
 
 // OnInvoke sets f to be called with each invocation the history records,
