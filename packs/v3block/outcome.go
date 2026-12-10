@@ -84,6 +84,9 @@ type outcomeRow struct {
 	// it places it, healthy point or not (checkers/product_block.py
 	// placed_by_first_observation). Empty: the healthy-point rule.
 	Placement string `json:"placement,omitempty"`
+	// SnapshotNameNotCreated excludes this create from the churn drain even
+	// when another effect of the create remains unknown.
+	SnapshotNameNotCreated bool `json:"snapshot_name_not_created,omitempty"`
 	// effective is the outcome the row decides with (set at load).
 	effective string
 }
@@ -198,6 +201,8 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 			return t, fmt.Errorf("%s: exit narrows a refusal only", at)
 		case r.Placement != "" && (r.Placement != "first_observation" || r.Outcome != "unknown"):
 			return t, fmt.Errorf("%s: placement %q: only first_observation, on an unknown row", at, r.Placement)
+		case r.SnapshotNameNotCreated && (r.Action != "snapshot" || r.Path == "*" || r.Outcome != "unknown"):
+			return t, fmt.Errorf("%s: snapshot_name_not_created requires a path-specific unknown snapshot answer", at)
 		case (r.Effect != nil) != (r.Outcome == "refused_effect"):
 			return t, fmt.Errorf("%s: an effect exactly when the outcome is refused_effect", at)
 		case r.Effect != nil && (r.Effect.Part == "" || len(r.Effect.To) == 0):
@@ -367,6 +372,15 @@ func (r outcomeRow) decides() string {
 		return r.effective
 	}
 	return r.Outcome
+}
+
+func (t outcomeTable) snapshotNameNotCreated(p opPath, code string) bool {
+	for _, row := range t.Rows {
+		if row.SnapshotNameNotCreated && row.matches(p, code) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t outcomeTable) hasRow(action, path, code, outcome string) bool {
