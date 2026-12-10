@@ -458,9 +458,11 @@ def fc12_case(r, mode, arm, path):
     fc12_records records, A then B in turn. kill: A's mount is killed after
     the fsync of record fc12_fault_at is invoked, and A writes no more.
     cut: A's link is cut, that fsync invoked, uncut after fc12_cut_s.
-    cut_reply (r8): the filer's replies to A are dropped, that fsync invoked
-    and waited for (up to fc12_reply_wait_s), the drop lifted after it
-    completed, then A writes fc12_after_reply records.
+    cut_reply (r10): after A's write the drop is armed (the filer's replies
+    to A dropped once the volume server has answered the upload), A's fsync
+    invoked with nothing of A between and waited for (up to
+    fc12_reply_wait_s), the drop lifted after it completed, then A writes
+    fc12_after_reply records.
     handover: after A's first acknowledged record A's mount is handed over
     with the handle open; then A writes its next record without an fsync,
     B writes a record and fsyncs, A fsyncs. A filer_get after everything."""

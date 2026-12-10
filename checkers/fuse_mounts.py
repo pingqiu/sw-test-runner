@@ -1156,9 +1156,9 @@ def fc12_arm_miss(h, arm, acts, a, b):
     completion and the invocation of the first mount's next fsync. kill:
     invoked after an fsync of the killed mount was invoked and before it
     completed. cut: an fsync of the cut mount invoked between the cut's ok and
-    the uncut's invocation. cut_reply (r8): the drop ok; an fsync of the mount
-    invoked after it, completed before the lift is invoked; and a completed
-    fsync of the mount before the drop (its connection to the filer exists)."""
+    the uncut's invocation. cut_reply (r10): the arming ok; the mount's first
+    operation after it is an fsync, completed before the lift is invoked; and
+    a completed fsync of the mount before the arming (it reached the filer)."""
     if arm == 'clean':
         return None
     act = acts[0]
@@ -1183,9 +1183,9 @@ def fc12_arm_miss(h, arm, acts, a, b):
         return 'the kill is not across an fsync of %s' % act.client
     if arm == 'cut_reply':
         if fc12_reply_fsync(h, act, fsyncs) is None:
-            return 'no fsync of %s invoked inside the drop and completed before the lift' % act.client
+            return 'the first operation of %s after the arming is not an fsync completed before the lift' % act.client
         if not any(f.ok and f.t1 < act.t0 for f in fsyncs):
-            return 'no fsync of %s completed ok before the drop: no connection to the filer shown' % act.client
+            return 'no fsync of %s completed ok before the arming: no operation at the filer shown' % act.client
         return None
     uncut = next((o for o in h.ops if o.verb == 'uncut' and o.client == act.client and o.t0 > act.t0), None)
     if not act.ok or uncut is None:
@@ -1200,16 +1200,16 @@ def named_drop(h, named):
 
 
 def fc12_reply_fsync(h, drop, fsyncs):
-    """The fsync across a cut_reply drop: the first fsync of the mount
-    invoked after the drop completed ok, if it completed before the lift was
-    invoked; else None."""
+    """The fsync across a cut_reply drop: the mount's first operation after
+    the arming completed ok, when it is one of fsyncs and completed before the
+    lift was invoked; else None."""
     lift = next((o for o in h.ops if o.verb == 'uncut_reply' and o.client == drop.client and o.t0 > drop.t0), None)
     if not drop.ok or lift is None:
         return None
-    f = next((o for o in fsyncs if o.t0 > drop.t1), None)
-    if f is None or f.pending or f.t1 is None or not f.t1 < lift.t0:
+    first = next((o for o in h.ops if o.client == drop.client and o is not drop and o.t0 > drop.t1), None)
+    if first is None or first not in fsyncs or first.pending or first.t1 is None or not first.t1 < lift.t0:
         return None
-    return f
+    return first
 
 
 def fc12(h):
@@ -1285,6 +1285,11 @@ def fc12(h):
                 order = [at[w.args['tag']] for w, _ in rs if w.args['tag'] in acked and w.args['tag'] in at]
                 if order != sorted(order):
                     r.f.append('%s: %s\'s acknowledged records are out of its order' % (name, c))
+    for (arm, mode) in FC12_ARMS:
+        r = rows['%s %s' % (arm, mode)]
+        if arm == 'cut_reply' and r.judged and not r.numbers.get('record across the drop in the file'):
+            # r10: the arm is for a reply lost after the filer applied the request
+            r.unknown('FC12 cut_reply %s: the request did not reach the filer in any case (no record across the drop in the file)' % mode)
     by = {k: r.result('FC12 %s' % k) for k, r in rows.items()}
     vs = [v['verdict'] for v in by.values()]
     verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'

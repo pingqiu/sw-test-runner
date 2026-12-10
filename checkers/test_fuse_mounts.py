@@ -1398,7 +1398,7 @@ class Reader(Case):
 # ---- FC-12 (FUSE-JUDGE r6): appends of two mounts through O_APPEND handles ----
 
 def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_opens_late=False, handover_ok=True,
-              a_fsyncs_first=False, across=True, lift_early=False, reply_present=True):
+              a_fsyncs_first=False, across=True, lift_early=False, reply_present=True, op_before_fsync=False):
     """A and B append to /fc12/f, which A created with tag A:1. Two records
     each, A then B. kill and cut: A's second record's fsync is across the
     fault and fails; after a kill A writes no more. handover: after A's first
@@ -1446,6 +1446,8 @@ def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_op
         # the first refused (the handle settles), the second acknowledged
         h.write('A', ha, 'A:3')
         h.op('A', 'cut_reply')
+        if op_before_fsync:
+            h.op('A', 'listdir', result={'names': ['f']}, path='/fc12')
         f = h.inv('A', 'fsync', handle=ha)
         if lift_early:
             h.op('A', 'uncut_reply')
@@ -1557,9 +1559,15 @@ class FC12(Case):
         a = self.arm(fc12_case(arm='cut_reply'), 'cut_reply default', 'PASS')
         self.assertEqual(a['numbers'], {'record across the drop in the file': 1})
 
-    def test_cut_reply_with_the_record_across_the_drop_absent(self):
-        a = self.arm(fc12_case(arm='cut_reply', reply_present=False), 'cut_reply default', 'PASS')
+    def test_cut_reply_with_the_record_across_the_drop_absent_in_every_case_is_unknown(self):
+        # r10: the arm is for a reply lost after the filer applied the request
+        a = self.arm(fc12_case(arm='cut_reply', reply_present=False), 'cut_reply default', 'UNKNOWN',
+                     'the request did not reach the filer in any case')
         self.assertEqual(a['numbers'], {'record across the drop absent': 1})
+
+    def test_cut_reply_with_another_operation_of_A_before_the_fsync_is_no_case(self):
+        self.arm(fc12_case(arm='cut_reply', op_before_fsync=True), 'cut_reply default', 'UNKNOWN',
+                 'the first operation of A after the arming is not an fsync')
 
     def test_cut_reply_record_across_the_drop_twice_fails(self):
         h = fc12_case(arm='cut_reply', place=['A:2', 'B:1', 'A:3', 'A:3', 'A:5', 'B:2'])
@@ -1567,11 +1575,11 @@ class FC12(Case):
 
     def test_cut_reply_lifted_before_the_fsync_completed_is_no_case(self):
         self.arm(fc12_case(arm='cut_reply', lift_early=True), 'cut_reply default', 'UNKNOWN',
-                 'no fsync of A invoked inside the drop and completed before the lift')
+                 'the first operation of A after the arming is not an fsync completed before the lift')
 
     def test_cut_reply_without_a_connection_before_the_drop_is_no_case(self):
         self.arm(fc12_case(arm='cut_reply', fail_fsync='A:2'), 'cut_reply default', 'UNKNOWN',
-                 'no fsync of A completed ok before the drop')
+                 'no fsync of A completed ok before the arming')
 
     def test_opens_not_both_before_the_writes_is_no_case(self):
         self.verdict(fc12_case(b_opens_late=True), 'FC12', 'UNKNOWN', 'not exercised')
