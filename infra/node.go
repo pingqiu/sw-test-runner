@@ -192,16 +192,31 @@ func (n *Node) runSSH(ctx context.Context, cmd string) (string, string, int, err
 	}
 }
 
-// RunRoot executes a command with sudo -n (non-interactive).
-// Compound commands (containing ; && || |) are wrapped in sh -c '...'
-// to ensure the entire command runs under sudo, not just the first part.
+// RunRoot executes a command as root: with sudo -n (non-interactive), or
+// as it is on a native node already running as root.
 func (n *Node) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return n.Run(ctx, n.rootCommand(cmd))
+}
+
+// geteuid is the runner's effective user id (a test's seam).
+var geteuid = os.Geteuid
+
+// rootCommand is cmd as RunRoot runs it. A native node already running as
+// root runs it as it is: sudo would add nothing but its per-call hostname
+// lookup, which holds every concurrent caller for the resolver's timeout
+// (5 s) when one DNS reply is lost. Otherwise sudo -n, and a compound
+// command (containing ; && || |) is wrapped in sh -c '...' so the whole
+// command runs under sudo, not just its first part.
+func (n *Node) rootCommand(cmd string) string {
+	if n.IsNative && geteuid() == 0 {
+		return cmd
+	}
 	if strings.ContainsAny(cmd, ";|&") {
 		// Escape single quotes in cmd for sh -c wrapping.
 		escaped := strings.ReplaceAll(cmd, "'", "'\"'\"'")
-		return n.Run(ctx, "sudo -n sh -c '"+escaped+"'")
+		return "sudo -n sh -c '" + escaped + "'"
 	}
-	return n.Run(ctx, "sudo -n "+cmd)
+	return "sudo -n " + cmd
 }
 
 // Upload copies a local file to the remote node via SCP.
