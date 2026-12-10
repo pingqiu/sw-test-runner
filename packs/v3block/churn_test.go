@@ -18,6 +18,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // churnFake stands in for the typed snapshot create and delete: each call
@@ -158,6 +159,90 @@ func codeOfRec(r *tr.HistoryRecord) string {
 	}
 	s, _ := r.Result["code"].(string)
 	return s
+}
+
+func TestL1ChurnDeletesWhileCapacityCutsTheSameVolume(t *testing.T) {
+	fixture := testkit.NewFixture(t)
+	capacity := &capFake{latency: map[string]time.Duration{"cut": 800 * time.Millisecond}}
+	cutStarted := make(chan struct{})
+	cutDone := make(chan struct{})
+	run := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		old := churnHandler
+		churnHandler = func(name string) tr.ActionHandlerFunc {
+			switch name {
+			case "v3_op_write", "v3_op_cut":
+				return capacity.handler(name)
+			default:
+				return old(name)
+			}
+		}
+		defer func() { churnHandler = old }()
+		actx.History.OnInvoke(func(r tr.HistoryRecord) {
+			if r.Verb == "cut" {
+				select {
+				case <-cutStarted:
+				default:
+					close(cutStarted)
+				}
+			}
+		})
+		var capacityErr error
+		capCtx, stopCapacity := testkit.Deadline(t, ctx, 10*time.Second)
+		fixture.OwnWorker(stopCapacity, cutDone, 2*time.Second)
+		go func() {
+			defer close(cutDone)
+			_, capacityErr = v3CapacityLoad(capCtx, actx, tr.Action{Action: "v3_capacity_load", Node: act.Node, Params: capParams(map[string]string{
+				"step": "baseline", "volumes": "v1", "duration": "500ms", "inflight": "1", "cut_every": "1",
+			})})
+		}()
+		defer func() {
+			stopCapacity()
+			join, cancel := testkit.Deadline(t, context.Background(), 2*time.Second)
+			defer cancel()
+			if err := fixture.Join(join, cutDone); err != nil {
+				t.Error(err)
+			} else if capacityErr != nil {
+				t.Error(capacityErr)
+			}
+		}()
+		select {
+		case <-cutStarted:
+		case <-cutDone:
+			t.Fatal("capacity never started its cut")
+		case <-capCtx.Done():
+			t.Fatal(capCtx.Err())
+		}
+		return v3SnapshotChurn(ctx, actx, act)
+	}, eqCase{
+		params: map[string]string{"step": "1x", "volumes": "v1", "source": "snapshot", "duration": "2s", "rate": "5", "max_inflight": "1"},
+		rules: []eqRule{
+			{"ops chunk show", []eqAnswer{{out: `{"head":{"Gen":1,"Snapshots":{"s1":{}}}}`}}},
+			{"ops chunk snapshot ", []eqAnswer{{}}},
+			{"ops chunk snapshot-delete ", []eqAnswer{{}}},
+		},
+	}, true)
+	if run.err != nil {
+		t.Fatal(run.err)
+	}
+	var cutDoneSeq, baselineSeq, deleteSeq uint64
+	for _, r := range run.records {
+		switch {
+		case r.Kind == tr.HistoryComplete && r.Verb == "cut":
+			cutDoneSeq = r.Seq
+		case r.Kind == tr.HistoryObserve && r.Verb == "observe" && r.Result["snapshots"] != nil:
+			baselineSeq = r.Seq
+		case r.Verb == "delete_preflight":
+			t.Fatalf("churn abandoned a delete while a capacity cut was open: %v", r.Result)
+		case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete" && deleteSeq == 0:
+			deleteSeq = r.Seq
+			if cutDoneSeq == 0 || baselineSeq <= cutDoneSeq || deleteSeq <= baselineSeq {
+				t.Fatalf("want cut completion, readable baseline, delete in order, got %d, %d, %d", cutDoneSeq, baselineSeq, deleteSeq)
+			}
+		}
+	}
+	if deleteSeq == 0 {
+		t.Fatal("churn sent no deletes")
+	}
 }
 
 // The open loop starts operations at the target rate across all volumes,
