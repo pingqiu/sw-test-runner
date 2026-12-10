@@ -4069,8 +4069,8 @@ class AcrossMasterRestart(unittest.TestCase):
     E = 1795836866594534158   # the expiry before it
     S = 10**9
 
-    def text(self, state, expiry, validity, holder='r1@1', ack='r1@1 HEAD generation 14'):
-        return ['volume: v0 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: 1', 'lease state: %s' % state,
+    def text(self, state, expiry, validity, holder='r1@1', ack='r1@1 HEAD generation 14', epoch=1):
+        return ['volume: v0 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: %d' % epoch, 'lease state: %s' % state,
                 'holder: %s (logical replica)' % holder, 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
                 'recorded ACK: %s' % ack, 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']
 
@@ -4132,8 +4132,34 @@ class AcrossMasterRestart(unittest.TestCase):
         self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, ack='r1@1 HEAD generation 15')))
         self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, holder='r2@2')))
 
-    def test_red_expired_to_granted_across_a_restart_is_a_change(self):
-        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0)))
+    # The C5 background form r0.1, rule 2 (supersedes the earlier ruling for an expiry inside the
+    # restart's window only): a master restart re-arms every lease to its start + TTL
+    # (core/authority/authority.go:330-336), and the printed word is derived (granted while validity is
+    # left, cmd/sw-block/workspace_show.go:54-58), so a run-out lease reads granted for up to 30 s after
+    # a restart. Soak 4a's ten pairs: a detached volume, one restart between, the later expiry W + 29.93 s.
+    def test_red_expired_to_granted_inside_the_restarts_window_is_no_change(self):
+        self.assertEqual(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0), (1, []))
+        self.assertEqual(self.pair(self.W + 29930 * 10**6, ('expired', 'granted'), bvalid=0), (1, []))   # 4a's seq 93628 / 93781
+        self.assertEqual(self.pair(self.W + 32 * self.S, ('expired', 'granted'), bvalid=0), (1, []))     # the window's end itself
+
+    def test_expired_to_granted_past_the_window_or_with_no_restart_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 33 * self.S, ('expired', 'granted'), bvalid=0)))
+        self.assertTrue(self.changed(self.pair(self.W + 32 * self.S + 1, ('expired', 'granted'), bvalid=0)))
+        self.assertTrue(self.changed(self.pair(self.W - self.S, ('expired', 'granted'), bvalid=0)))      # before the restart
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), restart=False, bvalid=0)))
+
+    def test_expired_to_granted_with_another_holder_or_epoch_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0, holder='r2@1')))
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0, epoch=2)))
+
+    def test_red_granted_to_expired_with_the_expiry_equal_or_later_is_no_change(self):
+        for restart in (True, False):
+            self.assertEqual(self.pair(self.E, ('granted', 'expired'), restart=restart), (1, []), restart)
+            self.assertEqual(self.pair(self.W + 29 * self.S, ('granted', 'expired'), restart=restart), (1, []), restart)
+
+    def test_granted_to_expired_with_the_expiry_earlier_is_a_change(self):
+        for restart in (True, False):
+            self.assertTrue(self.changed(self.pair(self.E - self.S, ('granted', 'expired'), restart=restart)), restart)
 
     def test_within_the_ceiling_with_or_without_a_step_is_no_change(self):
         for states in (('revoking', 'expired'), ('revoking', 'revoking'), ('expired', 'expired')):
@@ -8019,8 +8045,6 @@ def mobs(pre, post, position=7, state='granted', activity=None):
 
 POOL = FILES + ['pool/0/1-a', 'pool/0/2-b']
 MAINT_LIMIT = 'which writer made each generation is not recorded'
-MKILL4 = ('kill', '', {'process': 'blockmaster', 'pid': 7, 'signal': 'KILL'}, 'ok')
-MRESTART4 = ('restart', '', {'process': 'blockmaster'}, 'ok')
 
 
 class C5BackgroundForm(unittest.TestCase):
@@ -8029,9 +8053,8 @@ class C5BackgroundForm(unittest.TestCase):
     names removed only under the cleaning prefix; one holder process with maintenance proven; the count
     covered, inner <= rise <= inner + 1, every counted write in a maintenance cause, unknown_outcome
     unmoved) is no change of the judged state: a baseline pair is counted with no finding, a refusal pair is
-    judged changed nothing, each with the limit printed. Rule 2: a blockmaster kill or restart between a
-    baseline pair's observations leaves the lease state word uncompared (named); a refusal pair with one
-    between and the lease state changed is not judged (counted)."""
+    judged changed nothing, each with the limit printed. Rule 2 (r0.1, the restart's re-arm) is in
+    AcrossMasterRestart."""
 
     BEFORE = mobs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
     AFTER = mobs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))   # clean-begin +1, clean-end +1
@@ -8085,25 +8108,3 @@ class C5BackgroundForm(unittest.TestCase):
         v = hc.check(dump(history(*(BASE + steps))))['C5']
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertNotIn(MAINT_LIMIT, self.text(v))
-
-    def test_red_8_a_lease_flip_across_a_master_outage_is_not_compared(self):
-        before = mobs(holder_rec(), holder_rec(), state='expired')
-        after = mobs(holder_rec(), holder_rec(), state='granted')
-        v = self.c5(before, after, gen=(20, 20), files=(FILES, FILES), between=(MKILL4, MRESTART4))
-        self.assertNotIn('changed with no operation on it', self.text(v))
-        self.assertIn('workspace lease state not compared: master outage seq', self.text(v))
-
-    def test_9_a_lease_flip_with_no_master_outage_is_a_finding(self):
-        before = mobs(holder_rec(), holder_rec(), state='expired')
-        after = mobs(holder_rec(), holder_rec(), state='granted')
-        v = self.c5(before, after, gen=(20, 20), files=(FILES, FILES))
-        self.assertIn('changed with no operation on it', self.text(v))
-
-    def test_red_10_a_refusal_with_a_master_outage_and_the_lease_changed_is_not_judged(self):
-        before = mobs(holder_rec(), holder_rec(), state='expired')
-        after = mobs(holder_rec(), holder_rec(), state='granted')
-        steps = (('obs', 'v1', 20, FILES, before), ('write', 'v1', NEG, 'refused'), MKILL4, MRESTART4, ('obs', 'v1', 20, FILES, after))
-        v = hc.check(dump(history(*(BASE + steps))))['C5']
-        self.assertNotEqual(v['verdict'], 'FAIL', v)
-        self.assertIn('not judged', self.text(v))
-        self.assertIn('master outage seq', self.text(v))
