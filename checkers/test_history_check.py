@@ -8003,3 +8003,31 @@ class SnapshotDeleteTypedBusyFirstObservation(unittest.TestCase):
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
         self.assertIn('not resolved', self.text(v))
         self.assertNotIn('placed did not', self.text(v))
+
+
+class RetainMasterUnreachable(unittest.TestCase):
+    """The session's retain during a master outage: ops chunk retain answers
+    remote_unavailable at its master resolve, before it opens the catalog.
+    Typed unknown it has no C6 rule (C6 UNKNOWN, 'no resolution rule'), so
+    a 24 h soak whose master kill met a retirement could never PASS; typed
+    refused (the outcomes row: retain, ops chunk retain, remote_unavailable,
+    message 'at the master: ') nothing is left to place."""
+
+    DETAIL = ('remote_unavailable: resolve --volume "sv" at the master: rpc error: code = Unavailable desc = connection error: '
+              'desc = "transport: Error while dialing: dial tcp 127.0.0.1:21003: connect: connection refused"')
+
+    def run_with(self, outcome):
+        steps = [('healthy', True), ('obs', 'sv', dict(live(), snapshots=['cp1'])),
+                 ('retain', 'sv', {'timeout_seconds': 300}, outcome, {'code': 'remote_unavailable', 'detail': self.DETAIL}),
+                 ('healthy', True), ('obs', 'sv', dict(live(), snapshots=['cp1']))]
+        return hc.check(dump(m2(*steps)))
+
+    def test_typed_unknown_has_no_rule(self):
+        v = self.run_with('unknown')
+        self.assertEqual(v['C6']['verdict'], 'UNKNOWN', v['C6'])
+        self.assertIn('no resolution rule for an unknown', ' '.join(v['C6']['findings']))
+
+    def test_typed_refused_leaves_nothing_to_place(self):
+        v = self.run_with('refused')
+        self.assertNotIn('no resolution rule', ' '.join(v['C6']['findings']), v['C6'])
+        self.assertNotEqual(v['C6']['verdict'], 'UNKNOWN', v['C6'])
