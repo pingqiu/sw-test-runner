@@ -105,8 +105,8 @@ func headSeen(g *Generator, vol string, ver int) {
 }
 
 // A busy answer (unknown, code queue_full or layout_busy) keeps the volume and owes the same delete again,
-// forced, under the same row; the third busy answer is the bound: the
-// volume leaves the run and nothing is re-issued. An ok re-issue deletes
+// forced, under the same row; the third busy answer is the bound: nothing
+// more is re-issued, and the volume stays in the run. An ok re-issue deletes
 // the snapshot.
 func TestIntentPendingRetry(t *testing.T) {
 	t.Run("busy then ok", func(t *testing.T) {
@@ -142,8 +142,10 @@ func TestIntentPendingRetry(t *testing.T) {
 			}
 			g.Learn(r, "unknown")
 		}
-		if s := g.m.State(o.Volume); s != stUnknown {
-			t.Fatalf("after %d busy answers %s is %s, want unknown", intentBusyBound, o.Volume, s)
+		// The bound ends the re-issues; the volume stays (a typed busy
+		// answer took no effect: TestBusySnapshotDeleteKeepsTheVolume).
+		if s := g.m.State(o.Volume); s != stServing {
+			t.Fatalf("after %d busy answers %s is %s, want serving", intentBusyBound, o.Volume, s)
 		}
 		if r, ok := nextRetry(t, g, o); ok && r.Forced == "intent-retry" {
 			t.Fatalf("re-issued past the bound: %+v", r)
