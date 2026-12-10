@@ -127,6 +127,9 @@ _restore_refusal_code = None
 # "placement": "first_observation"): each row's cite shows the operation can
 # take no effect after it answered.
 _first_observation = set()
+# (verb, code, phrase) of the rows that declare an answer not sent
+# (placement "not_sent", narrowed by message_contains): resolved "did not".
+_not_sent = []
 
 
 def replay_refusals(recs):
@@ -1515,6 +1518,7 @@ def bind_product_dir(product_dir):
     _actions = {}
     _restore_refusal_code = None
     _first_observation.clear()
+    del _not_sent[:]
     po = os.path.join(product_dir, 'outcomes.json')
     if os.path.exists(po):
         with open(po, encoding='utf-8') as fh:
@@ -1523,6 +1527,8 @@ def bind_product_dir(product_dir):
                     _restore_refusal_code = r['code']
                 if r.get('placement') == 'first_observation' and r.get('outcome') == 'unknown':
                     _first_observation.add((r['action'], r['code']))
+                if r.get('placement') == 'not_sent' and r.get('outcome') == 'unknown' and r.get('message_contains'):
+                    _not_sent.append((r['action'], r['code'], r['message_contains'], r.get('path', '')))
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
         raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)
@@ -3152,6 +3158,23 @@ def place_by_next(verb, base, obs, recs=()):
     is not recorded. `recs`, the history, says whether the loop is on."""
     case, why = head_case(base, obs, loop_on(recs))
     return case, (None if case is None else place_case(verb, case)), why
+
+
+def not_sent_by_description(inv, comp):
+    """Why an unknown answer was not sent, when a row of the description
+    declares it (placement not_sent: its verb, its typed code, and its
+    message carrying the row's phrase; outcomes.json cites where the call
+    answers before it opens or writes anything), else None. Such an answer
+    is resolved 'did not' with no observation: the call never reached the
+    product's state."""
+    if comp is None or comp.get('outcome') != 'unknown':
+        return None
+    res = comp.get('result') or {}
+    code, detail = res.get('code'), str(res.get('detail') or res.get('error') or '')
+    for verb, c, phrase, path in _not_sent:
+        if inv.get('verb') == verb and code == c and phrase in detail:
+            return 'not sent: %s answered %s with %r before it opened or wrote anything (outcomes.json not_sent row)' % (path, c, phrase)
+    return None
 
 
 def placed_by_first_observation(inv, comp):

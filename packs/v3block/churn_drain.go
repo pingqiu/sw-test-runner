@@ -102,8 +102,6 @@ const (
 	churnRetryMax = 10 * time.Second
 )
 
-// churnNotFound is the delete's answer for a name the volume does not hold
-// (checkers/product_block.py ADMITTED_REFUSALS): it settles the name.
 const churnNotFound = "not_found"
 
 type drainVol struct {
@@ -135,16 +133,27 @@ func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg ch
 	created := map[string][]string{} // volume -> names created ok, in order
 	maybe := map[string][]string{}   // volume -> names whose create answered unknown or never completed
 	settled := map[string]bool{}
+	checkAbsent := map[string]map[string]bool{} // volume -> names a fresh listing can settle
 	for _, o := range ops {
+		if checkAbsent[o.volume] == nil {
+			checkAbsent[o.volume] = map[string]bool{}
+		}
+		candidates := checkAbsent[o.volume]
 		switch {
 		case o.verb == "snapshot" && o.done && o.outcome == tr.OutcomeOK:
 			created[o.volume] = append(created[o.volume], o.name)
+			delete(candidates, o.name)
 		case o.verb == "snapshot" && (!o.done || o.outcome == tr.OutcomeUnknown):
+			if o.done && outcomes.snapshotNameNotCreated(chunkSnapshot, o.code) {
+				continue
+			}
 			if !slices.Contains(maybe[o.volume], o.name) && !slices.Contains(created[o.volume], o.name) {
 				maybe[o.volume] = append(maybe[o.volume], o.name)
 			}
-		case o.verb == "snapshot_delete" && o.done && (o.outcome == tr.OutcomeOK || o.code == churnNotFound):
+		case o.verb == "snapshot_delete" && o.done && (o.outcome == tr.OutcomeOK || (o.outcome == tr.OutcomeRefused && o.code == churnNotFound)):
 			settled[o.name] = true
+		case o.verb == "snapshot_delete" && o.done && o.outcome == tr.OutcomeUnknown && o.code == churnNotFound:
+			candidates[o.name] = true
 		}
 	}
 	checkPrefix := fmt.Sprintf("%s-c%d", prefix, actx.History.NextSeq())
@@ -178,7 +187,7 @@ func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg ch
 		wg.Add(1)
 		go func(vol string) {
 			defer wg.Done()
-			dv.err = drainVolume(octx, actx, node, vol, left, unknown, checkPrefix+"-"+vol, cfg.retry, create, del, live, dv)
+			dv.err = drainVolume(octx, actx, node, vol, left, unknown, checkAbsent[vol], checkPrefix+"-"+vol, cfg.retry, create, del, live, dv)
 		}(vol)
 	}
 	wg.Wait()
@@ -219,11 +228,28 @@ func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg ch
 // drainVolume deletes vol's known leftovers, or with none the check
 // snapshot it creates first, then its unknown ones, one delete at a time,
 // a busy delete re-issued after retry.
-func drainVolume(ctx context.Context, actx *tr.ActionContext, node, vol string, left, unknown []string, checkName string, retry time.Duration, create, del tr.ActionHandlerFunc, live *churnLog, dv *drainVol) error {
+func drainVolume(ctx context.Context, actx *tr.ActionContext, node, vol string, left, unknown []string, checkAbsent map[string]bool, checkName string, retry time.Duration, create, del tr.ActionHandlerFunc, live *churnLog, dv *drainVol) error {
 	local := *actx
 	local.Vars = make(map[string]string, len(actx.Vars))
 	for k, v := range actx.Vars {
 		local.Vars[k] = v
+	}
+	if slices.ContainsFunc(left, func(name string) bool { return checkAbsent[name] }) ||
+		slices.ContainsFunc(unknown, func(name string) bool { return checkAbsent[name] }) {
+		names, readable, err := drainSnapshotListing(ctx, &local, node, vol)
+		if err != nil {
+			return err
+		}
+		if readable {
+			absent := func(name string) bool {
+				if !checkAbsent[name] || slices.Contains(names, name) {
+					return false
+				}
+				dv.deletes["settled_absent"]++
+				return true
+			}
+			left, unknown = slices.DeleteFunc(left, absent), slices.DeleteFunc(unknown, absent)
+		}
 	}
 	answer := func(verb, name, outcome string) (string, string, error) {
 		code, err := live.code(verb, name)
@@ -270,7 +296,19 @@ func drainVolume(ctx context.Context, actx *tr.ActionContext, node, vol string, 
 				dv.okDeletes++
 				break
 			}
-			if !isBusy(code) {
+			if out["value"] == tr.OutcomeUnknown && code == churnNotFound {
+				names, readable, err := drainSnapshotListing(ctx, &local, node, vol)
+				if err != nil {
+					return err
+				}
+				if !readable {
+					break
+				}
+				if !slices.Contains(names, name) {
+					dv.deletes["settled_absent"]++
+					break
+				}
+			} else if !isBusy(code) {
 				break
 			}
 			if busy++; busy >= churnBusyBudget {
@@ -280,6 +318,16 @@ func drainVolume(ctx context.Context, actx *tr.ActionContext, node, vol string, 
 		}
 	}
 	return nil
+}
+
+func drainSnapshotListing(ctx context.Context, actx *tr.ActionContext, node, volume string) ([]string, bool, error) {
+	act := tr.Action{Action: "v3_op_observe", Node: node, Params: map[string]string{"volume": volume}}
+	out, err := churnHandler(act.Action)(ctx, actx, act)
+	if err != nil {
+		return nil, false, fmt.Errorf("observe %s during snapshot drain: %w", volume, err)
+	}
+	names, problem := deleteBaseline(actx.History, volume)
+	return names, out["value"] == "observed" && problem == "", nil
 }
 
 func isBusy(code string) bool {

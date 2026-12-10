@@ -8207,3 +8207,48 @@ class C5UnreadAtMaster(unittest.TestCase):
         v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,), show=show)
         self.assertIn('changed with no operation on it', self.text(v))
         self.assertNotIn('observations not read', self.text(v))
+
+
+class RetainMasterUnreachable(unittest.TestCase):
+    """The session's retain during a master outage: ops chunk retain answers
+    remote_unavailable at its master resolve, before it opens the catalog
+    (the outcomes row: unknown, placement not_sent, narrowed by the phrase
+    'at the master: '). Typed unknown with no rule, C6 is UNKNOWN ('no
+    resolution rule'), so a 24 h soak whose master kill met a retirement
+    could never PASS. Typed refused, C0 would FAIL it ('refusal not
+    expected': the retain declares none) and C5 would leave its limit
+    unjudged. With the row's declaration C6 resolves it 'did not: not sent',
+    and C0 and C5 see an unknown, as before. Controls: the filer's
+    remote_unavailable (no phrase) stays unruled; the phrase on a verb with
+    no such row (cut) is not resolved by it."""
+
+    DETAIL = ('remote_unavailable: resolve --volume "sv" at the master: rpc error: code = Unavailable desc = connection error: '
+              'desc = "transport: Error while dialing: dial tcp 127.0.0.1:21003: connect: connection refused"')
+    MASTER_KILL = ('kill', '', {'process': 'blockmaster', 'pid': 7, 'signal': 'KILL'}, 'ok', {})
+    MASTER_RESTART = ('restart', '', {'process': 'blockmaster'}, 'ok', {})
+
+    def run_with(self, verb='retain', detail=None, args=None):
+        steps = [('healthy', True), ('obs', 'sv', dict(live(), snapshots=['cp1'])), self.MASTER_KILL,
+                 (verb, 'sv', args or {'timeout_seconds': 300}, 'unknown', {'code': 'remote_unavailable', 'detail': detail or self.DETAIL}),
+                 self.MASTER_RESTART, ('healthy', True), ('obs', 'sv', dict(live(), snapshots=['cp1']))]
+        return hc.check(dump(m2(*steps)))
+
+    def text(self, v, *names):
+        return ' '.join(' '.join(v[n]['findings']) for n in names)
+
+    def test_declared_not_sent_is_resolved_did_not(self):
+        v = self.run_with()
+        self.assertNotIn('no resolution rule', self.text(v, 'C6'), v['C6'])
+        self.assertIn('retain sv placed did not', self.text(v, 'C6'), v['C6'])
+        self.assertIn('not sent', self.text(v, 'C6'), v['C6'])
+        self.assertNotIn('refusal not expected', self.text(v, 'C0'), v['C0'])
+        self.assertNotIn('limit ordinary retain', self.text(v, 'C5'), v['C5'])
+
+    def test_red_the_filer_remote_unavailable_stays_unruled(self):
+        v = self.run_with(detail='remote_unavailable: read HEAD of sv-0a5a8431: filer 127.0.0.1:21002: connection refused')
+        self.assertEqual(v['C6']['verdict'], 'UNKNOWN', v['C6'])
+        self.assertIn('no resolution rule for an unknown', self.text(v, 'C6'))
+
+    def test_red_the_phrase_on_a_verb_with_no_row_is_not_resolved_by_it(self):
+        v = self.run_with(verb='cut', args={'timeout_seconds': 60})
+        self.assertNotIn('not sent', self.text(v, 'C6'), v['C6'])

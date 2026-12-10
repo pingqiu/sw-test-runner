@@ -162,6 +162,98 @@ func TestSnapshotChurnDrainWithholdsDeleteWhenListingIsUnreadable(t *testing.T) 
 	t.Fatal("drain did not record that the unreadable listing withheld the delete")
 }
 
+func TestSnapshotChurnDrainSettlesAbsentNamesFromListing(t *testing.T) {
+	const prefix = "churn-t1-2x-1"
+	live := prefix + "-live"
+	gone := prefix + "-gone"
+	shown := eqAnswer{out: `{"head":{"Gen":1,"Snapshots":{"` + gone + `":{}}}}`}
+	absent := eqAnswer{out: `{"head":{"Gen":2,"Snapshots":{}}}`}
+	for _, tc := range []struct {
+		name, createCode       string
+		shows                  []eqAnswer
+		wantSends              int
+		wantSettled, wantSpent float64
+		priorNotFound          bool
+	}{
+		{"typed limit excluded from candidates", "snapshot_limit", []eqAnswer{absent}, 0, 0, 0, false},
+		{"unknown not found followed by absence", "", []eqAnswer{shown, absent}, 1, 1, 0, false},
+		{"unknown not found but still listed", "", []eqAnswer{shown}, churnBusyBudget, 0, 1, false},
+		{"unknown not found with unreadable listing", "", []eqAnswer{shown, shown, {code: 75}}, 1, 0, 0, false},
+		{"earlier not found followed by absence", "", []eqAnswer{absent}, 0, 1, 0, true},
+		{"earlier not found but still listed", "", []eqAnswer{shown}, churnBusyBudget, 0, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				h := actx.History
+				for _, name := range []string{live, gone} {
+					seq, err := h.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.Commit", Verb: "snapshot", Volume: "v1",
+						Args: map[string]any{"name": name}})
+					if err != nil {
+						return nil, err
+					}
+					outcome, evidence := tr.OutcomeOK, map[string]any(nil)
+					if name == gone {
+						outcome = tr.OutcomeUnknown
+						if tc.createCode != "" {
+							evidence = map[string]any{"code": tc.createCode}
+						}
+					}
+					if err := h.Complete(seq, outcome, evidence); err != nil {
+						return nil, err
+					}
+				}
+				// Keep an acknowledged leftover so the drain exercises its
+				// normal ordering before handling the absent target.
+				if err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "load_summary",
+					Result: map[string]any{"step": "2x", "load": "snapshot", "name_prefix": prefix}}); err != nil {
+					return nil, err
+				}
+				if tc.priorNotFound {
+					seq, err := h.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.DeleteSnap", Verb: "snapshot_delete", Volume: "v1",
+						Args: map[string]any{"name": gone}})
+					if err != nil {
+						return nil, err
+					}
+					if err := h.Complete(seq, tr.OutcomeUnknown, map[string]any{"code": "not_found"}); err != nil {
+						return nil, err
+					}
+				}
+				return v3SnapshotChurn(ctx, actx, act)
+			}, eqCase{
+				params: map[string]string{"mode": "drain", "step": "2x", "volumes": "v1", "source": "snapshot"},
+				rules: []eqRule{
+					{"ops chunk show", tc.shows},
+					{"snapshot-delete --volume v1 --name " + gone, []eqAnswer{chunkErr("not_found", "missing snapshot")}},
+					{"snapshot-delete --volume v1 --name " + live, []eqAnswer{{}}},
+				},
+			}, true)
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			sent := 0
+			var settled, spent float64
+			draining := false
+			for _, r := range result.records {
+				switch {
+				case r.Kind == tr.HistoryObserve && r.Verb == "drain_start":
+					draining = true
+				case draining && r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete" && nameOf(r) == gone:
+					sent++
+				case r.Kind == tr.HistoryObserve && r.Verb == "drain_summary":
+					volumes := r.Result["per_volume"].(map[string]any)
+					deletes := volumes["v1"].(map[string]any)["deletes"].(map[string]any)
+					settled, _ = deletes["settled_absent"].(float64)
+					spent, _ = r.Result["budget_spent"].(float64)
+				}
+			}
+			if sent != tc.wantSends || settled != tc.wantSettled || spent != tc.wantSpent {
+				t.Fatalf("delete requests %d, settlements %g, spent budgets %g, want %d/%g/%g",
+					sent, settled, spent, tc.wantSends, tc.wantSettled, tc.wantSpent)
+			}
+		})
+	}
+}
+
 func TestSnapshotChurnDrainDeletesTheLeftovers(t *testing.T) {
 	var draining atomic.Bool
 	var firstV1, firstTgt atomic.Value

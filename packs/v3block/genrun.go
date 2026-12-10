@@ -92,22 +92,27 @@ var volumeBaselineUnchanged = func() []string {
 }()
 
 func deleteBaselineProblem(h *tr.History, volume string) string {
+	_, problem := deleteBaseline(h, volume)
+	return problem
+}
+
+func deleteBaseline(h *tr.History, volume string) ([]string, string) {
 	r, ok := h.BaselineObservation(volume, "observe", volumeBaselineUnchanged)
 	if !ok {
-		return "no current observation of the volume"
+		return nil, "no current observation of the volume"
 	}
 	if problem := r.Result["snapshots_error"]; problem != nil {
-		return fmt.Sprint("snapshot listing is unreadable: ", problem)
+		return nil, fmt.Sprint("snapshot listing is unreadable: ", problem)
 	}
 	switch names := r.Result["snapshots"].(type) {
 	case []string:
-		return ""
+		return names, ""
 	case []any:
-		if _, ok := sessionNames(names); ok {
-			return ""
+		if list, ok := sessionNames(names); ok {
+			return list, ""
 		}
 	}
-	return "observation has no readable snapshot listing"
+	return nil, "observation has no readable snapshot listing"
 }
 
 func blockOperationHandler(name string) tr.ActionHandlerFunc {
