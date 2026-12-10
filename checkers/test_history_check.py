@@ -8076,6 +8076,33 @@ class C5BackgroundForm(unittest.TestCase):
         self.assertIn('maintenance between observations: 1', self.text(v))
         self.assertIn(MAINT_LIMIT, self.text(v))
 
+    # Soak 4a's seq 6386 record: the product past v1.0.0 adds Gen, ManifestBytes and Meta.Operation to each
+    # snapshot. The maintenance shape takes them (every v1.0.0 field still required) and compares by value.
+    SNAP_LATER = {'Dependents': None, 'Gen': 121, 'ManifestBytes': 104, 'Position': 337, 'Root': {'Hash': [7] * 32},
+                  'Meta': {'Class': '', 'CreatedNs': 1796824867703676592, 'ExpiresNs': 0, 'Labels': None,
+                           'Operation': {'epoch': 2, 'generation': 121, 'id': 'v1-v1-s8', 'sequence': 15}}}
+
+    def with_snap(self, o, snap):
+        o = copy.deepcopy(o)
+        o['head_diag']['snapshots'] = {'v1-s8': snap}
+        o['snapshots'] = ['v1-s8']
+        return o
+
+    def test_red_1b_a_later_products_snapshot_fields_are_taken(self):
+        v = self.c5(self.with_snap(self.BEFORE, self.SNAP_LATER), self.with_snap(self.AFTER, self.SNAP_LATER))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('maintenance between observations: 1', self.text(v))
+
+    def test_1c_a_snapshot_missing_a_v100_field_or_changed_stays_a_finding(self):
+        bare = {k: x for k, x in self.SNAP_LATER.items() if k != 'Root'}
+        v = self.c5(self.with_snap(self.BEFORE, bare), self.with_snap(self.AFTER, bare))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('not recorded whole', self.text(v))
+        moved = dict(self.SNAP_LATER, ManifestBytes=105)
+        v = self.c5(self.with_snap(self.BEFORE, self.SNAP_LATER), self.with_snap(self.AFTER, moved))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
     def test_2_the_position_changed_stays_a_finding(self):
         v = self.c5(self.BEFORE, mobs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6), position=8))
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
