@@ -7935,3 +7935,71 @@ class SnapshotDeleteObservedBefore(unittest.TestCase):
         text = ' '.join(v['C0']['findings'] + v['C6']['findings'])
         self.assertNotIn('no clean observation', text)
         self.assertIn('snapshot_delete v1 placed did not', text)
+
+
+class SnapshotDeleteTypedBusyFirstObservation(unittest.TestCase):
+    """The 24 h soak's shape (the generator's intent-retry): a snapshot_delete
+    answered with the typed code layout_busy, on a variant that sends no
+    request id, then the generator's observation of its volume, then its
+    forced re-delete of the same name, and only then a healthy point. The
+    re-delete changes the volume before any observation after the healthy
+    point, so the healthy-point rule never places the first delete. The
+    product's outcome row for that code (placement first_observation, read
+    at the cited commit) says it cannot take effect later: its operation id
+    is fresh and never sent again, and nothing else runs a stalled delete.
+    So it is placed by the first observation of its volume after its answer,
+    with nothing changing the volume between, healthy point or not; the
+    placement there is 'did not', and 'took effect' contradicts the cited
+    code: a third state. The re-delete's answer is noted beside it and
+    decides nothing. Not this class, and so still waiting for the healthy
+    point: a request id in its invoke, or no typed code. An unreadable first
+    observation leaves it unresolved."""
+
+    DIAG = {'snapshots': {n: {'Meta': {'Class': '', 'ExpiresNs': 0}} for n in ('s0', 's1')}}
+
+    def shape(self, busy, after, redelete=('ok', {})):
+        steps = [('healthy', True), ('obs', 'v1', dict(live(), snapshots=['s0', 's1'], head_diag=self.DIAG)), busy,
+                 ('obs', 'v1', after),
+                 ('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, redelete[0], redelete[1]),
+                 ('healthy', True), ('obs', 'v1', dict(live(), snapshots=['s0']))]
+        return hc.check(dump(m2(*steps)))
+
+    @staticmethod
+    def busy(args=None, code='layout_busy'):
+        res = {'detail': 'layout_busy: layout: another transaction is open'}
+        if code:
+            res['code'] = code
+        return ('snapshot_delete', 'v1', dict({'name': 's1', 'via': 'holder'}, **(args or {})), 'unknown', res)
+
+    def text(self, v):
+        return ' '.join(v['C0']['findings'] + v['C6']['findings'] + v['C6'].get('notes', []))
+
+    def test_present_at_the_first_observation_did_not(self):
+        v = self.shape(self.busy(), dict(live(), snapshots=['s0', 's1']))
+        self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
+        self.assertIn('snapshot_delete v1 placed did not', self.text(v))
+        self.assertIn('re-issue', self.text(v))
+
+    def test_red_absent_after_a_typed_busy_is_a_third_state(self):
+        v = self.shape(self.busy(), dict(live(), snapshots=['s0']), redelete=('refused', {'code': 'not_found'}))
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertIn('third state', self.text(v))
+        self.assertIn('layout_busy', self.text(v))
+
+    def test_red_a_request_id_is_not_this_class(self):
+        v = self.shape(self.busy({'request': 'v1-del-s1'}), dict(live(), snapshots=['s0', 's1']))
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertIn('healthy point', self.text(v))
+        self.assertNotIn('placed did not', self.text(v))
+
+    def test_red_no_typed_code_waits_for_the_healthy_point(self):
+        v = self.shape(self.busy(code=None), dict(live(), snapshots=['s0', 's1']))
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertIn('healthy point', self.text(v))
+        self.assertNotIn('placed did not', self.text(v))
+
+    def test_red_an_unreadable_first_observation_is_unresolved(self):
+        v = self.shape(self.busy(), dict(live(), snapshots_error='listing timed out'))
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertIn('not resolved', self.text(v))
+        self.assertNotIn('placed did not', self.text(v))
