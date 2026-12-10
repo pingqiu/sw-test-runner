@@ -48,7 +48,7 @@ class Agent:
             self.fds[a['handle']] = os.open(self.p(a['path']), flags, 0o644)
             return {'handle': a['handle']}
         if verb == 'write':
-            data, fd, done = cells.encode(a['tag'], a['off'], a['len']), self.fd(a), 0
+            data, fd, done = cells.encode(a['tag'], a['off'], a['len'], a.get('placed', False)), self.fd(a), 0
             while done < len(data):
                 done += os.pwrite(fd, data[done:], a['off'] + done)
             return {}

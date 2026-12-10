@@ -446,7 +446,7 @@ def fc12_record(r, client, o):
     """One record: one write of a new tag, then its fsync (rule 5a: one tag,
     one length, never sent twice). The write's offset is A's view; the
     handle is O_APPEND, so the kernel places it."""
-    r.rec.do(client, 'write', handle=r.h(o), tag=r.tag(client), off=0, len=SIZE)
+    r.rec.do(client, 'write', handle=r.h(o), tag=r.tag(client), off=0, len=SIZE, placed=True)
     return r.rec.do(client, 'fsync', handle=r.h(o))
 
 
@@ -475,12 +475,12 @@ def fc12_case(r, mode, arm, path):
         if a_alive and arm == 'handover' and k == 1:
             if not rec.handover('A').ok:
                 break                      # not the arm: the case stops (the checker calls it no case)
-            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
             fc12_record(r, 'B', ob)
             rec.do('A', 'fsync', handle=r.h(oa))
             continue
         if a_alive and arm in ('kill', 'cut') and k == r.p['fc12_fault_at']:
-            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
             if arm == 'kill':
                 f = rec.start('A', 'fsync', handle=r.h(oa))
                 rec.kill('A')

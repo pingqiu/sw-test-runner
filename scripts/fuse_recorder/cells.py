@@ -20,6 +20,12 @@ Consecutive cells of one tag with consecutive indexes make one segment
 [offset, length, T]; consecutive zero cells one [offset, length, "zeros"];
 consecutive undecodable bytes one [offset, length, "undecodable"].
 "whole of T" is then exactly [[0, LEN, T]] for T written at 0.
+
+A write placed by the kernel (an O_APPEND handle, FUSE-JUDGE r6 FC-12) does
+not know its offset: its cells read F|<T>|A|<i>|... and decode at any
+position as (T, 'A', i); consecutive cells of T with consecutive indexes
+still make one segment, so a record written twice, cut short or split by
+another write shows as more than one segment or a short one.
 """
 import zlib
 
@@ -29,7 +35,7 @@ MAX_TAG = 20
 
 
 def _body(tag, off, i):
-    head = ('F|%s|%d|%d|' % (tag, off, i)).encode('ascii')
+    head = ('F|%s|%s|%d|' % (tag, off, i)).encode('ascii')
     if len(head) > BODY:
         raise ValueError('cell head too long for tag %r at offset %d' % (tag, off))
     return head + b'.' * (BODY - len(head))
@@ -41,14 +47,15 @@ def check_tag(tag):
         raise ValueError('tag %r: want writer:seq, printable ascii, at most %d chars, no |' % (tag, MAX_TAG))
 
 
-def encode(tag, off, length):
-    """The bytes of a write of tag at off, length bytes."""
+def encode(tag, off, length, placed=False):
+    """The bytes of a write of tag at off, length bytes; placed: the kernel
+    places it (O_APPEND), and its cells name no offset."""
     check_tag(tag)
     if off < 0 or off % CELL or length <= 0 or length % CELL:
         raise ValueError('offset %d and length %d must be non-negative multiples of %d (length > 0)' % (off, length, CELL))
     out = bytearray()
     for i in range(length // CELL):
-        b = _body(tag, off, i)
+        b = _body(tag, 'A' if placed else off, i)
         out += b + ('%08x' % (zlib.crc32(b) & 0xffffffff)).encode('ascii')
     return bytes(out)
 
@@ -64,7 +71,10 @@ def _cell(raw, pos):
         parts = body.decode('ascii').split('|')
         if len(parts) != 5 or parts[0] != 'F' or parts[4].strip('.') != '':
             return 'undecodable'
-        tag, off, i = parts[1], int(parts[2]), int(parts[3])
+        tag, i = parts[1], int(parts[3])
+        if parts[2] == 'A':
+            return (tag, 'A', i)
+        off = int(parts[2])
     except (UnicodeDecodeError, ValueError):
         return 'undecodable'
     if pos != off + CELL * i:

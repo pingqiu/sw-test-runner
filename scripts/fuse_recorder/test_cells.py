@@ -32,6 +32,22 @@ class Cells(unittest.TestCase):
         data = cells.encode('A:1', 0, 128) + cells.encode('A:1', 128, 128)
         self.assertEqual(cells.decode(data), [[0, 128, 'A:1'], [128, 128, 'A:1']])
 
+    def test_a_placed_write_decodes_wherever_the_kernel_put_it(self):
+        # O_APPEND: the writer does not know the offset; its cells name none
+        data = cells.encode('A:1', 0, 128) + cells.encode('B:1', 0, 128, placed=True) + cells.encode('A:2', 0, 192, placed=True)
+        self.assertEqual(cells.decode(data), [[0, 128, 'A:1'], [128, 128, 'B:1'], [256, 192, 'A:2']])
+        self.assertEqual(cells.decode(data[128:], 128), [[128, 128, 'B:1'], [256, 192, 'A:2']])
+
+    def test_a_placed_write_twice_split_or_short_is_more_than_one_record(self):
+        rec = cells.encode('A:1', 0, 192, placed=True)
+        self.assertEqual(cells.decode(rec + rec), [[0, 192, 'A:1'], [192, 192, 'A:1']])
+        other = cells.encode('B:1', 0, 64, placed=True)
+        self.assertEqual(cells.decode(rec[:64] + other + rec[128:]), [[0, 64, 'A:1'], [64, 64, 'B:1'], [128, 64, 'A:1']])
+        self.assertEqual(cells.decode(rec[64:]), [[0, 128, 'A:1']])
+
+    def test_an_ordinary_cell_still_checks_its_offset(self):
+        self.assertEqual(cells.decode(bytes(C) + cells.encode('A:1', 0, 64)), [[0, 64, 'zeros'], [64, 64, 'undecodable']])
+
     def test_zeros(self):
         data = cells.encode('A:1', 0, 128) + bytes(3 * C)
         self.assertEqual(cells.decode(data), [[0, 128, 'A:1'], [128, 192, 'zeros']])
