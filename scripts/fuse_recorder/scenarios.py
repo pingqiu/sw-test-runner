@@ -48,6 +48,8 @@ P = {
 class Run:
     def __init__(self, rec, params=None):
         self.rec, self.p = rec, dict(P, **(params or {}))
+        if params and 'reps' in params:
+            self.p['reps'] = dict(P['reps'], **params['reps'])   # --params '{"reps": {"FC12": 5}}' keeps the other rows'
         self.n = {}
         self.mounted = set()
 

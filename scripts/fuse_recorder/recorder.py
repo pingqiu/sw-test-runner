@@ -26,6 +26,19 @@ CONFIG (JSON):
                   (nsenter --net=/run/netns/nsA --): `ip netns exec` also
                   makes a private mount namespace, and a FUSE mount made
                   there is not seen by the agents
+                  A mount on another machine adds "remote": an argv prefix
+                  that runs one shell command there (ssh ... root@host2);
+                  its agent, hostctl.py helper, weed mount and fault
+                  commands all run through it, given as one shlex-quoted
+                  string. "python" and "scripts" name python3 and the
+                  directory holding agent.py and hostctl.py on that machine.
+                  "filer" (host:port) overrides the filer address the mount
+                  uses, and {filer_host} in its faults. The kill of a remote
+                  mount is sent to its running hostctl.py, so it lands on
+                  that machine without a new ssh session; its result carries
+                  kill_ns, on the same clock as the agent's fsync done_ns.
+                  Each remote mount's clock is probed against this one at
+                  the start and end of every row: OUT_DIR/<row>/host-clock.jsonl.
   Each row gets its own history, OUT_DIR/<row>/history.jsonl, to be
   judged by that row's checker (fuse_mounts.py --checkers <row>).
 
@@ -54,6 +67,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -159,9 +173,9 @@ class Op:
 
 
 class Agent:
-    def __init__(self, name, root, hist, log):
+    def __init__(self, name, root, hist, log, argv=None):
         self.name, self.hist, self.pending, self.lock = name, hist, {}, threading.Lock()
-        self.proc = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'agent.py'), root],
+        self.proc = subprocess.Popen(argv or [sys.executable, '-I', os.path.join(HERE, 'agent.py'), root],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
         self.bug = None
         self.opened = set()      # handle ids an open of this mount answered
@@ -210,6 +224,61 @@ class Agent:
             pass
 
 
+class Host:
+    """A remote mount's hostctl.py: one command at a time, answered within
+    timeout_s or the helper is taken for dead (the call raises OSError)."""
+
+    def __init__(self, name, argv, log):
+        self.name, self.lock, self.n, self.answers = name, threading.Lock(), 0, {}
+        self.cond = threading.Condition(self.lock)
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            msg = json.loads(line)
+            with self.cond:
+                self.answers[msg['id']] = msg
+                self.cond.notify_all()
+        with self.cond:
+            self.answers[None] = 'closed'
+            self.cond.notify_all()
+
+    def call(self, cmd, timeout_s=30, **args):
+        with self.cond:
+            self.n += 1
+            n = self.n
+            try:
+                self.proc.stdin.write(json.dumps(dict(args, id=n, cmd=cmd)) + '\n')
+                self.proc.stdin.flush()
+            except OSError as e:
+                raise OSError('hostctl %s: %s' % (self.name, e))
+            limit = time.monotonic() + timeout_s
+            while n not in self.answers:
+                if None in self.answers:
+                    raise OSError('hostctl %s exited' % self.name)
+                left = limit - time.monotonic()
+                if left <= 0:
+                    raise OSError('hostctl %s: no answer to %s in %s s' % (self.name, cmd, timeout_s))
+                self.cond.wait(left)
+            msg = self.answers.pop(n)
+        if msg['outcome'] == 'bad':
+            raise RecorderBug('hostctl %s %s: %s' % (self.name, cmd, msg['result'].get('detail')))
+        if msg['outcome'] != 'ok':
+            raise OSError('hostctl %s %s: %s' % (self.name, cmd, msg['result'].get('detail')))
+        return msg['result']
+
+    def stop(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
 class Recorder:
     def __init__(self, cfg, out_dir, clock=None, deadline_s=3600, on_record=None, deadline_ns=None):
         self.cfg, self.out = cfg, out_dir
@@ -219,12 +288,15 @@ class Recorder:
         self.hist = History(os.path.join(out_dir, 'history.jsonl'), self.clock, on_record)
         self.log = open(os.path.join(out_dir, 'recorder.log'), 'a', encoding='utf-8')
         self.fake = cfg.get('fake')
-        self.handles, self.procs, self.agents, self.sub_mech = 0, {}, {}, {}
+        self.handles, self.procs, self.agents, self.sub_mech, self.hosts = 0, {}, {}, {}, {}
         self.argv = {}   # each mount's command, for its handover
         self.log_off = 0                # filer_log: where the previous read of the server's log ended
         self.commit = '0000000' if self.fake else self._weed_commit()
         for name, m in sorted(cfg['mounts'].items()):
-            self.agents[name] = Agent(name, self.fake or m['dir'], self.hist, self.log)
+            if m.get('remote'):
+                self.hosts[name] = Host(name, self._remote(m, [m.get('python', 'python3'), '-I', self._script(m, 'hostctl.py')]), self.log)
+            self.agents[name] = self._agent(name)
+        self.probe_clocks('start')
 
     # --- lifecycle ---
     def __enter__(self):
@@ -237,10 +309,60 @@ class Recorder:
     def close(self):
         for name in list(self.procs):
             self._kill_proc(name)
+        try:
+            self.probe_clocks('end')
+        except (OSError, RecorderBug) as e:
+            self.note('clock probe at the end: %s' % e)
         self.hist.end()
         for a in self.agents.values():
             a.stop()
+        for h in self.hosts.values():
+            h.stop()
         self.log.close()
+
+    # --- mounts on other machines ---
+    @staticmethod
+    def _remote(m, argv):
+        """argv as the command to run for mount m: through its remote
+        prefix, as one shell string, when it has one."""
+        return list(m['remote']) + [shlex.join(argv)] if m.get('remote') else list(argv)
+
+    @staticmethod
+    def _script(m, name):
+        return (m.get('scripts', HERE).rstrip('/') + '/' + name) if m.get('remote') else os.path.join(HERE, name)
+
+    def _agent(self, name):
+        m = self.cfg['mounts'][name]
+        root = self.fake or m['dir']
+        if not m.get('remote'):
+            return Agent(name, root, self.hist, self.log)
+        return Agent(name, root, self.hist, self.log, self._remote(m, [m.get('python', 'python3'), '-I', self._script(m, 'agent.py'), root]))
+
+    def _mounted(self, client):
+        h = self.hosts.get(client)
+        if h is None:
+            return mounted(self.cfg['mounts'][client]['dir'])
+        return h.call('mounted', dir=self.cfg['mounts'][client]['dir'])['mounted']
+
+    def probe_clocks(self, when, n=20):
+        """Each remote mount's clock against this one: n hostctl round trips;
+        the offset is read at the shortest one's midpoint."""
+        if not self.hosts:
+            return
+        with open(os.path.join(self.out, 'host-clock.jsonl'), 'a') as f:
+            for name, h in sorted(self.hosts.items()):
+                probes = []
+                for _ in range(n):
+                    t0 = time.time_ns()
+                    now = h.call('clock')['now_ns']
+                    t1 = time.time_ns()
+                    probes.append((t1 - t0, now - (t0 + t1) // 2))
+                rtts = sorted(p[0] for p in probes)
+                best = min(probes)
+                rec = {'when': when, 'mount': name, 'probes': n, 'rtt_ns_min': rtts[0], 'rtt_ns_median': rtts[n // 2],
+                       'rtt_ns_max': rtts[-1], 'offset_ns': best[1], 'wall_ns': time.time_ns()}
+                f.write(json.dumps(rec) + '\n')
+                self.note('clock %s %s: %s' % (when, name, rec))
 
     def note(self, msg):
         self.log.write('%d %s\n' % (self.clock.now(), msg))
@@ -278,7 +400,7 @@ class Recorder:
             if a.busy():
                 self.note('agent %s replaced with operations pending' % name)
                 a.stop()
-                self.agents[name] = Agent(name, self.fake or self.cfg['mounts'][name]['dir'], self.hist, self.log)
+                self.agents[name] = self._agent(name)
 
     # --- mount operations ---
     def start(self, client, verb, **args):
@@ -316,9 +438,10 @@ class Recorder:
                                                  'cache_meta_ttl_sec': ttl, 'host': m.get('host', client)})
         if self.fake:
             return self._done(seq, 'ok', {})
-        argv = list(m.get('wrap', [])) + [self.cfg['weed'], 'mount', '-filer=' + self.cfg['filer'], '-dir=' + m['dir'],
+        argv = list(m.get('wrap', [])) + [m.get('weed', self.cfg['weed']), 'mount', '-filer=' + m.get('filer', self.cfg['filer']), '-dir=' + m['dir'],
                                           '-filer.path=' + self.cfg['filer_path'], '-cacheMetaTtlSec=%d' % ttl]
         argv += ['-' + f for f in flags]
+        argv = self._remote(m, argv)
         self.argv[client] = argv
         logf = open(os.path.join(self.out, 'mount-%s.log' % client), 'a')
         self.note('mount %s: %s' % (client, argv))
@@ -329,7 +452,7 @@ class Recorder:
         while self.clock.now() < limit:
             if self.procs[client].poll() is not None:
                 return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'weed mount exited %d' % self.procs[client].returncode})
-            if mounted(m['dir']):
+            if self._mounted(client):
                 return self._done(seq, 'ok', {})
             time.sleep(0.2)
         self._kill_proc(client)
@@ -351,6 +474,8 @@ class Recorder:
         if old is None or old.poll() is not None or client not in self.argv:
             return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'no running mount to hand over'})
         logf = open(os.path.join(self.out, 'mount-%s.log' % client), 'a')
+        host = self.hosts.get(client)
+        before_pids = set(host.call('pids', dir=m['dir'])['pids']) if host else None
         self.note('handover %s: %s' % (client, self.argv[client]))
         new = subprocess.Popen(self.argv[client], stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                start_new_session=True)
@@ -359,10 +484,15 @@ class Recorder:
         while self.clock.now() < limit:
             if new.poll() is not None:
                 return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'the new weed mount exited %d' % new.returncode})
-            if old.poll() is not None and mounted(m['dir']):
+            if old.poll() is not None and self._mounted(client):
                 self.procs[client] = new
                 return self._done(seq, 'ok', {})
             time.sleep(0.2)
+        if host:
+            # the new process is on the other machine: stopping its local ssh would leave it running
+            extra = [p for p in host.call('pids', dir=m['dir'])['pids'] if p not in before_pids]
+            if extra:
+                host.call('kill', dir=m['dir'], pids=extra)
         try:
             os.killpg(new.pid, signal.SIGKILL)
         except OSError:
@@ -370,16 +500,34 @@ class Recorder:
         new.wait(timeout=30)
         return self._done(seq, 'fail', {'err': 'ETIMEDOUT', 'detail': 'no takeover in %s s' % wait_s})
 
-    def _kill_proc(self, client):
+    def _kill_proc(self, client, res=None):
         p = self.procs.pop(client, None)
         if p is None:
             return 'not running'
+        d = self.cfg['mounts'][client]['dir']
+        host = self.hosts.get(client)
+        if host:
+            # sent to the helper already running there: it lands at once, stamped on that machine's clock
+            try:
+                k = host.call('kill', dir=d)
+            except OSError as e:
+                return str(e)
+            if res is not None:
+                res.update({'kill_ns': k['kill_ns'], 'pids': k['pids']})
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            try:
+                host.call('umount', dir=d, fusermount=self.cfg['mounts'][client].get('fusermount', 'fusermount3'))
+            except OSError as e:
+                return str(e)
+            return None
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
         p.wait(timeout=30)
-        d = self.cfg['mounts'][client]['dir']
         fm = self.cfg.get('fusermount') or shutil.which('fusermount3') or 'fusermount'
         r = subprocess.run([fm, '-uz', d], capture_output=True, text=True)
         if r.returncode != 0 and mounted(d):
@@ -390,8 +538,9 @@ class Recorder:
         seq = self.hist.invoke('kill', client, {})
         if self.fake:
             return self._done(seq, 'ok', {})
-        err = self._kill_proc(client)
-        return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', {})
+        res = {}
+        err = self._kill_proc(client, res)
+        return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', res)
 
     def fault(self, client, verb, mechanism=None, length_s=None, delay_ms=None):
         """cut, uncut; cut_reply, uncut_reply (the filer's replies dropped
@@ -417,11 +566,11 @@ class Recorder:
         seq = self.hist.invoke(verb, client, args)
         if key in ('sub_cut_none', 'sub_restore_none'):
             return self._done(seq, 'ok', {'wall_ns': time.time_ns()})
-        host, _, port = self.cfg.get('filer', ':8888').partition(':')
+        host, _, port = m.get('filer', self.cfg.get('filer', ':8888')).partition(':')
         sub = {'mount': client, 'host': m.get('host', client), 'filer_host': host,
                'filer_grpc_port': str(self.cfg.get('filer_grpc_port', int(port or 8888) + 10000)),
                'delay_ms': str(delay_ms or 0), 'volume_port': str(self.cfg.get('volume_port', 8080))}
-        argv = [a.format(**sub) for a in self.cfg['faults'][key]]
+        argv = self._remote(m, [a.format(**sub) for a in self.cfg['faults'][key]])
         return self._cmd(seq, argv, 60, wall=True)
 
     # --- the filer, asked directly ---
@@ -516,7 +665,16 @@ def main(argv):
     ap.add_argument('out_dir')
     ap.add_argument('--rows', default=','.join(scenarios.ROWS))
     ap.add_argument('--deadline-s', type=float, default=3600)
+    ap.add_argument('--params', default='{}', help='JSON over scenarios.P, e.g. {"reps": {"FC12": 5}}')
     a = ap.parse_args(argv)
+    try:
+        params = json.loads(a.params)
+    except ValueError as e:
+        print('recorder: --params is not JSON: %s' % e, file=sys.stderr)
+        return 2
+    if not isinstance(params, dict) or set(params) - set(scenarios.P):
+        print('recorder: --params names no parameter of scenarios.P: %s' % a.params, file=sys.stderr)
+        return 2
     with open(a.config, encoding='utf-8') as f:
         cfg = json.load(f)
     rows = [r.strip() for r in a.rows.split(',') if r.strip()]
@@ -532,7 +690,7 @@ def main(argv):
         out = os.path.join(a.out_dir, row)
         with Recorder(cfg, out, clock=clock, deadline_ns=deadline) as rec:
             try:
-                scenarios.run(rec, [row])
+                scenarios.run(rec, [row], params)
             except (Deadline, RecorderBug) as e:
                 rec.note('stopped: %s: %s' % (type(e).__name__, e))
                 print('recorder: %s stopped: %s' % (row, e), file=sys.stderr)

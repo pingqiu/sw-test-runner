@@ -16,6 +16,7 @@ import fcntl
 import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
@@ -56,8 +57,13 @@ class Agent:
             data = os.pread(self.fd(a), a['len'], a['off'])
             return {'len': len(data), 'segments': cells.decode(data, a['off'])}
         if verb == 'fsync':
-            os.fsync(self.fd(a))
-            return {}
+            # done_ns: this host's clock as the fsync returned, beside hostctl.py's kill_ns
+            try:
+                os.fsync(self.fd(a))
+            except OSError as e:
+                e.done_ns = time.time_ns()
+                raise
+            return {'done_ns': time.time_ns()}
         if verb == 'close':
             fd = self.fds.pop(a['handle'], None)
             if fd is None:
@@ -99,7 +105,10 @@ class Agent:
             res = self.run(msg['verb'], msg.get('args') or {})
             return {'id': msg['id'], 'outcome': 'ok', 'result': res}
         except OSError as e:
-            return {'id': msg['id'], 'outcome': 'fail', 'result': {'err': errno.errorcode.get(e.errno, 'E%d' % (e.errno or 0))}}
+            res = {'err': errno.errorcode.get(e.errno, 'E%d' % (e.errno or 0))}
+            if getattr(e, 'done_ns', None):
+                res['done_ns'] = e.done_ns
+            return {'id': msg['id'], 'outcome': 'fail', 'result': res}
         except (ValueError, KeyError, TypeError) as e:
             # a command the agent cannot run is the recorder's bug, not the file system's answer
             return {'id': msg['id'], 'outcome': 'bad', 'result': {'detail': '%s: %s' % (type(e).__name__, e)}}
