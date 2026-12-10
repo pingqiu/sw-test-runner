@@ -1787,6 +1787,14 @@ RESOURCE_CONSERVED = {
     'receipt_verbs': ('snapshot', 'snapshot_delete'),
     'floor_verbs': ('snapshot',),
     'receipt_trim': 4096,
+    # A snapshot delete writes its receipt only on a version-1 HEAD; on a
+    # version-0 HEAD it is v1.0's name-only delete and writes none
+    # (core/host/volume/chunk_control.go:1155-1158, core/frontend/chunkstore/
+    # snapshot_delete_target.go:10-17). The pass-on objects rule subtracts a
+    # delete only when the volume's latest observation before its invoke shows
+    # that head version; a snapshot writes one changed image or not.
+    'receipt_min_version': {'snapshot_delete': 1},
+    'version_field': 'head_version',
     'intent_verbs': ('snapshot_delete',),
     'log_line': r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? .*storage: cut phases .*\bvolume="([^"]*)"',
     'log_counts': ('uploaded', 'root_writes', 'segment_writes'),

@@ -6501,8 +6501,24 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
 def _rg_receipts(recs, vol, cons):
     """The completion times (mono_ns, sorted) of the receipt requests on vol
     answered ok (RESOURCE_CONSERVED receipt_verbs): each wrote one operation
-    receipt the product keeps until the volume holds receipt_trim of them."""
-    inv = {r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('volume') == vol and r.get('verb') in cons['receipt_verbs']}
+    receipt the product keeps until the volume holds receipt_trim of them. A
+    verb in receipt_min_version counts only when the volume's latest
+    observation before its invoke shows that head version or more."""
+    need, field = cons.get('receipt_min_version') or {}, cons.get('version_field')
+    inv, version = set(), None
+    for r in recs:
+        if r.get('volume') != vol:
+            continue
+        if r['kind'] == 'observe' and r.get('verb') == 'observe' and field:
+            hv = (r.get('result') or {}).get(field)
+            if isinstance(hv, int) and not isinstance(hv, bool):
+                version = hv
+        elif r['kind'] == 'invoke' and r.get('verb') in cons['receipt_verbs']:
+            # A verb that writes its receipt only from a head version on is
+            # counted only when the latest observation before it shows that
+            # version (none observed: not counted).
+            if r['verb'] not in need or (version is not None and version >= need[r['verb']]):
+                inv.add(r['seq'])
     return sorted(r['mono_ns'] for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
 
 
