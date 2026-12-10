@@ -28,8 +28,9 @@ func freeDeleteStart(t *testing.T) (*Generator, GenOp) {
 	}
 }
 
-// An ordinary snapshot delete answered with a typed busy code (layout_busy
-// or queue_full) on the operation path (a version-1 HEAD seen) keeps its
+// An ordinary snapshot delete answered with a typed busy code whose outcome
+// rows declare placement first_observation (layout_busy, on both paths) on
+// the operation path (a version-1 HEAD seen) keeps its
 // volume in the run, the name still live in the shadow: the answer took no
 // effect (its operation id is fresh and never sent again; outcomes.json's
 // first_observation rows, which C6 places 'did not'), and after a holder
@@ -39,9 +40,10 @@ func freeDeleteStart(t *testing.T) (*Generator, GenOp) {
 // stuck-intent UNKNOWN in a 24 h soak (11 such deletes in its first 2.6 h).
 // The pending-intent row's bound keeps the volume as well. Controls, the
 // volume still leaves the run: off the operation path (version 0, or no
-// version seen), and an unknown with no typed busy code.
+// version seen), an unknown with no typed busy code, and queue_full (busy,
+// but its rows declare no placement).
 func TestBusySnapshotDeleteKeepsTheVolume(t *testing.T) {
-	for _, code := range []string{"layout_busy", "queue_full"} {
+	for _, code := range []string{"layout_busy"} {
 		g, o := freeDeleteStart(t)
 		headSeen(g, o.Volume, 1)
 		busy(g, code)
@@ -70,5 +72,14 @@ func TestBusySnapshotDeleteKeepsTheVolume(t *testing.T) {
 	g.Learn(o, "unknown")
 	if s := g.m.State(o.Volume); s != stUnknown {
 		t.Fatalf("an unknown with no busy code: %s is %s, want unknown", o.Volume, s)
+	}
+	// queue_full is busy but its outcome rows declare no placement: no
+	// row holds that it took no effect, so the volume leaves the run.
+	g, o = freeDeleteStart(t)
+	headSeen(g, o.Volume, 1)
+	busy(g, "queue_full")
+	g.Learn(o, "unknown")
+	if s := g.m.State(o.Volume); s != stUnknown {
+		t.Fatalf("queue_full (no declared placement): %s is %s, want unknown", o.Volume, s)
 	}
 }

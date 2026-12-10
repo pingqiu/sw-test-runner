@@ -1007,12 +1007,16 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 			return
 		}
 		v.intentBusy, v.intentName = 0, ""
-		// The bound ends the re-issues; the volume stays, as below.
-		return
+		// The bound ends the re-issues; the volume stays when the answer's
+		// rows declare it took no effect, as below.
+		if m.busyPlaced(o) {
+			return
+		}
 	}
-	if outcome == "unknown" && o.Negative == "" && o.Action == "v3_op_snapshot_delete" && v.headV1 && m.busyAnswer(o) {
-		// An ordinary snapshot delete answered busy (the typed code
-		// layout_busy or queue_full) on the operation path took no effect:
+	if outcome == "unknown" && o.Negative == "" && o.Action == "v3_op_snapshot_delete" && v.headV1 && m.busyPlaced(o) {
+		// An ordinary snapshot delete answered busy with a code whose
+		// outcome rows declare placement first_observation (layout_busy;
+		// queue_full declares none) on the operation path took no effect:
 		// its operation id is fresh and never sent again, nothing else runs
 		// it (outcomes.json's first_observation rows; C6 places it 'did
 		// not' by the next observation), and after a holder restart the

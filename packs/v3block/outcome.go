@@ -380,6 +380,23 @@ func (r outcomeRow) decides() string {
 	return r.Outcome
 }
 
+// placedFirstObservation says every row of action and code declares
+// placement first_observation (at least one): its answer took no effect by
+// the description, on whichever path the call took.
+func (t outcomeTable) placedFirstObservation(action, code string) bool {
+	n := 0
+	for _, r := range t.Rows {
+		if r.Action != action || r.Code != code {
+			continue
+		}
+		if r.Placement != "first_observation" {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 func (t outcomeTable) snapshotNameNotCreated(p opPath, code string) bool {
 	for _, row := range t.Rows {
 		if row.SnapshotNameNotCreated && row.matches(p, code) {
