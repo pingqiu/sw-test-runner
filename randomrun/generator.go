@@ -103,6 +103,10 @@ func (g *Generator) Tail() (Op, bool) {
 // feed hands the model every observe record appended to the history since
 // the last feed. The history is synced on every record, so its file is the
 // run's record as it stands.
+// Feed hands the model the history's new observe records exactly as the run
+// does between operations (feed): a test drives the real order through it.
+func (g *Generator) Feed(h *tr.History) error { return g.feed(h) }
+
 func (g *Generator) feed(h *tr.History) error {
 	if h == nil {
 		return nil

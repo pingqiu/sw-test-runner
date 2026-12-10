@@ -1,7 +1,9 @@
 package v3block
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -90,4 +92,45 @@ func splitFields(s string) []string {
 		out = append(out, cur)
 	}
 	return out
+}
+
+// The real order, through the generator's own feed: run_header (carrying the
+// skew), then gen_header, then the expired sighting, then later records. The
+// feed reads past run_header (it precedes gen_header), so only the configured
+// skew can apply the margin: the lapse does not count at the sighting and
+// counts once the margin has passed on the records' monotonic clock.
+func TestLeaseMarginThroughTheRealFeed(t *testing.T) {
+	h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "h.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	g, err := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8, WorkspaceMaxClockSkew: 20 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_stop", "g1"))
+	obs := func(r tr.HistoryRecord) {
+		if err := h.Observe(tr.HistoryObserve, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	obs(tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: map[string]any{"workspace_max_clock_skew_ns": float64(20e9)}})
+	obs(tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: map[string]any{"generator": GenVersion, "seed": "1"}})
+	obs(leaseRec("g1", "expired"))
+	if err := g.Feed(h); err != nil {
+		t.Fatal(err)
+	}
+	if g.m.vols["g1"].leaseLapsed {
+		t.Fatal("through the real feed, the lapse counts at its first sighting")
+	}
+	time.Sleep(10 * time.Millisecond)
+	g.m.skewNs = int64(5 * time.Millisecond) // shrink the margin to the test's own clock
+	obs(tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: map[string]any{"healthy": true}})
+	if err := g.Feed(h); err != nil {
+		t.Fatal(err)
+	}
+	if !g.m.vols["g1"].leaseLapsed {
+		t.Fatal("through the real feed, the lapse does not count once the margin has passed")
+	}
 }

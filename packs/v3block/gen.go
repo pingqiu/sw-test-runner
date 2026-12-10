@@ -98,7 +98,10 @@ import (
 // m1-gen/19: a typed busy snapshot delete that keeps its volume owes an
 // observation of it first (forced "busy-observe"), before any other operation
 // on that volume (observeAfterBusy, awaiting).
-const GenVersion = "m1-gen/19"
+// m1-gen/20: the lease-lapse margin comes from the config
+// (WorkspaceMaxClockSkew); the tail reads a volume's written blocks before its
+// coverage stop.
+const GenVersion = "m1-gen/20"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -119,7 +122,8 @@ const GenVersion = "m1-gen/19"
 // as m1-gen/17.
 // m2-gen/19: as m1-gen/18.
 // m2-gen/20: as m1-gen/19.
-const GenVersionFaults = "m2-gen/20"
+// m2-gen/21: as m1-gen/20.
+const GenVersionFaults = "m2-gen/21"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -444,6 +448,7 @@ type tailState struct {
 	// cover: the coverage steps (one restore, one stop) the run still owes
 	// C2/C3 and C7, once each: 0 to do, 1 snapshot taken for the restore, 2 done.
 	coverRestore, coverStop int
+	coverStopVol            string // the volume the coverage stop reads, then stops
 	// The volumes out of the run (unknown) with acknowledged content: each
 	// observed, and read when that observation shows it still serving.
 	outInit  bool
@@ -1552,14 +1557,33 @@ func (m *blockModel) tailCover() (GenOp, bool) {
 		}
 	}
 	if !m.coverStopped && t.coverStop == 0 {
+		// The volume's written blocks are read first (queued as the tail's
+		// reads, which the tail runs before anything else): the end sweep
+		// reads only serving volumes, so a volume stopped with unread writes
+		// would leave C1 "written, never read afterwards".
 		t.coverStop = 1
 		if n := m.firstName(func(v *genVol) bool { return serving(v) && m.free(v) && v.source == "" && !m.probeSource(v) }); n != "" {
-			o := op("v3_op_stop", n)
+			t.coverStopVol = n
+			if v := m.vols[n]; len(v.lbas) > 0 {
+				t.outReads = append(t.outReads, m.readsOf(v, sortedLBAs(v.lbas), "tail")...)
+				o := t.outReads[0]
+				t.outReads = t.outReads[1:]
+				return o, true
+			}
+		} else {
+			t.coverStop = 2
+			m.notes = append(m.notes, "tail coverage: no stop (no free serving volume)")
+		}
+	}
+	if !m.coverStopped && t.coverStop == 1 {
+		t.coverStop = 2
+		if v := m.vols[t.coverStopVol]; v != nil && serving(v) && m.free(v) {
+			o := op("v3_op_stop", v.name)
 			o = m.row(o, m.ordinaryRow(o))
 			o.Forced = "tail"
 			return o, true
 		}
-		m.notes = append(m.notes, "tail coverage: no stop (no free serving volume)")
+		m.notes = append(m.notes, "tail coverage: no stop ("+t.coverStopVol+" no longer free and serving after its reads)")
 	}
 	return GenOp{}, false
 }
@@ -1944,6 +1968,13 @@ type GenConfig struct {
 	// StoreMaster and StoreDir: the run's store (its weed master's host:port
 	// and the store's directory), the only one whose samples stop it.
 	StoreMaster, StoreDir string
+	// WorkspaceMaxClockSkew: the master's --workspace-max-clock-skew (the
+	// scenario's workspace_max_clock_skew, a v3_gen_run param or var): a seen
+	// lease lapse counts only once this much has passed since its sighting
+	// (leaseSettle). 0: no margin. Read from the config, not from the
+	// run_header record: the generator reads past every record before its
+	// own gen_header, and run_header precedes it.
+	WorkspaceMaxClockSkew time.Duration
 
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -1973,7 +2004,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
 	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop,
-		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir}
+		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, skewNs: cfg.WorkspaceMaxClockSkew.Nanoseconds()}
 	if math.IsNaN(cfg.StoreFloorDiskGiB) || math.IsInf(cfg.StoreFloorDiskGiB, 0) || cfg.StoreFloorDiskGiB < 0 {
 		return nil, fmt.Errorf("generator: store floor %v GiB is not a finite number of 0 or more", cfg.StoreFloorDiskGiB)
 	}

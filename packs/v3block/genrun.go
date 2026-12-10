@@ -212,6 +212,15 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	// The run's store: its samples, and only its, stop the run.
 	cfg.StoreMaster = strings.TrimSpace(opParam(act, actx, "weed_master"))
 	cfg.StoreDir = strings.TrimSpace(opParam(act, actx, "store_dir"))
+	// The lease-lapse margin (leaseSettle): the scenario's skew, as the
+	// master was started with it.
+	if v := strings.TrimSpace(opParam(act, actx, "workspace_max_clock_skew")); v != "" && !strings.Contains(v, "{{") {
+		d, perr := time.ParseDuration(v)
+		if perr != nil || d < 0 {
+			return cfg, fmt.Errorf("v3_gen_run: workspace_max_clock_skew %q is not a duration of 0 or more", v)
+		}
+		cfg.WorkspaceMaxClockSkew = d
+	}
 	if v := strings.TrimSpace(opParam(act, actx, "store_unread_stop")); v != "" {
 		k, perr := strconv.Atoi(v)
 		if perr != nil || k < 0 {
