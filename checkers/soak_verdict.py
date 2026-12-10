@@ -75,10 +75,9 @@ Validity conditions (the soak model's text, then how it is read here):
           for a standalone snapdel.free layout_busy, an earlier successful
           delete with no observed list-advance explains the busy answer
           when first-observation placement proves it did not take effect.
-          Count it as intent pending. An observed advance since the last
-          successful delete makes it stuck, FAIL if the row says so, else
-          UNKNOWN. Without the prior delete or a readable listing, use the
-          ordinary busy rule below. A restarted holder with dirty data may
+          Count it as intent pending. A counted list-advance shows the
+          consumer ran, and the ordinary busy rule decides. Use that rule
+          also without the prior delete or a readable listing. A restarted holder with dirty data may
           wait for a cut attempt or one maintenance interval before cleaning.
           Otherwise layout_busy / queue_full only once the same operation settles
           them (BUSY_CODES: a busy answer is inside only when a later ok
@@ -969,7 +968,7 @@ def busy_delete_intent(records, invoke_seq, complete_seq):
         return None
 
     # The counters are cumulative within one holder process. A value already
-    # seen before the previous delete does not show that its slot was freed.
+    # seen before the previous delete does not establish that the consumer ran after it.
     seen = {}
     for r in records:
         if r['seq'] >= complete_seq:
@@ -987,7 +986,8 @@ def busy_delete_intent(records, invoke_seq, complete_seq):
             process = holder['process_id']
             previous = seen.get(process, 0)
             if r['seq'] > prior and n > previous:
-                return 'stuck'
+                # One list-advance can consume a page without freeing the slot.
+                return None
             seen[process] = max(previous, n)
     placement = hc.resolve_unknown(records, ops, inv, comp, (), set())[-1]
     return 'pending' if placement == 'did not' else None
@@ -1120,9 +1120,6 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
                 counts['inside'] += 1
                 intent_pending += 1
                 continue
-            if intent == 'stuck':
-                got = 'fail' if row.get('stuck_fail') else 'unknown'
-                why = 'L2 stuck intent: holder list-advance was counted after the previous successful delete'
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue

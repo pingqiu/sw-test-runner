@@ -1661,12 +1661,14 @@ class V2Composed(unittest.TestCase):
 
 
 class V2EnvBounds(unittest.TestCase):
-    def test_4d_v01_busy_delete_distinguishes_pending_and_stuck(self):
+    def test_4d_v01_busy_delete_requires_pending_intent_evidence(self):
         # Soak 4d v01: prior delete 16073, busy reply 18024, listing 18211.
         for case, prior, old_advances, advances, listing, row, want in (
                 ('pending', True, 0, 0, ['v01-s13'], 'snapdel.free', 'pending'),
                 ('old advance counted again', True, 1, 1, ['v01-s13'], 'snapdel.free', 'pending'),
-                ('list advanced', True, 0, 1, ['v01-s13'], 'snapdel.free', 'stuck'),
+                ('list advanced', True, 0, 1, ['v01-s13'], 'snapdel.free', 'ordinary'),
+                ('list advanced then same delete settles', True, 0, 1, ['v01-s13'], 'snapdel.free', 'settled'),
+                ('name missing from first readable listing', True, 0, 0, [], 'snapdel.free', 'ordinary'),
                 ('no prior delete', False, 0, 0, ['v01-s13'], 'snapdel.free', 'old'),
                 ('no readable listing', True, 0, 0, None, 'snapdel.free', 'old'),
                 ('explicit reissue row', True, 0, 0, ['v01-s13'], 'snapdel.intent_pending', 'old')):
@@ -1694,6 +1696,9 @@ class V2EnvBounds(unittest.TestCase):
                 r.obs('observe', 1845, {'show_error': {'code': 'unavailable'}}, volume='v01')
                 if listing is not None:
                     r.obs('observe', 1846, {'snapshots': listing}, volume='v01')
+                if want == 'settled':
+                    r.op('snapshot_delete', 'v01', {'name': 'v01-s13', 'via': 'holder'}, 'ok', {}, 1847,
+                         opname='SnapshotRemoval.DeleteSnap', row=row)
                 v = r.judge()
                 v2 = v['conditions']['V2']
                 if want == 'pending':
@@ -1701,8 +1706,10 @@ class V2EnvBounds(unittest.TestCase):
                     self.assertEqual(v2['row_unknowns'], [], text(v))
                 else:
                     self.assertEqual(v2.get('busy_intent_pending', 0), 0, text(v))
-                    self.assertIn('L2 stuck intent', ' '.join(v2['row_unknowns']))
-                    self.assertIn('list-advance' if want == 'stuck' else 'never cleared', ' '.join(v2['row_unknowns']))
+                    if want == 'settled':
+                        self.assertEqual(v2['row_unknowns'], [], text(v))
+                    else:
+                        self.assertIn('L2 stuck intent: never cleared', ' '.join(v2['row_unknowns']))
 
     def test_green_layout_busy_within_its_bound_is_inside(self):
         r = Run()
