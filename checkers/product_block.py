@@ -122,6 +122,11 @@ NOT_FOUND = 'volume_not_found'
 
 
 _restore_refusal_code = None
+# The (verb, code) pairs whose unknown answer the product description places
+# by the first observation of the volume after it (outcomes.json rows with
+# "placement": "first_observation"): each row's cite shows the operation can
+# take no effect after it answered.
+_first_observation = set()
 
 
 def replay_refusals(recs):
@@ -1403,12 +1408,15 @@ def bind_product_dir(product_dir):
     global _actions, _restore_refusal_code
     _actions = {}
     _restore_refusal_code = None
+    _first_observation.clear()
     po = os.path.join(product_dir, 'outcomes.json')
     if os.path.exists(po):
         with open(po, encoding='utf-8') as fh:
             for r in json.load(fh).get('rows', []):
                 if r.get('action') == 'restore' and r.get('code') == 'restore_source_not_own' and r.get('outcome') == 'refused':
                     _restore_refusal_code = r['code']
+                if r.get('placement') == 'first_observation' and r.get('outcome') == 'unknown':
+                    _first_observation.add((r['action'], r['code']))
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
         raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)
@@ -3024,6 +3032,24 @@ def place_by_next(verb, base, obs, recs=()):
     is not recorded. `recs`, the history, says whether the loop is on."""
     case, why = head_case(base, obs, loop_on(recs))
     return case, (None if case is None else place_case(verb, case)), why
+
+
+def placed_by_first_observation(inv, comp):
+    """Whether an unknown answer is placed by the first observation of its
+    volume after it, healthy point or not: its verb and typed code are a
+    first_observation row of the description (outcomes.json: a snapshot
+    delete answered layout_busy; the row's cite, at its product commit,
+    shows the operation's id is fresh, never sent again, and nothing else
+    runs a stalled delete, so it takes no effect after its answer), and its
+    invoke carries no request id (one the runner could send again). There
+    the placement can only be 'did not'."""
+    if comp is None or comp.get('outcome') != 'unknown':
+        return False
+    code = (comp.get('result') or {}).get('code')
+    args = inv.get('args') or {}
+    if any(k in args for k in ('request', 'request_id')):
+        return False
+    return (inv.get('verb'), code) in _first_observation
 
 
 def place_snapshot_delete(name, base, obs):

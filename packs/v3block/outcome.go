@@ -77,6 +77,13 @@ type outcomeRow struct {
 	// an answer there is a finding to report, never a known environment
 	// answer. It does not change how the row decides.
 	NoEmitter string `json:"no_emitter,omitempty"`
+	// Placement, on an unknown row, is how the history checker places the
+	// answer: "first_observation" says its cite shows the operation takes
+	// no effect after it answered (its id fresh and never sent again,
+	// nothing else runs it), so the first observation of the volume after
+	// it places it, healthy point or not (checkers/product_block.py
+	// placed_by_first_observation). Empty: the healthy-point rule.
+	Placement string `json:"placement,omitempty"`
 	// effective is the outcome the row decides with (set at load).
 	effective string
 }
@@ -189,6 +196,8 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 			return t, fmt.Errorf("%s: message_contains narrows a refusal only", at)
 		case r.Exit != nil && r.Outcome == "unknown":
 			return t, fmt.Errorf("%s: exit narrows a refusal only", at)
+		case r.Placement != "" && (r.Placement != "first_observation" || r.Outcome != "unknown"):
+			return t, fmt.Errorf("%s: placement %q: only first_observation, on an unknown row", at, r.Placement)
 		case (r.Effect != nil) != (r.Outcome == "refused_effect"):
 			return t, fmt.Errorf("%s: an effect exactly when the outcome is refused_effect", at)
 		case r.Effect != nil && (r.Effect.Part == "" || len(r.Effect.To) == 0):
