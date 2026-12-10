@@ -125,11 +125,14 @@ func TestLeaseMarginThroughTheRealFeed(t *testing.T) {
 	if g.m.vols["g1"].leaseLapsed {
 		t.Fatal("through the real feed, the lapse counts at its first sighting")
 	}
-	time.Sleep(10 * time.Millisecond)
-	g.m.skewNs = int64(5 * time.Millisecond) // shrink the margin to the test's own clock
-	obs(tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: map[string]any{"healthy": true}})
-	if err := g.Feed(h); err != nil {
-		t.Fatal(err)
+	// Shrink the margin to the history's own clock (it stamps mono_ns) and
+	// write later records until it has passed (bounded).
+	g.m.skewNs = 1
+	for i := 0; i < 1000 && !g.m.vols["g1"].leaseLapsed; i++ {
+		obs(tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: map[string]any{"healthy": true}})
+		if err := g.Feed(h); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if !g.m.vols["g1"].leaseLapsed {
 		t.Fatal("through the real feed, the lapse does not count once the margin has passed")
