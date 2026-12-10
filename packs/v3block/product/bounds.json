@@ -895,7 +895,27 @@
     "basis": "unmeasured"
   },
   {
-    "id": "declared.go: faultDeviceReconnectWindow time.Duration(seconds) * time.Second",
+    "id": "declared.go: faultKilledTargetDetect 1 * time.Second",
+    "value": "1s",
+    "basis": "measured: 28ms at soak 4d write 136972 kill after its invoke (one record), run soak-4d"
+  },
+  {
+    "id": "declared.go: faultKilledTargetDetect 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: faultKilledTargetDetect 6 * time.Second",
+    "value": "6s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: killedTargetWindow const maxSeconds",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: killedTargetWindow time.Duration(n) * time.Second",
     "value": "derived",
     "basis": "param: ctrl_loss_tmo"
   },

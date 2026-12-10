@@ -56,7 +56,14 @@ var genOutage, genOutageOK = readOutageFacts(checksJSON)
 // documented guest connect's ctrl_loss_tmo, actions.json guest.connect
 // default, minus the heal's wait: checks.json recovery regrant +
 // start_wait), the barrier (regrant) and the fail-safe above both (by 60 s:
-// m0-own.sh cut requires fail-safe > max cut + barrier).
+// m0-own.sh cut requires fail-safe > max cut + barrier). The span is a
+// lower-side bound: the kernel removes the controller no earlier than
+// ctrl_loss_tmo after it lost the target (N x reconnect_delay, N =
+// ceil(ctrl_loss_tmo / reconnect_delay)), so the detection, per-attempt and
+// runner overheads of the upper-side window (declared.go
+// killedTargetWindow) are left out: each only lengthens the time to the
+// removal. The declared ctrl_loss_tmo is the kernel's: the attach's
+// readback fails the run on any mismatch.
 type netCutFacts struct{ spanSeconds, barrierSeconds, failsafeSeconds, servingSeconds int }
 
 func readNetCutFacts(checks, desc []byte) (netCutFacts, bool) {

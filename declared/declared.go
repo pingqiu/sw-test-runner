@@ -1071,9 +1071,10 @@ type Executor struct {
 	Compute func(config map[string]string) (vals, why map[string]string)
 	// OpDeadline, when set, replaces a step kind's runner deadline (tests).
 	OpDeadline func(declared time.Duration) time.Duration
-	// DeviceReconnectWindow supplies a reconnect floor for a device step.
-	// Zero retains the ordinary I/O and cleanup bounds.
-	DeviceReconnectWindow func(*tr.ActionContext, tr.Action) (time.Duration, error)
+	// DeviceReconnectWindow supplies a reconnect floor for a device step,
+	// and the terms it was derived from (recorded with the step's I/O as
+	// reconnect_window). Zero retains the ordinary I/O and cleanup bounds.
+	DeviceReconnectWindow func(*tr.ActionContext, tr.Action) (time.Duration, map[string]any, error)
 	// Process resolves a process param: the process's record as a subject,
 	// or why the runner knows no such process (the operation is refused).
 	Process func(ctx context.Context, actx *tr.ActionContext, act tr.Action, node Runner, name string) (Subject, string)
@@ -1126,6 +1127,7 @@ type scope struct {
 	unresolved      map[string]string
 	procName        string
 	reconnectWindow time.Duration
+	reconnectTerms  map[string]any
 	// fatal: a probe found the run's evidence configuration broken; the
 	// action fails the run after its record.
 	fatal string
