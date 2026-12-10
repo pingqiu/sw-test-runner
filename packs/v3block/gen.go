@@ -92,7 +92,10 @@ import (
 // latest master restart (master_answering clears every sighting: the restart
 // re-arms the lease) and once the run's clock-skew margin has passed since
 // it on the runner's monotonic clock (leaseSettle).
-const GenVersion = "m1-gen/17"
+// m1-gen/18: the coverage tail owes a restore from a kept snapshot and a stop
+// when the run answered none ok, and waits out the skew margin before its
+// delete of a stopped volume (tailCover, tailLeaseLooks).
+const GenVersion = "m1-gen/18"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -111,7 +114,8 @@ const GenVersion = "m1-gen/17"
 // before: a spare draws nothing). m2-gen/14: as m1-gen/13. m2-gen/15: as
 // m1-gen/14. m2-gen/16: as m1-gen/15. m2-gen/17: as m1-gen/16. m2-gen/18:
 // as m1-gen/17.
-const GenVersionFaults = "m2-gen/18"
+// m2-gen/19: as m1-gen/18.
+const GenVersionFaults = "m2-gen/19"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -336,6 +340,9 @@ const leaseObserveEvery = 10
 // blockModel is the block product's randomrun.Model. Its zero value is a
 // Driver (replay needs no state).
 type blockModel struct {
+	// coverRestored, coverStopped: an ordinary restore, an ordinary stop
+	// answered ok in this run (the tail owes one of each otherwise).
+	coverRestored, coverStopped bool
 	// lastMono: the latest record's mono_ns the model read; skewNs: the run
 	// header's workspace_max_clock_skew_ns (0 until read: no margin, a sighting
 	// counts at once, as before the rule).
@@ -423,6 +430,12 @@ type tailState struct {
 	observe  []string // volumes to observe next
 	deleted  []string // volumes the tail deleted
 	stoppedC string   // the stopped candidate observed for its lease
+	// looks: the tail's lease observations of stoppedC while its sighting
+	// waits out the skew margin (tailLeaseLooks at most).
+	looks int
+	// cover: the coverage steps (one restore, one stop) the run still owes
+	// C2/C3 and C7, once each: 0 to do, 1 snapshot taken for the restore, 2 done.
+	coverRestore, coverStop int
 	// The volumes out of the run (unknown) with acknowledged content: each
 	// observed, and read when that observation shows it still serving.
 	outInit  bool
@@ -1121,8 +1134,10 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// The target's first attach, forced soon, while the source serves.
 		m.due = append(m.due, forced(op("v3_op_attach", t.name, "host", strconv.Itoa(placementHost)), "pair-attach"))
 		v.targets[o.Params["snapshot"]] = t.name
+		m.coverRestored = true
 	case "v3_op_stop":
 		v.state, v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = stStopped, false, 0, m.drawn
+		m.coverStopped = true
 	case "v3_op_move":
 		v.state, v.host, v.moved = stMoved, 1-v.host, true
 	case "v3_op_delete":
@@ -1458,6 +1473,63 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 	}
 }
 
+// tailLeaseLooks bounds the tail's lease observations of its stopped
+// candidate while its expired sighting waits out the run's skew margin.
+const tailLeaseLooks = 60
+
+// tailCover is the tail's coverage steps, before its deletes: when the run
+// answered no ordinary restore ok, one restore from a kept snapshot (a
+// snapshot taken first when the source has none free) into an unborn name,
+// its pair windows then run as any restore's (C2, C3); when the run
+// answered no ordinary stop ok, one stop of a free serving volume, which the
+// tail's delete stages then delete once its lease lapse counts (C7). Each
+// once; a step with no candidate is skipped (the coverage note names it).
+func (m *blockModel) tailCover() (GenOp, bool) {
+	t := &m.tail
+	serving := func(v *genVol) bool {
+		return v.state == stServing && !v.fenced && !v.killed && v.unresolved == 0 && !m.held(v)
+	}
+	if !m.coverRestored && t.coverRestore < 2 {
+		unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
+		src := m.firstName(func(v *genVol) bool { return serving(v) && v.source == "" && !m.probeSource(v) })
+		if unborn == "" || src == "" {
+			t.coverRestore = 2
+			m.notes = append(m.notes, "tail coverage: no restore (no unborn name or no free serving source)")
+		} else {
+			v := m.vols[src]
+			for _, s := range v.snaps {
+				if m.snapFree(v, s) {
+					t.coverRestore = 2
+					o := op("v3_op_restore", src, "snapshot", s, "target_volume", unborn)
+					o = m.row(o, m.ordinaryRow(o))
+					o.Forced = "tail"
+					return o, true
+				}
+			}
+			if t.coverRestore == 0 && len(v.snaps) < MaxSnapshots {
+				t.coverRestore = 1
+				o := op("v3_op_snapshot", src, "name", fmt.Sprintf("%s-s%d", src, v.snapSeq+1))
+				o = m.row(o, m.ordinaryRow(o))
+				o.Forced = "tail"
+				return o, true
+			}
+			t.coverRestore = 2
+			m.notes = append(m.notes, "tail coverage: no restore (no free snapshot on "+src+")")
+		}
+	}
+	if !m.coverStopped && t.coverStop == 0 {
+		t.coverStop = 1
+		if n := m.firstName(func(v *genVol) bool { return serving(v) && m.free(v) && v.source == "" && !m.probeSource(v) }); n != "" {
+			o := op("v3_op_stop", n)
+			o = m.row(o, m.ordinaryRow(o))
+			o.Forced = "tail"
+			return o, true
+		}
+		m.notes = append(m.notes, "tail coverage: no stop (no free serving volume)")
+	}
+	return GenOp{}, false
+}
+
 // VerbHealthyRecord is the healthy record's verb (randomrun's contract).
 const VerbHealthyRecord = randomrun.VerbHealthy
 
@@ -1530,6 +1602,9 @@ func (m *blockModel) Tail() (GenOp, bool) {
 	if o, ok := m.probeLeaseLook(); ok {
 		return o, true
 	}
+	if o, ok := m.tailCover(); ok {
+		return o, true
+	}
 	for {
 		switch t.stage {
 		case 0:
@@ -1553,8 +1628,16 @@ func (m *blockModel) Tail() (GenOp, bool) {
 				return withRow(m.Observe(n), "observe.tail"), true
 			}
 		case 2:
+			// The sighting counts only once the skew margin has passed since
+			// it (leaseSettle): observe again until it does, at most
+			// tailLeaseLooks times, then delete.
+			v := m.vols[t.stoppedC]
+			if v.state == stStopped && !v.leaseLapsed && t.looks < tailLeaseLooks {
+				t.looks++
+				return withRow(m.Observe(v.name), "observe.tail"), true
+			}
 			t.stage = 3
-			if v := m.vols[t.stoppedC]; v.state == stStopped && v.leaseLapsed {
+			if v.state == stStopped && v.leaseLapsed {
 				t.deleted = append(t.deleted, v.name)
 				return withRow(op("v3_op_delete", v.name), "tail.delete"), true
 			}
