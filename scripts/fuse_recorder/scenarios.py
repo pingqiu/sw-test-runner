@@ -473,11 +473,12 @@ def fc12_case(r, mode, arm, path):
     a_alive = True
     for k in range(r.p['fc12_records']):
         if a_alive and arm == 'handover' and k == 1:
-            if rec.handover('A').ok:
-                rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
-                fc12_record(r, 'B', ob)
-                rec.do('A', 'fsync', handle=r.h(oa))
-                continue
+            if not rec.handover('A').ok:
+                break                      # not the arm: the case stops (the checker calls it no case)
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
+            fc12_record(r, 'B', ob)
+            rec.do('A', 'fsync', handle=r.h(oa))
+            continue
         if a_alive and arm in ('kill', 'cut') and k == r.p['fc12_fault_at']:
             rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE)
             if arm == 'kill':

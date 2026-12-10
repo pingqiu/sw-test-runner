@@ -1143,8 +1143,48 @@ def fc12_cases(h):
                 if len(kinds) > 1:
                     continue
                 arm = kinds.pop() if kinds else 'clean'
-                out.append((arm, FC12_MODES[frozenset(fa)], path, a, b, old, g, {o.seq for o in acts if o.verb != 'handover'}))
+                miss = fc12_arm_miss(h, arm, acts, a, b)
+                out.append((arm, FC12_MODES[frozenset(fa)], path, a, b, old, g, {o.seq for o in acts if o.verb != 'handover'}, miss))
     return out
+
+
+def fc12_arm_miss(h, arm, acts, a, b):
+    """Why the case is not its arm as FUSE-JUDGE r6 writes it, or None. A
+    record of a kill, cut or handover is not enough; the arm's own order must
+    hold. handover: ok; after it the handed-over mount has a completed write,
+    and the other mount a write whose fsync is ok, wholly between that write's
+    completion and the invocation of the first mount's next fsync. kill:
+    invoked after an fsync of the killed mount was invoked and before it
+    completed. cut: an fsync of the cut mount invoked between the cut's ok and
+    the uncut's invocation."""
+    if arm == 'clean':
+        return None
+    act = acts[0]
+    mine, other = (a, b) if a['open'].client == act.client else (b, a)
+    fsyncs = [o for o in mine['ops'] if o.verb == 'fsync']
+    if arm == 'handover':
+        if not act.ok:
+            return 'the handover did not complete ok'
+        w = next((o for o in mine['ops'] if o.verb == 'write' and before(act, o)), None)
+        if w is None or not w.ok:
+            return 'no completed write of %s after the handover' % act.client
+        f = next((o for o in fsyncs if w.t0 < o.t0), None)
+        if f is None:
+            return 'no fsync of %s after its write after the handover' % act.client
+        recs = fc12_records(other)
+        if not any(wb.t0 > w.t1 and fb is not None and fb.ok and fb.t1 < f.t0 for wb, fb in recs):
+            return 'no record of the other mount acknowledged between the write of %s and its fsync' % act.client
+        return None
+    if arm == 'kill':
+        if any(f.t0 < act.t0 and (f.t1 is None or act.t0 < f.t1) for f in fsyncs):
+            return None
+        return 'the kill is not across an fsync of %s' % act.client
+    uncut = next((o for o in h.ops if o.verb == 'uncut' and o.client == act.client and o.t0 > act.t0), None)
+    if not act.ok or uncut is None:
+        return 'the cut did not complete ok or has no uncut'
+    if any(act.t1 < f.t0 < uncut.t0 for f in fsyncs):
+        return None
+    return 'no fsync of %s invoked inside the cut' % act.client
 
 
 def fc12(h):
@@ -1156,8 +1196,11 @@ def fc12(h):
     or absent, and the file is the old content followed by records and
     nothing else. Judged per arm and per mode; the row is the worst."""
     rows = {'%s %s' % k: Row(h) for k in FC12_ARMS}
-    for arm, mode, path, a, b, old, g, named in fc12_cases(h):
+    for arm, mode, path, a, b, old, g, named, miss in fc12_cases(h):
         r, name = rows['%s %s' % (arm, mode)], 'FC12 %s %s %s' % (arm, mode, path)
+        if miss:
+            r.unknown('%s: not a case of the arm: %s' % (name, miss))
+            continue
         if h.filer_unanswered(g):
             r.unknown('%s: an operation of a handle pending, or no answered filer_get after both handles' % name)
             continue

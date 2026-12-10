@@ -116,7 +116,7 @@ class Recorder(unittest.TestCase):
 
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
         want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
-                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN', 'FC12': 'PASS'}
+                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN'}
         out, every = {}, []
         for row in sc.ROWS:
             shutil.rmtree(self.root)
@@ -124,7 +124,8 @@ class Recorder(unittest.TestCase):
             lines = self.record([row], out=os.path.join(self.out, row))
             every += [json.loads(x) for x in lines]
             out[row] = fm.check(lines, [row])[row]
-        self.assertEqual({k: v['verdict'] for k, v in out.items()}, want, json.dumps(out, indent=1)[:4000])
+        # FC12 is checked arm by arm below
+        self.assertEqual({k: v['verdict'] for k, v in out.items() if k != 'FC12'}, want, json.dumps(out, indent=1)[:4000])
         for row in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9', 'FC10'):
             self.assertFalse(any('not exercised' in f or 'unreadable' in f for f in out[row]['findings']), (row, out[row]))
         self.assertIn('2 of the two closes ok', ' '.join(out['FC2']['findings']))
@@ -148,12 +149,19 @@ class Recorder(unittest.TestCase):
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual(out['FC10']['cases'], 4)
-        # FC12: on one local directory O_APPEND writes land at the end, so every arm in every mode passes; the
-        # handover and the kill are recorded (the fake applies neither), and the kill's case is judged as its arm
-        self.assertEqual(out['FC12']['cases'], 12)
-        self.assertEqual({k: v['verdict'] for k, v in out['FC12']['by_arm'].items()},
-                         {'%s %s' % (a, m): 'PASS' for m in ('default', 'concurrentWriteMerge', 'dlm')
-                          for a in ('clean', 'kill', 'cut', 'handover')})
+        # FC12: on one local directory O_APPEND writes land at the end, so clean, cut and handover pass in every mode
+        # (the fake applies no fault and no handover; their records keep the arm's order). The kill arm needs the
+        # kill invoked before A's fsync completed: a local fsync may answer first, and then the case is no case of
+        # the arm, never a PASS of it.
+        by = {k: v['verdict'] for k, v in out['FC12']['by_arm'].items()}
+        for m in ('default', 'concurrentWriteMerge', 'dlm'):
+            for a in ('clean', 'cut', 'handover'):
+                self.assertEqual(by['%s %s' % (a, m)], 'PASS', out['FC12'])
+            self.assertIn(by['kill %s' % m], ('PASS', 'UNKNOWN'), out['FC12'])
+            if by['kill %s' % m] == 'UNKNOWN':
+                self.assertTrue(any('the kill is not across an fsync' in f
+                                    for f in out['FC12']['by_arm']['kill %s' % m]['findings']), out['FC12'])
+        self.assertIn(out['FC12']['verdict'], ('PASS', 'UNKNOWN'), out['FC12'])
         self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']

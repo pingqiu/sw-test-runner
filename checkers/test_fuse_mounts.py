@@ -1397,7 +1397,8 @@ class Reader(Case):
 
 # ---- FC-12 (FUSE-JUDGE r6): appends of two mounts through O_APPEND handles ----
 
-def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_opens_late=False):
+def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_opens_late=False, handover_ok=True,
+              a_fsyncs_first=False, across=True):
     """A and B append to /fc12/f, which A created with tag A:1. Two records
     each, A then B. kill and cut: A's second record's fsync is across the
     fault and fails; after a kill A writes no more. handover: after A's first
@@ -1425,12 +1426,27 @@ def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_op
     if b_opens_late:
         h.op('B', 'open', result={'handle': hb}, path=path, flags=['wr', 'append'])
     rec('B', hb, 'B:1')
-    if arm == 'handover':
+    if arm == 'handover' and not handover_ok:
+        h.op('A', 'handover', 'fail', weed_commit='e9261c42cc7a')
+        rec('A', ha, 'A:3')
+        rec('B', hb, 'B:2')
+    elif arm == 'handover' and a_fsyncs_first:
+        h.op('A', 'handover', weed_commit='e9261c42cc7a')
+        rec('A', ha, 'A:3')
+        rec('B', hb, 'B:2')
+    elif arm == 'handover':
         h.op('A', 'handover', weed_commit='e9261c42cc7a')
         h.write('A', ha, 'A:3')
         rec('B', hb, 'B:2')
         h.op('A', 'fsync', 'fail' if fail_fsync == 'A:3' else 'ok', handle=ha)
         written.insert(len(written) - 1, 'A:3')
+    elif arm in ('kill', 'cut') and not across:
+        # the fault across nothing: every fsync of A completed before the kill, or none inside the cut
+        rec('A', ha, 'A:3')
+        h.op('A', arm)
+        if arm == 'cut':
+            h.op('A', 'uncut')
+        rec('B', hb, 'B:2')
     elif arm in ('kill', 'cut'):
         h.write('A', ha, 'A:3')
         if arm == 'cut':
@@ -1505,6 +1521,19 @@ class FC12(Case):
         self.arm(fc12_case(arm='handover'), 'handover default', 'PASS')
         self.arm(fc12_case(arm='handover', fail_fsync='A:3', place=['A:2', 'B:1', 'B:2']), 'handover default', 'FAIL',
                  'an fsync failed')
+
+    def test_a_handover_that_failed_is_no_case_of_the_arm(self):
+        self.arm(fc12_case(arm='handover', handover_ok=False), 'handover default', 'UNKNOWN', 'the handover did not complete ok')
+
+    def test_a_handover_without_the_rows_order_is_no_case(self):
+        self.arm(fc12_case(arm='handover', a_fsyncs_first=True), 'handover default', 'UNKNOWN',
+                 'no record of the other mount acknowledged between')
+
+    def test_a_kill_across_no_fsync_is_no_case(self):
+        self.arm(fc12_case(arm='kill', across=False), 'kill default', 'UNKNOWN', 'the kill is not across an fsync')
+
+    def test_a_cut_with_no_fsync_inside_is_no_case(self):
+        self.arm(fc12_case(arm='cut', across=False), 'cut default', 'UNKNOWN', 'no fsync of A invoked inside the cut')
 
     def test_opens_not_both_before_the_writes_is_no_case(self):
         self.verdict(fc12_case(b_opens_late=True), 'FC12', 'UNKNOWN', 'not exercised')
