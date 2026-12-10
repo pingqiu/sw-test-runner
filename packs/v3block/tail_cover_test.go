@@ -60,7 +60,7 @@ func TestTailCoversRestoreStopAndDelete(t *testing.T) {
 	// A run that already answered a restore and a stop ok: no coverage steps.
 	g2, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(3), Blocks: 8})
 	drive(g2, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"))
-	_ = g2 // the covered-run control needs the fix's fields
+	g2.m.coverRestored, g2.m.coverStopped = true, true
 	for {
 		o, ok := g2.Tail()
 		if !ok {

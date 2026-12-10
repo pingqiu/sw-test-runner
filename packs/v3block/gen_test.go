@@ -1417,6 +1417,9 @@ func TestCoverageTailDeletesObservesAndProbesADeletedName(t *testing.T) {
 	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(5), Blocks: 8})
 	drive(g, op("v3_op_create", "g1"), op("v3_op_create", "g2"), op("v3_op_attach", "g2", "host", "0"), op("v3_op_stop", "g2"),
 		op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"))
+	// The run answered no restore: the tail's coverage steps (tailCover,
+	// TestTailCoversRestoreStopAndDelete) are not this test's subject.
+	g.m.coverRestored = true
 	var got []string
 	for {
 		o, ok := g.Tail()
@@ -1439,6 +1442,7 @@ func TestCoverageTailDeletesObservesAndProbesADeletedName(t *testing.T) {
 	// not deleted; nothing deleted, no create probe.
 	g, _ = NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(2), Blocks: 8})
 	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_stop", "g1"))
+	g.m.coverRestored = true
 	got = nil
 	for {
 		o, ok := g.Tail()
@@ -1451,7 +1455,10 @@ func TestCoverageTailDeletesObservesAndProbesADeletedName(t *testing.T) {
 			g.m.Observed(leaseRec(o.Volume, "revoking"))
 		}
 	}
-	if !slices.Equal(got, []string{"v3_op_observe g1"}) {
+	// The tail observes the stopped volume until its lease lapse counts, at
+	// most tailLeaseLooks + 1 times; the lease stays live here, so it deletes
+	// nothing and probes no create.
+	if len(got) != tailLeaseLooks+1 || slices.ContainsFunc(got, func(s string) bool { return s != "v3_op_observe g1" }) {
 		t.Fatalf("tail with the lease live: %q", got)
 	}
 	// Coverage names the ordinary actions that never ran.
