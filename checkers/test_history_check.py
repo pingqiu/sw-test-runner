@@ -4069,8 +4069,8 @@ class AcrossMasterRestart(unittest.TestCase):
     E = 1795836866594534158   # the expiry before it
     S = 10**9
 
-    def text(self, state, expiry, validity, holder='r1@1', ack='r1@1 HEAD generation 14'):
-        return ['volume: v0 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: 1', 'lease state: %s' % state,
+    def text(self, state, expiry, validity, holder='r1@1', ack='r1@1 HEAD generation 14', epoch=1):
+        return ['volume: v0 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: %d' % epoch, 'lease state: %s' % state,
                 'holder: %s (logical replica)' % holder, 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
                 'recorded ACK: %s' % ack, 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']
 
@@ -4132,8 +4132,36 @@ class AcrossMasterRestart(unittest.TestCase):
         self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, ack='r1@1 HEAD generation 15')))
         self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, holder='r2@2')))
 
-    def test_red_expired_to_granted_across_a_restart_is_a_change(self):
-        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0)))
+    # The C5 background form r0.1, rule 2 (supersedes the earlier ruling for an expiry inside the
+    # restart's window only): a master restart re-arms every lease to its start + TTL
+    # (core/authority/authority.go:330-336), and the printed word is derived (granted while validity is
+    # left, cmd/sw-block/workspace_show.go:54-58), so a run-out lease reads granted for up to 30 s after
+    # a restart. Soak 4a's ten pairs: a detached volume, one restart between, the later expiry W + 29.93 s.
+    def test_red_expired_to_granted_inside_the_restarts_window_is_no_change(self):
+        self.assertEqual(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0), (1, []))
+        self.assertEqual(self.pair(self.W + 29930 * 10**6, ('expired', 'granted'), bvalid=0), (1, []))   # 4a's seq 93628 / 93781
+        self.assertEqual(self.pair(self.W + 32 * self.S, ('expired', 'granted'), bvalid=0), (1, []))     # the window's end itself
+
+    def test_expired_to_granted_past_the_window_or_with_no_restart_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 33 * self.S, ('expired', 'granted'), bvalid=0)))
+        self.assertTrue(self.changed(self.pair(self.W + 32 * self.S + 1, ('expired', 'granted'), bvalid=0)))
+        self.assertTrue(self.changed(self.pair(self.W - self.S, ('expired', 'granted'), bvalid=0)))      # before the restart
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), restart=False, bvalid=0)))
+
+    def test_expired_to_granted_with_another_holder_or_epoch_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0, holder='r2@1')))
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0, epoch=2)))
+
+    # 2c (r0.2): granted -> expired across a blockmaster restart with its wall time recorded, the later
+    # expiry within the restart's window [W, W + TTL + slack]: no change (4a's one pair: W + 29.93 s).
+    # It only accepts: anything else is today's rules, unchanged.
+    def test_red_granted_to_expired_inside_the_restarts_window_is_no_change(self):
+        self.assertEqual(self.pair(self.W + 29 * self.S, ('granted', 'expired')), (1, []))
+        self.assertEqual(self.pair(self.W + 32 * self.S, ('granted', 'expired')), (1, []))   # the window's end itself
+
+    def test_granted_to_expired_past_the_window_is_todays_rule_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 33 * self.S, ('granted', 'expired'))))
+        self.assertTrue(self.changed(self.pair(self.W + 32 * self.S + 1, ('granted', 'expired'))))
 
     def test_within_the_ceiling_with_or_without_a_step_is_no_change(self):
         for states in (('revoking', 'expired'), ('revoking', 'revoking'), ('expired', 'expired')):
@@ -8003,3 +8031,268 @@ class SnapshotDeleteTypedBusyFirstObservation(unittest.TestCase):
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
         self.assertIn('not resolved', self.text(v))
         self.assertNotIn('placed did not', self.text(v))
+
+
+def diag(position=7, activity=None):
+    """A whole head_diag (every compared field present and of its type): no snapshot."""
+    return {'claim_id': 'c1', 'activity': activity or {'kind': 'idle'}, 'position': position, 'current': None, 'snapshots': None}
+
+
+def mobs(pre, post, position=7, state='granted', activity=None):
+    """An observation's extra parts for the maintenance form: the holder's counters before and after HEAD, a
+    whole head_diag, no snapshot names, the workspace answer with its lease state."""
+    return {'workspace': {'exit': 0, 'text': ws_text(state=state)}, 'dirs': ['v1-0123abcd'], 'snapshots': [],
+            'holder_pre': pre, 'holder': post, 'chunk_stats': {'CutSeq': 3}, 'head_diag': diag(position, activity)}
+
+
+POOL = FILES + ['pool/0/1-a', 'pool/0/2-b']
+MAINT_LIMIT = 'which writer made each generation is not recorded'
+
+
+class C5BackgroundForm(unittest.TestCase):
+    """The C5 background form r0 (2026-12-10). Rule 1: a difference that is maintenance-shaped (only HEAD and
+    the listing changed; the generation rose with every other compared HEAD field equal; no name added and
+    names removed only under the cleaning prefix; one holder process with maintenance proven; the count
+    covered, inner <= rise <= inner + 1, every counted write in a maintenance cause, unknown_outcome
+    unmoved) is no change of the judged state: a baseline pair is counted with no finding, a refusal pair is
+    judged changed nothing, each with the limit printed. Rule 2 (r0.1, the restart's re-arm) is in
+    AcrossMasterRestart."""
+
+    BEFORE = mobs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+    AFTER = mobs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))   # clean-begin +1, clean-end +1
+
+    def c5(self, first, second, gen=(20, 22), files=(POOL, FILES), between=()):
+        # a refused write on v1 judged unchanged, then the baseline pair under test
+        steps = (('obs', 'v1', gen[0], files[0], first), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', gen[0], files[0], first)) \
+            + tuple(between) + (('obs', 'v1', gen[1], files[1], second),)
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def text(self, v):
+        return ' | '.join(str(x) for x in v['findings'])
+
+    def test_red_1_a_maintenance_shaped_baseline_pair_is_counted_not_unknown(self):
+        v = self.c5(self.BEFORE, self.AFTER)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('maintenance between observations: 1', self.text(v))
+        self.assertIn(MAINT_LIMIT, self.text(v))
+
+    # Soak 4a's seq 6386 record: the product past v1.0.0 adds Gen, ManifestBytes and Meta.Operation to each
+    # snapshot. The maintenance shape takes them (every v1.0.0 field still required) and compares by value.
+    SNAP_LATER = {'Dependents': None, 'Gen': 121, 'ManifestBytes': 104, 'Position': 337, 'Root': {'Hash': [7] * 32},
+                  'Meta': {'Class': '', 'CreatedNs': 1796824867703676592, 'ExpiresNs': 0, 'Labels': None,
+                           'Operation': {'epoch': 2, 'generation': 121, 'id': 'v1-v1-s8', 'sequence': 15}}}
+
+    def with_snap(self, o, snap):
+        o = copy.deepcopy(o)
+        o['head_diag']['snapshots'] = {'v1-s8': snap}
+        o['snapshots'] = ['v1-s8']
+        return o
+
+    def test_red_1b_a_later_products_snapshot_fields_are_taken(self):
+        v = self.c5(self.with_snap(self.BEFORE, self.SNAP_LATER), self.with_snap(self.AFTER, self.SNAP_LATER))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('maintenance between observations: 1', self.text(v))
+
+    def test_1c_a_snapshot_missing_a_v100_field_or_changed_stays_a_finding(self):
+        bare = {k: x for k, x in self.SNAP_LATER.items() if k != 'Root'}
+        v = self.c5(self.with_snap(self.BEFORE, bare), self.with_snap(self.AFTER, bare))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('not recorded whole', self.text(v))
+        moved = dict(self.SNAP_LATER, ManifestBytes=105)
+        v = self.c5(self.with_snap(self.BEFORE, self.SNAP_LATER), self.with_snap(self.AFTER, moved))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_2_the_position_changed_stays_a_finding(self):
+        v = self.c5(self.BEFORE, mobs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6), position=8))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_3_a_rise_of_inner_plus_two_is_not_covered(self):
+        v = self.c5(self.BEFORE, self.AFTER, gen=(20, 24))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('not covered', self.text(v))
+
+    def test_4_a_counted_write_in_another_cause_stays_unknown(self):
+        after = mobs(holder_rec(passes=2, clean=6, commit=3), holder_rec(passes=2, clean=6, commit=3))
+        v = self.c5(self.BEFORE, after, gen=(20, 23))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    def test_5_a_name_added_to_the_listing_stays_a_finding(self):
+        v = self.c5(self.BEFORE, self.AFTER, files=(POOL, FILES + ['pool/0/9-new']))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+
+    # The product the soak runs (faf420c1) cleans a fourth directory: unreachable list pages under lists/
+    # (chunkstore/clean_b.go:81-85, :129-130; layout/list_page.go:15 ListDir "lists").
+    def test_red_5b_a_pass_that_loses_a_list_page_is_shaped(self):
+        v = self.c5(self.BEFORE, self.AFTER, files=(FILES + ['lists/p-0001'], FILES))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('maintenance between observations: 1', self.text(v))
+
+    def test_5c_a_name_lost_outside_the_rows_prefixes_stays_a_finding(self):
+        v = self.c5(self.BEFORE, self.AFTER, files=(FILES + ['meta/x'], FILES))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertIn('outside', self.text(v))
+
+    def test_5d_clean_writes_with_no_pass_proven_are_not_shaped(self):
+        # clean-begin +1, clean-end +1 counted, but passes_ok and last_pass unmoved: no pass proven
+        # Another actor is proven (a holder cut: CutSeq 3 -> 4), so the pair reaches the shape check.
+        after = mobs(holder_rec(passes=1, clean=6), holder_rec(passes=1, clean=6))
+        after['chunk_stats'] = {'CutSeq': 4}
+        v = self.c5(self.BEFORE, after)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertNotIn('maintenance between observations', self.text(v))
+
+    def test_red_6_a_maintenance_shaped_refusal_pair_is_judged_unchanged(self):
+        steps = (('obs', 'v1', 20, POOL, self.BEFORE), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 22, FILES, self.AFTER))
+        v = hc.check(dump(history(*(BASE + steps))))['C5']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('1 of 1 refusal(s) judged', self.text(v))
+        self.assertIn(MAINT_LIMIT, self.text(v))
+
+    def test_6b_a_refusal_pair_with_another_operation_on_its_volume_is_not_judged_by_rule_1(self):
+        # A cut on v1 invoked while the refused write is in flight (so the pair stays valid): two actors in
+        # the pair, rule 1 does not lay the difference to maintenance.
+        steps = (('obs', 'v1', 20, POOL, self.BEFORE), ('write', 'v1', NEG, 'refused'), ('cut', 'v1', {'timeout_seconds': 60}, 'ok'),
+                 ('obs', 'v1', 22, FILES, self.AFTER))
+        recs = history(*(BASE + steps))
+        i = next(k for k, r in enumerate(recs) if r['kind'] == 'invoke' and r['verb'] == 'write')
+        recs[i:i + 4] = [recs[i], recs[i + 2], recs[i + 1], recs[i + 3]]   # write invoke, cut invoke, write complete, cut complete
+        renum = {}
+        for n, r in enumerate(recs):
+            renum[r['seq']] = r['seq'] = r['mono_ns'] = n + 1
+            if r['kind'] == 'observe':
+                r['from_mono_ns'] = n
+        for r in recs:
+            if 'of' in r:
+                r['of'] = renum.get(r['of'], r['of'])
+        v = hc.check(dump(recs))['C5']
+        self.assertIn('1 of 1 refusal(s) judged', self.text(v))
+        self.assertNotIn('changed nothing: maintenance', self.text(v))
+        self.assertNotIn('refusal pairs judged across maintenance', self.text(v))
+
+    def test_7_a_refusal_pair_with_no_maintenance_proven_is_as_today(self):
+        same = mobs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        steps = (('obs', 'v1', 20, FILES, same), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 22, FILES, same))
+        v = hc.check(dump(history(*(BASE + steps))))['C5']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn(MAINT_LIMIT, self.text(v))
+
+
+# The C5 background form r0.3, rule 3: a show that failed resolving its volume at the master never reached
+# the volume; such an observation recorded no state. Soak 4d's session volume: seq 18588 (readable: gen 573,
+# cp52-59), the snapshot cp60 (18590, ok), the retain (18598, unknown: not sent), seq 18643 (show_error
+# remote_unavailable, exit 75, "resolve --volume "sv" at the master: ... connection refused"), seq 18949
+# (readable: gen 575, cp52-60).
+UNREAD_SHOW = {'code': 'remote_unavailable', 'exit': 75,
+               'message': 'resolve --volume "sv" at the master: rpc error: code = Unavailable desc = connection error: '
+                          'desc = "transport: Error while dialing: dial tcp <master>: connect: connection refused"'}
+
+
+class C5UnreadAtMaster(unittest.TestCase):
+    """Rule 3: an observation whose show_error is remote_unavailable with "at the master: " in its message is
+    skipped: it neither forms a baseline pair nor breaks one, counted "observations not read". Any other show
+    error is compared as today."""
+
+    def obs(self, gen, snaps, current=None):
+        o = dict(WS, snapshots=list(snaps), head_diag=dict(diag(), current=current))
+        return ('obs', 'sv', gen, FILES, o)
+
+    def run_c5(self, steps, unread_at=(), show=UNREAD_SHOW):
+        refused = (('obs', 'v0', 1, FILES), ('write', 'v0', NEG, 'refused'), ('obs', 'v0', 1, FILES))   # C5 exercised
+        recs = history(*(refused + tuple(steps)))
+        obs = [r for r in recs if r['kind'] == 'observe' and r.get('volume') == 'sv']
+        for i in unread_at:
+            res = obs[i]['result']
+            res.pop('head', None)
+            res.pop('head_diag', None)
+            res.pop('snapshots', None)
+            res['show_error'] = dict(show)
+            res['snapshots_error'] = 'chunk show: exit 75 code "%s"' % show['code']
+        return hc.check(dump(recs))['C5']
+
+    def text(self, v):
+        return ' | '.join(str(x) for x in v['findings'])
+
+    def test_red_12_soak_4d_seq_18643_is_not_read(self):
+        steps = [self.obs(573, ['cp%d' % i for i in range(52, 60)]),
+                 ('snapshot', 'sv', {'attempt': 1, 'name': 'cp60', 'request': 'sv-cp60'}, 'ok'),
+                 ('retain', 'sv', {'timeout_seconds': 300}, 'unknown'),
+                 self.obs(None, []),
+                 self.obs(575, ['cp%d' % i for i in range(52, 61)])]
+        v = self.run_c5(steps, unread_at=(1,))
+        self.assertNotIn('changed with no operation on it', self.text(v))
+        self.assertIn('observations not read (master unreachable): 1', self.text(v))
+
+    def test_red_13_the_pair_skips_the_unread_observation(self):
+        a = self.obs(5, ['s1'])
+        v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,))
+        self.assertNotIn('changed with no operation on it', self.text(v))
+        self.assertIn('observations not read (master unreachable): 1', self.text(v))
+        moved = self.obs(6, ['s1'])   # C's HEAD moved (the generation: head_diag's root is not a compared part here)
+        v = self.run_c5([a, self.obs(None, []), moved], unread_at=(1,))
+        self.assertIn('changed with no operation on it (head', self.text(v))
+        self.assertIn('observations seq', self.text(v))
+
+    def test_14_remote_unavailable_without_the_phrase_is_compared(self):
+        a = self.obs(5, ['s1'])
+        show = dict(UNREAD_SHOW, message='dial the volume server: connection refused')
+        v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,), show=show)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertNotIn('observations not read', self.text(v))
+
+    def test_15_volume_not_found_then_a_head_is_a_change(self):
+        a = self.obs(5, ['s1'])
+        show = {'code': 'volume_not_found', 'exit': 1, 'message': 'resolve --volume "sv" at the master: volume not found'}
+        v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,), show=show)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertNotIn('observations not read', self.text(v))
+
+
+class RetainMasterUnreachable(unittest.TestCase):
+    """The session's retain during a master outage: ops chunk retain answers
+    remote_unavailable at its master resolve, before it opens the catalog
+    (the outcomes row: unknown, placement not_sent, narrowed by the phrase
+    'at the master: '). Typed unknown with no rule, C6 is UNKNOWN ('no
+    resolution rule'), so a 24 h soak whose master kill met a retirement
+    could never PASS. Typed refused, C0 would FAIL it ('refusal not
+    expected': the retain declares none) and C5 would leave its limit
+    unjudged. With the row's declaration C6 resolves it 'did not: not sent',
+    and C0 and C5 see an unknown, as before. Controls: the filer's
+    remote_unavailable (no phrase) stays unruled; the phrase on a verb with
+    no such row (cut) is not resolved by it."""
+
+    DETAIL = ('remote_unavailable: resolve --volume "sv" at the master: rpc error: code = Unavailable desc = connection error: '
+              'desc = "transport: Error while dialing: dial tcp 127.0.0.1:21003: connect: connection refused"')
+    MASTER_KILL = ('kill', '', {'process': 'blockmaster', 'pid': 7, 'signal': 'KILL'}, 'ok', {})
+    MASTER_RESTART = ('restart', '', {'process': 'blockmaster'}, 'ok', {})
+
+    def run_with(self, verb='retain', detail=None, args=None):
+        steps = [('healthy', True), ('obs', 'sv', dict(live(), snapshots=['cp1'])), self.MASTER_KILL,
+                 (verb, 'sv', args or {'timeout_seconds': 300}, 'unknown', {'code': 'remote_unavailable', 'detail': detail or self.DETAIL}),
+                 self.MASTER_RESTART, ('healthy', True), ('obs', 'sv', dict(live(), snapshots=['cp1']))]
+        return hc.check(dump(m2(*steps)))
+
+    def text(self, v, *names):
+        return ' '.join(' '.join(v[n]['findings']) for n in names)
+
+    def test_declared_not_sent_is_resolved_did_not(self):
+        v = self.run_with()
+        self.assertNotIn('no resolution rule', self.text(v, 'C6'), v['C6'])
+        self.assertIn('retain sv placed did not', self.text(v, 'C6'), v['C6'])
+        self.assertIn('not sent', self.text(v, 'C6'), v['C6'])
+        self.assertNotIn('refusal not expected', self.text(v, 'C0'), v['C0'])
+        self.assertNotIn('limit ordinary retain', self.text(v, 'C5'), v['C5'])
+
+    def test_red_the_filer_remote_unavailable_stays_unruled(self):
+        v = self.run_with(detail='remote_unavailable: read HEAD of sv-0a5a8431: filer 127.0.0.1:21002: connection refused')
+        self.assertEqual(v['C6']['verdict'], 'UNKNOWN', v['C6'])
+        self.assertIn('no resolution rule for an unknown', self.text(v, 'C6'))
+
+    def test_red_the_phrase_on_a_verb_with_no_row_is_not_resolved_by_it(self):
+        v = self.run_with(verb='cut', args={'timeout_seconds': 60})
+        self.assertNotIn('not sent', self.text(v, 'C6'), v['C6'])
