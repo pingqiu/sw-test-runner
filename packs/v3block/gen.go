@@ -1338,6 +1338,9 @@ func (m *blockModel) Due() []GenOp {
 // Notes are the model's coverage notes: the pairs not exercised, and why.
 func (m *blockModel) Notes() []string {
 	out := slices.Clone(m.notes)
+	if m.skewNs > 0 {
+		out = append(out, fmt.Sprintf("lease margin applied: %s after a lapse sighting (workspace_max_clock_skew)", time.Duration(m.skewNs)))
+	}
 	if len(m.spares) > 0 {
 		out = append(out, fmt.Sprintf("fresh names: %d of %d spares taken, for names out of the run for good", m.nextSpare, len(m.spares)))
 	}
@@ -1529,43 +1532,56 @@ func (m *blockModel) tailCover() (GenOp, bool) {
 		return v.state == stServing && !v.fenced && !v.killed && v.unresolved == 0 && !m.held(v)
 	}
 	if !m.coverRestored && t.coverRestore < 2 {
+		// A snapshot with at least one block, over every free serving
+		// source (C2 judges nothing when no restored block is read); the
+		// tail's own snapshot only of a volume with acknowledged blocks.
 		unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
-		src := m.firstName(func(v *genVol) bool { return serving(v) && v.source == "" && !m.probeSource(v) })
-		if unborn == "" || src == "" {
+		isSrc := func(v *genVol) bool { return serving(v) && v.source == "" && !m.probeSource(v) }
+		if unborn == "" {
 			t.coverRestore = 2
-			m.notes = append(m.notes, "tail coverage: no restore (no unborn name or no free serving source)")
+			m.notes = append(m.notes, "tail coverage: no restore (no unborn name)")
 		} else {
-			v := m.vols[src]
-			for _, s := range v.snaps {
-				if m.snapFree(v, s) {
-					t.coverRestore = 2
-					o := op("v3_op_restore", src, "snapshot", s, "target_volume", unborn)
+			for _, name := range m.order {
+				v := m.vols[name]
+				if !isSrc(v) {
+					continue
+				}
+				for _, s := range v.snaps {
+					if m.snapFree(v, s) && len(v.snapLBAs[s]) > 0 {
+						t.coverRestore = 2
+						o := op("v3_op_restore", name, "snapshot", s, "target_volume", unborn)
+						o = m.row(o, m.ordinaryRow(o))
+						o.Forced = "tail"
+						return o, true
+					}
+				}
+			}
+			if t.coverRestore == 0 {
+				if src := m.firstName(func(v *genVol) bool { return isSrc(v) && len(v.lbas) > 0 && len(v.snaps) < MaxSnapshots }); src != "" {
+					t.coverRestore = 1
+					v := m.vols[src]
+					o := op("v3_op_snapshot", src, "name", fmt.Sprintf("%s-s%d", src, v.snapSeq+1))
 					o = m.row(o, m.ordinaryRow(o))
 					o.Forced = "tail"
 					return o, true
 				}
 			}
-			if t.coverRestore == 0 && len(v.snaps) < MaxSnapshots {
-				t.coverRestore = 1
-				o := op("v3_op_snapshot", src, "name", fmt.Sprintf("%s-s%d", src, v.snapSeq+1))
-				o = m.row(o, m.ordinaryRow(o))
-				o.Forced = "tail"
-				return o, true
-			}
 			t.coverRestore = 2
-			m.notes = append(m.notes, "tail coverage: no restore (no free snapshot on "+src+")")
+			m.notes = append(m.notes, "tail coverage: no restore (no free snapshot with a block on a free serving source)")
 		}
 	}
 	if !m.coverStopped && t.coverStop == 0 {
-		// The volume's written blocks are read first (queued as the tail's
-		// reads, which the tail runs before anything else): the end sweep
-		// reads only serving volumes, so a volume stopped with unread writes
-		// would leave C1 "written, never read afterwards".
+		// The volume's dirty blocks are read back first, as a drawn stop's
+		// are (Before), queued as the tail's reads, which it runs before
+		// anything else: the end sweep reads only serving volumes, so a
+		// volume stopped with unread writes would leave C1 "written, never
+		// read afterwards".
 		t.coverStop = 1
 		if n := m.firstName(func(v *genVol) bool { return serving(v) && m.free(v) && v.source == "" && !m.probeSource(v) }); n != "" {
 			t.coverStopVol = n
-			if v := m.vols[n]; len(v.lbas) > 0 {
-				t.outReads = append(t.outReads, m.readsOf(v, sortedLBAs(v.lbas), "tail")...)
+			if v := m.vols[n]; len(v.dirty) > 0 {
+				// As a drawn stop gets (Before): its dirty lbas read back.
+				t.outReads = append(t.outReads, m.readsOf(v, sortedLBAs(v.dirty), "readback")...)
 				o := t.outReads[0]
 				t.outReads = t.outReads[1:]
 				return o, true

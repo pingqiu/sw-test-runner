@@ -334,7 +334,7 @@ func (m *blockModel) StorePause(e randomrun.FaultEvent, boundSeconds int) (GenOp
 // its follow-up then.
 func (m *blockModel) AfterStorePause(o GenOp) []GenOp {
 	v := m.vols[o.Volume]
-	if v == nil {
+	if v == nil || v.awaitObs { // a kept busy delete's volume: observed first (observeAfterBusy)
 		return nil
 	}
 	var out []GenOp
@@ -365,7 +365,7 @@ var (
 func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state != stServing || v.fenced || v.killed {
+		if v.state != stServing || v.fenced || v.killed || v.awaitObs {
 			continue
 		}
 		if m.held(v) {

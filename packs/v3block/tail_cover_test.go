@@ -4,8 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	tr "github.com/pingqiu/sw-test-runner"
+	"time"
 )
 
 // The coverage tail owes C2/C3 a restore and C7 a stop and a delete when the
@@ -18,11 +17,13 @@ import (
 // restore and no ok delete in its first 3 h. Red control: a run that
 // already answered a restore and a stop ok gets no coverage steps.
 func TestTailCoversRestoreStopAndDelete(t *testing.T) {
-	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(3), Blocks: 8})
-	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_snapshot", "g1", "name", "g1-s1"),
+	// The skew comes from the generator's config (the run's own feed reads
+	// past run_header); g1's snapshot holds a block (a snapshot with none
+	// gives C2 nothing to read, so the tail does not restore from it).
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(3), Blocks: 8, WorkspaceMaxClockSkew: 20 * time.Second})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_write", "g1", "lbas", "1"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"),
 		op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"))
-	g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Client: "runner", Verb: "run_header", MonoNs: 1,
-		Result: map[string]any{"workspace_max_clock_skew_ns": float64(20e9)}})
 	mono := int64(10e9)
 	var got []string
 	stopped := ""

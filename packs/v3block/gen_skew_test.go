@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,5 +133,57 @@ func TestLeaseMarginThroughTheRealFeed(t *testing.T) {
 	}
 	if !g.m.vols["g1"].leaseLapsed {
 		t.Fatal("through the real feed, the lapse does not count once the margin has passed")
+	}
+}
+
+// B: the tail's coverage restore takes a snapshot with at least one block,
+// over every free serving source; a snapshot of an unwritten volume is not
+// taken (C2 would judge nothing). Red control: the first source's only
+// snapshot has no block, the second source's has one: the restore is from the
+// second.
+func TestTailCoverageRestoreTakesASnapshotWithABlock(t *testing.T) {
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(3), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"),
+		op("v3_op_create", "g2"), op("v3_op_attach", "g2", "host", "0"),
+		op("v3_op_write", "g2", "lbas", "3"), op("v3_op_snapshot", "g2", "name", "g2-s1"))
+	o, ok := g.m.tailCover()
+	if !ok || o.Action != "v3_op_restore" || o.Volume != "g2" || o.Params["snapshot"] != "g2-s1" {
+		t.Fatalf("tail restore: %+v %v, want g2 from g2-s1", o, ok)
+	}
+	// Only unwritten volumes: no restore and no snapshot of them.
+	g, _ = NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(3), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_snapshot", "g1", "name", "g1-s1"))
+	g.m.coverStopped = true
+	if o, ok := g.m.tailCover(); ok {
+		t.Fatalf("with no written block anywhere the tail drew %+v", o)
+	}
+	if !strings.Contains(strings.Join(g.m.Notes(), ";"), "no free snapshot with a block") {
+		t.Fatalf("no note: %v", g.m.Notes())
+	}
+}
+
+// D: an in-operation fault's target and a store pause's follow-ups skip a
+// volume awaiting its observation after a kept busy delete. Red control:
+// without the hold the same volume is the target.
+func TestFaultProposersRespectTheBusyObserveHold(t *testing.T) {
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"))
+	if o, ok := g.m.TargetOp("v3_op_write"); !ok || o.Volume != "g1" {
+		t.Fatalf("control: target %+v %v", o, ok)
+	}
+	g.m.vols["g1"].awaitObs = true
+	if o, ok := g.m.TargetOp("v3_op_write"); ok {
+		t.Fatalf("an awaiting volume is an in-operation fault's target: %+v", o)
+	}
+	if out := g.m.AfterStorePause(op("v3_op_snapshot", "g1", "name", "x")); len(out) != 0 {
+		t.Fatalf("a store pause's follow-ups on an awaiting volume: %+v", out)
+	}
+}
+
+// C: the release probe waits as long as the tail delete does for a lapse.
+func TestReleaseProbeWaitsTheTailBound(t *testing.T) {
+	if probeLeaseLooks < tailLeaseLooks {
+		t.Fatalf("release probe looks %d < the tail delete's %d: a source just stopped may need TTL plus skew", probeLeaseLooks, tailLeaseLooks)
 	}
 }
