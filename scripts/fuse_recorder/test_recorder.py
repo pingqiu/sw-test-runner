@@ -27,8 +27,8 @@ if LINUX:
 import fuse_mounts as fm  # noqa: E402
 
 FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1,
-                 'FC11': 1},
-        'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
+                 'FC11': 1, 'FC12': 1},
+        'fc12_cut_s': 0.1, 'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
         'fc8_b_after_s': 0.1, 'fc8_after_s': 0.1, 'fc11_w': [0.1], 'fc11_hold_s': 0.1, 'fc11_try_s': 0.3}
 
 
@@ -58,6 +58,18 @@ class ExampleConfig(unittest.TestCase):
 
 
 class RehearseScript(unittest.TestCase):
+    def test_a_prebuilt_weed_is_checked_before_use(self):
+        # a private tree's build is shipped to the box: its sha256 and the commit it names are checked, not trusted
+        with open(os.path.join(HERE, 'rehearse.sh')) as f:
+            text = f.read()
+        start = text.index('if [ -n "${WEED_BIN:-}" ]; then')
+        body = text[start:text.index('\nelse\n', start)]
+        self.assertIn('WEED_BIN needs WEED_SHA256', body)
+        self.assertIn('sha256sum -c -', body)
+        self.assertLess(body.index('sha256sum -c -'), body.index('install -m 0755'))
+        self.assertIn('version | grep -q "$COMMIT"', body)
+        self.assertIn('one kernel, two network namespaces', text)
+
     def test_every_apt_get_waits_for_the_dpkg_lock(self):
         # a fresh box runs its own first-boot apt-get; without a wait the packages step fails at once
         with open(os.path.join(HERE, 'rehearse.sh')) as f:
@@ -104,7 +116,7 @@ class Recorder(unittest.TestCase):
 
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
         want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
-                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN'}
+                'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN', 'FC12': 'PASS'}
         out, every = {}, []
         for row in sc.ROWS:
             shutil.rmtree(self.root)
@@ -136,6 +148,12 @@ class Recorder(unittest.TestCase):
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual(out['FC10']['cases'], 4)
+        # FC12: on one local directory O_APPEND writes land at the end, so every arm in every mode passes; the
+        # handover and the kill are recorded (the fake applies neither), and the kill's case is judged as its arm
+        self.assertEqual(out['FC12']['cases'], 12)
+        self.assertEqual({k: v['verdict'] for k, v in out['FC12']['by_arm'].items()},
+                         {'%s %s' % (a, m): 'PASS' for m in ('default', 'concurrentWriteMerge', 'dlm')
+                          for a in ('clean', 'kill', 'cut', 'handover')})
         self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
@@ -275,7 +293,7 @@ class Recorder(unittest.TestCase):
         cfgp = os.path.join(self.d, 'cfg.json')
         with open(cfgp, 'w') as f:
             json.dump(config(self.root), f)
-        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC12']), 2)
+        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC99']), 2)
         self.assertEqual(rc.main([cfgp, self.out, '--rows', '']), 2)
 
 

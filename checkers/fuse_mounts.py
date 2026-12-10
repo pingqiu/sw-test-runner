@@ -66,7 +66,7 @@ KINDS = {'invoke', 'complete', 'end', 'row'}
 COMMIT = re.compile(r'^[0-9a-f]{7,40}$')
 MOUNT_VERBS = {'mount', 'open', 'read', 'write', 'fsync', 'close', 'stat', 'lookup', 'listdir', 'unlink', 'rename',
                'chmod', 'mkdir', 'rmdir', 'lock', 'trylock', 'unlock', 'cut', 'uncut', 'kill', 'sub_cut', 'sub_restore',
-               'sub_delay'}
+               'sub_delay', 'handover'}
 FILER_VERBS = {'filer_get', 'filer_lookup'}
 RUNNER_FAULTS = {'fault_apply', 'fault_restore'}
 RUNNER_READS = {'filer_log'}   # the filer's own log, read by the runner (FC-11's "lost to another session" lines)
@@ -1076,8 +1076,148 @@ def fc10(h):
     return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
 
 
+FC12_MODES = {frozenset(): 'default', frozenset({'concurrentWriteMerge'}): 'concurrentWriteMerge',
+              frozenset({'dlm'}): 'dlm'}
+FC12_ARMS = [(arm, mode) for mode in FC12_MODES.values() for arm in ('clean', 'kill', 'cut', 'handover')]
+
+
+def fc12_records(hd):
+    """A handle's records in write order: (write, the fsync that publishes
+    it or None). The fsync is the handle's next one after the write, with
+    no other write of the handle before it."""
+    ops, out = hd['ops'], []
+    for i, w in enumerate(ops):
+        if w.verb != 'write':
+            continue
+        f = None
+        for o in ops[i + 1:]:
+            if o.verb == 'write':
+                break
+            if o.verb == 'fsync' and before(w, o):
+                f = o
+                break
+        out.append((w, f))
+    return out
+
+
+def fc12_cases(h):
+    """Each FC-12 case: (arm, mode, path, the two handles, the old tag, the
+    filer_get, the faults it names). A case: two mounts' handles on one path,
+    both opened with append, both opens completed before either handle's
+    first write; both mounts carry the same flags, none, concurrentWriteMerge
+    or dlm alone; a whole old content written and closed before the opens;
+    an answered filer_get after every operation of both handles. The arm is
+    the kill, cut or handover of one of the two mounts inside the case, or
+    clean when there is none."""
+    out = []
+    by_path = {}
+    for hd in h.handles.values():
+        if 'append' in (hd['open'].args.get('flags') or ()):
+            by_path.setdefault(hd['open'].path, []).append(hd)
+    for path, hs in sorted(by_path.items()):
+        for i in range(len(hs)):
+            for j in range(i + 1, len(hs)):
+                a, b = sorted((hs[i], hs[j]), key=lambda x: x['open'].client)
+                if a['open'].client == b['open'].client:
+                    continue
+                ws = [o for hd in (a, b) for o in hd['ops'] if o.verb == 'write']
+                if not ws or not all(before(hd['open'], w) for hd in (a, b) for w in ws):
+                    continue
+                fa, fb = h.flags(a['open'].client, a['open']), h.flags(b['open'].client, b['open'])
+                if fa is None or fa != fb or frozenset(fa) not in FC12_MODES:
+                    continue
+                prev = [x for x in closes(h) if x.ok and h.handle_of(x)['open'].path == path
+                        and h.handle_of(x) not in (a, b) and before(x, a['open']) and before(x, b['open'])]
+                old = whole_writer(h, h.handle_of(prev[-1]), prev[-1]) if prev else None
+                if old in (None, 'unsure'):
+                    continue
+                last = [o for hd in (a, b) for o in hd['ops']]
+                g = None
+                if all(not o.pending for o in last):
+                    g = next((o for o in h.ops if o.verb == 'filer_get' and o.path == path
+                              and all(before(x, o) for x in last)), None)
+                lo, hi = min(a['open'].t0, b['open'].t0), (g.t1 if g is not None and g.t1 is not None else h.end)
+                clients = {a['open'].client, b['open'].client}
+                acts = [o for o in h.ops if o.verb in ('kill', 'cut', 'handover') and o.client in clients and overlaps(o, lo, hi)]
+                kinds = {o.verb for o in acts}
+                if len(kinds) > 1:
+                    continue
+                arm = kinds.pop() if kinds else 'clean'
+                out.append((arm, FC12_MODES[frozenset(fa)], path, a, b, old, g, {o.seq for o in acts if o.verb != 'handover'}))
+    return out
+
+
+def fc12(h):
+    """FUSE-JUDGE r6 FC-12 (append): A and B append records to one file
+    through O_APPEND handles; a record is one write and the fsync that
+    publishes it. PASS: in clean and handover every fsync is ok; in every arm
+    each acknowledged record is in the file whole and once, each writer's
+    acknowledged records in its order, a record not acknowledged whole once
+    or absent, and the file is the old content followed by records and
+    nothing else. Judged per arm and per mode; the row is the worst."""
+    rows = {'%s %s' % k: Row(h) for k in FC12_ARMS}
+    for arm, mode, path, a, b, old, g, named in fc12_cases(h):
+        r, name = rows['%s %s' % (arm, mode)], 'FC12 %s %s %s' % (arm, mode, path)
+        if h.filer_unanswered(g):
+            r.unknown('%s: an operation of a handle pending, or no answered filer_get after both handles' % name)
+            continue
+        own = {a['open'], b['open'], g}
+        others = [o for o in h.ops if o.path == path and o not in own and o.verb not in FILER_VERBS
+                  and overlaps(o, min(a['open'].t0, b['open'].t0), g.t1)]
+        if others:
+            r.unknown('%s: another operation on the path: %r' % (name, others[0]))
+            continue
+        if h.undeclared(min(a['open'].t0, b['open'].t0), g.t1, named):
+            r.unknown('%s: an undeclared fault overlaps the case' % name)
+            continue
+        r.judge((path, a['open'].seq, b['open'].seq))
+        recs = {hd['open'].client: fc12_records(hd) for hd in (a, b)}
+        length = {w.args['tag']: w.args['len'] for rs in recs.values() for w, _ in rs}
+        acked = {w.args['tag'] for rs in recs.values() for w, f in rs if w.ok and f is not None and f.ok}
+        if arm in ('clean', 'handover'):
+            bad = [f for rs in recs.values() for _, f in rs if f is None or not f.ok]
+            if bad:
+                r.f.append('%s: an fsync %s, want every fsync ok in this arm'
+                           % (name, 'missing or pending' if bad[0] is None or bad[0].pending else 'failed with %s (seq %d)' % (bad[0].err, bad[0].seq)))
+        if g.failed:
+            r.f.append('%s: the filer answered %s; want the old content followed by the records' % (name, content(h, g)))
+            continue
+        segs = g.res['segments']
+        if not segs or segs[0] != [0, h.acked_len.get(old), old]:
+            r.f.append('%s: the old content %s is not whole at offset 0: %s' % (name, old, json.dumps(segs[:3])))
+            continue
+        pos, seen, at = segs[0][1], {}, {}
+        for off, ln, tag in segs[1:]:
+            if off != pos:
+                r.f.append('%s: a %s at offset %d, want the next record at %d (segments %s)'
+                           % (name, 'gap' if off > pos else 'overlap', off, pos, json.dumps(segs)))
+                break
+            if tag not in length or ln != length[tag]:
+                r.f.append('%s: at offset %d %s, want a whole record (segments %s)'
+                           % (name, off, '%d bytes of %s' % (ln, tag), json.dumps(segs)))
+                break
+            seen[tag] = seen.get(tag, 0) + 1
+            at.setdefault(tag, off)
+            pos += ln
+        else:
+            twice = sorted(t for t, n in seen.items() if n > 1)
+            missing = sorted(acked - set(seen))
+            if twice:
+                r.f.append('%s: record %s is in the file %d times' % (name, twice[0], seen[twice[0]]))
+            if missing:
+                r.f.append('%s: acknowledged record %s is not in the file' % (name, missing[0]))
+            for c, rs in sorted(recs.items()):
+                order = [at[w.args['tag']] for w, _ in rs if w.args['tag'] in acked and w.args['tag'] in at]
+                if order != sorted(order):
+                    r.f.append('%s: %s\'s acknowledged records are out of its order' % (name, c))
+    by = {k: r.result('FC12 %s' % k) for k, r in rows.items()}
+    vs = [v['verdict'] for v in by.values()]
+    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'
+    return {'verdict': verdict, 'findings': [f for v in by.values() for f in v['findings']], 'by_arm': by}
+
+
 CHECKERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
-            'FC10': fc10, 'FC11': fc11}
+            'FC10': fc10, 'FC11': fc11, 'FC12': fc12}
 
 
 def planned(lines):
