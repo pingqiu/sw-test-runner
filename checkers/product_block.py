@@ -1003,6 +1003,26 @@ def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_cause
     return None
 
 
+# The C5 background form's rule 3 (r0.3): a show that failed resolving its
+# volume at the master never reached the volume (seaweed-block
+# cmd/sw-block/chunk_b.go:333 through :149-161, the phrase from :114; the
+# class runner #378 declares "not sent"). Such an observation recorded no
+# state of HEAD or the snapshot names. Any other show error (another code,
+# or remote_unavailable without the phrase) is an answer and compared.
+UNREAD_CODE = 'remote_unavailable'
+UNREAD_PHRASE = 'at the master: '
+UNREAD_WHY = 'master unreachable'
+UNREAD_LIMIT = ('while a show fails at the master a change of the volume is not seen then: it is seen at the next readable '
+                'observation when no operation lies between, and not at all when one does')
+
+
+def unread(obs):
+    """Whether an observation recorded no state (rule 3): its show_error is
+    code UNREAD_CODE with UNREAD_PHRASE in its message."""
+    se = (obs.get('result') or {}).get('show_error')
+    return isinstance(se, dict) and se.get('code') == UNREAD_CODE and UNREAD_PHRASE in str(se.get('message') or '')
+
+
 def maintenance_limit():
     """The limit printed whenever C5 lays a difference to maintenance."""
     return _maintenance['limit'] if _maintenance else ''

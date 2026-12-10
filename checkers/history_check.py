@@ -2054,7 +2054,7 @@ def limits_of(recs):
     return out
 
 
-def baseline(recs, compared=None, cleaned=None, attributed=None):
+def baseline(recs, compared=None, cleaned=None, attributed=None, unread=None):
     """(pairs checked, findings): every two consecutive observations of a
     volume with no operation touching it invoked between them. compared:
     filled as note_compared does. A changed pair the product reader explains
@@ -2070,7 +2070,10 @@ def baseline(recs, compared=None, cleaned=None, attributed=None):
     [line]}, a note per volume; it attributes none today (no
     publication-bound evidence ties a HEAD generation to its writer), so
     every other change stays a finding, naming what the observations prove
-    and why it is not attributed."""
+    and why it is not attributed. An observation the product reader says
+    recorded no state (unread: its read failed before reaching the
+    volume, the C5 background form's rule 3) is skipped: it neither forms
+    a pair nor breaks one, and is counted in `unread` {volume: n}."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
@@ -2085,6 +2088,10 @@ def baseline(recs, compared=None, cleaned=None, attributed=None):
                     del last[vol]
         elif r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
             vol = r['volume']
+            if hasattr(PRODUCT, 'unread') and PRODUCT.unread(r):
+                if unread is not None:
+                    unread[vol] = unread.get(vol, 0) + 1
+                continue
             if vol in last:
                 sa, sb, rw = observed_state(last[vol], fit, levels), observed_state(r, fit, levels), master_restart_between(restarts, last[vol]['seq'], r['seq'])
                 outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
@@ -2321,7 +2328,11 @@ def c5(recs):
     guarded = guard_trips(recs, limit)
     report += [guarded[lim] for lim in sorted(guarded)]
     cleaned, attributed = {}, {}
-    checked, bf = baseline(recs, compared, cleaned, attributed)
+    unread = {}
+    checked, bf = baseline(recs, compared, cleaned, attributed, unread)
+    if unread:
+        notes.append('baseline: observations not read (%s): %d (%s); %s' % (
+            PRODUCT.UNREAD_WHY, sum(unread.values()), ', '.join('%s %d' % (v, unread[v]) for v in sorted(unread)), PRODUCT.UNREAD_LIMIT))
     notes += [PRODUCT.cleaning_note(vol, cleaned[vol]) for vol in sorted(cleaned)]
     notes += [PRODUCT.background_note(vol, attributed[vol]) for vol in sorted(attributed)]
     counts = {}
