@@ -95,7 +95,10 @@ import (
 // m1-gen/18: the coverage tail owes a restore from a kept snapshot and a stop
 // when the run answered none ok, and waits out the skew margin before its
 // delete of a stopped volume (tailCover, tailLeaseLooks).
-const GenVersion = "m1-gen/18"
+// m1-gen/19: a typed busy snapshot delete that keeps its volume owes an
+// observation of it first (forced "busy-observe"), before any other operation
+// on that volume (observeAfterBusy, awaiting).
+const GenVersion = "m1-gen/19"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -115,7 +118,8 @@ const GenVersion = "m1-gen/18"
 // m1-gen/14. m2-gen/16: as m1-gen/15. m2-gen/17: as m1-gen/16. m2-gen/18:
 // as m1-gen/17.
 // m2-gen/19: as m1-gen/18.
-const GenVersionFaults = "m2-gen/19"
+// m2-gen/20: as m1-gen/19.
+const GenVersionFaults = "m2-gen/20"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -311,6 +315,10 @@ type genVol struct {
 	intentAt   int
 	intentBusy int
 	intentName string
+	// awaitObs: a typed busy snapshot delete kept this volume and its
+	// observation (forced "busy-observe", first in the owed queue) has not
+	// been learnt yet: no other operation on it is offered until then.
+	awaitObs bool
 	// headV1: its latest observation shows a version-1 HEAD (head_version
 	// 1 or more): a snapshot delete takes the operation path, whose busy
 	// answer comes after the holder's own resume (Learn, intent-retry).
@@ -658,7 +666,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
 		o = m.row(o, m.ordinaryRow(o))
-		if m.cutBlocks(o) || m.endsLastCutVolume(o) {
+		if m.cutBlocks(o) || m.endsLastCutVolume(o) || m.awaiting(o) {
 			withheld++
 			return
 		}
@@ -815,7 +823,7 @@ func (m *blockModel) Negatives() []GenOp {
 	add := func(o GenOp, limit string) {
 		o = m.row(o, negativeRow(limit))
 		o.Negative = limit
-		if m.cutBlocks(o) {
+		if m.cutBlocks(o) || m.awaiting(o) {
 			withheld++
 			return
 		}
@@ -945,6 +953,9 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	if o.Forced == "" {
 		m.drawn++
 	}
+	if o.Action == "v3_op_observe" && v != nil {
+		v.awaitObs = false
+	}
 	if o.Forced == "lease" && v != nil {
 		v.leaseObsAt = m.drawn
 	}
@@ -1054,6 +1065,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// The bound ends the re-issues; the volume stays when the answer's
 		// rows declare it took no effect, as below.
 		if m.busyPlaced(o) {
+			m.observeAfterBusy(v)
 			return
 		}
 	}
@@ -1069,6 +1081,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// :1196-1198, :1422-1437 at product faf420c1). The volume stays in
 		// the run with the name live, so a later proposal deletes it again;
 		// taking it out left the name never deleted (V2's stuck intent).
+		m.observeAfterBusy(v)
 		return
 	}
 	if outcome == "unknown" || (outcome == "ok" && o.Negative != "") {
@@ -1471,6 +1484,27 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 			}
 		}
 	}
+}
+
+// observeAfterBusy owes an observation of v first, before any other
+// operation on it (awaitObs): C6 places a typed busy snapshot delete by the
+// first readable observation after it with nothing changing the volume
+// between, and a drawn stop, move, delete or attach first would leave it
+// unplaceable for good.
+func (m *blockModel) observeAfterBusy(v *genVol) {
+	v.awaitObs = true
+	m.due = append([]GenOp{forced(m.Observe(v.name), "busy-observe")}, m.due...)
+}
+
+// awaiting says o touches a volume whose post-busy observation is owed
+// (its subject, or a restore's or release's target).
+func (m *blockModel) awaiting(o GenOp) bool {
+	for _, n := range []string{o.Volume, o.Params["target_volume"]} {
+		if v := m.vols[n]; v != nil && v.awaitObs {
+			return true
+		}
+	}
+	return false
 }
 
 // tailLeaseLooks bounds the tail's lease observations of its stopped
