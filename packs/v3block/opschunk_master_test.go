@@ -1,53 +1,62 @@
 package v3block
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-// A retain whose volume the master cannot resolve is refused: ops chunk
-// retain resolves --volume at the master (cmd/sw-block/chunk_b.go:103-117,
-// its error "resolve --volume %q at the master: ...", :114) in
-// bCommand.run's refs step (:154), before the catalog is opened (:163): no
-// catalog, no start probe, no retain pass, and the process ends, so nothing
-// finishes it later (product faf420c1). A 24 h soak met it at every master
-// kill that fell on a session retirement, and C6 has no rule to place an
-// unknown retain. A remote_unavailable from the retain pass itself (the
-// filer, after the catalog opened) stays unknown. The same holds for every
-// runner verb whose ops chunk command resolves in that refs step
-// (retain_policy, release, snapshot-delete, volume-delete). Red controls:
-// the filer's remote_unavailable on each; the same text on the verbs that
-// do not resolve through vol.ref (cut, snapshot, restore) stays unknown.
-func TestOpsChunkMasterUnreachableIsRefused(t *testing.T) {
+// An ops chunk call whose volume the master cannot resolve was not sent:
+// bCommand.run resolves --volume at the master in its refs step
+// (cmd/sw-block/chunk_b.go:154; the resolve's error "resolve --%s %q at the
+// master: %w", :114) before it opens the catalog (:163): nothing opened,
+// nothing written, no operation admitted, and the process ends (product
+// faf420c1). The answer stays unknown (a refusal would be judged by C0 and
+// C5, which the declaration does not satisfy) and its row declares
+// placement not_sent, narrowed by that phrase, which C6 resolves 'did not'.
+// One row per runner verb whose command resolves in that step: retain,
+// retain_policy, release, snapshot_delete (ops chunk snapshot-delete),
+// delete (ops chunk volume-delete). A 24 h soak met it at every master
+// kill that fell on a session retirement. Red controls: the loader refuses
+// not_sent on a refused row, on a "*" path, and without message_contains;
+// cut, snapshot and restore (not through vol.ref) carry no such row.
+func TestOpsChunkMasterUnreachableIsDeclaredNotSent(t *testing.T) {
 	tab, err := loadOutcomes(outcomesJSON)
 	if err != nil {
 		t.Fatal(err)
 	}
 	master := `remote_unavailable: resolve --volume "sv" at the master: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 127.0.0.1:21003: connect: connection refused"`
-	filer := `remote_unavailable: read HEAD of sv-0a5a8431: filer 127.0.0.1:21002: connection refused`
-	for _, c := range []struct {
-		p       opPath
-		message string
-		want    string
-	}{
-		// Every runner verb whose ops chunk command resolves its volume in
-		// bCommand.run's refs step: refused at the master, unknown after.
-		{opPath{"retain", "ops chunk retain"}, master, "refused"},
-		{opPath{"retain", "ops chunk retain"}, filer, "unknown"},
-		{opPath{"retain_policy", "ops chunk retain"}, master, "refused"},
-		{opPath{"retain_policy", "ops chunk retain"}, filer, "unknown"},
-		{opPath{"release", "ops chunk release"}, master, "refused"},
-		{opPath{"release", "ops chunk release"}, filer, "unknown"},
-		{opPath{"snapshot_delete", "ops chunk snapshot-delete"}, master, "refused"},
-		{opPath{"snapshot_delete", "ops chunk snapshot-delete"}, filer, "unknown"},
-		{opPath{"delete", "ops chunk volume-delete"}, master, "refused"},
-		{opPath{"delete", "ops chunk volume-delete"}, filer, "unknown"},
-		// Not through vol.ref (cut and snapshot: chunk.go's own commands;
-		// restore: the master's create runs first, cmd/sw-block/chunk_b.go:374-410):
-		// no row, unknown.
-		{opPath{"cut", "ops chunk cut"}, master, "unknown"},
-		{opPath{"snapshot", "ops chunk snapshot"}, master, "unknown"},
-		{opPath{"restore", "ops chunk restore"}, master, "unknown"},
+	want := map[opPath]bool{{"retain", "ops chunk retain"}: true, {"retain_policy", "ops chunk retain"}: true, {"release", "ops chunk release"}: true,
+		{"snapshot_delete", "ops chunk snapshot-delete"}: true, {"delete", "ops chunk volume-delete"}: true}
+	got := map[opPath]bool{}
+	for _, r := range tab.Rows {
+		if r.Placement != "not_sent" {
+			continue
+		}
+		got[opPath{r.Action, r.Path}] = true
+		if r.Code != "remote_unavailable" || r.Outcome != "unknown" || r.MessageContains != "at the master: " || !strings.Contains(r.Cite, "chunk_b.go:149-176") {
+			t.Errorf("%s %q: not the declared shape: %+v", r.Action, r.Path, r)
+		}
+	}
+	for p := range want {
+		if !got[p] {
+			t.Errorf("%s %q: no not_sent row", p.action, p.path)
+		}
+		if d, _ := tab.decide(p, "remote_unavailable", master); d != "unknown" {
+			t.Errorf("%s %q: decides %s, want unknown (declared not sent, never refused)", p.action, p.path, d)
+		}
+	}
+	for p := range got {
+		if !want[p] {
+			t.Errorf("%s %q: an unexpected not_sent row", p.action, p.path)
+		}
+	}
+	for _, bad := range []string{
+		`{"action": "a", "path": "p", "code": "c", "outcome": "refused", "cite": "x.go:1", "placement": "not_sent", "message_contains": "at the master: "}`,
+		`{"action": "a", "path": "*", "code": "c", "outcome": "unknown", "cite": "x.go:1", "placement": "not_sent", "message_contains": "at the master: "}`,
+		`{"action": "a", "path": "p", "code": "c", "outcome": "unknown", "cite": "x.go:1", "placement": "not_sent"}`,
 	} {
-		if got, _ := tab.decide(c.p, "remote_unavailable", c.message); got != c.want {
-			t.Errorf("%s %q remote_unavailable %.60q: %s, want %s", c.p.action, c.p.path, c.message, got, c.want)
+		if _, err := loadOutcomes([]byte(`{"product": "block", "read_at": "x", "about": "a", "phrases": [{"phrase": "at the master: ", "source": "a.go:1", "pinned_by": null}], "rows": [` + bad + `]}`)); err == nil {
+			t.Errorf("loaded: %s", bad)
 		}
 	}
 }
