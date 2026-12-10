@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -58,6 +59,21 @@ class ExampleConfig(unittest.TestCase):
             self.assertIsNone(re.search(r'\{[a-z_]+\}', ' '.join(a.format(**sub) for a in argv)))
         for k in ('weed', 'filer', 'filer_path', 'mounts'):
             self.assertIn(k, cfg)
+
+    @unittest.skipUnless(shutil.which('sh'), 'needs sh')
+    def test_every_shell_fault_command_parses(self):
+        # a fault given as `sh -c SCRIPT` must be a script sh reads: nft's
+        # braces unquoted are a shell group, and the preflight dies on them
+        with open(os.path.join(HERE, 'config.example.json')) as f:
+            cfg = json.load(f)
+        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888', 'delay_ms': '200',
+               'volume_port': '8080'}
+        for key, argv in cfg['faults'].items():
+            argv = [a.format(**sub) for a in argv]
+            for i, a in enumerate(argv[:-1]):
+                if a == 'sh' and argv[i + 1].startswith('-') and 'c' in argv[i + 1]:
+                    r = subprocess.run(['sh', '-n', '-c', argv[i + 2]], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, (key, r.stderr))
 
 
 class RehearseScript(unittest.TestCase):
