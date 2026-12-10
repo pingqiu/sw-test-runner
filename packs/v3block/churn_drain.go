@@ -103,7 +103,6 @@ const (
 )
 
 const churnNotFound = "not_found"
-const churnSnapshotLimit = "snapshot_limit"
 
 type drainVol struct {
 	leftovers int
@@ -145,12 +144,12 @@ func churnDrain(ctx context.Context, actx *tr.ActionContext, node string, cfg ch
 			created[o.volume] = append(created[o.volume], o.name)
 			delete(candidates, o.name)
 		case o.verb == "snapshot" && (!o.done || o.outcome == tr.OutcomeUnknown):
+			if o.done && outcomes.snapshotNameNotCreated(chunkSnapshot, o.code) {
+				continue
+			}
 			if !slices.Contains(maybe[o.volume], o.name) && !slices.Contains(created[o.volume], o.name) {
 				maybe[o.volume] = append(maybe[o.volume], o.name)
 			}
-			// snapshot_limit can follow an unnamed cut but leaves no
-			// pending named snapshot (the typed terminal answer).
-			candidates[o.name] = o.done && o.code == churnSnapshotLimit
 		case o.verb == "snapshot_delete" && o.done && (o.outcome == tr.OutcomeOK || (o.outcome == tr.OutcomeRefused && o.code == churnNotFound)):
 			settled[o.name] = true
 		case o.verb == "snapshot_delete" && o.done && o.outcome == tr.OutcomeUnknown && o.code == churnNotFound:

@@ -175,7 +175,7 @@ func TestSnapshotChurnDrainSettlesAbsentNamesFromListing(t *testing.T) {
 		wantSettled, wantSpent float64
 		priorNotFound          bool
 	}{
-		{"typed limit filtered before dispatch", "snapshot_limit", []eqAnswer{absent}, 0, 1, 0, false},
+		{"typed limit excluded from candidates", "snapshot_limit", []eqAnswer{absent}, 0, 0, 0, false},
 		{"unknown not found followed by absence", "", []eqAnswer{shown, absent}, 1, 1, 0, false},
 		{"unknown not found but still listed", "", []eqAnswer{shown}, churnBusyBudget, 0, 1, false},
 		{"unknown not found with unreadable listing", "", []eqAnswer{shown, shown, {code: 75}}, 1, 0, 0, false},
@@ -192,8 +192,11 @@ func TestSnapshotChurnDrainSettlesAbsentNamesFromListing(t *testing.T) {
 						return nil, err
 					}
 					outcome, evidence := tr.OutcomeOK, map[string]any(nil)
-					if name == gone && tc.createCode != "" {
-						outcome, evidence = tr.OutcomeUnknown, map[string]any{"code": tc.createCode}
+					if name == gone {
+						outcome = tr.OutcomeUnknown
+						if tc.createCode != "" {
+							evidence = map[string]any{"code": tc.createCode}
+						}
 					}
 					if err := h.Complete(seq, outcome, evidence); err != nil {
 						return nil, err
