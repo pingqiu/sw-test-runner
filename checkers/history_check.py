@@ -2054,7 +2054,7 @@ def limits_of(recs):
     return out
 
 
-def baseline(recs, compared=None, cleaned=None, attributed=None):
+def baseline(recs, compared=None, cleaned=None, attributed=None, unread=None):
     """(pairs checked, findings): every two consecutive observations of a
     volume with no operation touching it invoked between them. compared:
     filled as note_compared does. A changed pair the product reader explains
@@ -2070,7 +2070,10 @@ def baseline(recs, compared=None, cleaned=None, attributed=None):
     [line]}, a note per volume; it attributes none today (no
     publication-bound evidence ties a HEAD generation to its writer), so
     every other change stays a finding, naming what the observations prove
-    and why it is not attributed."""
+    and why it is not attributed. An observation the product reader says
+    recorded no state (unread: its read failed before reaching the
+    volume, the C5 background form's rule 3) is skipped: it neither forms
+    a pair nor breaks one, and is counted in `unread` {volume: n}."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
@@ -2085,6 +2088,10 @@ def baseline(recs, compared=None, cleaned=None, attributed=None):
                     del last[vol]
         elif r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
             vol = r['volume']
+            if hasattr(PRODUCT, 'unread') and PRODUCT.unread(r):
+                if unread is not None:
+                    unread[vol] = unread.get(vol, 0) + 1
+                continue
             if vol in last:
                 sa, sb, rw = observed_state(last[vol], fit, levels), observed_state(r, fit, levels), master_restart_between(restarts, last[vol]['seq'], r['seq'])
                 outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
@@ -2155,6 +2162,7 @@ def c5(recs):
     earlier = superseded(recs)
     refusals = [(inv, comp) for inv, comp in ops_ if comp is not None and comp['outcome'] in REFUSALS]
     restarts = master_restarts(recs)
+    maintained = 0   # the C5 background form: refusal pairs judged across maintenance
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
     levels = format_levels(recs)
@@ -2250,6 +2258,16 @@ def c5(recs):
             notes.append('not judged: %s: observations seq %d, %d record no %s (its effect)' % (name, before['seq'], after['seq'], effect['part']))
             continue
         span = '(observations seq %d, %d)' % (before['seq'], after['seq'])
+        # Maintenance by content (rule 1): with no other operation on the
+        # volume between, a maintenance-shaped difference is no change of
+        # the judged state: the refusal changed nothing, the limit printed.
+        if effect is None and diff and hasattr(PRODUCT, 'background_attribution') and not any(
+                r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs):
+            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff)
+            if bg is not None:
+                notes.append('%s (%s) %s: changed nothing: maintenance between observations: %s; %s' % (name, lim, comp['outcome'], bg, PRODUCT.maintenance_limit()))
+                maintained += 1
+                diff = []
         # The product reader may lay a part's change to the subject's own
         # background work it can account for (the architect's rule (b) on
         # #201): such a part leaves the diff, explained (a note) or not
@@ -2298,6 +2316,8 @@ def c5(recs):
             attempts_judged += 1
         f += found
     report = ['limit %s: %d of %d refusal(s) judged' % (lim, j, n) for lim, (n, j) in sorted(per.items())]
+    if maintained:
+        report.append('refusal pairs judged across maintenance: %d' % maintained)
     if gaps:
         notes.append('not compared (recorded by no observation): %s' % ', '.join(p for p in STATE_PARTS if p in gaps))
     replaced = sum(1 for inv, _ in refusals if inv['seq'] in earlier)
@@ -2308,7 +2328,11 @@ def c5(recs):
     guarded = guard_trips(recs, limit)
     report += [guarded[lim] for lim in sorted(guarded)]
     cleaned, attributed = {}, {}
-    checked, bf = baseline(recs, compared, cleaned, attributed)
+    unread = {}
+    checked, bf = baseline(recs, compared, cleaned, attributed, unread)
+    if unread:
+        notes.append('baseline: observations not read (%s): %d (%s); %s' % (
+            PRODUCT.UNREAD_WHY, sum(unread.values()), ', '.join('%s %d' % (v, unread[v]) for v in sorted(unread)), PRODUCT.UNREAD_LIMIT))
     notes += [PRODUCT.cleaning_note(vol, cleaned[vol]) for vol in sorted(cleaned)]
     notes += [PRODUCT.background_note(vol, attributed[vol]) for vol in sorted(attributed)]
     counts = {}
