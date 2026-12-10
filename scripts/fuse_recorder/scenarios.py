@@ -1,4 +1,4 @@
-"""The drivers of rows FC-1 to FC-12 (FUSE-CONTRACT r0 section 6), each
+"""The drivers of rows FC-1 to FC-13 and FC-15 (FUSE-CONTRACT r0 section 6), each
 built to meet its row's precondition in FUSE-JUDGE r0 section 3 with a
 margin. Two mounts, A and B. Every row starts by (re)mounting both with
 its flags; paths are /fcN/... under the mounted filer path; every write's
@@ -7,13 +7,18 @@ tag is unique in the run.
 P holds the counts and lengths; tests shrink the waits, the rules'
 minimums stay in the judge, not here.
 """
+import time
+
 SIZE = 4096
 
-ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10', 'FC11', 'FC12']
+ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10', 'FC11', 'FC12', 'FC13', 'FC15']
 
 P = {
     'reps': {'FC1': 5, 'FC2': 5, 'FC3': 30, 'FC4': 3, 'FC5': 3, 'FC6': 5, 'FC7': 2, 'FC8': 2, 'FC9': 3, 'FC10': 2,
-             'FC11': 3, 'FC12': 2},
+             'FC11': 3, 'FC12': 2, 'FC13': 5, 'FC15': 5},
+    'fc15_same_second_reps': 10,  # FC-15 recreated_same_second cases (its limit shows "in some cases": FUSE-JUDGE r9)
+    'fc15_later_wait_s': 1.2,     # FC-15 recreated_later: from the first create to B's create (rule: the seconds differ)
+    'fc15_second_head_s': 0.05,   # FC-15 recreated_same_second: start this soon after a wall-clock second turns
     'fc12_records': 4,      # records per writer per case (a record: one write and its fsync, rule 5a)
     'fc12_fault_at': 2,     # the kill and cut arms: A's fsync of this record (0-based) is the one across the fault
     'fc12_cut_s': 20,       # the cut arm: the cut lasts this long, A's fsync invoked right after it starts
@@ -537,8 +542,91 @@ def fc12(r):
                 fc12_case(r, mode, arm, '/fc12/%s-%s-%d' % (mode[0] if mode else 'default', arm, i))
 
 
+FC13_ARMS = ('overlap', 'after_fresh', 'after_delayed')
+
+
+def fc13(r):
+    """FUSE-JUDGE r5 FC-13: A and B each write a private file whole and
+    rename it onto one shared name with RENAME_NOREPLACE. overlap: both
+    renames invoked before either answers. after_fresh: B's once A's is
+    answered, B never having listed the shared directory. after_delayed: B
+    lists the shared directory before A's rename under a sub_delay of its
+    path to the filer (FC-3's delayed arm), then renames once A's is
+    answered. A filer_lookup shows the shared name absent before; filer_gets
+    of the shared and both private names come after."""
+    r.mounts()
+    r.mkdir('/fc13')
+    rec = r.rec
+    for arm in FC13_ARMS:
+        for i in range(r.p['reps']['FC13']):
+            d = '/fc13/%s-%d' % (arm, i)
+            for sub in ('', '/s', '/pa', '/pb'):
+                r.mkdir(d + sub)
+            shared, pa, pb = d + '/s/shared', d + '/pa/f', d + '/pb/f'
+            rec.filer_lookup(shared)
+            r.create('A', pa)
+            r.create('B', pb)
+            if arm == 'overlap':
+                ra = rec.start('A', 'rename', path=pa, to=shared, noreplace=True)
+                rb = rec.start('B', 'rename', path=pb, to=shared, noreplace=True)
+                rec.wait(ra, r.p['block_s'])
+                rec.wait(rb, r.p['block_s'])
+            else:
+                delayed = arm == 'after_delayed'
+                if delayed:
+                    if not rec.fault('B', 'sub_delay', delay_ms=r.p['fc3_delay_ms']).ok:
+                        continue
+                    b_lists(r, d + '/s', [])
+                rec.do('A', 'rename', timeout_s=r.p['block_s'], path=pa, to=shared, noreplace=True)
+                rec.do('B', 'rename', timeout_s=r.p['block_s'], path=pb, to=shared, noreplace=True)
+                if delayed:
+                    rec.fault('B', 'sub_restore')
+            for path in (shared, pa, pb):
+                rec.filer_get(path)
+
+
+def fc15_case(r, path, arm):
+    """One FC-15 case: A's create through its mount (stamped), A's O_APPEND
+    handle with one acknowledged record, B's unlink (and, recreated, B's
+    create through its mount, stamped, with its own whole tag), then A's
+    second record; a filer_lookup and a filer_get after everything."""
+    rec = r.rec
+    if arm == 'same_second':
+        # start just after a second turns, so both creates fall in one second
+        frac = (time.time_ns() % 10 ** 9) / 1e9
+        rec.sleep((1 - frac) + r.p['fc15_second_head_s'] / 2)
+    r.create('A', path)
+    oa = r.open('A', path, ('wr', 'append'))
+    if not oa.ok:
+        return
+    rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
+    rec.do('A', 'fsync', handle=r.h(oa))
+    if arm == 'later':
+        rec.sleep(r.p['fc15_later_wait_s'])
+    rec.do('B', 'unlink', path=path)
+    if arm == 'removed':
+        rec.filer_lookup(path)
+    else:
+        r.create('B', path)
+    rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
+    rec.do('A', 'fsync', timeout_s=r.p['block_s'], handle=r.h(oa))
+    rec.do('A', 'close', timeout_s=r.p['block_s'], handle=r.h(oa))
+    rec.filer_lookup(path)
+    rec.filer_get(path)
+
+
+def fc15(r):
+    """FUSE-JUDGE r7 FC-15, split in r9: removed, recreated a second or more
+    after the first create (later), recreated in its second (same_second)."""
+    r.mounts()
+    r.mkdir('/fc15')
+    for arm, n in (('removed', r.p['reps']['FC15']), ('later', r.p['reps']['FC15']), ('same_second', r.p['fc15_same_second_reps'])):
+        for i in range(n):
+            fc15_case(r, '/fc15/%s-%d' % (arm, i), arm)
+
+
 DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
-           'FC10': fc10, 'FC11': fc11, 'FC12': fc12}
+           'FC10': fc10, 'FC11': fc11, 'FC12': fc12, 'FC13': fc13, 'FC15': fc15}
 
 
 def cases_planned(row, p):
@@ -550,7 +638,8 @@ def cases_planned(row, p):
     repetition."""
     n = p['reps'][row]
     return {'FC3': n * 2, 'FC8': n * 2, 'FC9': n * len(p['fc9_cuts']), 'FC10': n * 4, 'FC11': n * len(p['fc11_w']),
-            'FC12': n * len(FC12_MODES) * len(FC12_ARMS)}.get(row, n)
+            'FC12': n * len(FC12_MODES) * len(FC12_ARMS), 'FC13': n * len(FC13_ARMS),
+            'FC15': 2 * n + p['fc15_same_second_reps']}.get(row, n)
 
 
 def run(rec, rows, params=None):
