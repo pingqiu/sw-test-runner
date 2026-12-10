@@ -52,3 +52,50 @@ func TestMasterRestartForgetsTheLeaseLapse(t *testing.T) {
 		t.Fatalf("after a master restart the tail is %q, want the lease observed first", got)
 	}
 }
+
+// The two rules of a delete.free on a volume that held a lease (the
+// architect's ruling): (1) a readable observation taken after the latest
+// master restart shows the lease expired, (2) the run's clock-skew margin
+// (run header workspace_max_clock_skew_ns) has passed since that sighting
+// on the runner's monotonic clock. Cases: expired seen, margin not passed:
+// no delete; expired seen and the margin passed: deleted; a later sighting
+// keeps the first one's date (re-observing does not postpone it); a volume
+// that never held a lease is free as before.
+func TestLeaseLapseCountsAfterTheSkewMargin(t *testing.T) {
+	const skew = int64(20e9)
+	setup := func() *Generator {
+		g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8})
+		drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_stop", "g1"))
+		g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Client: "runner", Verb: "run_header", MonoNs: 1,
+			Result: map[string]any{"workspace_max_clock_skew_ns": float64(skew)}})
+		return g
+	}
+	seen := func(g *Generator, mono int64) {
+		r := leaseRec("g1", "expired")
+		r.MonoNs = mono
+		g.m.Observed(r)
+	}
+	tick := func(g *Generator, mono int64) {
+		g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Client: "runner", Verb: "healthy", MonoNs: mono, Result: map[string]any{"healthy": true}})
+	}
+	g := setup()
+	seen(g, 100e9)
+	tick(g, 100e9+skew-1)
+	if g.m.vols["g1"].leaseLapsed {
+		t.Fatal("the lapse counts before the skew margin passed")
+	}
+	seen(g, 110e9) // a later sighting keeps the first date
+	tick(g, 100e9+skew)
+	if !g.m.vols["g1"].leaseLapsed {
+		t.Fatal("the lapse does not count once the margin passed since its first sighting")
+	}
+	if o, ok := g.Tail(); !ok || o.Action != "v3_op_delete" || o.Volume != "g1" {
+		t.Fatalf("with the margin passed the tail is %+v, want the delete", o)
+	}
+	// Never held a lease (created, never attached): free with no sighting.
+	g2, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8})
+	drive(g2, op("v3_op_create", "g1"))
+	if o, ok := g2.Tail(); !ok || o.Action != "v3_op_delete" || o.Volume != "g1" {
+		t.Fatalf("a volume that never held a lease: tail %+v, want the delete", o)
+	}
+}
