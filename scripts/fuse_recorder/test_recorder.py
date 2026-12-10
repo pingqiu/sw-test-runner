@@ -27,8 +27,8 @@ if LINUX:
 import fuse_mounts as fm  # noqa: E402
 
 FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1,
-                 'FC11': 1},
-        'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
+                 'FC11': 1, 'FC12': 1},
+        'fc12_cut_s': 0.1, 'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
         'fc8_b_after_s': 0.1, 'fc8_after_s': 0.1, 'fc11_w': [0.1], 'fc11_hold_s': 0.1, 'fc11_try_s': 0.3}
 
 
@@ -58,6 +58,18 @@ class ExampleConfig(unittest.TestCase):
 
 
 class RehearseScript(unittest.TestCase):
+    def test_a_prebuilt_weed_is_checked_before_use(self):
+        # a private tree's build is shipped to the box: its sha256 and the commit it names are checked, not trusted
+        with open(os.path.join(HERE, 'rehearse.sh')) as f:
+            text = f.read()
+        start = text.index('if [ -n "${WEED_BIN:-}" ]; then')
+        body = text[start:text.index('\nelse\n', start)]
+        self.assertIn('WEED_BIN needs WEED_SHA256', body)
+        self.assertIn('sha256sum -c -', body)
+        self.assertLess(body.index('sha256sum -c -'), body.index('install -m 0755'))
+        self.assertIn('version | grep -q "$COMMIT"', body)
+        self.assertIn('one kernel, two network namespaces', text)
+
     def test_every_apt_get_waits_for_the_dpkg_lock(self):
         # a fresh box runs its own first-boot apt-get; without a wait the packages step fails at once
         with open(os.path.join(HERE, 'rehearse.sh')) as f:
@@ -112,7 +124,8 @@ class Recorder(unittest.TestCase):
             lines = self.record([row], out=os.path.join(self.out, row))
             every += [json.loads(x) for x in lines]
             out[row] = fm.check(lines, [row])[row]
-        self.assertEqual({k: v['verdict'] for k, v in out.items()}, want, json.dumps(out, indent=1)[:4000])
+        # FC12 is checked arm by arm below
+        self.assertEqual({k: v['verdict'] for k, v in out.items() if k != 'FC12'}, want, json.dumps(out, indent=1)[:4000])
         for row in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9', 'FC10'):
             self.assertFalse(any('not exercised' in f or 'unreadable' in f for f in out[row]['findings']), (row, out[row]))
         self.assertIn('2 of the two closes ok', ' '.join(out['FC2']['findings']))
@@ -136,6 +149,19 @@ class Recorder(unittest.TestCase):
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual(out['FC10']['cases'], 4)
+        # FC12: on one local directory O_APPEND writes land at the end, so clean, cut and handover pass in every mode
+        # (the fake applies no fault and no handover; their records keep the arm's order). The kill arm needs the
+        # kill invoked before A's fsync completed: a local fsync may answer first, and then the case is no case of
+        # the arm, never a PASS of it.
+        by = {k: v['verdict'] for k, v in out['FC12']['by_arm'].items()}
+        for m in ('default', 'concurrentWriteMerge', 'dlm'):
+            for a in ('clean', 'cut', 'handover'):
+                self.assertEqual(by['%s %s' % (a, m)], 'PASS', out['FC12'])
+            self.assertIn(by['kill %s' % m], ('PASS', 'UNKNOWN'), out['FC12'])
+            if by['kill %s' % m] == 'UNKNOWN':
+                self.assertTrue(any('the kill is not across an fsync' in f
+                                    for f in out['FC12']['by_arm']['kill %s' % m]['findings']), out['FC12'])
+        self.assertIn(out['FC12']['verdict'], ('PASS', 'UNKNOWN'), out['FC12'])
         self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
@@ -275,7 +301,7 @@ class Recorder(unittest.TestCase):
         cfgp = os.path.join(self.d, 'cfg.json')
         with open(cfgp, 'w') as f:
             json.dump(config(self.root), f)
-        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC12']), 2)
+        self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC99']), 2)
         self.assertEqual(rc.main([cfgp, self.out, '--rows', '']), 2)
 
 

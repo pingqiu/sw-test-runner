@@ -1390,9 +1390,156 @@ class Reader(Case):
         run = lambda *a: subprocess.run([sys.executable, '-I', os.path.join(HERE, 'fuse_mounts.py'), p] + list(a),
                                         capture_output=True, text=True)
         self.assertEqual(run('--checkers', 'FC1,FC4').returncode, 0)
-        self.assertEqual(run('--checkers', 'FC12').returncode, 2)
+        self.assertEqual(run('--checkers', 'FC99').returncode, 2)
         self.assertEqual(run('--checkers', '').returncode, 2)
         self.assertEqual(run().returncode, 1)   # FC2 and others not exercised: UNKNOWN
+
+
+# ---- FC-12 (FUSE-JUDGE r6): appends of two mounts through O_APPEND handles ----
+
+def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_opens_late=False, handover_ok=True,
+              a_fsyncs_first=False, across=True):
+    """A and B append to /fc12/f, which A created with tag A:1. Two records
+    each, A then B. kill and cut: A's second record's fsync is across the
+    fault and fails; after a kill A writes no more. handover: after A's first
+    record A's mount is handed over, then A writes, B writes and fsyncs, A
+    fsyncs. place: the filer's order of the records (tags), default the
+    order written; fail_fsync: a tag whose fsync fails."""
+    h = H()
+    h.mount('A', flags)
+    h.mount('B', flags)
+    path, ha0, ha, hb = '/fc12/f', h.hid(), h.hid(), h.hid()
+    h.open('A', path, ha0, creat=True)
+    h.write('A', ha0, 'A:1')
+    h.close('A', ha0)
+    h.op('A', 'open', result={'handle': ha}, path=path, flags=['wr', 'append'])
+    if not b_opens_late:
+        h.op('B', 'open', result={'handle': hb}, path=path, flags=['wr', 'append'])
+    written = []
+
+    def rec(c, hd, tag, ok=True):
+        h.write(c, hd, tag)
+        h.op(c, 'fsync', 'ok' if ok and tag != fail_fsync else 'fail', handle=hd)
+        written.append(tag)
+
+    rec('A', ha, 'A:2')
+    if b_opens_late:
+        h.op('B', 'open', result={'handle': hb}, path=path, flags=['wr', 'append'])
+    rec('B', hb, 'B:1')
+    if arm == 'handover' and not handover_ok:
+        h.op('A', 'handover', 'fail', weed_commit='e9261c42cc7a')
+        rec('A', ha, 'A:3')
+        rec('B', hb, 'B:2')
+    elif arm == 'handover' and a_fsyncs_first:
+        h.op('A', 'handover', weed_commit='e9261c42cc7a')
+        rec('A', ha, 'A:3')
+        rec('B', hb, 'B:2')
+    elif arm == 'handover':
+        h.op('A', 'handover', weed_commit='e9261c42cc7a')
+        h.write('A', ha, 'A:3')
+        rec('B', hb, 'B:2')
+        h.op('A', 'fsync', 'fail' if fail_fsync == 'A:3' else 'ok', handle=ha)
+        written.insert(len(written) - 1, 'A:3')
+    elif arm in ('kill', 'cut') and not across:
+        # the fault across nothing: every fsync of A completed before the kill, or none inside the cut
+        rec('A', ha, 'A:3')
+        h.op('A', arm)
+        if arm == 'cut':
+            h.op('A', 'uncut')
+        rec('B', hb, 'B:2')
+    elif arm in ('kill', 'cut'):
+        h.write('A', ha, 'A:3')
+        if arm == 'cut':
+            h.op('A', 'cut')
+        f = h.inv('A', 'fsync', handle=ha)
+        if arm == 'kill':
+            h.op('A', 'kill')
+        h.done(f, 'fail')
+        if arm == 'cut':
+            h.op('A', 'uncut')
+        rec('B', hb, 'B:2')
+    else:
+        rec('A', ha, 'A:3')
+        rec('B', hb, 'B:2')
+    if arm != 'kill':
+        h.close('A', ha)
+    h.close('B', hb)
+    order = written if place is None else place
+    segs, off = [[0, L, 'A:1']], L
+    for t in order:
+        seg = t if isinstance(t, list) else [off, L, t]
+        segs.append(seg)
+        off = seg[0] + seg[1]
+    if get:
+        h.get(path, res={'segments': segs})
+    if arm == 'kill':
+        h.mount('A', flags)
+    return h
+
+
+class FC12(Case):
+    def arm(self, h, key, want, has=None):
+        """One arm's verdict: the row is the worst of its twelve arms."""
+        v = h.check('FC12')
+        a = v['by_arm'][key]
+        self.assertEqual(a['verdict'], want, v)
+        if has:
+            self.assertTrue(any(has in f for f in a['findings']), (has, a))
+        return a
+
+    def test_control_every_record_whole_once_in_order(self):
+        for flags, mode in (((), 'default'), (('concurrentWriteMerge',), 'concurrentWriteMerge'), (('dlm',), 'dlm')):
+            a = self.arm(fc12_case(flags), 'clean ' + mode, 'PASS')
+            self.assertEqual(a['cases'], 1)
+
+    def test_planted_the_second_writers_fsync_fails(self):
+        self.verdict(fc12_case(fail_fsync='B:1', place=['A:2', 'A:3', 'B:2']), 'FC12', 'FAIL', 'an fsync failed')
+
+    def test_planted_a_record_over_the_other(self):
+        self.verdict(fc12_case(place=['A:2', [L, L, 'B:1'], 'A:3', 'B:2']), 'FC12', 'FAIL', 'overlap')
+
+    def test_planted_a_record_twice(self):
+        self.verdict(fc12_case(place=['A:2', 'B:1', 'A:3', 'B:2', 'A:3']), 'FC12', 'FAIL', 'in the file 2 times')
+
+    def test_planted_an_acknowledged_record_missing(self):
+        self.verdict(fc12_case(place=['A:2', 'A:3', 'B:2']), 'FC12', 'FAIL', 'B:1 is not in the file')
+
+    def test_planted_a_writer_out_of_order(self):
+        self.verdict(fc12_case(place=['A:3', 'B:1', 'A:2', 'B:2']), 'FC12', 'FAIL', 'out of its order')
+
+    def test_planted_a_short_record(self):
+        self.verdict(fc12_case(place=['A:2', [2 * L, 100, 'B:1']]), 'FC12', 'FAIL', 'want a whole record')
+
+    def test_kill_record_across_it_absent_or_whole_once(self):
+        for place in (['A:2', 'B:1', 'B:2'], ['A:2', 'B:1', 'A:3', 'B:2']):
+            self.arm(fc12_case(arm='kill', place=place), 'kill default', 'PASS')
+
+    def test_cut_record_across_it_in_part_fails(self):
+        self.verdict(fc12_case(arm='cut', place=['A:2', 'B:1', [2 * L + L, 10, 'A:3']]), 'FC12', 'FAIL', 'want a whole record')
+
+    def test_handover_needs_every_fsync_ok(self):
+        self.arm(fc12_case(arm='handover'), 'handover default', 'PASS')
+        self.arm(fc12_case(arm='handover', fail_fsync='A:3', place=['A:2', 'B:1', 'B:2']), 'handover default', 'FAIL',
+                 'an fsync failed')
+
+    def test_a_handover_that_failed_is_no_case_of_the_arm(self):
+        self.arm(fc12_case(arm='handover', handover_ok=False), 'handover default', 'UNKNOWN', 'the handover did not complete ok')
+
+    def test_a_handover_without_the_rows_order_is_no_case(self):
+        self.arm(fc12_case(arm='handover', a_fsyncs_first=True), 'handover default', 'UNKNOWN',
+                 'no record of the other mount acknowledged between')
+
+    def test_a_kill_across_no_fsync_is_no_case(self):
+        self.arm(fc12_case(arm='kill', across=False), 'kill default', 'UNKNOWN', 'the kill is not across an fsync')
+
+    def test_a_cut_with_no_fsync_inside_is_no_case(self):
+        self.arm(fc12_case(arm='cut', across=False), 'cut default', 'UNKNOWN', 'no fsync of A invoked inside the cut')
+
+    def test_opens_not_both_before_the_writes_is_no_case(self):
+        self.verdict(fc12_case(b_opens_late=True), 'FC12', 'UNKNOWN', 'not exercised')
+
+    def test_no_filer_read_after_both_is_unknown(self):
+        self.verdict(fc12_case(get=False), 'FC12', 'UNKNOWN', 'no answered filer_get')
 
 
 if __name__ == '__main__':

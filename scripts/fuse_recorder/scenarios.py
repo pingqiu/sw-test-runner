@@ -1,4 +1,4 @@
-"""The drivers of rows FC-1 to FC-10 (FUSE-CONTRACT r0 section 6), each
+"""The drivers of rows FC-1 to FC-12 (FUSE-CONTRACT r0 section 6), each
 built to meet its row's precondition in FUSE-JUDGE r0 section 3 with a
 margin. Two mounts, A and B. Every row starts by (re)mounting both with
 its flags; paths are /fcN/... under the mounted filer path; every write's
@@ -9,11 +9,14 @@ minimums stay in the judge, not here.
 """
 SIZE = 4096
 
-ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10', 'FC11']
+ROWS = ['FC1', 'FC2', 'FC3', 'FC4', 'FC5', 'FC6', 'FC7', 'FC8', 'FC9', 'FC10', 'FC11', 'FC12']
 
 P = {
     'reps': {'FC1': 5, 'FC2': 5, 'FC3': 30, 'FC4': 3, 'FC5': 3, 'FC6': 5, 'FC7': 2, 'FC8': 2, 'FC9': 3, 'FC10': 2,
-             'FC11': 3},
+             'FC11': 3, 'FC12': 2},
+    'fc12_records': 4,      # records per writer per case (a record: one write and its fsync, rule 5a)
+    'fc12_fault_at': 2,     # the kill and cut arms: A's fsync of this record (0-based) is the one across the fault
+    'fc12_cut_s': 20,       # the cut arm: the cut lasts this long, A's fsync invoked right after it starts
     'ttl': 60,              # -cacheMetaTtlSec of every mount
     'fc3_poll_s': 0.05,     # B's reopen interval
     'fc3_limit_s': 75,      # give up on one repetition (ttl + margin)
@@ -435,8 +438,87 @@ def fc10(r):
                 rec.filer_lookup(path)
 
 
+FC12_MODES = ((), ('concurrentWriteMerge',), ('dlm',))
+FC12_ARMS = ('clean', 'kill', 'cut', 'handover')
+
+
+def fc12_record(r, client, o):
+    """One record: one write of a new tag, then its fsync (rule 5a: one tag,
+    one length, never sent twice). The write's offset is A's view; the
+    handle is O_APPEND, so the kernel places it."""
+    r.rec.do(client, 'write', handle=r.h(o), tag=r.tag(client), off=0, len=SIZE, placed=True)
+    return r.rec.do(client, 'fsync', handle=r.h(o))
+
+
+def fc12_case(r, mode, arm, path):
+    """FUSE-JUDGE r6 FC-12, one case: the file exists; A and B open it with
+    O_APPEND, both opens completed before either writes; each writes
+    fc12_records records, A then B in turn. kill: A's mount is killed after
+    the fsync of record fc12_fault_at is invoked, and A writes no more.
+    cut: A's link is cut, that fsync invoked, uncut after fc12_cut_s.
+    handover: after A's first acknowledged record A's mount is handed over
+    with the handle open; then A writes its next record without an fsync,
+    B writes a record and fsyncs, A fsyncs. A filer_get after everything."""
+    rec = r.rec
+    r.create('A', path)
+    oa = r.open('A', path, ('wr', 'append'))
+    ob = r.open('B', path, ('wr', 'append'), timeout_s=r.p['block_s'])
+    if not (oa.ok and ob.ok):
+        # Under -dlm before appends took no handle lock, B's open waits for A's
+        # close: no case. A's handle is closed so the next case is not held.
+        if oa.ok:
+            rec.do('A', 'close', handle=r.h(oa))
+        rec.fresh_agents()
+        return
+    a_alive = True
+    for k in range(r.p['fc12_records']):
+        if a_alive and arm == 'handover' and k == 1:
+            if not rec.handover('A').ok:
+                break                      # not the arm: the case stops (the checker calls it no case)
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
+            fc12_record(r, 'B', ob)
+            rec.do('A', 'fsync', handle=r.h(oa))
+            continue
+        if a_alive and arm in ('kill', 'cut') and k == r.p['fc12_fault_at']:
+            rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
+            if arm == 'kill':
+                f = rec.start('A', 'fsync', handle=r.h(oa))
+                rec.kill('A')
+                rec.wait(f, r.p['block_s'])
+                a_alive = False
+            else:
+                cut = rec.fault('A', 'cut')
+                f = rec.start('A', 'fsync', handle=r.h(oa))
+                rec.sleep(r.p['fc12_cut_s'])
+                if cut.ok:
+                    rec.fault('A', 'uncut')
+                rec.wait(f, r.p['block_s'])
+        elif a_alive:
+            fc12_record(r, 'A', oa)
+        fc12_record(r, 'B', ob)
+    if a_alive:
+        rec.do('A', 'close', handle=r.h(oa))
+    rec.do('B', 'close', handle=r.h(ob))
+    rec.filer_get(path)
+    if not a_alive:
+        rec.fresh_agents()                 # A's agent may still wait on the dead mount
+        if not rec.mount('A', mode, r.p['ttl']).ok:
+            raise RuntimeError('mount A did not come back after the kill: see recorder.log')
+
+
+def fc12(r):
+    """FUSE-JUDGE r6 FC-12, per mode (default, -concurrentWriteMerge, -dlm)
+    and arm (clean, kill, cut, handover), reps cases each."""
+    for mode in FC12_MODES:
+        r.mounts(mode)
+        r.mkdir('/fc12')
+        for arm in FC12_ARMS:
+            for i in range(r.p['reps']['FC12']):
+                fc12_case(r, mode, arm, '/fc12/%s-%s-%d' % (mode[0] if mode else 'default', arm, i))
+
+
 DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
-           'FC10': fc10, 'FC11': fc11}
+           'FC10': fc10, 'FC11': fc11, 'FC12': fc12}
 
 
 def cases_planned(row, p):
@@ -444,9 +526,11 @@ def cases_planned(row, p):
     each of its two arms, FC9 one per repetition of each cut case (the
     control included), FC10 one per repetition of each arm in each mode,
     FC8 one per repetition of each arm, FC11 one per repetition of each W,
-    the others one per repetition."""
+    FC12 one per repetition of each arm in each mode, the others one per
+    repetition."""
     n = p['reps'][row]
-    return {'FC3': n * 2, 'FC8': n * 2, 'FC9': n * len(p['fc9_cuts']), 'FC10': n * 4, 'FC11': n * len(p['fc11_w'])}.get(row, n)
+    return {'FC3': n * 2, 'FC8': n * 2, 'FC9': n * len(p['fc9_cuts']), 'FC10': n * 4, 'FC11': n * len(p['fc11_w']),
+            'FC12': n * len(FC12_MODES) * len(FC12_ARMS)}.get(row, n)
 
 
 def run(rec, rows, params=None):

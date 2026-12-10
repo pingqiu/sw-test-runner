@@ -220,6 +220,7 @@ class Recorder:
         self.log = open(os.path.join(out_dir, 'recorder.log'), 'a', encoding='utf-8')
         self.fake = cfg.get('fake')
         self.handles, self.procs, self.agents, self.sub_mech = 0, {}, {}, {}
+        self.argv = {}   # each mount's command, for its handover
         self.log_off = 0                # filer_log: where the previous read of the server's log ended
         self.commit = '0000000' if self.fake else self._weed_commit()
         for name, m in sorted(cfg['mounts'].items()):
@@ -318,6 +319,7 @@ class Recorder:
         argv = list(m.get('wrap', [])) + [self.cfg['weed'], 'mount', '-filer=' + self.cfg['filer'], '-dir=' + m['dir'],
                                           '-filer.path=' + self.cfg['filer_path'], '-cacheMetaTtlSec=%d' % ttl]
         argv += ['-' + f for f in flags]
+        self.argv[client] = argv
         logf = open(os.path.join(self.out, 'mount-%s.log' % client), 'a')
         self.note('mount %s: %s' % (client, argv))
         self.procs[client] = subprocess.Popen(argv, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -332,6 +334,41 @@ class Recorder:
             time.sleep(0.2)
         self._kill_proc(client)
         return self._done(seq, 'fail', {'err': 'ETIMEDOUT', 'detail': 'not mounted in %s s' % wait_s})
+
+    def handover(self, client):
+        """Replace the client's mount process by the mount's own handover:
+        a second `weed mount` of the same command on the same directory,
+        which takes the live mount over through the old process's handover
+        socket, open handles included. Ok once the old process has exited,
+        the new one runs and the directory is still mounted; a new process
+        that exits first, or no takeover within mount_timeout_s, fails it
+        (the new process is stopped, the old one keeps serving)."""
+        m = self.cfg['mounts'][client]
+        seq = self.hist.invoke('handover', client, {'weed_commit': self.commit})
+        if self.fake:
+            return self._done(seq, 'ok', {})
+        old = self.procs.get(client)
+        if old is None or old.poll() is not None or client not in self.argv:
+            return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'no running mount to hand over'})
+        logf = open(os.path.join(self.out, 'mount-%s.log' % client), 'a')
+        self.note('handover %s: %s' % (client, self.argv[client]))
+        new = subprocess.Popen(self.argv[client], stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                               start_new_session=True)
+        wait_s = self.cfg.get('mount_timeout_s', 60)
+        limit = self.clock.now() + int(min(wait_s, self.remaining()) * 1e9)
+        while self.clock.now() < limit:
+            if new.poll() is not None:
+                return self._done(seq, 'fail', {'err': 'EIO', 'detail': 'the new weed mount exited %d' % new.returncode})
+            if old.poll() is not None and mounted(m['dir']):
+                self.procs[client] = new
+                return self._done(seq, 'ok', {})
+            time.sleep(0.2)
+        try:
+            os.killpg(new.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        new.wait(timeout=30)
+        return self._done(seq, 'fail', {'err': 'ETIMEDOUT', 'detail': 'no takeover in %s s' % wait_s})
 
     def _kill_proc(self, client):
         p = self.procs.pop(client, None)

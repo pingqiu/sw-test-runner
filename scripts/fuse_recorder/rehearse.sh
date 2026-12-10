@@ -10,6 +10,12 @@
 # recorder writes one history per row and checkers/fuse_mounts.py judges each on its own. Everything is torn down on
 # exit, each step status-checked. The bundle is OUT_DIR (rehearse.log with UTC stamps, host facts, weed version,
 # histories, verdicts, mount and server logs) plus OUT_DIR.tar.gz and its sha256.
+#
+# WEED_BIN=path WEED_SHA256=hex: use that prebuilt weed instead of building WEED_COMMIT from the public repository
+# (a private tree's build, shipped to the box). Its sha256 must match and its `weed version` must name WEED_COMMIT;
+# no Go is downloaded then.
+#
+# The bundle says what stood for two hosts (FUSE-JUDGE r7): one kernel, two network namespaces.
 set -euo pipefail
 
 EXPECT=${1:?expected hostname}
@@ -86,6 +92,14 @@ command -v fusermount3 nsenter iptables ss tc
 # FC3's delayed arm needs netem; the cloud kernels keep it in the extra modules
 modprobe sch_netem 2>/dev/null || { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null && modprobe sch_netem; }
 
+if [ -n "${WEED_BIN:-}" ]; then
+step "weed prebuilt at $COMMIT"
+[ -n "${WEED_SHA256:-}" ] || { echo "WEED_BIN needs WEED_SHA256"; exit 1; }
+echo "$WEED_SHA256  $WEED_BIN" | sha256sum -c -
+install -m 0755 "$WEED_BIN" "$WORK/weed"
+"$WORK/weed" version | grep -q "$COMMIT" || { echo "weed version does not name $COMMIT"; exit 1; }
+echo "$COMMIT" | tee "$OUT/weed-commit"
+else
 step "go $GO_VER (sha256 pinned)"
 curl -fsSL -o "$WORK/go.tgz" "https://go.dev/dl/go$GO_VER.linux-amd64.tar.gz"
 echo "$GO_SHA  $WORK/go.tgz" | sha256sum -c -
@@ -101,10 +115,12 @@ git -C "$WORK/src" rev-parse HEAD | tee "$OUT/weed-commit"
 # the commit goes into the binary: the mount record must name it (FUSE-JUDGE r1 section 4)
 (cd "$WORK/src/weed" && go build -ldflags "-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse HEAD)" -o "$WORK/weed" .)
 "$WORK/weed" version | grep -q "$(git -C "$WORK/src" rev-parse HEAD)" || { echo "weed version does not name $COMMIT"; exit 1; }
+fi
 "$WORK/weed" version | tee "$OUT/weed-version"
 sha256sum "$WORK/weed" | tee "$OUT/weed.sha256"
 
 step network
+echo "one kernel, two network namespaces (nsA, nsB): the two mounts' hosts" | tee "$OUT/topology"
 ip link add br-fj type bridge
 ip addr add "$NET.1/24" dev br-fj
 ip link set br-fj up
