@@ -84,11 +84,15 @@ cleanup() {
     pkill -KILL -x weed 2>/dev/null
     if [ -n "$SERVER_PID" ]; then wait "$SERVER_PID" 2>/dev/null; fi
     for n in A B; do
+        # the veth first: deleting it removes both ends at once, while the namespace's own teardown is asynchronous
+        # and leaves v${n}p behind for a while (the next session's `ip link add` then fails with File exists)
+        if ip link show "v${n}p" >/dev/null 2>&1; then ip link del "v${n}p" || { echo "cleanup: v${n}p"; cleanup_failed=1; }; fi
         if ip netns list | grep -qw "ns$n"; then ip netns del "ns$n" || { echo "cleanup: netns ns$n"; cleanup_failed=1; }; fi
     done
     if ip link show br-fj >/dev/null 2>&1; then ip link del br-fj || { echo "cleanup: br-fj"; cleanup_failed=1; }; fi
     if pgrep -x weed >/dev/null; then echo "cleanup: weed still running"; cleanup_failed=1; fi
     if grep -q ' /mnt/fuse-[AB] ' /proc/mounts; then echo "cleanup: a mount is left"; cleanup_failed=1; fi
+    for v in vAp vBp; do if ip link show "$v" >/dev/null 2>&1; then echo "cleanup: $v left"; cleanup_failed=1; fi; done
     if [ -n "$PEER" ]; then
         # the peer's own teardown, its residue named line by line; any line = failed
         left=$(onpeer bash -s <<EOS
@@ -96,6 +100,7 @@ fusermount3 -uz /mnt/fuse-A 2>/dev/null
 pkill -KILL -x weed 2>/dev/null
 pkill -KILL -f '$WORK/scripts/(agent|hostctl)[.]py' 2>/dev/null
 sleep 1
+ip link del vAp 2>/dev/null
 ip netns del nsA 2>/dev/null
 ip link del br-fj 2>/dev/null
 iptables -t nat -D POSTROUTING -s $NET.0/24 ! -o br-fj -j MASQUERADE 2>/dev/null
@@ -103,6 +108,7 @@ pgrep -x weed >/dev/null && echo "peer: weed still running"
 grep -q ' /mnt/fuse-A ' /proc/mounts && echo "peer: mount left"
 ip netns list | grep -qw nsA && echo "peer: netns nsA left"
 ip link show br-fj >/dev/null 2>&1 && echo "peer: br-fj left"
+ip link show vAp >/dev/null 2>&1 && echo "peer: vAp left"
 iptables -t nat -S POSTROUTING | grep -q -- "-s $NET.0/24" && echo "peer: MASQUERADE left"
 true
 EOS

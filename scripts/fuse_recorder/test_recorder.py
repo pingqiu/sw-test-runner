@@ -90,6 +90,21 @@ class RehearseScript(unittest.TestCase):
         self.assertIn('version | grep -q "$COMMIT"', body)
         self.assertIn('one kernel, two network namespaces', text)
 
+    def test_every_namespace_is_deleted_after_its_veth(self):
+        # a namespace's teardown is asynchronous: its veth's host end outlives `ip netns del` for a while, and a
+        # session started right after the previous one's cleanup failed its `ip link add` with File exists
+        with open(os.path.join(HERE, 'rehearse.sh')) as f:
+            lines = f.read().splitlines()
+        dels = [i for i, ln in enumerate(lines) if re.search(r'\bip netns del\b', ln)]
+        self.assertGreaterEqual(len(dels), 2, 'the local and the peer teardown')
+        for i in dels:
+            ns = re.search(r'ip netns del "?ns(\$n|[AB])"?', lines[i]).group(1)
+            veth = 'v${n}p' if ns == '$n' else 'v%sp' % ns
+            before = '\n'.join(lines[max(0, i - 4):i + 1])
+            self.assertRegex(before, r'ip link del "?%s"?' % re.escape(veth), lines[i])
+        for v in ('cleanup: $v left', 'peer: vAp left'):
+            self.assertIn(v, '\n'.join(lines))
+
     def test_every_apt_get_waits_for_the_dpkg_lock(self):
         # a fresh box runs its own first-boot apt-get; without a wait the packages step fails at once
         with open(os.path.join(HERE, 'rehearse.sh')) as f:
