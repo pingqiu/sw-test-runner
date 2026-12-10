@@ -13,7 +13,7 @@
     "cut": ["ip", "netns", "exec", "{host}", "iptables", "-I", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
     "uncut": ["ip", "netns", "exec", "{host}", "iptables", "-D", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
     "cut_reply": ["ip", "netns", "exec", "{host}", "sh", "-ec",
-      "nft add table ip fc12reply; nft add set ip fc12reply seen {{ type ipv4_addr; flags dynamic; }}; nft add chain ip fc12reply in {{ type filter hook input priority 0; }}; nft add rule ip fc12reply in ip saddr {filer_host} tcp sport {volume_port} add @seen {{ ip saddr }}; nft add rule ip fc12reply in tcp sport {filer_grpc_port} ip saddr @seen drop"],
+      "nft add table ip fc12reply; nft add set ip fc12reply seen '{{ type ipv4_addr; flags dynamic; }}'; nft add chain ip fc12reply in '{{ type filter hook input priority 0; }}'; nft add rule ip fc12reply in ip saddr {filer_host} tcp sport {volume_port} add @seen '{{ ip saddr }}'; nft add rule ip fc12reply in tcp sport {filer_grpc_port} ip saddr @seen drop"],
     "uncut_reply": ["ip", "netns", "exec", "{host}", "nft", "delete", "table", "ip", "fc12reply"],
     "sub_cut_reset": ["ip", "netns", "exec", "{host}", "sh", "-ec",
       "iptables -I OUTPUT -p tcp -d {filer_host} --dport {filer_grpc_port} -j REJECT --reject-with tcp-reset; ss -K dst {filer_host} dport = :{filer_grpc_port}"],
