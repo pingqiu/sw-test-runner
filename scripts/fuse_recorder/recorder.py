@@ -68,7 +68,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cells  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAULTS = ('cut', 'uncut', 'sub_cut', 'sub_restore', 'sub_delay')
+FAULTS = ('cut', 'uncut', 'cut_reply', 'uncut_reply', 'sub_cut', 'sub_restore', 'sub_delay')
 COMMIT = re.compile(r'\b[0-9a-f]{7,40}\b')
 HANDLE_VERBS = ('read', 'write', 'fsync', 'close', 'lock', 'unlock')
 
@@ -394,7 +394,8 @@ class Recorder:
         return self._done(seq, 'fail', {'err': 'EIO', 'detail': err}) if err else self._done(seq, 'ok', {})
 
     def fault(self, client, verb, mechanism=None, length_s=None, delay_ms=None):
-        """cut, uncut; sub_cut with its mechanism (reset, drop, or none: the
+        """cut, uncut; cut_reply, uncut_reply (the filer's replies dropped
+        once the volume server has answered); sub_cut with its mechanism (reset, drop, or none: the
         control, which applies nothing) and planned length; sub_delay with
         its delay; sub_restore ends either, running the command of what it
         ends."""
@@ -419,7 +420,7 @@ class Recorder:
         host, _, port = self.cfg.get('filer', ':8888').partition(':')
         sub = {'mount': client, 'host': m.get('host', client), 'filer_host': host,
                'filer_grpc_port': str(self.cfg.get('filer_grpc_port', int(port or 8888) + 10000)),
-               'delay_ms': str(delay_ms or 0)}
+               'delay_ms': str(delay_ms or 0), 'volume_port': str(self.cfg.get('volume_port', 8080))}
         argv = [a.format(**sub) for a in self.cfg['faults'][key]]
         return self._cmd(seq, argv, 60, wall=True)
 

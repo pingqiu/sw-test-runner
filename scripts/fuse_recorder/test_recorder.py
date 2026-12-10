@@ -11,6 +11,7 @@
 """
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -28,11 +29,11 @@ import fuse_mounts as fm  # noqa: E402
 
 FAST = {'reps': {'FC1': 2, 'FC2': 2, 'FC3': 2, 'FC4': 1, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC8': 1, 'FC9': 1, 'FC10': 1,
                  'FC11': 1, 'FC12': 1},
-        'fc12_cut_s': 0.1, 'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
+        'fc12_cut_s': 0.1, 'fc12_reply_wait_s': 5, 'fc12_after_reply': 2, 'fc3_limit_s': 5, 'block_s': 0.5, 'fc8_cut_s': 0.5, 'fc8_lease_s': 0.1, 'fc8_fresh_idle_s': 0.1,
         'fc8_b_after_s': 0.1, 'fc8_after_s': 0.1, 'fc11_w': [0.1], 'fc11_hold_s': 0.1, 'fc11_try_s': 0.3}
 
 
-FAULT_KEYS = ('cut', 'uncut', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop', 'sub_delay',
+FAULT_KEYS = ('cut', 'uncut', 'cut_reply', 'uncut_reply', 'sub_cut_reset', 'sub_cut_drop', 'sub_restore_reset', 'sub_restore_drop', 'sub_delay',
               'sub_restore_delay')
 
 
@@ -50,9 +51,11 @@ class ExampleConfig(unittest.TestCase):
         with open(os.path.join(HERE, 'config.example.json')) as f:
             cfg = json.load(f)
         self.assertEqual(set(cfg['faults']), set(FAULT_KEYS))
-        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888', 'delay_ms': '200'}
+        sub = {'mount': 'A', 'host': 'nsA', 'filer_host': '10.200.0.1', 'filer_grpc_port': '18888', 'delay_ms': '200',
+               'volume_port': '8080'}
         for argv in cfg['faults'].values():
-            self.assertNotIn('{', ' '.join(a.format(**sub) for a in argv))
+            # no placeholder left unfilled; nft's own braces ({{ }} in the config) stay
+            self.assertIsNone(re.search(r'\{[a-z_]+\}', ' '.join(a.format(**sub) for a in argv)))
         for k in ('weed', 'filer', 'filer_path', 'mounts'):
             self.assertIn(k, cfg)
 
@@ -149,13 +152,13 @@ class Recorder(unittest.TestCase):
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual(out['FC10']['cases'], 4)
-        # FC12: on one local directory O_APPEND writes land at the end, so clean, cut and handover pass in every mode
+        # FC12: on one local directory O_APPEND writes land at the end, so clean, cut, cut_reply and handover pass in every mode
         # (the fake applies no fault and no handover; their records keep the arm's order). The kill arm needs the
         # kill invoked before A's fsync completed: a local fsync may answer first, and then the case is no case of
         # the arm, never a PASS of it.
         by = {k: v['verdict'] for k, v in out['FC12']['by_arm'].items()}
         for m in ('default', 'concurrentWriteMerge', 'dlm'):
-            for a in ('clean', 'cut', 'handover'):
+            for a in ('clean', 'cut', 'cut_reply', 'handover'):
                 self.assertEqual(by['%s %s' % (a, m)], 'PASS', out['FC12'])
             self.assertIn(by['kill %s' % m], ('PASS', 'UNKNOWN'), out['FC12'])
             if by['kill %s' % m] == 'UNKNOWN':

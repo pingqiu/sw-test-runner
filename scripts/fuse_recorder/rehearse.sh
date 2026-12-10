@@ -87,8 +87,8 @@ apt_update() {
 
 step packages
 apt_update
-DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq fuse3 git iptables iproute2 >/dev/null
-command -v fusermount3 nsenter iptables ss tc
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq fuse3 git iptables iproute2 nftables >/dev/null
+command -v fusermount3 nsenter iptables nft ss tc
 # FC3's delayed arm needs netem; the cloud kernels keep it in the extra modules
 modprobe sch_netem 2>/dev/null || { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null && modprobe sch_netem; }
 
@@ -166,7 +166,7 @@ fault() {  # fault KEY: run the config's command for KEY in nsA
 import json, subprocess, sys
 cfg = json.load(open(sys.argv[1]))
 sub = {'mount': 'A', 'host': 'nsA', 'filer_host': cfg['filer'].split(':')[0], 'filer_grpc_port': str(cfg['filer_grpc_port']),
-       'delay_ms': '200'}
+       'delay_ms': '200', 'volume_port': str(cfg.get('volume_port', 8080))}
 sys.exit(subprocess.run([a.format(**sub) for a in cfg['faults'][sys.argv[2]]]).returncode)
 PY
 }
@@ -188,6 +188,10 @@ step "preflight: each fault command does what it says"
 expect baseline 8888 yes; expect baseline 18888 yes; expect baseline 8080 yes
 fault cut; expect cut 8888 no; expect cut 8080 no
 fault uncut; expect uncut 8888 yes; expect uncut 8080 yes
+# armed, the filer's gRPC port still answers until the volume server has answered once; then it does not
+fault cut_reply; expect cut_reply-armed 18888 yes; expect cut_reply 8080 yes; expect cut_reply-after-volume 18888 no
+expect cut_reply 8888 yes
+fault uncut_reply; expect uncut_reply 18888 yes
 for m in reset drop; do
     fault "sub_cut_$m"; expect "sub_cut_$m" 18888 no; expect "sub_cut_$m" 8888 yes; expect "sub_cut_$m" 8080 yes
     fault "sub_restore_$m"; expect "sub_restore_$m" 18888 yes
