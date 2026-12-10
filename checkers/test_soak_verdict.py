@@ -1736,8 +1736,11 @@ class V2EnvBounds(unittest.TestCase):
                     if rec.get('kind') == 'invoke':
                         rec['args']['expect_row'] = 'write.attached'
                     rec['volume'] = 'other'
-            r.obs('observe', 1793, {'snapshots': ['v01-s13'], 'holder': holder('h1'), 'chunk_stats': stats(cuts)}, volume='v01')
+            # The generator observes the volume right before every snapshot
+            # delete (ObserveBefore), re-issues included.
             for k in range(n):
+                r.obs('observe', 1793 + 40 * k, {'snapshots': ['v01-s13'], 'holder': holder('h1'), 'chunk_stats': stats(cuts)},
+                      volume='v01')
                 r.op('snapshot_delete', 'v01', {'name': 'v01-s13', 'via': 'holder'}, 'unknown',
                      {'code': 'layout_busy'}, 1794 + 40 * k, dt=30, opname='SnapshotRemoval.DeleteSnap', row=row)
             r.obs('observe', 1794 + 40 * n, {'snapshots': list(after_names), 'holder': holder(after_pid, passes_after, adv_after),
