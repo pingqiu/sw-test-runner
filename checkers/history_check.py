@@ -3229,6 +3229,13 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
         if effect == 'none':
             notes.append('%s placed: did not take effect: its process exited (exit status %d) and %s' % (name, st, why))
             return name, 'resolved', [], notes, 1, 'did not'
+    # An answer the product's description declares not sent (an outcomes row
+    # with placement not_sent, narrowed by its phrase): it did not take effect,
+    # with no observation needed.
+    unsent = getattr(PRODUCT, 'not_sent_by_description', lambda i, c: None)(inv, comp)
+    if unsent:
+        notes.append('%s placed did not: %s' % (name, unsent))
+        return name, 'resolved', [], notes, 1, 'did not'
     if inv['verb'] in PRODUCT.NEEDS_SETTLED:
         # An unknown lifecycle operation is resolved by the settled record;
         # a verb with its own placement rule is still checked by it below
