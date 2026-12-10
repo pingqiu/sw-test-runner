@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -171,14 +172,15 @@ class Recorder(unittest.TestCase):
         # FC12: on one local directory O_APPEND writes land at the end, so clean, cut, cut_reply and handover pass in every mode
         # (the fake applies no fault and no handover; their records keep the arm's order). The kill arm needs the
         # kill invoked before A's fsync completed: a local fsync may answer first, and then the case is no case of
-        # the arm, never a PASS of it.
+        # the arm, never a PASS of it. The fake kills nothing, so an fsync across the kill completes ok, and with no
+        # case where it failed the arm is not exercised (r13 section 17).
         by = {k: v['verdict'] for k, v in out['FC12']['by_arm'].items()}
         for m in ('default', 'concurrentWriteMerge', 'dlm'):
             for a in ('clean', 'cut', 'cut_reply', 'handover'):
                 self.assertEqual(by['%s %s' % (a, m)], 'PASS', out['FC12'])
             self.assertIn(by['kill %s' % m], ('PASS', 'UNKNOWN'), out['FC12'])
             if by['kill %s' % m] == 'UNKNOWN':
-                self.assertTrue(any('the kill is not across an fsync' in f
+                self.assertTrue(any('the kill is not across an fsync' in f or 'the kill did not land inside an fsync' in f
                                     for f in out['FC12']['by_arm']['kill %s' % m]['findings']), out['FC12'])
         self.assertIn(out['FC12']['verdict'], ('PASS', 'UNKNOWN'), out['FC12'])
         self.assertEqual({a: v['verdict'] for a, v in out['FC3']['by_arm'].items()}, {'plain': 'PASS', 'delayed': 'PASS'})
@@ -322,6 +324,121 @@ class Recorder(unittest.TestCase):
             json.dump(config(self.root), f)
         self.assertEqual(rc.main([cfgp, self.out, '--rows', 'FC99']), 2)
         self.assertEqual(rc.main([cfgp, self.out, '--rows', '']), 2)
+
+
+def remote_config(root, log, faults=None):
+    """config(root) with A on "another machine": its remote prefix is a local
+    sh that logs each command string it is given, then runs it."""
+    cfg = config(root, faults)
+    wrap = os.path.join(os.path.dirname(log), 'wrap.sh')
+    with open(wrap, 'w') as f:
+        f.write('printf "%%s\\n" "$1" >> %s\nexec sh -c "$1"\n' % log)
+    cfg['mounts']['A'].update({'remote': ['sh', wrap], 'python': sys.executable, 'scripts': HERE, 'filer': 'peerfiler:8888'})
+    return cfg
+
+
+@unittest.skipUnless(LINUX, 'the recorder runs on Linux only')
+class RemoteMount(unittest.TestCase):
+    """A mount on another machine (config "remote"), driven over its prefix."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.root = os.path.join(self.d, 'fs')
+        os.mkdir(self.root)
+        self.out = os.path.join(self.d, 'out')
+        self.log = os.path.join(self.d, 'remote.log')
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def sent(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def test_the_agent_helper_and_faults_of_a_remote_mount_go_through_its_prefix(self):
+        faults = {k: ['true'] for k in FAULT_KEYS}
+        faults['cut'] = ['echo', 'cut', '{host}', '{filer_host}']
+        with rc.Recorder(remote_config(self.root, self.log, faults), self.out) as rec:
+            sc.Run(rec, FAST).mounts()
+            self.assertTrue(rec.do('A', 'listdir', path='/').ok)
+            self.assertTrue(rec.fault('A', 'cut').ok)
+            self.assertTrue(rec.fault('B', 'cut').ok)
+        sent = self.sent()
+        self.assertTrue(any('agent.py' in c for c in sent), sent)
+        self.assertTrue(any('hostctl.py' in c for c in sent), sent)
+        # A's fault with A's own filer; B's runs here, not through A's prefix
+        self.assertIn('echo cut hA peerfiler', sent)
+        self.assertFalse(any('hB' in c for c in sent), sent)
+
+    def test_each_row_probes_the_remote_clock_at_its_start_and_end(self):
+        with rc.Recorder(remote_config(self.root, self.log), self.out) as rec:
+            sc.Run(rec, FAST).mounts()
+        with open(os.path.join(self.out, 'host-clock.jsonl')) as f:
+            recs = [json.loads(x) for x in f]
+        self.assertEqual([(r['when'], r['mount']) for r in recs], [('start', 'A'), ('end', 'A')])
+        for r in recs:
+            self.assertEqual(r['probes'], 20)
+            self.assertLessEqual(r['rtt_ns_min'], r['rtt_ns_median'])
+            self.assertLessEqual(r['rtt_ns_median'], r['rtt_ns_max'])
+            # one machine here: the offset is within the round trip
+            self.assertLess(abs(r['offset_ns']), r['rtt_ns_max'] + 10 ** 6)
+
+    def test_a_remote_kill_is_sent_to_the_running_helper_and_stamped_there(self):
+        # a stand-in weed mount: argv[0] weed, serving the remote mount's directory
+        weed = subprocess.Popen(['bash', '-c', 'exec -a weed %s -c "import time; time.sleep(600)" mount -dir=%s'
+                                 % (sys.executable, self.root)])
+        try:
+            with rc.Recorder(remote_config(self.root, self.log), self.out) as rec:
+                time.sleep(0.3)
+                sessions = len(self.sent())
+                rec.procs['A'] = weed
+                res = {}
+                before = time.time_ns()
+                err = rec._kill_proc('A', res)
+                self.assertIsNone(err)
+                self.assertEqual(res['pids'], [weed.pid])
+                self.assertLessEqual(before, res['kill_ns'])
+                self.assertEqual(weed.wait(timeout=10), -9)
+                # no new session through the prefix: the helper already running there sent it
+                self.assertEqual(len(self.sent()), sessions)
+        finally:
+            if weed.poll() is None:
+                weed.kill()
+
+    def test_a_remote_kill_with_no_mount_serving_fails(self):
+        with rc.Recorder(remote_config(self.root, self.log), self.out) as rec:
+            rec.procs['A'] = subprocess.Popen(['true'])
+            self.assertIn('no weed mount serving', rec._kill_proc('A', {}))
+
+    def test_an_fsync_answer_carries_the_hosts_done_ns(self):
+        with rc.Recorder(config(self.root), self.out) as rec:
+            r = sc.Run(rec, FAST)
+            r.mounts()
+            o = rec.do('A', 'open', path='/f', flags=['wr', 'creat'])
+            before = time.time_ns()
+            f = rec.do('A', 'fsync', handle=o.result['handle'])
+        self.assertTrue(f.ok)
+        self.assertLessEqual(before, f.result['done_ns'])
+
+
+@unittest.skipUnless(LINUX, 'the recorder runs on Linux only')
+class Params(unittest.TestCase):
+    def test_reps_given_for_one_row_keep_the_others(self):
+        r = sc.Run(None, {'reps': {'FC12': 5}})
+        self.assertEqual(r.p['reps']['FC12'], 5)
+        self.assertEqual(r.p['reps']['FC1'], sc.P['reps']['FC1'])
+
+    def test_cli_refuses_params_that_are_not_scenario_parameters(self):
+        d = tempfile.mkdtemp()
+        try:
+            cfgp = os.path.join(d, 'cfg.json')
+            os.mkdir(os.path.join(d, 'fs'))
+            with open(cfgp, 'w') as f:
+                json.dump(config(os.path.join(d, 'fs')), f)
+            self.assertEqual(rc.main([cfgp, os.path.join(d, 'out'), '--rows', 'FC12', '--params', '{"repz": 1}']), 2)
+            self.assertEqual(rc.main([cfgp, os.path.join(d, 'out'), '--rows', 'FC12', '--params', 'nope']), 2)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class Op:

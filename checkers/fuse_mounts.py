@@ -1268,6 +1268,18 @@ def fc12(h):
             at.setdefault(tag, off)
             pos += ln
         else:
+            if arm == 'kill':
+                # r13 section 17: did the kill land inside the fsync (it failed or never completed)
+                act = h.by_seq[min(named)]
+                mine = a if a['open'].client == act.client else b
+                f = next(o for o in mine['ops'] if o.verb == 'fsync' and o.t0 < act.t0 and (o.t1 is None or act.t0 < o.t1))
+                key = 'fsync across the kill ok' if f.ok else 'fsync across the kill failed or never completed'
+                r.numbers[key] = r.numbers.get(key, 0) + 1
+                done, killed = (f.res or {}).get('done_ns'), (act.res or {}).get('kill_ns')
+                if done is not None and killed is not None:
+                    # both stamps from the killed mount's machine: one clock
+                    k = 'kill stamped before the fsync completed (mount host clock)' if killed < done else 'kill stamped after the fsync completed (mount host clock)'
+                    r.numbers[k] = r.numbers.get(k, 0) + 1
             if arm == 'cut_reply':
                 # a recorded number (r8): did the record across the drop reach the file
                 hd = a if a['open'].client == named_drop(h, named).client else b
@@ -1290,6 +1302,9 @@ def fc12(h):
         if arm == 'cut_reply' and r.judged and not r.numbers.get('record across the drop in the file'):
             # r10: the arm is for a reply lost after the filer applied the request
             r.unknown('FC12 cut_reply %s: the request did not reach the filer in any case (no record across the drop in the file)' % mode)
+        if arm == 'kill' and r.judged and not r.numbers.get('fsync across the kill failed or never completed'):
+            # r13 section 17: an fsync that completed ok in every case may have finished before the kill landed
+            r.unknown('FC12 kill %s: the kill did not land inside an fsync in any case' % mode)
     by = {k: r.result('FC12 %s' % k) for k, r in rows.items()}
     vs = [v['verdict'] for v in by.values()]
     verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs else 'PASS'

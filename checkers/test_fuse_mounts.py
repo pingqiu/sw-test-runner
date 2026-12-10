@@ -1398,13 +1398,16 @@ class Reader(Case):
 # ---- FC-12 (FUSE-JUDGE r6): appends of two mounts through O_APPEND handles ----
 
 def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_opens_late=False, handover_ok=True,
-              a_fsyncs_first=False, across=True, lift_early=False, reply_present=True, op_before_fsync=False):
+              a_fsyncs_first=False, across=True, lift_early=False, reply_present=True, op_before_fsync=False,
+              kill_fsync_ok=False, stamps=None):
     """A and B append to /fc12/f, which A created with tag A:1. Two records
     each, A then B. kill and cut: A's second record's fsync is across the
     fault and fails; after a kill A writes no more. handover: after A's first
     record A's mount is handed over, then A writes, B writes and fsyncs, A
     fsyncs. place: the filer's order of the records (tags), default the
-    order written; fail_fsync: a tag whose fsync fails."""
+    order written; fail_fsync: a tag whose fsync fails. kill_fsync_ok: the
+    fsync across the kill completes ok (A:3 acknowledged); stamps: (kill_ns,
+    done_ns) on the killed mount's host, in the kill's and the fsync's results."""
     h = H()
     h.mount('A', flags)
     h.mount('B', flags)
@@ -1473,8 +1476,10 @@ def fc12_case(flags=(), arm='clean', place=None, fail_fsync=None, get=True, b_op
             h.op('A', 'cut')
         f = h.inv('A', 'fsync', handle=ha)
         if arm == 'kill':
-            h.op('A', 'kill')
-        h.done(f, 'fail')
+            h.op('A', 'kill', result={'kill_ns': stamps[0]} if stamps else None)
+        h.done(f, 'ok' if kill_fsync_ok and arm == 'kill' else 'fail', **({'done_ns': stamps[1]} if stamps else {}))
+        if kill_fsync_ok and arm == 'kill':
+            written.append('A:3')
         if arm == 'cut':
             h.op('A', 'uncut')
         rec('B', hb, 'B:2')
@@ -1533,6 +1538,26 @@ class FC12(Case):
     def test_kill_record_across_it_absent_or_whole_once(self):
         for place in (['A:2', 'B:1', 'B:2'], ['A:2', 'B:1', 'A:3', 'B:2']):
             self.arm(fc12_case(arm='kill', place=place), 'kill default', 'PASS')
+
+    def test_kill_counts_whether_it_landed_inside_the_fsync(self):
+        a = self.arm(fc12_case(arm='kill'), 'kill default', 'PASS')
+        self.assertEqual(a['numbers'], {'fsync across the kill failed or never completed': 1})
+
+    def test_a_kill_whose_fsync_completed_ok_in_every_case_is_unknown(self):
+        # r13 section 17: the fsync may have finished before the kill landed on the mount's machine
+        a = self.arm(fc12_case(arm='kill', kill_fsync_ok=True), 'kill default', 'UNKNOWN',
+                     'the kill did not land inside an fsync in any case')
+        self.assertEqual(a['numbers'], {'fsync across the kill ok': 1})
+
+    def test_a_kill_whose_fsync_completed_ok_is_still_judged_by_the_row(self):
+        h = fc12_case(arm='kill', kill_fsync_ok=True, place=['A:2', 'B:1', 'B:2'])
+        self.arm(h, 'kill default', 'FAIL', 'A:3 is not in the file')
+
+    def test_kill_reports_the_mount_hosts_stamps(self):
+        a = self.arm(fc12_case(arm='kill', stamps=(1000, 2000)), 'kill default', 'PASS')
+        self.assertEqual(a['numbers']['kill stamped before the fsync completed (mount host clock)'], 1)
+        a = self.arm(fc12_case(arm='kill', kill_fsync_ok=True, stamps=(3000, 2000)), 'kill default', 'UNKNOWN')
+        self.assertEqual(a['numbers']['kill stamped after the fsync completed (mount host clock)'], 1)
 
     def test_cut_record_across_it_in_part_fails(self):
         self.verdict(fc12_case(arm='cut', place=['A:2', 'B:1', [2 * L + L, 10, 'A:3']]), 'FC12', 'FAIL', 'want a whole record')
