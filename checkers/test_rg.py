@@ -1375,3 +1375,97 @@ class RGConserved(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue([f for f in v['findings'] if f.startswith('UNBOUNDED: objects v01')], v['findings'])
         self.assertFalse([f for f in v['findings'] if 'UNBOUNDED: objects sv' in f], v['findings'])
+
+
+class RGReceipts(unittest.TestCase):
+    """A volume with its maintenance pass on is judged by the objects slope on
+    its objects minus the operation receipts the history accounts for: one per
+    snapshot or snapshot_delete request on it answered ok before the sample
+    (RESOURCE_CONSERVED receipt_verbs), capped at receipt_trim (the product
+    trims old receipts once a volume holds 4096). The bound stays 20/h. Soak
+    4d's sv to h1.94: objects 281 -> 508, receipts 11 -> 230, everything else
+    flat (the pass removes what it should)."""
+
+    base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
+
+    def history(self, hours=8, per_tick=10, extra_per_h=0, receipts_before=0, verb='snapshot', head_version=1):
+        ticks = int(hours * 12)
+
+        def objects(t):
+            i = int(round(t * 12))
+            return 281 + per_tick * i + int(extra_per_h * i / 12)
+        h = RGHist()
+        h.start()
+        h.recs[-1]['result'].update(interval_seconds=300, sweep_budget_seconds=60)
+        h.op(500, 'sv', verb='attach', args={'chunk_maintenance_interval': '1h', 'chunk_capture_interval': '0'})
+        if head_version is not None:   # the volume's observation: its HEAD's version
+            h._add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'sv', 'mono_ns': 550, 'result': {'head_version': head_version}})
+        for k in range(receipts_before):
+            h.op(600, 'sv', verb='snapshot', args={'name': 'old-%d' % k})
+        for i in range(1, ticks + 1):
+            ns = int(i / 12.0 * H) + 1000
+            for j in range(per_tick):
+                h.op(ns - 120 * 10**9 + j, 'sv', verb=verb, args={'name': 'cp-%d-%d' % (i, j)})
+        scratch = RGHist().run(hours, volumes=('v01', 'sv'), per_owner={'sv': {'objects': objects}}, **self.base)
+        merge_in(h, [r for r in scratch.recs if r['verb'] == 'resource_sample'])
+        h.end()
+        return h
+
+    def sv_unbounded(self, v):
+        return [f for f in v['findings'] if 'UNBOUNDED' in str(f) and 'objects sv' in str(f)]
+
+    def text(self, v):
+        return ' | '.join(str(f) for f in v['findings'])
+
+    def test_red_receipts_alone_are_not_growth(self):
+        # 120 objects an hour, every one a receipt of an ok request: not above 20/h.
+        v = rg(self.history())
+        self.assertEqual(self.sv_unbounded(v), [], v['findings'])
+        self.assertIn('receipts subtracted', self.text(v))
+
+    def test_red_snapshot_deletes_write_receipts_too(self):
+        v = rg(self.history(verb='snapshot_delete'))
+        self.assertEqual(self.sv_unbounded(v), [], v['findings'])
+
+    def test_a_leak_beside_the_receipts_still_fails(self):
+        # The control: 30 objects an hour no request accounts for, above the 20/h bound.
+        v = rg(self.history(extra_per_h=30))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_the_subtraction_is_capped_at_the_trim(self):
+        # Past its 4096th request the product trims old receipts: the subtraction stops growing,
+        # so the receipts written after it count as growth again (120/h).
+        v = rg(self.history(receipts_before=4096))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+        self.assertIn('4096', self.text(v))
+
+    def test_requests_not_answered_ok_subtract_nothing(self):
+        # Answered ok, not invoked: a refused request writes no receipt, so 120/h with every request
+        # refused is growth.
+        h = self.history()
+        for r in h.recs:
+            if r['kind'] == 'complete' and r.get('verb') == 'snapshot':
+                r['outcome'] = 'refused'
+        v = rg(h)
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_other_verbs_subtract_nothing(self):
+        # Only the receipt verbs (snapshot, snapshot_delete) write receipts: 120/h beside ok writes is growth.
+        v = rg(self.history(verb='v3_op_write'))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    # A snapshot delete writes a receipt only on a version-1 HEAD; on version 0 it is v1.0's name-only
+    # delete and writes none (seaweed-block core/host/volume/chunk_control.go:1155-1158,
+    # core/frontend/chunkstore/snapshot_delete_target.go:10-17).
+    def test_red_deletes_on_a_version_0_head_subtract_nothing(self):
+        v = rg(self.history(verb='snapshot_delete', head_version=0))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_red_deletes_with_no_observation_of_the_head_subtract_nothing(self):
+        v = rg(self.history(verb='snapshot_delete', head_version=None))
+        self.assertTrue(self.sv_unbounded(v), v['findings'])
+
+    def test_snapshots_on_a_version_0_head_still_subtract(self):
+        # A snapshot writes its receipt changed image or not, at either version.
+        v = rg(self.history(verb='snapshot', head_version=0))
+        self.assertEqual(self.sv_unbounded(v), [], v['findings'])
