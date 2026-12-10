@@ -1730,8 +1730,8 @@ def observed_cut(obs):
 # The v3_sample_resources step (packs/v3block/sample_resources.go) records,
 # every interval of a soak, one observe resource_sample per holder (kind
 # holder: rss_bytes, heap_inuse_bytes, heap_sys_bytes from its status; fds
-# and threads from /proc of its recorded pid; wal_retained_lsns, HeadLSN -
-# RetainedLSN from its durable status: the WAL's occupancy, which the product
+# and threads from /proc of its recorded pid; wal_retained_lsns, HeadLSN + 1 -
+# RetainedLSN from its durable status (0 for an empty window): the WAL's occupancy, which the product
 # exposes as LSNs, its ring a fixed region of the store file; and its store
 # file's store_apparent_bytes and store_allocated_bytes) and one per volume
 # (kind volume: objects under its store directory). A value not read is null,

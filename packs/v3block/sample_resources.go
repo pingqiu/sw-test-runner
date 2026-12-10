@@ -12,8 +12,8 @@ package v3block
 //     pid's start time and the listener on that port): pid, start, the FD
 //     count (entries of /proc/PID/fd) and OS threads (status Threads). Only
 //     with that identity: its memory from GET /status (holder_metrics.py:
-//     RSSBytes, HeapInuseBytes, HeapSysBytes); its WAL's retained span in
-//     LSNs from GET /status/durable (HeadLSN - RetainedLSN, only when
+//     RSSBytes, HeapInuseBytes, HeapSysBytes); its WAL's retained count in
+//     LSNs from GET /status/durable (HeadLSN + 1 - RetainedLSN, 0 for the empty window, only when
 //     FrontierKnown: the product exposes the WAL's occupancy as LSNs, its
 //     ring is a fixed region of the store file); and its store file (the
 //     durable status's Path) and the sidecars .chunkmap and .chunkpresence:
@@ -1065,10 +1065,13 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 		na("durable status: the WAL's frontier is not known (FrontierKnown false)", "wal_retained_lsns")
 	case v.FrontierKnown == nil || v.HeadLSN == nil || v.RetainedLSN == nil:
 		miss("durable status: no FrontierKnown, HeadLSN or RetainedLSN", "wal_retained_lsns")
-	case *v.HeadLSN < *v.RetainedLSN:
-		miss(fmt.Sprintf("durable status: HeadLSN %d below RetainedLSN %d", *v.HeadLSN, *v.RetainedLSN), "wal_retained_lsns")
+	case *v.RetainedLSN > *v.HeadLSN+1:
+		// The window is [RetainedLSN, HeadLSN]; an empty one is encoded
+		// RetainedLSN = HeadLSN + 1 (seaweed-block core/storage/walstore.go:
+		// 255-258, :333-338). Beyond that the answer is inconsistent.
+		miss(fmt.Sprintf("durable status: RetainedLSN %d beyond HeadLSN %d + 1", *v.RetainedLSN, *v.HeadLSN), "wal_retained_lsns")
 	default:
-		set("wal_retained_lsns", *v.HeadLSN-*v.RetainedLSN)
+		set("wal_retained_lsns", *v.HeadLSN+1-*v.RetainedLSN)
 	}
 	if !strings.HasPrefix(v.Path, "/") {
 		miss("durable status: no store path", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")

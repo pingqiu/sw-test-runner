@@ -270,7 +270,7 @@ func samples(recs []tr.HistoryRecord, kind string) []map[string]any {
 // One sample per holder of the run's ownership ledger (its last record:
 // the identity proc_peak.py checks) and one per volume: the holder's memory
 // from its status, its FD count and OS threads from /proc of the recorded
-// pid, its WAL's retained span (HeadLSN - RetainedLSN, only when the
+// pid, its WAL's retained count (HeadLSN + 1 - RetainedLSN, only when the
 // frontier is known) and its store file's apparent and allocated bytes; the
 // volume's object count under its store directory. A holder that is not
 // running is recorded with every value null and why; never a zero.
@@ -299,7 +299,7 @@ func TestSampleResourcesRecordsEachHolderAndVolume(t *testing.T) {
 		}
 	}
 	want := map[string]any{"volume": "v01", "pid": float64(4242), "start": "777", "rss_bytes": float64(29000000), "heap_inuse_bytes": float64(9000000),
-		"heap_sys_bytes": float64(16000000), "fds": float64(41), "threads": float64(12), "wal_retained_lsns": float64(40),
+		"heap_sys_bytes": float64(16000000), "fds": float64(41), "threads": float64(12), "wal_retained_lsns": float64(41),
 		"store_path": "/w/vol/a-v01/v01.bin", "store_apparent_bytes": float64(536870912), "store_allocated_bytes": float64(20480 * 512)}
 	for k, v := range want {
 		if a[k] != v {
@@ -369,6 +369,38 @@ func TestSampleResourcesAbsentIsNullNotZero(t *testing.T) {
 	}
 	if a["threads"] != float64(12) {
 		t.Errorf("threads %v", a["threads"])
+	}
+}
+
+// The WAL's retained window is [RetainedLSN, HeadLSN]: its count is
+// HeadLSN + 1 - RetainedLSN. The product encodes an empty window as
+// RetainedLSN = HeadLSN + 1 (seaweed-block faf420c1 core/storage/
+// walstore.go:255-258 and :333-338: opened at a checkpoint, walHead = the
+// checkpoint, walTail = the checkpoint + 1; :597-603: a write moves walHead,
+// and walTail only when it is 0). Soak 4d: every one of its 256 "HeadLSN
+// below RetainedLSN" answers was exactly that. An empty window samples 0;
+// a RetainedLSN beyond HeadLSN + 1 is inconsistent: null with why.
+func TestSampleResourcesEmptyWALWindowIsZero(t *testing.T) {
+	for _, c := range []struct {
+		head, retained int
+		want           any
+	}{{900, 860, float64(41)}, {900, 900, float64(1)}, {900, 901, float64(0)}, {900, 905, nil}} {
+		node := sampleHost()
+		node.durable["127.0.0.1:20012"] = fmt.Sprintf(`{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": true, "HeadLSN": %d, "RetainedLSN": %d}]}`, c.head, c.retained)
+		_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var a map[string]any
+		for _, s := range samples(recs, "holder") {
+			if s["holder"] == "blockvolume-a-v01" {
+				a = s
+			}
+		}
+		absent, _ := a["absent"].(map[string]any)
+		if v, ok := a["wal_retained_lsns"]; !ok || v != c.want || (c.want == nil) != (absent["wal_retained_lsns"] != nil) {
+			t.Errorf("H %d S %d: wal_retained_lsns %v (present %v, why %v), want %v", c.head, c.retained, v, ok, absent["wal_retained_lsns"], c.want)
+		}
 	}
 }
 
