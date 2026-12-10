@@ -111,7 +111,7 @@ func TestFirstObservationRowsAreTheTypedBusyDeletes(t *testing.T) {
 	}
 	var got []string
 	for _, r := range tab.Rows {
-		if r.Placement == "" {
+		if r.Placement != "first_observation" {
 			continue
 		}
 		got = append(got, r.Action+" "+r.Path+" "+r.Code)

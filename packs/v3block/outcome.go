@@ -82,7 +82,11 @@ type outcomeRow struct {
 	// no effect after it answered (its id fresh and never sent again,
 	// nothing else runs it), so the first observation of the volume after
 	// it places it, healthy point or not (checkers/product_block.py
-	// placed_by_first_observation). Empty: the healthy-point rule.
+	// placed_by_first_observation). "not_sent", on a path-specific unknown
+	// row with message_contains, says its cite shows the call answered
+	// before it sent or wrote anything (its message carrying that phrase):
+	// C6 resolves it "did not" (not_sent_by_description). Empty: the
+	// healthy-point rule.
 	Placement string `json:"placement,omitempty"`
 	// SnapshotNameNotCreated excludes this create from the churn drain even
 	// when another effect of the create remains unknown.
@@ -195,12 +199,14 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 			return t, fmt.Errorf("%s: no cite", at)
 		case r.Outcome != "refused" && r.Outcome != "refused_effect" && r.Outcome != "unknown":
 			return t, fmt.Errorf("%s: outcome %q is not refused, refused_effect or unknown", at, r.Outcome)
-		case r.MessageContains != "" && r.Outcome == "unknown":
-			return t, fmt.Errorf("%s: message_contains narrows a refusal only", at)
+		case r.MessageContains != "" && r.Outcome == "unknown" && r.Placement != "not_sent":
+			return t, fmt.Errorf("%s: message_contains narrows a refusal, or a not_sent declaration, only", at)
 		case r.Exit != nil && r.Outcome == "unknown":
 			return t, fmt.Errorf("%s: exit narrows a refusal only", at)
-		case r.Placement != "" && (r.Placement != "first_observation" || r.Outcome != "unknown"):
-			return t, fmt.Errorf("%s: placement %q: only first_observation, on an unknown row", at, r.Placement)
+		case r.Placement != "" && (r.Placement != "first_observation" && r.Placement != "not_sent" || r.Outcome != "unknown"):
+			return t, fmt.Errorf("%s: placement %q: only first_observation or not_sent, on an unknown row", at, r.Placement)
+		case r.Placement == "not_sent" && (r.Path == "*" || r.MessageContains == ""):
+			return t, fmt.Errorf("%s: placement not_sent needs a specific path and the message_contains phrase that narrows it", at)
 		case r.SnapshotNameNotCreated && (r.Action != "snapshot" || r.Path == "*" || r.Outcome != "unknown"):
 			return t, fmt.Errorf("%s: snapshot_name_not_created requires a path-specific unknown snapshot answer", at)
 		case (r.Effect != nil) != (r.Outcome == "refused_effect"):
