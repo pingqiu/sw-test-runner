@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -117,6 +118,50 @@ func intentLikeTheJudge(ops []churnRec, vol string, from uint64) string {
 // BUSY_BUDGET (then counted and the next one taken). One drain_summary.
 // Each volume's first delete after the anchor resolves as the judge's L4
 // reads it.
+func TestSnapshotChurnDrainWithholdsDeleteWhenListingIsUnreadable(t *testing.T) {
+	const prefix = "churn-t1-2x-1"
+	const name = prefix + "-1"
+	result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		history := actx.History
+		seq, err := history.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.Commit", Verb: "snapshot", Volume: "v1", Args: map[string]any{"name": name}})
+		if err != nil {
+			return nil, err
+		}
+		if err := history.Complete(seq, tr.OutcomeOK, nil); err != nil {
+			return nil, err
+		}
+		if err := history.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "load_summary",
+			Result: map[string]any{"step": "2x", "load": "snapshot", "name_prefix": prefix}}); err != nil {
+			return nil, err
+		}
+		return v3SnapshotChurn(ctx, actx, act)
+	}, eqCase{
+		params: map[string]string{"mode": "drain", "step": "2x", "volumes": "v1", "source": "snapshot"},
+		rules: []eqRule{
+			{"ops chunk show", []eqAnswer{{code: 75}}},
+			{"ops chunk snapshot-delete ", []eqAnswer{{}}},
+		},
+	}, true)
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	for _, cmd := range result.calls {
+		if strings.Contains(cmd, "ops chunk snapshot-delete ") {
+			t.Fatal("drain sent a delete without a readable listing")
+		}
+	}
+	for _, record := range result.records {
+		if record.Kind == tr.HistoryObserve && record.Verb == "delete_preflight" && record.Volume == "v1" &&
+			record.Result["name"] == name && record.Result["outcome"] == "not_sent" {
+			reason, _ := record.Result["reason"].(string)
+			if strings.Contains(reason, "snapshot listing is unreadable") {
+				return
+			}
+		}
+	}
+	t.Fatal("drain did not record that the unreadable listing withheld the delete")
+}
+
 func TestSnapshotChurnDrainDeletesTheLeftovers(t *testing.T) {
 	var draining atomic.Bool
 	var firstV1, firstTgt atomic.Value
