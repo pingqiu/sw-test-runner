@@ -1,6 +1,8 @@
 package v3block
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,7 +103,8 @@ func splitFields(s string) []string {
 // skew can apply the margin: the lapse does not count at the sighting and
 // counts once the margin has passed on the records' monotonic clock.
 func TestLeaseMarginThroughTheRealFeed(t *testing.T) {
-	h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "h.jsonl"))
+	path := filepath.Join(t.TempDir(), "h.jsonl")
+	h, err := tr.OpenHistory(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,29 +114,39 @@ func TestLeaseMarginThroughTheRealFeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_stop", "g1"))
-	obs := func(r tr.HistoryRecord) {
-		if err := h.Observe(tr.HistoryObserve, r); err != nil {
+	// The records are appended as the run writes them, with the monotonic
+	// clock each carries chosen here (the feed reads the file).
+	seq := 0
+	add := func(r tr.HistoryRecord, monoNs int64) {
+		seq++
+		r.Seq, r.Kind, r.MonoNs = uint64(seq), tr.HistoryObserve, monoNs
+		b, err := json.Marshal(r)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	obs(tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: map[string]any{"workspace_max_clock_skew_ns": float64(20e9)}})
-	obs(tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: map[string]any{"generator": GenVersion, "seed": "1"}})
-	obs(leaseRec("g1", "expired"))
-	if err := g.Feed(h); err != nil {
-		t.Fatal(err)
-	}
-	if g.m.vols["g1"].leaseLapsed {
-		t.Fatal("through the real feed, the lapse counts at its first sighting")
-	}
-	// Shrink the margin to the history's own clock (it stamps mono_ns) and
-	// write later records until it has passed (bounded).
-	g.m.skewNs = 1
-	for i := 0; i < 1000 && !g.m.vols["g1"].leaseLapsed; i++ {
-		obs(tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: map[string]any{"healthy": true}})
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
 		if err := g.Feed(h); err != nil {
 			t.Fatal(err)
 		}
 	}
+	add(tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: map[string]any{"workspace_max_clock_skew_ns": float64(20e9)}}, 1e9)
+	add(tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: map[string]any{"generator": GenVersion, "seed": "1"}}, 2e9)
+	add(leaseRec("g1", "expired"), 100e9)
+	if g.m.vols["g1"].leaseLapsed {
+		t.Fatal("through the real feed, the lapse counts at its first sighting")
+	}
+	add(tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: map[string]any{"healthy": true}}, 120.9e9)
+	if g.m.vols["g1"].leaseLapsed {
+		t.Fatal("through the real feed, the lapse counts one skew after its sighting")
+	}
+	add(tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: map[string]any{"healthy": true}}, 100e9+lapseMarginNs(20e9))
 	if !g.m.vols["g1"].leaseLapsed {
 		t.Fatal("through the real feed, the lapse does not count once the margin has passed")
 	}

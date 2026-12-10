@@ -80,12 +80,13 @@ func TestLeaseLapseCountsAfterTheSkewMargin(t *testing.T) {
 	}
 	g := setup()
 	seen(g, 100e9)
-	tick(g, 100e9+skew-1)
+	// The margin is 1.5 x skew + 2 s (lapseMarginNs).
+	tick(g, 100e9+lapseMarginNs(skew)-1)
 	if g.m.vols["g1"].leaseLapsed {
 		t.Fatal("the lapse counts before the skew margin passed")
 	}
 	seen(g, 110e9) // a later sighting keeps the first date
-	tick(g, 100e9+skew)
+	tick(g, 100e9+lapseMarginNs(skew))
 	if !g.m.vols["g1"].leaseLapsed {
 		t.Fatal("the lapse does not count once the margin passed since its first sighting")
 	}

@@ -1150,6 +1150,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "gen.go: lapseSlackNs 2 * time.Second",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "gotest.go: goTestEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
     "value": "derived",
     "basis": "param: group_grace_seconds"

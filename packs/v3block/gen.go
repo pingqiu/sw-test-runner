@@ -101,7 +101,9 @@ import (
 // m1-gen/20: the lease-lapse margin comes from the config
 // (WorkspaceMaxClockSkew); the tail reads a volume's written blocks before its
 // coverage stop.
-const GenVersion = "m1-gen/20"
+// m1-gen/21: a lease lapse counts 1.5 x skew + 2 s after its first expired
+// sighting.
+const GenVersion = "m1-gen/21"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -123,7 +125,8 @@ const GenVersion = "m1-gen/20"
 // m2-gen/19: as m1-gen/18.
 // m2-gen/20: as m1-gen/19.
 // m2-gen/21: as m1-gen/20.
-const GenVersionFaults = "m2-gen/21"
+// m2-gen/22: as m1-gen/21.
+const GenVersionFaults = "m2-gen/22"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -329,21 +332,36 @@ type genVol struct {
 	headV1 bool
 }
 
-// leaseSettle makes a seen lapse count (leaseLapsed) once the run's clock-skew
-// margin has passed since its first sighting on the runner's monotonic
-// clock: at that sighting the lease had no validity left, and a margin later
-// the product's barrier ("lease expiry plus clock-skew margin",
-// core/authority/workspace_lease_view.go:408-416 at faf420c1) has passed. No
-// wall clocks are compared. A master restart re-arms every lease (its start
+// leaseSettle makes a seen lapse count (leaseLapsed) once lapseMarginNs has
+// passed on the runner's monotonic clock since the first "lease state:
+// expired" sighting of the current run of sightings. At faf420c1 the status
+// prints "expired" from D - skew/2 on (the host validity is D - skew/2 - now,
+// core/authority/workspace_lease_view.go:174-181; cmd/sw-block/
+// workspace_show.go:55-61), and a delete is admitted from D + skew on
+// (core/authority/workspace.go:485-503, format level 1), D the master's
+// granted deadline: so "expired" may show 1.5 skews before the delete is
+// admitted. No sighting comes before D - skew/2, so 1.5 skews later, plus a
+// fixed slack for a slewed wall clock (the status computes "expired" from
+// the deadline's wall value), is never before D + skew. No expiry_ns and no
+// wall time are read. With no skew configured the lapse counts at its
+// sighting. A master restart re-arms every lease (its start
 // sets each deadline to now + TTL, core/authority/authority.go:330-336), so
 // master_answering clears every sighting (Observed).
 func (m *blockModel) leaseSettle() {
 	for _, v := range m.vols {
-		if !v.leaseLapsed && v.lapseSeenMono > 0 && (m.skewNs == 0 || m.lastMono-v.lapseSeenMono >= m.skewNs) {
+		if !v.leaseLapsed && v.lapseSeenMono > 0 && (m.skewNs == 0 || m.lastMono-v.lapseSeenMono >= lapseMarginNs(m.skewNs)) {
 			v.leaseLapsed = true
 		}
 	}
 }
+
+// lapseSlackNs: the fixed slack on top of 1.5 skews (a slewed wall clock can
+// show "expired" a little early).
+const lapseSlackNs = int64(2 * time.Second)
+
+// lapseMarginNs: how long after the first expired sighting a lapse counts,
+// 1.5 x skew + lapseSlackNs.
+func lapseMarginNs(skewNs int64) int64 { return skewNs + skewNs/2 + lapseSlackNs }
 
 // leaseObserveEvery is how many drawn operations apart a stopped volume
 // whose lease is not seen expired is observed (Due).
