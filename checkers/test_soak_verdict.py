@@ -1711,6 +1711,52 @@ class V2EnvBounds(unittest.TestCase):
                     else:
                         self.assertIn('L2 stuck intent: never cleared', ' '.join(v2['row_unknowns']))
 
+    def test_4d_v01_busy_delete_in_the_holders_startup_wait_is_inside(self):
+        # The architect's form (sec. 6): a busy snapshot delete is inside its row,
+        # counted "busy, holder in its startup wait", when the observation before
+        # it and the first readable one after it name the same holder process,
+        # neither shows a cut attempt (CutsOK + CutsNoop + CutsFailed = 0), the one
+        # before shows DirtyChunks > 0, passes_ok does not rise and no list-advance
+        # is counted, and the delete is placed "did not". No time bound, no answer
+        # cap. Soak 4d v01: observation 17961, the busy delete 17963-18024,
+        # observation 18211. Red controls: a cut attempt counted before, another
+        # holder process after: the ordinary rule (stuck).
+        def holder(pid, passes=0, adv=0):
+            return {'process_id': pid, 'passes_ok': passes, 'head_writes': {'list-advance': adv}}
+
+        def stats(cuts=0, dirty=1):
+            return {'CutsOK': cuts, 'CutsNoop': 0, 'CutsFailed': 0, 'DirtyChunks': dirty}
+
+        def run(n=1, cuts=0, after_pid='h1', passes_after=0, adv_after=0, after_names=('v01-s13',), row='snapdel.free'):
+            r = Run()
+            with open(REAL_TABLE, encoding='utf-8') as fh:
+                r.table = fh.read()
+            for rec in r.recs:
+                if rec.get('verb') == 'write':
+                    if rec.get('kind') == 'invoke':
+                        rec['args']['expect_row'] = 'write.attached'
+                    rec['volume'] = 'other'
+            r.obs('observe', 1793, {'snapshots': ['v01-s13'], 'holder': holder('h1'), 'chunk_stats': stats(cuts)}, volume='v01')
+            for k in range(n):
+                r.op('snapshot_delete', 'v01', {'name': 'v01-s13', 'via': 'holder'}, 'unknown',
+                     {'code': 'layout_busy'}, 1794 + 40 * k, dt=30, opname='SnapshotRemoval.DeleteSnap', row=row)
+            r.obs('observe', 1794 + 40 * n, {'snapshots': list(after_names), 'holder': holder(after_pid, passes_after, adv_after),
+                                             'chunk_stats': stats(cuts)}, volume='v01')
+            return r.judge()['conditions']['V2'], r
+
+        v2, _ = run()
+        self.assertEqual(v2.get('busy_startup_wait', 0), 1, v2)
+        self.assertEqual(v2['row_unknowns'], [], v2)
+        v2, _ = run(n=3, row='snapdel.intent_pending')
+        self.assertEqual(v2.get('busy_startup_wait', 0), 3, v2)
+        self.assertEqual(v2['row_unknowns'], [], v2)
+        for case, kw in (('a cut attempt counted before', {'cuts': 1}), ('another holder after', {'after_pid': 'h2'}),
+                         ('a pass ran', {'passes_after': 1}), ('a list advance', {'adv_after': 1}),
+                         ('name gone after', {'after_names': ()})):
+            with self.subTest(case=case):
+                v2, _ = run(**kw)
+                self.assertEqual(v2.get('busy_startup_wait', 0), 0, (case, v2))
+
     def test_green_layout_busy_within_its_bound_is_inside(self):
         r = Run()
         busy(r, 3, 500)
