@@ -8137,3 +8137,73 @@ class C5BackgroundForm(unittest.TestCase):
         v = hc.check(dump(history(*(BASE + steps))))['C5']
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertNotIn(MAINT_LIMIT, self.text(v))
+
+
+# The C5 background form r0.3, rule 3: a show that failed resolving its volume at the master never reached
+# the volume; such an observation recorded no state. Soak 4d's session volume: seq 18588 (readable: gen 573,
+# cp52-59), the snapshot cp60 (18590, ok), the retain (18598, unknown: not sent), seq 18643 (show_error
+# remote_unavailable, exit 75, "resolve --volume "sv" at the master: ... connection refused"), seq 18949
+# (readable: gen 575, cp52-60).
+UNREAD_SHOW = {'code': 'remote_unavailable', 'exit': 75,
+               'message': 'resolve --volume "sv" at the master: rpc error: code = Unavailable desc = connection error: '
+                          'desc = "transport: Error while dialing: dial tcp <master>: connect: connection refused"'}
+
+
+class C5UnreadAtMaster(unittest.TestCase):
+    """Rule 3: an observation whose show_error is remote_unavailable with "at the master: " in its message is
+    skipped: it neither forms a baseline pair nor breaks one, counted "observations not read". Any other show
+    error is compared as today."""
+
+    def obs(self, gen, snaps, current=None):
+        o = dict(WS, snapshots=list(snaps), head_diag=dict(diag(), current=current))
+        return ('obs', 'sv', gen, FILES, o)
+
+    def run_c5(self, steps, unread_at=(), show=UNREAD_SHOW):
+        refused = (('obs', 'v0', 1, FILES), ('write', 'v0', NEG, 'refused'), ('obs', 'v0', 1, FILES))   # C5 exercised
+        recs = history(*(refused + tuple(steps)))
+        obs = [r for r in recs if r['kind'] == 'observe' and r.get('volume') == 'sv']
+        for i in unread_at:
+            res = obs[i]['result']
+            res.pop('head', None)
+            res.pop('head_diag', None)
+            res.pop('snapshots', None)
+            res['show_error'] = dict(show)
+            res['snapshots_error'] = 'chunk show: exit 75 code "%s"' % show['code']
+        return hc.check(dump(recs))['C5']
+
+    def text(self, v):
+        return ' | '.join(str(x) for x in v['findings'])
+
+    def test_red_12_soak_4d_seq_18643_is_not_read(self):
+        steps = [self.obs(573, ['cp%d' % i for i in range(52, 60)]),
+                 ('snapshot', 'sv', {'attempt': 1, 'name': 'cp60', 'request': 'sv-cp60'}, 'ok'),
+                 ('retain', 'sv', {'timeout_seconds': 300}, 'unknown'),
+                 self.obs(None, []),
+                 self.obs(575, ['cp%d' % i for i in range(52, 61)])]
+        v = self.run_c5(steps, unread_at=(1,))
+        self.assertNotIn('changed with no operation on it', self.text(v))
+        self.assertIn('observations not read (master unreachable): 1', self.text(v))
+
+    def test_red_13_the_pair_skips_the_unread_observation(self):
+        a = self.obs(5, ['s1'])
+        v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,))
+        self.assertNotIn('changed with no operation on it', self.text(v))
+        self.assertIn('observations not read (master unreachable): 1', self.text(v))
+        moved = self.obs(6, ['s1'])   # C's HEAD moved (the generation: head_diag's root is not a compared part here)
+        v = self.run_c5([a, self.obs(None, []), moved], unread_at=(1,))
+        self.assertIn('changed with no operation on it (head', self.text(v))
+        self.assertIn('observations seq', self.text(v))
+
+    def test_14_remote_unavailable_without_the_phrase_is_compared(self):
+        a = self.obs(5, ['s1'])
+        show = dict(UNREAD_SHOW, message='dial the volume server: connection refused')
+        v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,), show=show)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertNotIn('observations not read', self.text(v))
+
+    def test_15_volume_not_found_then_a_head_is_a_change(self):
+        a = self.obs(5, ['s1'])
+        show = {'code': 'volume_not_found', 'exit': 1, 'message': 'resolve --volume "sv" at the master: volume not found'}
+        v = self.run_c5([a, self.obs(None, []), a], unread_at=(1,), show=show)
+        self.assertIn('changed with no operation on it', self.text(v))
+        self.assertNotIn('observations not read', self.text(v))
