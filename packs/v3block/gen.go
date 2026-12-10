@@ -88,7 +88,11 @@ import (
 // typed busy code (layout_busy, queue_full) on the operation path keeps its
 // volume in the run, the name live, ordinary or pending-intent (after the
 // pending-intent bound, no more re-issues), instead of taking it out.
-const GenVersion = "m1-gen/16"
+// m1-gen/17: a seen lease lapse counts only from an observation after the
+// latest master restart (master_answering clears every sighting: the restart
+// re-arms the lease) and once the run's clock-skew margin has passed since
+// it on the runner's monotonic clock (leaseSettle).
+const GenVersion = "m1-gen/17"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -105,8 +109,9 @@ const GenVersion = "m1-gen/16"
 // the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
 // m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
 // before: a spare draws nothing). m2-gen/14: as m1-gen/13. m2-gen/15: as
-// m1-gen/14. m2-gen/16: as m1-gen/15. m2-gen/17: as m1-gen/16.
-const GenVersionFaults = "m2-gen/17"
+// m1-gen/14. m2-gen/16: as m1-gen/15. m2-gen/17: as m1-gen/16. m2-gen/18:
+// as m1-gen/17.
+const GenVersionFaults = "m2-gen/18"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -283,7 +288,13 @@ type genVol struct {
 	// count at its last lease observation (Due observes a stopped volume
 	// every leaseObserveEvery drawn operations until it lapses).
 	leaseLapsed bool
-	leaseObsAt  int
+	// lapseSeenMono: the runner's monotonic clock (the record's mono_ns) of
+	// the first observation, since the latest master restart and since the
+	// lease was last seen live, that shows the lease expired (0: none). The
+	// lapse counts (leaseLapsed) only once the run's clock-skew margin has
+	// passed since it (leaseSettle).
+	lapseSeenMono int64
+	leaseObsAt    int
 	// obsServing: its latest observation shows it still serving (a granted
 	// lease, HEAD neither detached nor deleted).
 	obsServing bool
@@ -302,6 +313,22 @@ type genVol struct {
 	headV1 bool
 }
 
+// leaseSettle makes a seen lapse count (leaseLapsed) once the run's clock-skew
+// margin has passed since its first sighting on the runner's monotonic
+// clock: at that sighting the lease had no validity left, and a margin later
+// the product's barrier ("lease expiry plus clock-skew margin",
+// core/authority/workspace_lease_view.go:408-416 at faf420c1) has passed. No
+// wall clocks are compared. A master restart re-arms every lease (its start
+// sets each deadline to now + TTL, core/authority/authority.go:330-336), so
+// master_answering clears every sighting (Observed).
+func (m *blockModel) leaseSettle() {
+	for _, v := range m.vols {
+		if !v.leaseLapsed && v.lapseSeenMono > 0 && (m.skewNs == 0 || m.lastMono-v.lapseSeenMono >= m.skewNs) {
+			v.leaseLapsed = true
+		}
+	}
+}
+
 // leaseObserveEvery is how many drawn operations apart a stopped volume
 // whose lease is not seen expired is observed (Due).
 const leaseObserveEvery = 10
@@ -309,8 +336,12 @@ const leaseObserveEvery = 10
 // blockModel is the block product's randomrun.Model. Its zero value is a
 // Driver (replay needs no state).
 type blockModel struct {
-	blocks int // lbas 0..blocks-1 are used for writes and reads
-	faulty bool
+	// lastMono: the latest record's mono_ns the model read; skewNs: the run
+	// header's workspace_max_clock_skew_ns (0 until read: no margin, a sighting
+	// counts at once, as before the rule).
+	lastMono, skewNs int64
+	blocks           int // lbas 0..blocks-1 are used for writes and reads
+	faulty           bool
 	// cutVols are the volumes on the cut host (the run plan's cut_volumes);
 	// cutOpen: a network cut of that host is open now (FaultRan). While it
 	// is, those volumes take only writes (fence probes): no read, no other
@@ -1044,7 +1075,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	case "v3_op_create":
 		v.state = stCreated
 	case "v3_op_attach":
-		v.state, v.fenced, v.leaseLapsed = stServing, false, false // a new holder and lease
+		v.state, v.fenced, v.leaseLapsed, v.lapseSeenMono = stServing, false, false, 0 // a new holder and lease
 		v.held[v.host] = true
 		if v.source != "" && !v.attached && len(v.inheritedLBAs) > 0 {
 			// C2: a restore target's first reads are its inherited lbas,
@@ -1091,7 +1122,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		m.due = append(m.due, forced(op("v3_op_attach", t.name, "host", strconv.Itoa(placementHost)), "pair-attach"))
 		v.targets[o.Params["snapshot"]] = t.name
 	case "v3_op_stop":
-		v.state, v.leaseLapsed, v.leaseObsAt = stStopped, false, m.drawn
+		v.state, v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = stStopped, false, 0, m.drawn
 	case "v3_op_move":
 		v.state, v.host, v.moved = stMoved, 1-v.host, true
 	case "v3_op_delete":
@@ -1264,7 +1295,7 @@ func (m *blockModel) Due() []GenOp {
 	// leaseObserveEvery drawn operations.
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
+		if v.state == stStopped && !v.leaseLapsed && v.lapseSeenMono == 0 && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
 			return []GenOp{forced(m.Observe(n), "lease")}
 		}
 	}
@@ -1326,9 +1357,29 @@ func (m *blockModel) Sweep() []GenOp {
 //     result.third_state [{volume, why}] takes the volume out of the run.
 func (m *blockModel) Observed(r tr.HistoryRecord) {
 	defer m.refill()
+	if r.MonoNs > m.lastMono {
+		m.lastMono = r.MonoNs
+	}
+	defer m.leaseSettle()
 	switch r.Verb {
 	case "resource_sample":
 		m.storeCapacity(r)
+	case "master_answering":
+		// The master answers again after a restart: it re-arms every
+		// workspace lease from its own state (a stopped volume's delete is
+		// then refused "live until <expiry>: workspace forced move lease
+		// expiry plus clock-skew margin has not elapsed", not_admitted, before
+		// persistence), so a lapse seen before the restart is stale. Every
+		// volume forgets it; a delete after a stop waits again for an
+		// observation that shows the lease expired (Due observes a stopped
+		// volume every leaseObserveEvery drawn operations).
+		for _, v := range m.vols {
+			v.leaseLapsed, v.lapseSeenMono = false, 0
+		}
+	case "run_header":
+		if n, ok := r.Result["workspace_max_clock_skew_ns"].(float64); ok && n > 0 {
+			m.skewNs = int64(n)
+		}
 	case "observe":
 		// The workspace part of a volume's observation: its lease state.
 		if v := m.vols[r.Volume]; v != nil {
@@ -1339,7 +1390,14 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 				lapsed = lapsed || l == "lease state: expired"
 				granted = granted || l == "lease state: granted"
 			}
-			v.leaseLapsed = lapsed
+			// The first sighting of the lapse since it was last seen live (or
+			// since the latest master restart) dates it; a later sighting
+			// keeps that date. Seen live: no lapse.
+			if !lapsed {
+				v.leaseLapsed, v.lapseSeenMono = false, 0
+			} else if v.lapseSeenMono == 0 {
+				v.lapseSeenMono = max(r.MonoNs, 1)
+			}
 			// Still serving, as far as an observation tells: a granted lease,
 			// and a HEAD neither detached nor deleted.
 			head, _ := r.Result["head"].(map[string]any)
