@@ -882,32 +882,39 @@ def _root(v):
     return isinstance(v, dict) and set(v) == {'Hash'} and _bytes(v['Hash'], 32)
 
 
-def _meta(m):
+def _keys(d, want, later):
+    """d's keys are exactly `want` (v1.0.0), or include them (later=True: a
+    later product adds fields, e.g. Gen, ManifestBytes, Meta.Operation at
+    the maintenance row's product; the added ones are compared by value)."""
+    return set(d) >= want if later else set(d) == want
+
+
+def _meta(m, later=False):
     """A SnapshotMeta as decoded (layout/head.go:82-87 at v1.0.0, no
     omitempty): CreatedNs and ExpiresNs ints, Class a string (empty is a
     class), Labels an object of strings or null."""
-    return (isinstance(m, dict) and set(m) == {'CreatedNs', 'Class', 'ExpiresNs', 'Labels'}
+    return (isinstance(m, dict) and _keys(m, {'CreatedNs', 'Class', 'ExpiresNs', 'Labels'}, later)
             and _int(m['CreatedNs']) is not None and _int(m['ExpiresNs']) is not None and isinstance(m['Class'], str)
             and (m['Labels'] is None or (isinstance(m['Labels'], dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in m['Labels'].items()))))
 
 
-def _dependent(d):
+def _dependent(d, later=False):
     """A Dependent as decoded (layout/head.go:38-42 at v1.0.0, no
     omitempty): Target a non-empty string, TargetID a VolumeID (16 bytes,
     layout/volume.go:24), Root a root."""
-    return (isinstance(d, dict) and set(d) == {'Target', 'TargetID', 'Root'} and isinstance(d['Target'], str) and d['Target'] != ''
+    return (isinstance(d, dict) and _keys(d, {'Target', 'TargetID', 'Root'}, later) and isinstance(d['Target'], str) and d['Target'] != ''
             and _bytes(d['TargetID'], 16) and _root(d['Root']))
 
 
-def _snapshot(sn):
+def _snapshot(sn, later=False):
     """A Snapshot as decoded (layout/head.go:47-52 at v1.0.0): Root, Position
     (an int), Meta, Dependents (a list of dependents, or null)."""
-    return (isinstance(sn, dict) and set(sn) == {'Root', 'Position', 'Meta', 'Dependents'} and _root(sn['Root'])
-            and _int(sn['Position']) is not None and _meta(sn['Meta'])
-            and (sn['Dependents'] is None or (isinstance(sn['Dependents'], list) and all(_dependent(d) for d in sn['Dependents']))))
+    return (isinstance(sn, dict) and _keys(sn, {'Root', 'Position', 'Meta', 'Dependents'}, later) and _root(sn['Root'])
+            and _int(sn['Position']) is not None and _meta(sn['Meta'], later)
+            and (sn['Dependents'] is None or (isinstance(sn['Dependents'], list) and all(_dependent(d, later) for d in sn['Dependents']))))
 
 
-def _head_recorded(res):
+def _head_recorded(res, later=False):
     """Why the raw HEAD an observation records is not complete enough for
     the cleaning signature, or None. Every compared field must be PRESENT
     and of its type: head gen, epoch (ints), holder (a non-empty string),
@@ -920,7 +927,9 @@ def _head_recorded(res):
     Labels, null allowed; Dependents null, [] or each with Target, TargetID
     and Root: none of them omitempty at v1.0.0); and the snapshot names the
     observation records equal to head_diag's. A missing field is missing
-    evidence, never equal to another missing one."""
+    evidence, never equal to another missing one. later=True (the
+    maintenance form, its row's product is past v1.0.0): a snapshot may
+    carry fields beyond v1.0.0's, every v1.0.0 field still required."""
     head, diag = res.get('head'), res.get('head_diag')
     if not isinstance(head, dict):
         return 'no HEAD'
@@ -941,7 +950,7 @@ def _head_recorded(res):
     if snaps is not None and not isinstance(snaps, dict):
         return 'head_diag snapshots is %r' % (snaps,)
     for name, sn in (snaps or {}).items():
-        if not _snapshot(sn):
+        if not _snapshot(sn, later):
             return 'head_diag snapshot %s not recorded whole (Root, Position, Meta: CreatedNs, Class, ExpiresNs, Labels; Dependents: Target, TargetID, Root): %r' % (name, sn)
     if not isinstance(res.get('snapshots'), list) or sorted(res['snapshots']) != sorted(snaps or {}):
         return 'the snapshot names %r are not head_diag\'s %r' % (res.get('snapshots'), sorted(snaps or {}))
@@ -974,7 +983,7 @@ def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_cause
     if other:
         return 'HEAD writes counted in %s, not a maintenance cause (%s)' % (', '.join(other), ', '.join(_maintenance['causes']))
     for side, obs in (('earlier', before), ('later', after)):
-        why = _head_recorded(obs.get('result') or {})
+        why = _head_recorded(obs.get('result') or {}, later=True)
         if why is not None:
             return 'the %s observation (seq %d): %s' % (side, obs['seq'], why)
     db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
