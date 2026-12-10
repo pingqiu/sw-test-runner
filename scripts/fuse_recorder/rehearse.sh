@@ -87,7 +87,7 @@ apt_update() {
 
 step packages
 apt_update
-DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq fuse3 git iptables iproute2 >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq fuse3 git iptables iproute2 nftables >/dev/null
 command -v fusermount3 nsenter iptables nft ss tc
 # FC3's delayed arm needs netem; the cloud kernels keep it in the extra modules
 modprobe sch_netem 2>/dev/null || { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null && modprobe sch_netem; }
