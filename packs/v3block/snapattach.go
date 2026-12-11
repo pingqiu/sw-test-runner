@@ -751,6 +751,9 @@ const sdReleaseBound = 360 * time.Second
 // refusal: twice the approximate horizon, plus a margin.
 var sdLeaseRetryEvery = 3 * time.Second
 
+// sdLeaseMargin: the rerun's lead past a refusal's printed time (used from the fix).
+var sdLeaseMargin = 1 * time.Second
+
 var sdLeaseWaitBound = 150 * time.Second
 
 // reLeaseUntil is the time a refusal names: "live until <T>" (Reserve) or
