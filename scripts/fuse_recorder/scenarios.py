@@ -546,9 +546,12 @@ FC13_ARMS = ('overlap', 'after_fresh', 'after_delayed')
 
 
 def fc13(r):
-    """FUSE-JUDGE r5 FC-13: A and B each write a private file whole and
-    rename it onto one shared name with RENAME_NOREPLACE. overlap: both
-    renames invoked before either answers. after_fresh: B's once A's is
+    """FUSE-JUDGE r5 FC-13 (overlap rebuilt in r16 section 20.2): A and B
+    each write a private file whole and rename it onto one shared name with
+    RENAME_NOREPLACE. overlap: A's path to the filer under a sub_delay of d,
+    B's rename invoked 1.5 d after A's, so B commits after A's lookup was
+    answered at the filer and before A's rename request arrives (recorded
+    with the delay's d). after_fresh: B's once A's is
     answered, B never having listed the shared directory. after_delayed: B
     lists the shared directory before A's rename under a sub_delay of its
     path to the filer (FC-3's delayed arm), then renames once A's is
@@ -567,10 +570,14 @@ def fc13(r):
             r.create('A', pa)
             r.create('B', pb)
             if arm == 'overlap':
+                d = r.p['fc3_delay_ms']
+                if not rec.fault('A', 'sub_delay', delay_ms=d).ok:
+                    continue
                 ra = rec.start('A', 'rename', path=pa, to=shared, noreplace=True)
-                rb = rec.start('B', 'rename', path=pb, to=shared, noreplace=True)
+                rec.sleep(1.5 * d / 1000)
+                rec.do('B', 'rename', timeout_s=r.p['block_s'], path=pb, to=shared, noreplace=True)
                 rec.wait(ra, r.p['block_s'])
-                rec.wait(rb, r.p['block_s'])
+                rec.fault('A', 'sub_restore')
             else:
                 delayed = arm == 'after_delayed'
                 if delayed:
@@ -585,11 +592,15 @@ def fc13(r):
                 rec.filer_get(path)
 
 
-def fc15_case(r, path, arm):
+def fc15_case(r, path, arm, unseen=False):
     """One FC-15 case: A's create through its mount (stamped), A's O_APPEND
     handle with one acknowledged record, B's unlink (and, recreated, B's
     create through its mount, stamped, with its own whole tag), then A's
-    second record; a filer_lookup and a filer_get after everything."""
+    second record; a filer_lookup and a filer_get after everything.
+    unseen (r16 section 20.1): A's path to the filer under a sub_delay from
+    before B's unlink until A's second fsync is answered, that fsync invoked
+    right after B's last operation, so A's mount has not received the delete
+    when its flush starts."""
     rec = r.rec
     if arm == 'same_second':
         # start just after a second turns, so both creates fall in one second
@@ -603,26 +614,36 @@ def fc15_case(r, path, arm):
     rec.do('A', 'fsync', handle=r.h(oa))
     if arm == 'later':
         rec.sleep(r.p['fc15_later_wait_s'])
+    if unseen and not rec.fault('A', 'sub_delay', delay_ms=r.p['fc3_delay_ms']).ok:
+        return
     rec.do('B', 'unlink', path=path)
     if arm == 'removed':
         rec.filer_lookup(path)
     else:
         r.create('B', path)
+    # A's write stays in its handle; the fsync follows B's last operation within milliseconds
     rec.do('A', 'write', handle=r.h(oa), tag=r.tag('A'), off=0, len=SIZE, placed=True)
     rec.do('A', 'fsync', timeout_s=r.p['block_s'], handle=r.h(oa))
+    if unseen:
+        rec.fault('A', 'sub_restore')
     rec.do('A', 'close', timeout_s=r.p['block_s'], handle=r.h(oa))
     rec.filer_lookup(path)
     rec.filer_get(path)
 
 
+FC15_VIEWS = ('seen', 'unseen')
+
+
 def fc15(r):
     """FUSE-JUDGE r7 FC-15, split in r9: removed, recreated a second or more
-    after the first create (later), recreated in its second (same_second)."""
+    after the first create (later), recreated in its second (same_second);
+    each seen and unseen by A's mount before A's second fsync (r16 20.1)."""
     r.mounts()
     r.mkdir('/fc15')
-    for arm, n in (('removed', r.p['reps']['FC15']), ('later', r.p['reps']['FC15']), ('same_second', r.p['fc15_same_second_reps'])):
-        for i in range(n):
-            fc15_case(r, '/fc15/%s-%d' % (arm, i), arm)
+    for view in FC15_VIEWS:
+        for arm, n in (('removed', r.p['reps']['FC15']), ('later', r.p['reps']['FC15']), ('same_second', r.p['fc15_same_second_reps'])):
+            for i in range(n):
+                fc15_case(r, '/fc15/%s-%s-%d' % (view, arm, i), arm, unseen=view == 'unseen')
 
 
 DRIVERS = {'FC1': fc1, 'FC2': fc2, 'FC3': fc3, 'FC4': fc4, 'FC5': fc5, 'FC6': fc6, 'FC7': fc7, 'FC8': fc8, 'FC9': fc9,
@@ -639,7 +660,7 @@ def cases_planned(row, p):
     n = p['reps'][row]
     return {'FC3': n * 2, 'FC8': n * 2, 'FC9': n * len(p['fc9_cuts']), 'FC10': n * 4, 'FC11': n * len(p['fc11_w']),
             'FC12': n * len(FC12_MODES) * len(FC12_ARMS), 'FC13': n * len(FC13_ARMS),
-            'FC15': 2 * n + p['fc15_same_second_reps']}.get(row, n)
+            'FC15': len(FC15_VIEWS) * (2 * n + p['fc15_same_second_reps'])}.get(row, n)
 
 
 def run(rec, rows, params=None):

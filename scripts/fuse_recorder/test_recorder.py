@@ -153,7 +153,7 @@ class Recorder(unittest.TestCase):
     def test_every_row_reads_and_is_judged_on_its_own_history(self):
         want = {'FC1': 'PASS', 'FC2': 'FAIL', 'FC3': 'PASS', 'FC4': 'RECORDED', 'FC5': 'PASS', 'FC6': 'PASS',
                 'FC7': 'FAIL', 'FC8': 'UNKNOWN', 'FC9': 'PASS', 'FC10': 'PASS', 'FC11': 'UNKNOWN',
-                'FC13': 'PASS', 'FC15': 'FAIL'}
+                'FC13': 'UNKNOWN', 'FC15': 'FAIL'}
         out, every = {}, []
         for row in sc.ROWS:
             shutil.rmtree(self.root)
@@ -186,16 +186,23 @@ class Recorder(unittest.TestCase):
         self.assertEqual({r: out[r]['cases'] for r in ('FC1', 'FC2', 'FC3', 'FC5', 'FC6', 'FC7', 'FC9')},
                          {'FC1': 2, 'FC2': 2, 'FC3': 4, 'FC5': 1, 'FC6': 2, 'FC7': 1, 'FC9': 4})
         self.assertEqual(out['FC10']['cases'], 4)
-        # FC13: on one local directory renameat2's RENAME_NOREPLACE is the kernel's own: one rename wins in every arm
-        self.assertEqual({a: (v['verdict'], v['cases']) for a, v in out['FC13']['by_arm'].items()},
-                         {'overlap': ('PASS', 1), 'after_fresh': ('PASS', 1), 'after_delayed': ('PASS', 1)}, out['FC13'])
-        # FC15: a local file's open handle outlives its unlink, so A's second fsync is ok: the checker must say FAIL
-        self.assertEqual(out['FC15']['by_arm']['removed']['verdict'], 'FAIL', out['FC15'])
-        self.assertTrue(any('was acknowledged' in f for f in out['FC15']['by_arm']['removed']['findings']), out['FC15'])
+        # FC13: on one local directory renameat2's RENAME_NOREPLACE is the kernel's own: one rename wins in every pair,
+        # and a refusal is never 3.5 d long, so overlap has no case; the after arms are recorded
+        renames = [r for r in every if r.get('verb') == 'rename' and r.get('kind') == 'invoke']
+        self.assertEqual(len(renames), 6)
+        self.assertEqual(out['FC13']['by_arm']['overlap']['cases'], 0, out['FC13'])
+        self.assertEqual({a: v['verdict'] for a, v in out['FC13']['by_arm'].items() if a != 'overlap'},
+                         {'after_fresh': 'RECORDED', 'after_delayed': 'RECORDED'}, out['FC13'])
+        # FC15: a local file's open handle outlives its unlink, so A's second fsync is ok: FC-5's form when seen,
+        # a FAIL when unseen (the test's sub_delay delays nothing here, the history says it covered the case)
+        self.assertEqual(out['FC15']['by_arm']['removed seen']['verdict'], 'PASS', out['FC15'])
+        self.assertEqual(out['FC15']['by_arm']['removed unseen']['verdict'], 'FAIL', out['FC15'])
+        self.assertTrue(any('was acknowledged' in f for f in out['FC15']['by_arm']['removed unseen']['findings']), out['FC15'])
         # the test clock's sleeps pass no wall time, so the agent's create stamps do not split recreated by second
         # here (the checker tests do); each recreated case is judged in one arm or named as not decided
-        rec = [out['FC15']['by_arm'][a] for a in ('recreated_later', 'recreated_same_second')]
-        self.assertEqual(sum(a['cases'] for a in rec) + sum('not decided' in f for a in rec for f in a['findings']), 2, out['FC15'])
+        rec = [out['FC15']['by_arm'][a] for a in ('recreated_later seen', 'recreated_same_second seen', 'recreated_later unseen',
+                                                  'recreated_same_second unseen')]
+        self.assertEqual(sum(a['cases'] for a in rec) + sum('not decided' in f for f in out['FC15']['findings']), 4, out['FC15'])
         # FC12: on one local directory O_APPEND writes land at the end, so clean, cut, cut_reply and handover pass in every mode
         # (the fake applies no fault and no handover; their records keep the arm's order). The kill arm needs the
         # kill invoked before A's fsync completed: a local fsync may answer first, and then the case is no case of
@@ -214,8 +221,8 @@ class Recorder(unittest.TestCase):
         recs = every
         subs = [r['args'] for r in recs if r.get('verb') == 'sub_cut']
         self.assertEqual(sorted((a['mechanism'], a['length_s']) for a in subs), [('drop', 10), ('none', 10), ('reset', 3), ('reset', 10)])
-        # one sub_delay each: FC3's delayed arm and FC13's after_delayed arm
-        self.assertEqual([r['args'] for r in recs if r.get('verb') == 'sub_delay'], [{'delay_ms': 200}, {'delay_ms': 200}])
+        # one sub_delay each: FC3's delayed arm, FC13's overlap and after_delayed, FC15's three unseen cases
+        self.assertEqual([r['args'] for r in recs if r.get('verb') == 'sub_delay'], [{'delay_ms': 200}] * 6)
         walls = [r for r in recs if r.get('kind') == 'complete' and 'wall_ns' in r['result']]
         self.assertEqual(len(walls), len([r for r in recs if r.get('verb') in rc.FAULTS]))
         mounts = [r['args'] for r in recs if r.get('verb') == 'mount']
