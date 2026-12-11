@@ -108,6 +108,8 @@ type sdRun struct {
 	v    *vsVolume
 	st   *sdState
 	dev  string
+	// restarted: the holder started again since its last cut.
+	restarted bool
 }
 
 func v3VsSnapattach(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -587,6 +589,7 @@ func (r *sdRun) restart() error {
 	if o := r.s.attach(r.ctx, r.node, r.v, 0, 120*time.Second); o.Result != "ok" {
 		return fmt.Errorf("restart: %s %s", o.Result, o.Detail)
 	}
+	r.restarted = true
 	dev, err := r.device()
 	r.dev = dev
 	return err
@@ -819,6 +822,10 @@ func leaseRefusal(code int, out string) (kind string, until time.Time, ok bool) 
 	return kind, t, true
 }
 
+// sdCleanBound is how long (e) waits for att/ to hold the named objects alone
+// after its delete.
+var sdCleanBound = 120 * time.Second
+
 // sdHeadSnapshots is the named snapshots one HEAD holds (the product's
 // layout.MaxSnapshots); S0 is one of them for the whole run.
 const sdHeadSnapshots = 10
@@ -961,6 +968,10 @@ type sdE struct {
 	Missing  []string `json:"missing_names,omitempty"`
 	Cleaned  bool     `json:"cleaning_ran"`
 	WaitedMs int      `json:"waited_ms"`
+	// Cut is the cut (e) made the restarted holder take before its delete,
+	// as the product answered it; CleanSession the cleaning seen afterwards.
+	Cut          string `json:"cut,omitempty"`
+	CleanSession string `json:"cleaning_session,omitempty"`
 }
 
 // orphans is the objects att/ holds beyond the named attached snapshots.
@@ -984,22 +995,42 @@ func (r *sdRun) checkE(expected map[string]bool, cleanName string, clean bool) (
 	}
 	e.Before = len(e.Orphans)
 	if clean {
+		// A holder started again cleans only after its first cut attempt (or
+		// one maintenance interval): a cut through the product comes first.
 		if cleanName == "" {
 			cleanName = fmt.Sprintf("clean-%d", time.Now().UnixNano())
 			if err := r.plainSnapshot(cleanName); err != nil {
 				return e, err
 			}
+			if r.restarted {
+				e.Cut = "request cut: plain snapshot " + cleanName
+			}
+			r.restarted = false
+		} else if r.restarted {
+			c, err := r.cut()
+			if err != nil {
+				return e, err
+			}
+			e.Cut, r.restarted = c, false
+		}
+		mark, err := r.logMark()
+		if err != nil {
+			return e, err
 		}
 		if err := r.deleteSnapshot(cleanName); err != nil {
 			return e, err
 		}
-		e.Cleaned = true
+		// Only a cleaning pass the holder reports after the delete counts.
 		start := time.Now()
-		for end := start.Add(120 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		for end := start.Add(sdCleanBound); ; time.Sleep(500 * time.Millisecond) {
 			if err := census(); err != nil {
 				return e, err
 			}
-			if len(e.Orphans) == 0 || time.Now().After(end) {
+			if !e.Cleaned {
+				e.CleanSession = r.cleaningAfter(mark)
+				e.Cleaned = e.CleanSession != ""
+			}
+			if len(e.Orphans) == 0 && e.Cleaned || time.Now().After(end) {
 				break
 			}
 		}
@@ -1008,6 +1039,56 @@ func (r *sdRun) checkE(expected map[string]bool, cleanName string, clean bool) (
 	e.After = len(e.Orphans)
 	e.OK = e.After == 0 && len(e.Missing) == 0
 	return e, nil
+}
+
+// cut takes a cut through the product (ops chunk cut on the holder) and
+// returns its answer; only an answer for this volume with a cut LSN counts.
+func (r *sdRun) cut() (string, error) {
+	cmd := fmt.Sprintf("%s ops chunk cut --volume %s --status-addr %s --timeout 60s", shellQuote(r.s.cli()), shellQuote(r.v.Name), shellQuote(r.v.host().Status))
+	out, stderr, code, err := r.node.Run(r.ctx, cmd)
+	if err != nil {
+		return "", fmt.Errorf("cut after the restart: %w", err)
+	}
+	var a struct {
+		VolumeID string  `json:"volumeID"`
+		CutID    string  `json:"cutID"`
+		CutLSN   *uint64 `json:"cutLSN"`
+		HeadGen  *uint64 `json:"headGen"`
+	}
+	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &a) != nil || a.VolumeID != r.v.Name || a.CutLSN == nil {
+		return "", fmt.Errorf("cut after the restart: exit %d: %s", code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
+	}
+	gen := "?"
+	if a.HeadGen != nil {
+		gen = strconv.FormatUint(*a.HeadGen, 10)
+	}
+	return fmt.Sprintf("ops chunk cut %s: cutLSN %d, headGen %s", a.CutID, *a.CutLSN, gen), nil
+}
+
+// logMark is the number of lines the running holder's log holds now.
+func (r *sdRun) logMark() (int, error) {
+	if r.v.Log == "" {
+		return 0, errors.New("(e): the holder's log is unknown")
+	}
+	out, stderr, code, err := r.node.Run(r.ctx, "wc -l < "+shellQuote(r.v.Log))
+	n, perr := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || code != 0 || perr != nil {
+		return 0, fmt.Errorf("(e): holder log %s: %s", r.v.Log, setFirstLine(stderr))
+	}
+	return n, nil
+}
+
+// cleaningAfter is the session of the first cleaning pass the holder's log
+// reports after line mark ("blockvolume: maintenance volume=<v> clean=<s>"),
+// or "" when none.
+func (r *sdRun) cleaningAfter(mark int) string {
+	pat := "blockvolume: maintenance volume=" + regexp.QuoteMeta(r.v.Name) + " clean=[^ ]+"
+	out, _, code, err := r.node.Run(r.ctx, fmt.Sprintf("tail -n +%d %s | grep -m1 -oE %s", mark+1, shellQuote(r.v.Log), shellQuote(pat)))
+	if err != nil || code != 0 {
+		return ""
+	}
+	_, sess, _ := strings.Cut(strings.TrimSpace(out), " clean=")
+	return sess
 }
 
 // attachedExpected is the att/ names the listed attached snapshots name.
@@ -2142,7 +2223,10 @@ func judge(row *sdRow, f sdFacts, in sdInstants) string {
 		}
 	}
 	if f.EChecked && !row.E.OK {
-		return fmt.Sprintf("(e) orphans %v, missing %v after a cleaning", row.E.Orphans, row.E.Missing)
+		if !row.E.Cleaned {
+			return fmt.Sprintf("(e) orphans %v, missing %v; no cleaning seen in the holder's log after the delete", row.E.Orphans, row.E.Missing)
+		}
+		return fmt.Sprintf("(e) orphans %v, missing %v after cleaning %s", row.E.Orphans, row.E.Missing, row.E.CleanSession)
 	}
 	return ""
 }

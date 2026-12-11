@@ -5230,7 +5230,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "snapattach.go: (*sdRun).checkE 120 * time.Second",
+    "id": "snapattach.go: (*sdRun).cut string --timeout %s ops chunk cut --volume %s --status-addr %s --timeout 60s",
+    "value": "60s",
+    "basis": "progress: the cut's --timeout is its no-progress window (cmd/sw-block/chunk.go chunkCut); answered polls alone do not renew it"
+  },
+  {
+    "id": "snapattach.go: sdCleanBound 120 * time.Second",
     "value": "2m0s",
     "basis": "unmeasured"
   },

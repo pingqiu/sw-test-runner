@@ -54,6 +54,7 @@ type vsVolume struct {
 	Expect   map[string][]string `json:"expect,omitempty"`  // lba -> the sha256 values the block may hold
 	Deleted  map[string]bool     `json:"deleted,omitempty"` // snapshots deleted by an earlier step
 	Moved    bool                `json:"moved,omitempty"`
+	Log      string              `json:"log,omitempty"` // the running holder's log (attach)
 }
 
 // vsSet is the set and the configuration every action shares.
@@ -505,6 +506,7 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Checked: checked, Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
 	v.PID, v.PIDStart = pid, ownedStart(ctx, node, pid)
+	v.Log = logPath
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
