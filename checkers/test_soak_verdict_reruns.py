@@ -17,7 +17,7 @@ seed 20261216), cut from its closed history:
     exemption, which asked for the same holder process before and after, did
     not hold, and that answer started the 600 s clock.
 """
-import copy
+import datetime
 import gzip
 import json
 import os
@@ -114,6 +114,30 @@ class DeclaredRerunsTest(unittest.TestCase):
         self.assertIn('a product finding', got['row_fails'][0])
         self.assertEqual(got['declared_reruns'], {'harness': 8, 'product': 1}, got)
 
+    def test_red_a_live_until_equal_to_the_invoke_is_a_product_finding(self):
+        # The boundary: "live until" exactly at the invoke's wall time (from
+        # the same anchor the verdict uses) is not after it.
+        recs = records(DELETES)
+        d = tempfile.mkdtemp(prefix='soakv-reruns-')
+        try:
+            hist = os.path.join(d, 'history.jsonl')
+            with open(hist, 'w', encoding='utf-8') as fh:
+                for r in recs:
+                    fh.write(json.dumps(r) + '\n')
+            rd = sv.read(hist)
+        finally:
+            shutil.rmtree(d)
+        sent = sv.wall_at(rd, rd.v2_invokes[498868][0])
+        secs, ns = divmod(sent, sv.S)
+        at = datetime.datetime.fromtimestamp(secs, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S') + '.%09dZ' % ns
+        for r in recs:
+            if r.get('of') == 498868:
+                r['result']['detail'] = r['result']['detail'].replace('2026-12-11T11:19:50.989395096Z', at)
+        got, _ = v2(recs)
+        self.assertEqual(got['row_fail_count'], 1, got['row_fails'])
+        self.assertIn('a product finding', got['row_fails'][0])
+        self.assertEqual(got['declared_reruns'], {'harness': 8, 'product': 1}, got)
+
     def test_red_a_refusal_whose_live_until_is_not_recorded_stays_a_fail(self):
         recs = records(DELETES)
         for r in recs:
@@ -153,7 +177,7 @@ class StartupWaitAcrossRestartsTest(unittest.TestCase):
 
         stats = {'CutsOK': 0, 'CutsNoop': 0, 'CutsFailed': 0, 'DirtyChunks': 1}
 
-        def run(n):
+        def run(n, dirty_after=1):
             r = Run()
             with open(REAL_TABLE, encoding='utf-8') as fh:
                 r.table = fh.read()
@@ -172,13 +196,17 @@ class StartupWaitAcrossRestartsTest(unittest.TestCase):
                             at + 32, at + 32.01)
                 r.runner_op('Env.Restart', 'restart', {'process': 'blockvolume:1', 'volume': 'v01'}, at + 33, at + 35)
                 at += 40
-            r.obs('observe', at, {'snapshots': ['v01-s13'], 'holder': holder('h%d' % n), 'chunk_stats': dict(stats)},
-                  volume='v01')
+            r.obs('observe', at, {'snapshots': ['v01-s13'], 'holder': holder('h%d' % n),
+                                  'chunk_stats': dict(stats, DirtyChunks=dirty_after)}, volume='v01')
             return r.judge()['conditions']['V2']
 
         got = run(2)
         self.assertEqual((got['busy_startup_wait'], got['busy_startup_wait_restarts']), (2, 2), got)
         self.assertEqual(got['row_unknowns'], [], got)
+        # Red control: a new holder with no dirty chunks is not in a startup
+        # wait (nothing holds its maintenance pass).
+        got = run(1, dirty_after=0)
+        self.assertEqual(got['busy_startup_wait_restarts'], 0, got)
         got = run(3)
         self.assertEqual((got['busy_startup_wait'], got['busy_startup_wait_restarts']), (2, 2), got)
         self.assertEqual(got['rows']['unknown'], 1, got['rows'])
