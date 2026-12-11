@@ -80,8 +80,10 @@ type sdState struct {
 	// Lease waits: targets whose delete was refused while their lease ran
 	// out and then admitted, and the longest such wait (ms): the holder's
 	// stop to the delete's answer "deleted", a product number.
-	LeaseWaits     int     `json:"lease_waits"`
-	LeaseWaitMaxMs float64 `json:"lease_wait_max_ms"`
+	LeaseWaits      int     `json:"lease_waits"`
+	LeaseWaitMaxMs  float64 `json:"lease_wait_max_ms"`
+	DeleteBusyWaits int     `json:"delete_busy_waits"`  // source deletes that waited out a 409 layout_busy
+	DeleteBusyMaxMs float64 `json:"delete_busy_max_ms"` // the longest such wait
 }
 
 func loadSD(actx *tr.ActionContext) (*sdState, error) {
@@ -300,11 +302,42 @@ func (r *sdRun) list() ([]sdListed, error) {
 	return nil, errors.New("snapshot list: more than 100 pages")
 }
 
+// busyAnswer: HEAD's 409 for an outstanding slot (layout_busy, retryable).
+func busyAnswer(out string) bool {
+	var a struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	return json.Unmarshal([]byte(strings.TrimSpace(out)), &a) == nil && a.Code == "layout_busy" && a.Retryable
+}
+
+// sdDeleteBusyBound bounds a snapshot delete's wait while HEAD answers 409
+// layout_busy (a cleaning slot outstanding).
+var sdDeleteBusyBound = 120 * time.Second
+
 func (r *sdRun) deleteSnapshot(name string) error {
 	body, _ := json.Marshal(map[string]any{"volumeID": r.v.Name, "name": name})
-	status, out, _, err := r.call("POST", "/chunk/snapshot/delete", string(body), 60)
-	if err != nil {
-		return err
+	start, waited := time.Now(), false
+	var status int
+	var out string
+	for {
+		var err error
+		status, out, _, err = r.call("POST", "/chunk/snapshot/delete", string(body), 60)
+		if err != nil {
+			return err
+		}
+		if status != 409 || !busyAnswer(out) {
+			break
+		}
+		if time.Since(start) > sdDeleteBusyBound {
+			return fmt.Errorf("delete %s: 409 layout_busy throughout %s", name, sdDeleteBusyBound)
+		}
+		waited = true
+		time.Sleep(500 * time.Millisecond)
+	}
+	if waited {
+		r.st.DeleteBusyWaits++
+		r.st.DeleteBusyMaxMs = max(r.st.DeleteBusyMaxMs, ms(time.Since(start)))
 	}
 	if status != 200 {
 		return fmt.Errorf("delete %s: %d %s", name, status, setFirstLine(out))
@@ -814,7 +847,7 @@ var sdLeaseWaitBound = 150 * time.Second
 //     not retryable, message "stop the volume first: ... deletion refused
 //     before persistence: ... workspace delete: live until <T>: <reason>";
 //   - the final barrier: exit 75, code not_admitted, retryable, message
-//     "retry the same --request-id after <T>".
+//     "retry the same --request-id after <T>: <cause>".
 //
 // <T> is RFC 3339 with nanoseconds. Anything else, the authority's other
 // refusals included (records skipped in recovery, lease persistence
@@ -839,11 +872,13 @@ func leaseRefusal(code int, out string) (kind string, until time.Time, ok bool) 
 		}
 		kind, stamp = "Reserve", st
 	case code == 75 && a.Retryable != nil && *a.Retryable:
+		// the product appends ": <cause>" (its dated lease error) after the time
 		rest, found := strings.CutPrefix(a.Message, "retry the same --request-id after ")
-		if !found || rest == "" || strings.ContainsAny(rest, " \t\n") {
+		st, cause, hasCause := strings.Cut(rest, ": ")
+		if !found || st == "" || strings.ContainsAny(st, " \t\n") || hasCause && strings.TrimSpace(cause) == "" {
 			return "", time.Time{}, false
 		}
-		kind, stamp = "final barrier", rest
+		kind, stamp = "final barrier", st
 	default:
 		return "", time.Time{}, false
 	}
@@ -1069,7 +1104,8 @@ func (r *sdRun) checkE(expected map[string]bool, cleanName string, clean bool) (
 		e.WaitedMs = int(time.Since(start).Milliseconds())
 	}
 	e.After = len(e.Orphans)
-	e.OK = e.After == 0 && len(e.Missing) == 0
+	// a cleaning (e) asked for counts only when the holder reported it
+	e.OK = e.After == 0 && len(e.Missing) == 0 && (!clean || e.Cleaned)
 	return e, nil
 }
 
@@ -1473,6 +1509,10 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		actx.Log("  v3_vs_snapattach p10: skip=true")
 		return map[string]string{"value": "0", "skipped": "1"}, nil
 	}
+	accept, aerr := acceptParam(optionalParam(act, "accept_unknown"))
+	if aerr != nil {
+		return nil, fmt.Errorf("v3_vs_snapattach p10: %w", aerr)
+	}
 	minPer, err := strictInt(optionalParam(act, "min_per_window"), 5)
 	if err != nil {
 		return nil, fmt.Errorf("v3_vs_snapattach p10: min_per_window is an integer (%v)", err)
@@ -1501,17 +1541,7 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 	sum := sdSummary{Real: map[string]int{}, RealFails: map[string]int{}}
 	required := requiredWindows(order)
 	finish := func(err error) (map[string]string, error) {
-		serr := summarize(&sum, minPer, required)
-		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
-			err = aerr
-		}
-		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms",
-			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
-		out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
-		if err != nil {
-			return out, err
-		}
-		return out, serr
+		return r.p10Finish(actx, &sum, minPer, required, accept, err)
 	}
 	entry, err := r.p10Entry()
 	sum.Entry = &entry
@@ -1572,6 +1602,9 @@ type sdSummary struct {
 	Claim        string            `json:"claim"`
 	W4Gaps       []float64         `json:"window4_att_to_rec_ms,omitempty"` // the drawn-4 trials' object -> record gaps
 	Entry        *sdE              `json:"entry_census,omitempty"`          // att/ at P10's start (p10Entry)
+	DeleteBusy   int               `json:"delete_busy_waits"`               // snapshot deletes that waited out 409 layout_busy (whole run)
+	DeleteBusyMs float64           `json:"delete_busy_max_ms"`              // the longest such wait
+	Accepted     string            `json:"accepted_unknown,omitempty"`      // the UNKNOWN window accept_unknown names, with its gaps
 }
 
 func (s *sdSummary) add(r sdRow) {
@@ -2044,7 +2077,8 @@ type sdP8Row struct {
 	PauseMs  float64 `json:"pause_ms"`
 	RecordMs float64 `json:"record_ms"`
 	State    string  `json:"state"`
-	IdleMs   float64 `json:"idle_ms"` // the wait for an idle HEAD before the snapshot
+	IdleMs   float64 `json:"idle_ms"`            // the wait for an idle HEAD before the snapshot
+	Readback string  `json:"readback,omitempty"` // "ok": the attachment read back and hashed equal to the dump
 }
 
 // sdAttached is (*sdRun).attached; a test replaces it to run a P8 cell.
@@ -2058,6 +2092,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	logBytes := int64(actions.ParseInt(optionalParam(act, "log_bytes"), 0))
 	mem := int64(actions.ParseInt(optionalParam(act, "mem_bytes"), int(r.st.MemBytes)))
 	count := actions.ParseInt(optionalParam(act, "count"), 10)
+	readback := optionalParam(act, "readback") == "true"
 	if optionalParam(act, "skip") == "true" {
 		actx.Log("  v3_vs_snapattach p8 %s: skip=true", cell)
 		return map[string]string{"value": "0", "skipped": "1"}, nil
@@ -2097,6 +2132,17 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 		}
 		if err != nil {
 			row.State = "error: " + err.Error()
+		} else if readback {
+			// a success answer does not show the stored object is readable:
+			// read it back and hash it against the dump
+			status, got, rec, ferr := r.fetchAttachment(name)
+			want := r.st.Att[name]
+			if ferr == nil && status == 200 && got == want && rec == want {
+				row.Readback = "ok"
+			} else {
+				err = fmt.Errorf("attachment readback: status %d body %s record %s want %s %v", status, short(got), short(rec), short(want), ferr)
+				row.Readback = "failed: " + err.Error()
+			}
 		}
 		if aerr := r.appendRow("p8", row, fmt.Sprintf("%s,%d,%d,%d,%.2f,%.2f,%.2f,%q,%.0f", cell, i, logBytes, mem, row.AnswerMs, row.PauseMs, row.RecordMs, row.State, row.IdleMs)); aerr != nil {
 			return nil, aerr
@@ -2112,7 +2158,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	}
 	sort.Float64s(answers)
 	p := func(q float64) float64 { return answers[int(q*float64(len(answers)-1)+0.5)] }
-	actx.Log("  p8 cell %s: n=%d answer p50 %.1f p99 %.1f max %.1f ms; idle waits %d, max %.0f ms", cell, len(answers), p(0.5), p(0.99), answers[len(answers)-1], idleWaits, idleMax)
+	actx.Log("  p8 cell %s: n=%d answer p50 %.1f p99 %.1f max %.1f ms; idle waits %d, max %.0f ms; delete busy waits %d, max %.0f ms (run so far)", cell, len(answers), p(0.5), p(0.99), answers[len(answers)-1], idleWaits, idleMax, r.st.DeleteBusyWaits, r.st.DeleteBusyMaxMs)
 	return map[string]string{"value": strconv.Itoa(len(answers)), "p50_ms": fmt.Sprintf("%.2f", p(0.5)), "p99_ms": fmt.Sprintf("%.2f", p(0.99)),
 		"max_ms": fmt.Sprintf("%.2f", answers[len(answers)-1])}, nil
 }
@@ -2368,6 +2414,69 @@ func finalClass(inst string, present, named bool) string {
 		return inst
 	}
 	return "ambiguous" // the instants and the end state disagree, or the instants could not place the kill
+}
+
+// p10Finish summarizes P10, applies the accepted UNKNOWN window, writes the
+// summary row and gives the step's outputs.
+func (r *sdRun) p10Finish(actx *tr.ActionContext, sum *sdSummary, minPer int, required []string, accept string, err error) (map[string]string, error) {
+	serr := summarize(sum, minPer, required)
+	if serr != nil && err == nil {
+		if ok, text := acceptUnknown(sum, accept, required); ok {
+			sum.Accepted, serr = text, nil
+			actx.Log("  p10: %s", text)
+		}
+	}
+	sum.DeleteBusy, sum.DeleteBusyMs = r.st.DeleteBusyWaits, r.st.DeleteBusyMaxMs
+	if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
+		err = aerr
+	}
+	actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms; delete busy waits %d, max %.0f ms",
+		sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs, sum.DeleteBusy, sum.DeleteBusyMs)
+	out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
+	if sum.Accepted != "" {
+		out["accepted_unknown"] = accept
+	}
+	if err != nil {
+		return out, err
+	}
+	return out, serr
+}
+
+// acceptParam reads p10's accept_unknown: the one real window whose UNKNOWN
+// the run accepts (the scenario says why), or "" (strict).
+func acceptParam(raw string) (string, error) {
+	switch raw {
+	case "", "1", "2-3", "4", "after-record":
+		return raw, nil
+	}
+	return "", fmt.Errorf("accept_unknown %q: empty or one real window (1, 2-3, 4, after-record)", raw)
+}
+
+// acceptUnknown says whether a P10 run whose summary failed is the run's
+// accepted outcome for window w, and with what text.
+// Only when no trial failed, w is required and UNKNOWN (not FAIL), every
+// other required window is PASS, and w's drawn trials recorded gaps (only
+// window 4 records them). The verdict stays UNKNOWN.
+func acceptUnknown(sum *sdSummary, w string, required []string) (bool, string) {
+	if w == "" || sum.Failed != 0 || sum.Verdicts[w] != "UNKNOWN" {
+		return false, ""
+	}
+	named := false
+	for _, k := range required {
+		if k == w {
+			named = true
+		} else if sum.Verdicts[k] != "PASS" {
+			return false, ""
+		}
+	}
+	var gaps []float64
+	if w == "4" {
+		gaps = sum.W4Gaps
+	}
+	if !named || len(gaps) == 0 {
+		return false, ""
+	}
+	return true, fmt.Sprintf("window %s UNKNOWN accepted by accept_unknown (not a pass): drawn-%s trials, object first seen -> record first seen: %v ms", w, w, gaps)
 }
 
 // requiredWindows are the real windows a P10 verdict needs for the drawn windows.
