@@ -34,7 +34,7 @@ func TestSnapattachWindows(t *testing.T) {
 		1: {From: "answer", Lo: 0, Hi: 400, NoHandOver: true},
 		2: {From: "handover", Lo: 0, Hi: 200},
 		3: {From: "handover", Lo: 200, Hi: 2000},
-		4: {From: "att", Lo: 0, Hi: 600},
+		4: {From: "att", Lo: 0, Hi: 0}, // at once when the object is seen
 		5: {From: "answer", Lo: 0, Hi: 3000},
 		6: {From: "rec", Lo: 0, Hi: 100},
 	}
@@ -46,15 +46,11 @@ func TestSnapattachWindows(t *testing.T) {
 			t.Errorf("window %d = %+v, want %+v", k, w[k], v)
 		}
 	}
-	// window 4 never empty, even when the record lands with the object
-	if w4 := windows(400, 2000, 1500)[4]; w4.Hi <= w4.Lo {
-		t.Errorf("window 4 empty: %+v", w4)
-	}
 	rng := rand.New(rand.NewSource(1))
 	for k, v := range w {
 		for i := 0; i < 1000; i++ {
 			d := ms(v.draw(rng))
-			if d < v.Lo || d >= v.Hi {
+			if d < v.Lo || d >= v.Hi && !(v.Hi == v.Lo && d == v.Lo) {
 				t.Fatalf("window %d drew %.3f outside [%v,%v)", k, d, v.Lo, v.Hi)
 			}
 		}
