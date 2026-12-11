@@ -1371,7 +1371,7 @@ func horizonGaps(ops []GenOp) []string {
 	var bad []string
 	for _, o := range ops {
 		switch {
-		case o.Action == "v3_op_stop" && o.Negative == "" && answer(o) == "ok":
+		case (o.Action == "v3_op_stop" || o.Action == "v3_op_move") && o.Negative == "" && answer(o) == "ok":
 			stoppedUnseen[o.Volume] = true
 		case o.Action == "v3_op_observe":
 			delete(stoppedUnseen, o.Volume)
