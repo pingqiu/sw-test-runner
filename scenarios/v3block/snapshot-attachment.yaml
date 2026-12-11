@@ -271,7 +271,8 @@ phases:
         cmd: |
           set -u; rc=0
           # A pid is signalled only while it still names the process started (its recorded start time).
-          ours() { [ -r /proc/$1/stat ] || return 1; s=$(cat /proc/$1/stat) || return 1; s=${s##*) }; set -- $s; [ "${20}" = "$2" ]; }
+          # The arguments are copied before set -- replaces them with the stat fields.
+          ours() { local pid=$1 want=$2 s; [ -r /proc/$pid/stat ] || return 1; s=$(cat /proc/$pid/stat) || return 1; s=${s##*) }; set -- $s; [ "${20}" = "$want" ]; }
           for p in "$WORK"/weed-filer.pid "$WORK"/weed-volume.pid "$WORK"/weed-master.pid; do
             [ -f "$p" ] && [ -f "$p.start" ] || continue; pid=$(cat "$p"); st=$(cat "$p.start")
             ours "$pid" "$st" || continue

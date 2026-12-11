@@ -304,18 +304,36 @@ func (r *sdRun) deleteSnapshot(name string) error {
 	return nil
 }
 
-// plainSnapshot takes a snapshot without an attachment (POST /chunk/snapshot).
+// plainSnapshot takes a snapshot without an attachment. The product takes a
+// snapshot only as an operation (Prefer: respond-async, then its handle; a
+// plain POST is refused), so this runs the product's own client, which admits
+// the operation and observes it to the end. That observation has no deadline
+// of its own: timeout bounds it. Only a result naming this snapshot and volume
+// is a success.
 func (r *sdRun) plainSnapshot(name string) error {
-	body, _ := json.Marshal(map[string]any{"volumeID": r.v.Name, "name": name})
-	status, out, _, err := r.call("POST", "/chunk/snapshot", string(body), 60)
+	cmd := fmt.Sprintf("timeout %d %s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s --timeout 60s",
+		int(sdPlainSnapshotBound.Seconds()), shellQuote(r.s.cli()), shellQuote(r.v.Name), shellQuote(r.v.host().Status),
+		shellQuote(name), shellQuote("plain-"+name))
+	out, stderr, code, err := r.node.Run(r.ctx, cmd)
 	if err != nil {
-		return err
+		return fmt.Errorf("snapshot %s: %w", name, err)
 	}
-	if status != 200 {
-		return fmt.Errorf("snapshot %s: %d %s", name, status, setFirstLine(out))
+	if code != 0 {
+		return fmt.Errorf("snapshot %s: exit %d: %s", name, code, setFirstLine(strings.TrimSpace(stderr+" "+out)))
+	}
+	var res struct {
+		VolumeID string `json:"volumeID"`
+		Name     string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &res); err != nil || res.Name != name || res.VolumeID != r.v.Name {
+		return fmt.Errorf("snapshot %s: exit 0 without a result naming it: %s", name, setFirstLine(out))
 	}
 	return nil
 }
+
+// sdPlainSnapshotBound bounds one plain snapshot, admission to its result:
+// a calibration snapshot of an idle volume is seconds; five minutes is a hang.
+const sdPlainSnapshotBound = 300 * time.Second
 
 // fetchAttachment reads a snapshot's attachment: the HTTP status, the sha256
 // of the body, and the record's hash from the header.
