@@ -102,14 +102,16 @@ func TestSnapattachECleanCensusWithoutMarkerIsNotOK(t *testing.T) {
 // --- (2) the memory row reads its attachment back ---
 
 func TestSnapattachP8ReadbackHashesTheAttachment(t *testing.T) {
+	const want = "sum-p8-mem-01"
 	for name, c := range map[string]struct {
-		body   string
-		status string
-		ok     bool
+		body, status, rec string
+		ok                bool
 	}{
-		"equal":       {"sum-p8-mem-01", "200", true},
-		"other bytes": {"sum-else", "200", false},
-		"absent":      {"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "404", false},
+		"equal":                      {want, "200", want, true},
+		"other bytes, record agrees": {"sum-else", "200", want, false},
+		"bytes agree, other record":  {want, "200", "sum-else", false},
+		"same bytes, not 200":        {want, "500", want, false},
+		"absent":                     {"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "404", "", false},
 	} {
 		head := &fakeHead{live: map[string]bool{"s0": true}}
 		saved := sdAttached
@@ -121,7 +123,7 @@ func TestSnapattachP8ReadbackHashesTheAttachment(t *testing.T) {
 		get := 0
 		n := &routeNode{routes: append([]route{{"/chunk/snapshot/attachment?volumeID=", func(string) (string, int) {
 			get++
-			return fmt.Sprintf("%s\n0\n%s\n%s\n", c.body, c.status, c.body), 0
+			return fmt.Sprintf("%s\n0\n%s\n%s\n", c.body, c.status, c.rec), 0
 		}}}, head.routes()...)}
 		r := headroomRun(n)
 		r.st.LBAs, r.st.MemBytes, r.st.Work = 16, 1<<20, "/w/sd"
@@ -216,7 +218,15 @@ func TestSnapattachDeleteWaitsOutLayoutBusy(t *testing.T) {
 	n = busyDelete(busy409)
 	r = headroomRun(n)
 	start := time.Now()
-	if err := r.deleteSnapshot("s1"); err == nil || !strings.Contains(err.Error(), "layout_busy") {
+	done := make(chan error, 1)
+	go func() { done <- r.deleteSnapshot("s1") }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("busy throughout: the delete never gave up (no bound)")
+	}
+	if err == nil || !strings.Contains(err.Error(), "layout_busy") {
 		t.Errorf("busy throughout: %v, want an error naming layout_busy", err)
 	}
 	if took := time.Since(start); took > 3*time.Second {

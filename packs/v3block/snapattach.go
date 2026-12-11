@@ -302,15 +302,42 @@ func (r *sdRun) list() ([]sdListed, error) {
 	return nil, errors.New("snapshot list: more than 100 pages")
 }
 
+// busyAnswer: HEAD's 409 for an outstanding slot (layout_busy, retryable).
+func busyAnswer(out string) bool {
+	var a struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	return json.Unmarshal([]byte(strings.TrimSpace(out)), &a) == nil && a.Code == "layout_busy" && a.Retryable
+}
+
 // sdDeleteBusyBound bounds a snapshot delete's wait while HEAD answers 409
 // layout_busy (a cleaning slot outstanding).
 var sdDeleteBusyBound = 120 * time.Second
 
 func (r *sdRun) deleteSnapshot(name string) error {
 	body, _ := json.Marshal(map[string]any{"volumeID": r.v.Name, "name": name})
-	status, out, _, err := r.call("POST", "/chunk/snapshot/delete", string(body), 60)
-	if err != nil {
-		return err
+	start, waited := time.Now(), false
+	var status int
+	var out string
+	for {
+		var err error
+		status, out, _, err = r.call("POST", "/chunk/snapshot/delete", string(body), 60)
+		if err != nil {
+			return err
+		}
+		if status != 409 || !busyAnswer(out) {
+			break
+		}
+		if time.Since(start) > sdDeleteBusyBound {
+			return fmt.Errorf("delete %s: 409 layout_busy throughout %s", name, sdDeleteBusyBound)
+		}
+		waited = true
+		time.Sleep(500 * time.Millisecond)
+	}
+	if waited {
+		r.st.DeleteBusyWaits++
+		r.st.DeleteBusyMaxMs = max(r.st.DeleteBusyMaxMs, ms(time.Since(start)))
 	}
 	if status != 200 {
 		return fmt.Errorf("delete %s: %d %s", name, status, setFirstLine(out))
@@ -1077,7 +1104,8 @@ func (r *sdRun) checkE(expected map[string]bool, cleanName string, clean bool) (
 		e.WaitedMs = int(time.Since(start).Milliseconds())
 	}
 	e.After = len(e.Orphans)
-	e.OK = e.After == 0 && len(e.Missing) == 0
+	// a cleaning (e) asked for counts only when the holder reported it
+	e.OK = e.After == 0 && len(e.Missing) == 0 && (!clean || e.Cleaned)
 	return e, nil
 }
 
@@ -1481,6 +1509,10 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		actx.Log("  v3_vs_snapattach p10: skip=true")
 		return map[string]string{"value": "0", "skipped": "1"}, nil
 	}
+	accept, aerr := acceptParam(optionalParam(act, "accept_unknown"))
+	if aerr != nil {
+		return nil, fmt.Errorf("v3_vs_snapattach p10: %w", aerr)
+	}
 	minPer, err := strictInt(optionalParam(act, "min_per_window"), 5)
 	if err != nil {
 		return nil, fmt.Errorf("v3_vs_snapattach p10: min_per_window is an integer (%v)", err)
@@ -1510,12 +1542,21 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 	required := requiredWindows(order)
 	finish := func(err error) (map[string]string, error) {
 		serr := summarize(&sum, minPer, required)
+		if serr != nil && err == nil {
+			if ok, text := acceptUnknown(&sum, accept, required); ok {
+				sum.Accepted, serr = text, nil
+				actx.Log("  p10: %s", text)
+			}
+		}
 		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
 			err = aerr
 		}
 		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms",
 			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
 		out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
+		if sum.Accepted != "" {
+			out["accepted_unknown"] = accept
+		}
 		if err != nil {
 			return out, err
 		}
@@ -2068,6 +2109,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	logBytes := int64(actions.ParseInt(optionalParam(act, "log_bytes"), 0))
 	mem := int64(actions.ParseInt(optionalParam(act, "mem_bytes"), int(r.st.MemBytes)))
 	count := actions.ParseInt(optionalParam(act, "count"), 10)
+	readback := optionalParam(act, "readback") == "true"
 	if optionalParam(act, "skip") == "true" {
 		actx.Log("  v3_vs_snapattach p8 %s: skip=true", cell)
 		return map[string]string{"value": "0", "skipped": "1"}, nil
@@ -2107,6 +2149,17 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 		}
 		if err != nil {
 			row.State = "error: " + err.Error()
+		} else if readback {
+			// a success answer does not show the stored object is readable:
+			// read it back and hash it against the dump
+			status, got, rec, ferr := r.fetchAttachment(name)
+			want := r.st.Att[name]
+			if ferr == nil && status == 200 && got == want && rec == want {
+				row.Readback = "ok"
+			} else {
+				err = fmt.Errorf("attachment readback: status %d body %s record %s want %s %v", status, short(got), short(rec), short(want), ferr)
+				row.Readback = "failed: " + err.Error()
+			}
 		}
 		if aerr := r.appendRow("p8", row, fmt.Sprintf("%s,%d,%d,%d,%.2f,%.2f,%.2f,%q,%.0f", cell, i, logBytes, mem, row.AnswerMs, row.PauseMs, row.RecordMs, row.State, row.IdleMs)); aerr != nil {
 			return nil, aerr
@@ -2383,13 +2436,38 @@ func finalClass(inst string, present, named bool) string {
 // acceptParam reads p10's accept_unknown: the one real window whose UNKNOWN
 // the run accepts (the scenario says why), or "" (strict).
 func acceptParam(raw string) (string, error) {
-	return raw, nil
+	switch raw {
+	case "", "1", "2-3", "4", "after-record":
+		return raw, nil
+	}
+	return "", fmt.Errorf("accept_unknown %q: empty or one real window (1, 2-3, 4, after-record)", raw)
 }
 
 // acceptUnknown says whether a P10 run whose summary failed is the run's
 // accepted outcome for window w, and with what text.
+// Only when no trial failed, w is required and UNKNOWN (not FAIL), every
+// other required window is PASS, and w's drawn trials recorded gaps (only
+// window 4 records them). The verdict stays UNKNOWN.
 func acceptUnknown(sum *sdSummary, w string, required []string) (bool, string) {
-	return false, ""
+	if w == "" || sum.Failed != 0 || sum.Verdicts[w] != "UNKNOWN" {
+		return false, ""
+	}
+	named := false
+	for _, k := range required {
+		if k == w {
+			named = true
+		} else if sum.Verdicts[k] != "PASS" {
+			return false, ""
+		}
+	}
+	var gaps []float64
+	if w == "4" {
+		gaps = sum.W4Gaps
+	}
+	if !named || len(gaps) == 0 {
+		return false, ""
+	}
+	return true, fmt.Sprintf("window %s UNKNOWN accepted by accept_unknown (not a pass): drawn-%s trials, object first seen -> record first seen: %v ms", w, w, gaps)
 }
 
 // requiredWindows are the real windows a P10 verdict needs for the drawn windows.

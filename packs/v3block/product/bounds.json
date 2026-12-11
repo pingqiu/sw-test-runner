@@ -5240,6 +5240,16 @@
     "basis": "progress: the cut's --timeout is its no-progress window (cmd/sw-block/chunk.go chunkCut); answered polls alone do not renew it"
   },
   {
+    "id": "snapattach.go: (*sdRun).deleteSnapshot 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdDeleteBusyBound 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "snapattach.go: sdCleanBound 120 * time.Second",
     "value": "2m0s",
     "basis": "unmeasured"

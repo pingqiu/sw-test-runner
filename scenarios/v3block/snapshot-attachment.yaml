@@ -59,11 +59,12 @@ env:
   p10_trials: "10"            # one count for every window, or one per window in p10_windows order ("7,4,4,7,4,4")
   p10_windows: "1,2,3,4,5,6"   # 6: a kill after the record is seen (the lost-snapshot check)
   p10_min_per_window: "5"   # a real window with fewer trials is UNKNOWN
+  p10_accept_unknown: ""          # one real window whose UNKNOWN the run accepts (with its gaps), or "" (strict)
   p8_count: "9"   # a HEAD holds 10 named snapshots (layout.MaxSnapshots), S0 one of them
   p8_mem_skip: "true"
   p8_mem_count: "5"
-  p8_mem_bytes: "2147483648"
-  weed_file_size_limit_mb: "3072"   # weed volume's upload limit: its default 256 MiB refuses a 2 GiB attachment
+  p8_mem_bytes: "1073741824"       # 1 GiB: a single attachment of 2 GiB or more overflows the store's signed needle size (read back as deleted)
+  weed_file_size_limit_mb: "3072"   # weed volume's upload limit: its default 256 MiB refuses the 1 GiB attachment
 
 topology:
   nodes:
@@ -228,9 +229,10 @@ phases:
         timeout: 20m
         save_as: p8_mem
         mode: p8
-        cell: "log1g-mem2g"
+        cell: "log1g-mem1g"
         log_bytes: "1073741824"
         mem_bytes: "{{ p8_mem_bytes }}"
+        readback: "true"
         count: "{{ p8_mem_count }}"
         skip: "{{ p8_mem_skip }}"
 
@@ -245,6 +247,7 @@ phases:
         trials: "{{ p10_trials }}"
         windows: "{{ p10_windows }}"
         min_per_window: "{{ p10_min_per_window }}"
+        accept_unknown: "{{ p10_accept_unknown }}"
 
   - name: provenance
     actions:
