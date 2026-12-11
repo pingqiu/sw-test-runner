@@ -50,6 +50,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -232,16 +233,38 @@ func (r *sdRun) snapshot(name string) (sdAnswer, time.Duration, error) {
 	return a, d, nil
 }
 
-func (r *sdRun) handOver(token, file string) (time.Duration, error) {
+// The status is the holder's HTTP answer; 0 when none came (a transport error).
+func (r *sdRun) handOver(token, file string) (time.Duration, int, error) {
 	body, _ := json.Marshal(map[string]any{"volumeID": r.v.Name, "token": token, "path": file})
 	status, out, d, err := r.call("POST", "/chunk/snapshot/attachment", string(body), 30)
 	if err != nil {
-		return d, err
+		return d, 0, err
 	}
 	if status != 200 {
-		return d, fmt.Errorf("hand-over: %d %s", status, setFirstLine(out))
+		return d, status, fmt.Errorf("hand-over: %d %s", status, setFirstLine(out))
 	}
-	return d, nil
+	return d, status, nil
+}
+
+// sdKill is a scheduled kill's result: its interval, or why none was sent.
+type sdKill struct {
+	lo, hi time.Time
+	err    error
+	off    bool
+}
+
+// killAfterDump: after the memory dump, the trial takes a kill that already
+// came; without a hand-over in the window it waits for the kill.
+func killAfterDump(killed <-chan sdKill, sent *atomic.Bool, noHandOver bool) (sdKill, bool) {
+	select {
+	case k := <-killed: // the kill came during the memory dump
+		return k, true
+	default:
+	}
+	if noHandOver {
+		return <-killed, true
+	}
+	return sdKill{}, false
 }
 
 // status reads the run by token: the HTTP status and the answer.
@@ -1240,7 +1263,7 @@ func (r *sdRun) attached(name string, mem int64, guest, await, watchAtt bool) (s
 		}
 	}
 	h0 := time.Now()
-	if t.HandOver, err = r.handOver(a.Token, file); err != nil {
+	if t.HandOver, _, err = r.handOver(a.Token, file); err != nil {
 		return a, t, err
 	}
 	t.Pause = time.Since(p0)
@@ -1469,37 +1492,38 @@ func sampled(i, n int) bool { return i%5 == 4 || i == n-1 }
 
 // sdRow is one P10 trial's result.
 type sdRow struct {
-	Trial       int                `json:"trial"`
-	IdleMs      float64            `json:"idle_ms"` // the wait for an idle HEAD before the trial
-	Window      int                `json:"window_drawn"`
-	Real        string             `json:"window_real"`
-	DelayMs     float64            `json:"delay_ms"`
-	From        string             `json:"delay_from"`
-	Instants    map[string]float64 `json:"instants_ms"`             // since the answer; absent = not seen
-	PollMs      map[string]float64 `json:"poll_ms"`                 // mean observer period
-	AttToRecMs  *float64           `json:"att_to_rec_ms,omitempty"` // object first seen -> record first seen
-	Name        string             `json:"name"`
-	H           uint64             `json:"h"`
-	HandedOver  bool               `json:"handed_over"`
-	HandOverErr string             `json:"handover_error,omitempty"`
-	RecState    string             `json:"status_before_kill,omitempty"`
-	InstClass   string             `json:"window_by_instants"`
-	TokenStatus int                `json:"status_by_token_after_restart"`
-	Named       bool               `json:"s1_named"`
-	NamedAtLSN  uint64             `json:"s1_cut_lsn,omitempty"`
-	Lost        bool               `json:"s1_lost"`
-	SettleSize  int                `json:"settle_expected"`
-	Settle      sdVerify           `json:"settle"`
-	B           sdB                `json:"b"`
-	C           *sdVerify          `json:"c,omitempty"`
-	CSize       int                `json:"c_expected,omitempty"`
-	CSkipped    bool               `json:"c_skipped"`
-	D           *sdVerify          `json:"d,omitempty"`
-	DSize       int                `json:"d_expected,omitempty"`
-	DSkipped    string             `json:"d_skipped,omitempty"`
-	E           sdE                `json:"e"`
-	Claim       string             `json:"claim"`
-	Fail        string             `json:"fail,omitempty"`
+	Trial          int                `json:"trial"`
+	IdleMs         float64            `json:"idle_ms"` // the wait for an idle HEAD before the trial
+	Window         int                `json:"window_drawn"`
+	Real           string             `json:"window_real"`
+	DelayMs        float64            `json:"delay_ms"`
+	From           string             `json:"delay_from"`
+	Instants       map[string]float64 `json:"instants_ms"`             // since the answer; absent = not seen
+	PollMs         map[string]float64 `json:"poll_ms"`                 // mean observer period
+	AttToRecMs     *float64           `json:"att_to_rec_ms,omitempty"` // object first seen -> record first seen
+	Name           string             `json:"name"`
+	H              uint64             `json:"h"`
+	HandedOver     bool               `json:"handed_over"`
+	HandOverErr    string             `json:"handover_error,omitempty"`
+	HandOverStatus int                `json:"handover_status,omitempty"` // the holder's HTTP answer to a failed hand-over; 0 = none came
+	RecState       string             `json:"status_before_kill,omitempty"`
+	InstClass      string             `json:"window_by_instants"`
+	TokenStatus    int                `json:"status_by_token_after_restart"`
+	Named          bool               `json:"s1_named"`
+	NamedAtLSN     uint64             `json:"s1_cut_lsn,omitempty"`
+	Lost           bool               `json:"s1_lost"`
+	SettleSize     int                `json:"settle_expected"`
+	Settle         sdVerify           `json:"settle"`
+	B              sdB                `json:"b"`
+	C              *sdVerify          `json:"c,omitempty"`
+	CSize          int                `json:"c_expected,omitempty"`
+	CSkipped       bool               `json:"c_skipped"`
+	D              *sdVerify          `json:"d,omitempty"`
+	DSize          int                `json:"d_expected,omitempty"`
+	DSkipped       string             `json:"d_skipped,omitempty"`
+	E              sdE                `json:"e"`
+	Claim          string             `json:"claim"`
+	Fail           string             `json:"fail,omitempty"`
 }
 
 const sdClaim = "the written set of every named snapshot reads back (working set only)"
@@ -1694,12 +1718,8 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 
 	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
-	type kill struct {
-		lo, hi time.Time
-		err    error
-		off    bool
-	}
-	killed := make(chan kill, 1)
+	killed := make(chan sdKill, 1)
+	var sent atomic.Bool // the kill's timer fired: KILL is being sent
 	armed := false
 	killAt := func(origin time.Time) {
 		armed = true
@@ -1707,11 +1727,12 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 			select {
 			case <-time.After(time.Until(origin.Add(delay))):
 			case <-ctx.Done():
-				killed <- kill{off: true}
+				killed <- sdKill{off: true}
 				return
 			}
+			sent.Store(true)
 			lo, hi, err := r.killHolder()
-			killed <- kill{lo: lo, hi: hi, err: err}
+			killed <- sdKill{lo: lo, hi: hi, err: err}
 		}()
 	}
 	obs := r.observe(ctx, a.Token)
@@ -1731,23 +1752,14 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 	r.st.Att[row.Name] = sum
 	defer r.removeMemory(file)
 	obs.watchAtt(sum)
-	var k kill
-	got := false
-	select {
-	case k = <-killed: // the kill came during the memory dump
-		got = true
-	default:
-	}
-	if !got && win.NoHandOver {
-		k, got = <-killed, true
-	}
+	k, got := killAfterDump(killed, &sent, win.NoHandOver)
 	if !got {
 		in.HandStart = time.Now()
 		if win.From == "handover" {
 			killAt(in.HandStart) // the timer runs before the call: a kill may fall inside it
 		}
-		if _, err := r.handOver(a.Token, file); err != nil {
-			row.HandOverErr = err.Error()
+		if _, st, err := r.handOver(a.Token, file); err != nil {
+			row.HandOverErr, row.HandOverStatus = err.Error(), st
 		} else {
 			row.HandedOver = true
 		}
