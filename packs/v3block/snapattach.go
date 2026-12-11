@@ -1125,8 +1125,30 @@ func (r *sdRun) cleaningAfter(mark int) string {
 
 // p10Entry takes att/'s census once at P10's start, before trial 1: what P10
 // inherits from setup, the selftest and P8.
+// Expected clean; a leftover waits for one cleaning (checkE: a plain
+// snapshot deleted, the cleaning seen in the holder's log) within
+// sdCleanBound; att/ still not clean stops P10 as inherited, before any trial.
 func (r *sdRun) p10Entry() (sdE, error) {
-	return sdE{OK: true}, nil
+	list, err := r.list()
+	if err != nil {
+		return sdE{}, fmt.Errorf("p10 entry census: %w", err)
+	}
+	expected := r.attachedExpected(list, "")
+	e, err := r.checkE(expected, "", false)
+	if err != nil {
+		return e, fmt.Errorf("p10 entry census: %w", err)
+	}
+	if e.OK {
+		return e, nil
+	}
+	if e, err = r.checkE(expected, "", true); err != nil { // its Before is the orphans before the cleaning
+		return e, fmt.Errorf("p10 entry census: %w", err)
+	}
+	if !e.OK {
+		return e, fmt.Errorf("p10: att/ not clean at P10's start, inherited from P8 (and setup, the selftest): orphans %v, missing %v after one cleaning (seen: %v %s); no trial ran",
+			e.Orphans, e.Missing, e.Cleaned, e.CleanSession)
+	}
+	return e, nil
 }
 
 // attachedExpected is the att/ names the listed attached snapshots name.
@@ -1490,6 +1512,16 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 			return out, err
 		}
 		return out, serr
+	}
+	entry, err := r.p10Entry()
+	sum.Entry = &entry
+	if aerr := r.appendRow("p10-entry", entry, ""); aerr != nil && err == nil {
+		err = aerr
+	}
+	actx.Log("  p10 entry census: att/ objects %d, named %d, orphans %v, missing %v; cleaning %v %s (waited %d ms)",
+		entry.Objects, entry.Named, entry.Orphans, entry.Missing, entry.Cleaned, entry.CleanSession, entry.WaitedMs)
+	if err != nil {
+		return finish(err)
 	}
 	for _, p := range trialPlan(order, counts) {
 		w := p.Window

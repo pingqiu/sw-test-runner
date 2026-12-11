@@ -20,7 +20,7 @@ type entryHead struct {
 }
 
 var (
-	nameArg  = regexp.MustCompile(`--name '([^']+)'`)
+	nameArg  = regexp.MustCompile(`--name '?([^' ]+)`)
 	bodyName = regexp.MustCompile(`"name":"([^"]+)"`)
 )
 
@@ -113,7 +113,7 @@ func TestSnapattachP10EntryNotCleanIsInherited(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "inherited from P8") || e.OK {
 			t.Errorf("%s: entry %+v err %v; want P10 stopped as inherited from P8", name, e, err)
 		}
-		if err != nil && strings.Contains(err.Error(), "trial") {
+		if err != nil && strings.Contains(err.Error(), "p10 trial") { // a trial failure reads "p10 trial N ..."
 			t.Errorf("%s: %v reads as a trial failure", name, err)
 		}
 	}
