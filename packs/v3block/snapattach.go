@@ -80,8 +80,10 @@ type sdState struct {
 	// Lease waits: targets whose delete was refused while their lease ran
 	// out and then admitted, and the longest such wait (ms): the holder's
 	// stop to the delete's answer "deleted", a product number.
-	LeaseWaits     int     `json:"lease_waits"`
-	LeaseWaitMaxMs float64 `json:"lease_wait_max_ms"`
+	LeaseWaits      int     `json:"lease_waits"`
+	LeaseWaitMaxMs  float64 `json:"lease_wait_max_ms"`
+	DeleteBusyWaits int     `json:"delete_busy_waits"`  // source deletes that waited out a 409 layout_busy
+	DeleteBusyMaxMs float64 `json:"delete_busy_max_ms"` // the longest such wait
 }
 
 func loadSD(actx *tr.ActionContext) (*sdState, error) {
@@ -299,6 +301,10 @@ func (r *sdRun) list() ([]sdListed, error) {
 	}
 	return nil, errors.New("snapshot list: more than 100 pages")
 }
+
+// sdDeleteBusyBound bounds a snapshot delete's wait while HEAD answers 409
+// layout_busy (a cleaning slot outstanding).
+var sdDeleteBusyBound = 120 * time.Second
 
 func (r *sdRun) deleteSnapshot(name string) error {
 	body, _ := json.Marshal(map[string]any{"volumeID": r.v.Name, "name": name})
@@ -1574,6 +1580,7 @@ type sdSummary struct {
 	Claim        string            `json:"claim"`
 	W4Gaps       []float64         `json:"window4_att_to_rec_ms,omitempty"` // the drawn-4 trials' object -> record gaps
 	Entry        *sdE              `json:"entry_census,omitempty"`          // att/ at P10's start (p10Entry)
+	Accepted     string            `json:"accepted_unknown,omitempty"`      // the UNKNOWN window accept_unknown names, with its gaps
 }
 
 func (s *sdSummary) add(r sdRow) {
@@ -2046,7 +2053,8 @@ type sdP8Row struct {
 	PauseMs  float64 `json:"pause_ms"`
 	RecordMs float64 `json:"record_ms"`
 	State    string  `json:"state"`
-	IdleMs   float64 `json:"idle_ms"` // the wait for an idle HEAD before the snapshot
+	IdleMs   float64 `json:"idle_ms"`            // the wait for an idle HEAD before the snapshot
+	Readback string  `json:"readback,omitempty"` // "ok": the attachment read back and hashed equal to the dump
 }
 
 // sdAttached is (*sdRun).attached; a test replaces it to run a P8 cell.
@@ -2370,6 +2378,18 @@ func finalClass(inst string, present, named bool) string {
 		return inst
 	}
 	return "ambiguous" // the instants and the end state disagree, or the instants could not place the kill
+}
+
+// acceptParam reads p10's accept_unknown: the one real window whose UNKNOWN
+// the run accepts (the scenario says why), or "" (strict).
+func acceptParam(raw string) (string, error) {
+	return raw, nil
+}
+
+// acceptUnknown says whether a P10 run whose summary failed is the run's
+// accepted outcome for window w, and with what text.
+func acceptUnknown(sum *sdSummary, w string, required []string) (bool, string) {
+	return false, ""
 }
 
 // requiredWindows are the real windows a P10 verdict needs for the drawn windows.
