@@ -131,9 +131,10 @@ func TestRunHeaderSoakCarriesLeaseAndRetention(t *testing.T) {
 		t.Errorf("retention[%s] = %v, want true (keep_last %s)", sv, ret[sv], s.Env["keep_last"])
 	}
 	names := append(strings.Fields(s.Env["gen_pool"]), strings.Fields(runVars["spare_volumes"])...)
+	names = append(names, s.Env["load_volume"])
 	for _, n := range names {
 		if ret[n] != false {
-			t.Errorf("retention[%s] = %v, want false (no retention on the generator's names)", n, ret[n])
+			t.Errorf("retention[%s] = %v, want false (no retention on the generator's names and the steady load's)", n, ret[n])
 		}
 	}
 	if len(ret) != len(names)+1 {
