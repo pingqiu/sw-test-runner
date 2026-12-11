@@ -12,11 +12,12 @@ import (
 
 // The committed snapshot-attachment scenario through the real engine with recording
 // handlers: every parameter is resolved, the holder gets the attachment flags
-// with the scenario's own directory, the modes run in order, a failing mode
-// stops the run before provenance, and teardown (the writer, then the set)
-// always runs. It proves the wiring, not the product.
+// with the scenario's own directory, the modes run in order (P8 before P10,
+// so a P10 that stops the run still leaves P8 measured), a failing mode stops
+// the run before provenance, and teardown (the writer, then the set) always
+// runs. It proves the wiring, not the product.
 func TestSnapshotAttachmentScenarioWiring(t *testing.T) {
-	for _, fail := range []string{"", "setup", "selftest", "p10"} {
+	for _, fail := range []string{"", "setup", "selftest", "p8", "p10"} {
 		t.Run("fail="+fail, func(t *testing.T) {
 			s, err := tr.ParseFile("../../scenarios/v3block/snapshot-attachment.yaml")
 			if err != nil {
@@ -72,10 +73,11 @@ func TestSnapshotAttachmentScenarioWiring(t *testing.T) {
 				}
 			}
 			want := map[string]string{
-				"":         "setup,selftest,p10,p8,p8,p8,p8,stop",
+				"":         "setup,selftest,p8,p8,p8,p8,p10,stop",
 				"setup":    "setup,stop",
 				"selftest": "setup,selftest,stop",
-				"p10":      "setup,selftest,p10,stop",
+				"p8":       "setup,selftest,p8,stop",
+				"p10":      "setup,selftest,p8,p8,p8,p8,p10,stop",
 			}[fail]
 			if got := strings.Join(modes, ","); got != want {
 				t.Errorf("modes %s, want %s", got, want)
