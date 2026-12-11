@@ -2142,6 +2142,47 @@ func lostSnapshot(in sdInstants, listed bool) bool {
 
 // sparesNeeded is the restores a p10 run may need: (d) on every trial, (c)
 // on each window's sample.
+// trialCounts reads p10's trials: one count for every window (the default
+// 10), or a list with one count per window, in the windows' order.
+func trialCounts(raw string, windows int) ([]int, error) {
+	per, err := strictInt(raw, 10)
+	if err != nil {
+		return nil, fmt.Errorf("trials %q: an integer", raw)
+	}
+	counts := make([]int, windows)
+	for k := range counts {
+		counts[k] = per
+	}
+	return counts, nil
+}
+
+// sdPlanned is one planned p10 trial: its drawn window and whether it is
+// that window's (c) sample.
+type sdPlanned struct {
+	Window  int
+	Sampled bool
+}
+
+// trialPlan is p10's trials in order: counts[k] trials of window order[k].
+func trialPlan(order, counts []int) []sdPlanned {
+	var plan []sdPlanned
+	for _, w := range order {
+		for i := 0; i < counts[0]; i++ {
+			plan = append(plan, sdPlanned{w, sampled(i, counts[0])})
+		}
+	}
+	return plan
+}
+
+// sparesFor is the restores a p10 run may need: (d) on every trial and (c)
+// on each window's samples.
+func sparesFor(counts []int) int {
+	if len(counts) == 0 {
+		return 0
+	}
+	return sparesNeeded(counts[0], len(counts))
+}
+
 func sparesNeeded(per, windows int) int {
 	samples := 0
 	for i := 0; i < per; i++ {
