@@ -55,7 +55,7 @@ env:
   lbas: "4096"
   mem_bytes: "67108864"
   p10_skip: "false"
-  p10_trials: "10"
+  p10_trials: "10"            # one count for every window, or one per window in p10_windows order ("7,4,4,7,4,4")
   p10_windows: "1,2,3,4,5,6"   # 6: a kill after the record is seen (the lost-snapshot check)
   p10_min_per_window: "5"   # a real window with fewer trials is UNKNOWN
   p8_count: "9"   # a HEAD holds 10 named snapshots (layout.MaxSnapshots), S0 one of them
