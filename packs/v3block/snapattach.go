@@ -1419,10 +1419,9 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		actx.Log("  v3_vs_snapattach p10: skip=true")
 		return map[string]string{"value": "0", "skipped": "1"}, nil
 	}
-	per, err1 := strictInt(optionalParam(act, "trials"), 10)
-	minPer, err2 := strictInt(optionalParam(act, "min_per_window"), 5)
-	if err1 != nil || err2 != nil {
-		return nil, fmt.Errorf("v3_vs_snapattach p10: trials and min_per_window are integers (%v %v)", err1, err2)
+	minPer, err := strictInt(optionalParam(act, "min_per_window"), 5)
+	if err != nil {
+		return nil, fmt.Errorf("v3_vs_snapattach p10: min_per_window is an integer (%v)", err)
 	}
 	ws := optionalParam(act, "windows")
 	if ws == "" {
@@ -1437,10 +1436,11 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		}
 		order = append(order, w)
 	}
-	if per < 1 || per > 50 || minPer < 1 {
-		return nil, errors.New("v3_vs_snapattach p10: trials 1..50 per window, min_per_window >= 1 (skip=true to skip)")
+	counts, err := trialCounts(optionalParam(act, "trials"), len(order))
+	if err != nil || minPer < 1 {
+		return nil, fmt.Errorf("v3_vs_snapattach p10: trials 1..50 per window (one count, or one per window), min_per_window >= 1 (skip=true to skip): %v", err)
 	}
-	if need, have := sparesNeeded(per, len(order)), len(r.s.Spares)-r.st.SpareNext; have < need {
+	if need, have := sparesFor(counts), len(r.s.Spares)-r.st.SpareNext; have < need {
 		return nil, fmt.Errorf("v3_vs_snapattach p10: %d spares left, %d restores possible ((d) on every trial, (c) on each window's sample)", have, need)
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -1459,19 +1459,18 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		}
 		return out, serr
 	}
-	for _, w := range order {
-		for i := 0; i < per; i++ {
-			r.st.Trials++
-			row := r.trial(r.st.Trials, w, win[w], rng, sampled(i, per))
-			sum.add(row)
-			if err := r.appendRow("p10", row, p10CSV(row)); err != nil {
-				return finish(err)
-			}
-			actx.Log("  p10 trial %d drawn %d real %s delay %.0f ms: named=%v lost=%v b=%v c=%s d=%s e=%d->%d %s", row.Trial, w, row.Real, row.DelayMs,
-				row.Named, row.Lost, row.B.OK, verdict(row.C, row.CSkipped), verdict(row.D, row.DSkipped != ""), row.E.Before, row.E.After, row.Fail)
-			if row.Fail != "" {
-				return finish(fmt.Errorf("p10 trial %d (drawn %d, real %s): %s (stop rule: store and logs kept)", row.Trial, w, row.Real, row.Fail))
-			}
+	for _, p := range trialPlan(order, counts) {
+		w := p.Window
+		r.st.Trials++
+		row := r.trial(r.st.Trials, w, win[w], rng, p.Sampled)
+		sum.add(row)
+		if err := r.appendRow("p10", row, p10CSV(row)); err != nil {
+			return finish(err)
+		}
+		actx.Log("  p10 trial %d drawn %d real %s delay %.0f ms: named=%v lost=%v b=%v c=%s d=%s e=%d->%d %s", row.Trial, w, row.Real, row.DelayMs,
+			row.Named, row.Lost, row.B.OK, verdict(row.C, row.CSkipped), verdict(row.D, row.DSkipped != ""), row.E.Before, row.E.After, row.Fail)
+		if row.Fail != "" {
+			return finish(fmt.Errorf("p10 trial %d (drawn %d, real %s): %s (stop rule: store and logs kept)", row.Trial, w, row.Real, row.Fail))
 		}
 	}
 	return finish(nil)
@@ -2145,13 +2144,24 @@ func lostSnapshot(in sdInstants, listed bool) bool {
 // trialCounts reads p10's trials: one count for every window (the default
 // 10), or a list with one count per window, in the windows' order.
 func trialCounts(raw string, windows int) ([]int, error) {
-	per, err := strictInt(raw, 10)
-	if err != nil {
-		return nil, fmt.Errorf("trials %q: an integer", raw)
+	fields := []string{raw}
+	if strings.Contains(raw, ",") {
+		fields = strings.Split(raw, ",")
+		if len(fields) != windows {
+			return nil, fmt.Errorf("trials %q: %d counts for %d windows", raw, len(fields), windows)
+		}
 	}
 	counts := make([]int, windows)
 	for k := range counts {
-		counts[k] = per
+		f := fields[0]
+		if len(fields) > 1 {
+			f = strings.TrimSpace(fields[k])
+		}
+		n, err := strictInt(f, 10)
+		if err != nil || n < 1 || n > 50 || len(fields) > 1 && f == "" {
+			return nil, fmt.Errorf("trials %q: 1..50 a window", raw)
+		}
+		counts[k] = n
 	}
 	return counts, nil
 }
@@ -2166,9 +2176,9 @@ type sdPlanned struct {
 // trialPlan is p10's trials in order: counts[k] trials of window order[k].
 func trialPlan(order, counts []int) []sdPlanned {
 	var plan []sdPlanned
-	for _, w := range order {
-		for i := 0; i < counts[0]; i++ {
-			plan = append(plan, sdPlanned{w, sampled(i, counts[0])})
+	for k, w := range order {
+		for i := 0; i < counts[k]; i++ {
+			plan = append(plan, sdPlanned{w, sampled(i, counts[k])})
 		}
 	}
 	return plan
@@ -2177,10 +2187,11 @@ func trialPlan(order, counts []int) []sdPlanned {
 // sparesFor is the restores a p10 run may need: (d) on every trial and (c)
 // on each window's samples.
 func sparesFor(counts []int) int {
-	if len(counts) == 0 {
-		return 0
+	n := 0
+	for _, c := range counts {
+		n += sparesNeeded(c, 1)
 	}
-	return sparesNeeded(counts[0], len(counts))
+	return n
 }
 
 func sparesNeeded(per, windows int) int {
