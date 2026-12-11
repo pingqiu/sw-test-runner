@@ -108,6 +108,31 @@ class Verify(unittest.TestCase):
         with open(j) as f:                           # journal untouched
             self.assertEqual(f.read(), "I 2 1\nC 2 1\n")
 
+    def test_a_read_error_fails(self):
+        # a directory opens read-only but cannot be read: EISDIR
+        r = sdw.verify(self.dir, "s", {"1": 1}, [])
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["read_errors"], 1)
+
+
+@unittest.skipUnless(os.path.exists("/dev/full") and hasattr(os, "pwritev"), "needs /dev/full")
+class RunOrder(unittest.TestCase):
+    def test_intent_before_the_write_and_no_completion_when_it_fails(self):
+        import subprocess
+        import sys
+        d = tempfile.mkdtemp()
+        j = os.path.join(d, "journal")
+        env = dict(os.environ, STAMPED_WRITER_NO_DIRECT="1")
+        p = subprocess.run([sys.executable, "-I", str(HERE / "stamped-writer.py"), "run", "/dev/full", j, "s", "8"],
+                           env=env, capture_output=True, timeout=30)
+        self.assertNotEqual(p.returncode, 0)  # the first write fails (ENOSPC)
+        with open(j) as f:
+            lines = f.read().split()
+        self.assertEqual(lines[0], "I")          # the intent was journaled
+        self.assertNotIn("C", lines)             # no completion for a failed write
+        gens, pending = sdw.expected(open(j), 8)
+        self.assertEqual((gens, len(pending)), ({}, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

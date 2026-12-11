@@ -1293,3 +1293,52 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	return map[string]string{"value": strconv.Itoa(len(answers)), "p50_ms": fmt.Sprintf("%.2f", p(0.5)), "p99_ms": fmt.Sprintf("%.2f", p(0.99)),
 		"max_ms": fmt.Sprintf("%.2f", answers[len(answers)-1])}, nil
 }
+
+// --- checks as pure functions (red: today's behaviour) -----------------------
+
+// sdInstants are the instants observed around one trial's kill (zero: not seen).
+type sdInstants struct {
+	Answer             time.Time // the answer returned
+	HandStart, HandEnd time.Time // the hand-over call (zero when none was made)
+	AttNotSeen         time.Time // the last poll without the attachment object
+	AttSeen            time.Time // the first poll with it
+	RecNotSeen         time.Time // the last status read "running"
+	RecSeen            time.Time // the first status read "succeeded"
+	KillLo, KillHi     time.Time // the KILL sent: before the command, after its "sent"
+}
+
+// attCensus compares att/ by name: orphans are objects no named attached
+// snapshot names; missing are named attachments with no object.
+func attCensus(names []string, expected map[string]bool) (orphanNames, missing []string) {
+	n := orphans(len(names), len(expected))
+	return names[len(names)-n:], nil
+}
+
+// verifyCovers: a verify passes only when it compared the whole expectation.
+func verifyCovers(v sdVerify, size int) error {
+	if !v.OK {
+		return fmt.Errorf("%d of %d blocks differ", v.MismatchedCount, v.BlocksCompared)
+	}
+	return nil
+}
+
+// classifyKill names the window the kill really fell in, from the instants.
+func classifyKill(drawn int, in sdInstants) string { return strconv.Itoa(drawn) }
+
+// lostSnapshot: success was observed before the kill, and the snapshot is not
+// listed after the restart.
+func lostSnapshot(in sdInstants, listed bool) bool { return false }
+
+// sparesNeeded is the restores a p10 run may need: (d) on every trial, (c)
+// on each window's sample.
+func sparesNeeded(per, windows int) int { return 0 }
+
+// windowVerdicts: per real window, PASS with at least min trials and no
+// failure, UNKNOWN with fewer, FAIL with any failure.
+func windowVerdicts(counts, fails map[string]int, min int) map[string]string {
+	out := map[string]string{}
+	for k := range counts {
+		out[k] = "PASS"
+	}
+	return out
+}
