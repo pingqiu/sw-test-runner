@@ -38,6 +38,7 @@ env:
   runner_head: ""
   weed_sha256: ""
   product_src: ""
+  product_subdir: ""   # the product module's directory inside product_src's repository, when not its root
   runner_src: ""
   weed: ""
   work: "/root/sd-run"
@@ -71,20 +72,22 @@ phases:
         node: host
         timeout: 20m
         env.SRC: "{{ product_src }}"
+        env.SUB: "{{ product_subdir }}"
         env.WORK: "{{ work }}"
         env.RUNNER: "{{ runner_src }}"
         env.PRODUCT_HEAD: "{{ product_head }}"
         env.RUNNER_HEAD: "{{ runner_head }}"
         cmd: |
           set -eu
-          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          case "$SUB" in ''|[a-z]*) ;; *) echo "product_subdir must be relative: $SUB" >&2; exit 2 ;; esac
+          [ -f "$SRC/${SUB:+$SUB/}go.mod" ] || { echo "product_src is not a checkout: $SRC ${SUB:+($SUB)}" >&2; exit 2; }
           [ ! -e "$WORK" ] || { echo "work directory exists: $WORK" >&2; exit 2; }
           mkdir -p "$WORK/bin" "$WORK/log" "$WORK/att" "$WORK/sd"
           printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
           [ "$(git -C "$SRC" rev-parse "$PRODUCT_HEAD^{commit}")" = "$PRODUCT_HEAD" ]
           [ "$(git -C "$RUNNER" rev-parse "$RUNNER_HEAD^{commit}")" = "$RUNNER_HEAD" ]
           mkdir "$WORK/src"
-          git -C "$SRC" archive --output="$WORK/product.tar" "$PRODUCT_HEAD"
+          git -C "$SRC" archive --output="$WORK/product.tar" "$PRODUCT_HEAD${SUB:+:$SUB}"
           tar -xf "$WORK/product.tar" -C "$WORK/src"
           printf '%s\n' "$PRODUCT_HEAD" > "$WORK/product.sha"
           printf '%s\n' "$RUNNER_HEAD" > "$WORK/runner.sha"
