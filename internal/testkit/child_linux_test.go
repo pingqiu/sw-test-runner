@@ -9,9 +9,36 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestProcessStatReadErrors(t *testing.T) {
+	const pid = 123
+	path := filepath.Join("/proc", strconv.Itoa(pid), "stat")
+	for _, tc := range []struct {
+		name    string
+		readErr error
+		wantErr error
+	}{
+		{"gone before open", syscall.ENOENT, nil},
+		{"gone during read", syscall.ESRCH, nil},
+		{"permission denied", syscall.EACCES, syscall.EACCES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alive, group, err := processStatWithReader(pid, func(name string) ([]byte, error) {
+				if name != path {
+					t.Fatalf("read %q, want %q", name, path)
+				}
+				return nil, &os.PathError{Op: "read", Path: name, Err: tc.readErr}
+			})
+			if alive || group != 0 || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("processStat = (%t, %d, %v), want (false, 0, %v)", alive, group, err, tc.wantErr)
+			}
+		})
+	}
+}
 
 func TestWatchdogKillsWholeGroupAtDeadline(t *testing.T) {
 	f := NewFixture(t)

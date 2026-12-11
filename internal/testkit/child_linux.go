@@ -176,11 +176,15 @@ func ProcessAlive(pid int) (bool, error) {
 }
 
 func processStat(pid int) (bool, int, error) {
+	return processStatWithReader(pid, os.ReadFile)
+}
+
+func processStatWithReader(pid int, readFile func(string) ([]byte, error)) (bool, int, error) {
 	if pid <= 0 {
 		return false, 0, errors.New("testkit: invalid PID")
 	}
-	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if errors.Is(err, os.ErrNotExist) {
+	raw, err := readFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 		return false, 0, nil
 	}
 	if err != nil {
