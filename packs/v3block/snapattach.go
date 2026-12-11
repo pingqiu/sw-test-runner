@@ -42,6 +42,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"path"
 	"regexp"
@@ -397,6 +398,37 @@ func (r *sdRun) attCount() (int, error) {
 		return 0, errors.New(why)
 	}
 	return n, nil
+}
+
+// attHas says whether att/ holds the object named sha.
+// It asks for the one path (a HEAD), not a listing of att/, so it answers
+// in about the time of a status poll.
+func (r *sdRun) attHas(sha string) (bool, error) {
+	u, err := r.attURL()
+	if err != nil {
+		return false, err
+	}
+	out, stderr, code, err := r.node.Run(r.ctx, fmt.Sprintf("curl -s -o /dev/null -I -m 5 -w '%%{http_code}' %s", shellQuote(u+"/"+sha)))
+	if err != nil || code != 0 {
+		return false, fmt.Errorf("att/%s: curl exit %d %s", sha, code, setFirstLine(stderr))
+	}
+	switch strings.TrimSpace(out) {
+	case "200":
+		return true, nil
+	case "404":
+		return false, nil
+	}
+	return false, fmt.Errorf("att/%s: HEAD answered %q", sha, strings.TrimSpace(out))
+}
+
+// attToRec is the gap from the attachment object first seen to the record
+// first seen, when both were seen (negative: the record was seen first).
+func attToRec(in sdInstants) *float64 {
+	if in.AttSeen.IsZero() || in.RecSeen.IsZero() {
+		return nil
+	}
+	g := math.Round(ms(in.RecSeen.Sub(in.AttSeen))*10) / 10
+	return &g
 }
 
 // attNames lists the names directly under att/.
@@ -1357,17 +1389,10 @@ func windows(dumpMs, attMs, recMs float64) map[int]sdWindow {
 		1: {From: "answer", Lo: 0, Hi: dumpMs, NoHandOver: true},
 		2: {From: "handover", Lo: 0, Hi: put},
 		3: {From: "handover", Lo: put, Hi: attMs},
-		4: {From: "att", Lo: 0, Hi: maxf(recMs-attMs, 1)},
+		4: {From: "att", Lo: 0, Hi: 0}, // at once: the object is seen, the record may follow within ms
 		5: {From: "answer", Lo: 0, Hi: dumpMs + recMs},
 		6: {From: "rec", Lo: 0, Hi: 100}, // after the record is seen: where a lost snapshot shows
 	}
-}
-
-func maxf(a, b float64) float64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func (w sdWindow) draw(rng *rand.Rand) time.Duration {
@@ -1386,8 +1411,9 @@ type sdRow struct {
 	Real        string             `json:"window_real"`
 	DelayMs     float64            `json:"delay_ms"`
 	From        string             `json:"delay_from"`
-	Instants    map[string]float64 `json:"instants_ms"` // since the answer; absent = not seen
-	PollMs      map[string]float64 `json:"poll_ms"`     // mean observer period
+	Instants    map[string]float64 `json:"instants_ms"`             // since the answer; absent = not seen
+	PollMs      map[string]float64 `json:"poll_ms"`                 // mean observer period
+	AttToRecMs  *float64           `json:"att_to_rec_ms,omitempty"` // object first seen -> record first seen
 	Name        string             `json:"name"`
 	H           uint64             `json:"h"`
 	HandedOver  bool               `json:"handed_over"`
@@ -1506,6 +1532,7 @@ type sdSummary struct {
 	Landed       int               `json:"pending_landed"`
 	Blocks       int               `json:"blocks_compared"`
 	Claim        string            `json:"claim"`
+	W4Gaps       []float64         `json:"window4_att_to_rec_ms,omitempty"` // the drawn-4 trials' object -> record gaps
 }
 
 func (s *sdSummary) add(r sdRow) {
@@ -1516,6 +1543,9 @@ func (s *sdSummary) add(r sdRow) {
 	}
 	s.Claim = sdClaim
 	s.Real[r.Real]++
+	if r.Window == 4 && r.AttToRecMs != nil {
+		s.W4Gaps = append(s.W4Gaps, *r.AttToRecMs)
+	}
 	if r.Fail != "" {
 		s.Failed++
 		s.RealFails[r.Real]++
@@ -1678,6 +1708,7 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 	row.InstClass = classifyKill(w, in)
 	row.Real = row.InstClass
 	row.Instants, row.PollMs, row.RecState = obs.report(in)
+	row.AttToRecMs = attToRec(in)
 	var f sdFacts
 	if k.off || k.err != nil {
 		f.KillErr = fmt.Sprintf("kill: %v (called off: %v)", k.err, k.off)
@@ -1849,16 +1880,12 @@ func (o *sdObserver) watchAtt(sha string) {
 			default:
 			}
 			sent := time.Now()
-			names, err := o.r.attNames()
+			seen, err := o.r.attHas(sha)
 			back := time.Now()
 			o.mu.Lock()
 			o.polls["att"]++
 			o.busy["att"] += back.Sub(sent)
-			seen := false
 			if err == nil {
-				for _, nm := range names {
-					seen = seen || nm == sha
-				}
 				if seen {
 					o.in.AttSeen = back
 				} else {
@@ -1870,7 +1897,7 @@ func (o *sdObserver) watchAtt(sha string) {
 				o.once.Do(func() { close(o.attCh) })
 				return
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond) // the record poll's period
 		}
 	}()
 }
@@ -2325,7 +2352,11 @@ func summarize(sum *sdSummary, minPer int, required []string) error {
 			sum.Verdicts[k] = "UNKNOWN" // no trial fell in it
 		}
 		if sum.Verdicts[k] != "PASS" {
-			bad = append(bad, k+"="+sum.Verdicts[k])
+			b := k + "=" + sum.Verdicts[k]
+			if k == "4" && len(sum.W4Gaps) > 0 {
+				b += fmt.Sprintf(" (drawn-4 trials, object first seen -> record first seen: %v ms)", sum.W4Gaps)
+			}
+			bad = append(bad, b)
 		}
 	}
 	if len(bad) > 0 {

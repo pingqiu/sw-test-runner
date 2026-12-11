@@ -5210,6 +5210,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "snapattach.go: (*sdRun).attHas string -m curl -s -o /dev/null -I -m 5 -w '%%{http_code}' %s",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "snapattach.go: (*sdRun).attNames string timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(sys.argv[1]+\"/?limit=10000\",headers={\"Accept\":\"application/json\"}),timeout=10))",
     "value": "10s",
     "basis": "unmeasured"
@@ -5445,8 +5450,8 @@
     "basis": "unmeasured"
   },
   {
-    "id": "snapattach.go: (*sdObserver).watchAtt 50 * time.Millisecond",
-    "value": "50ms",
+    "id": "snapattach.go: (*sdObserver).watchAtt 20 * time.Millisecond",
+    "value": "20ms",
     "basis": "unmeasured"
   },
   {
