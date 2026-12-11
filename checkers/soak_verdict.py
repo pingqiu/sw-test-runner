@@ -63,7 +63,8 @@ Validity conditions (the soak model's text, then how it is read here):
       not_generated). A load volume that is the session's is refused; one any
       invoke with a row names is the generator's, not met (a scenario
       defect). The load volume's answers are judged by V2 alone: tallied by
-      verb and outcome (load_volume_outcomes, with its ok cuts an hour), and
+      verb and outcome (load_volume_outcomes; load_volume_ran: its ok cuts,
+      the last of them and the history's end), and
       an answer other than ok, or a refusal with a code a row of its verb
       declares env, or a call never answered, is UNKNOWN, named. Every other
       product invoke, anywhere in the history,
@@ -533,6 +534,7 @@ class Reading:
         self.wall_anchors = []        # (mono_ns, wall_ns) pairs the records carry (from_mono_ns, from_wall_ns)
         self.holder_kills = {}        # volume -> [(kill invoke seq, restart invoke seq or None)] of its holder
         self.master_faults = []       # [start ns, end ns or None, the first invoke's seq] of each master-fault span
+        self.first_ns = self.last_ns = None   # the history's first and last record times
         # The restart table's evidence, kept raw and parsed once, strictly, at
         # judgement (ingest_evidence): blockmaster kill/restart invokes, every
         # completion that names a seq, the probe's records, the unit_restarts.
@@ -567,6 +569,9 @@ class Reading:
 
     def feed(self, r):
         t = r.get('mono_ns')
+        if isinstance(t, int):
+            self.first_ns = t if self.first_ns is None else min(self.first_ns, t)
+            self.last_ns = t if self.last_ns is None else max(self.last_ns, t)
         sec = t // S if isinstance(t, int) else None
         kind, verb = r.get('kind'), r.get('verb')
         res = r.get('result') if isinstance(r.get('result'), dict) else {}
@@ -1294,8 +1299,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
         # here: tallied by verb and outcome (with code), and every answer
         # other than ok, or a refusal whose code a table row of its verb
         # declares environmental (env), or a call never answered, is a named
-        # reason that makes V2 UNKNOWN. The ok cuts an hour are its check that
-        # the load ran (the scenario's rate: about 14 an hour).
+        # reason that makes V2 UNKNOWN.
         env = {}
         for row in rows.values():
             for a in row.get('action') or []:
@@ -1319,8 +1323,12 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
         for of in sorted(set(mine) - answered, key=str):
             odd.append('invoke seq %s (%s %s): never answered' % (of, mine[of][1], load_volume))
         out['load_volume_outcomes'] = tally
-        span_h = (max(cut_ts) - min(cut_ts)) / (3600.0 * S) if len(cut_ts) > 1 else 0.0
-        out['load_volume_ok_cuts_per_hour'] = round(len(cut_ts) / span_h, 1) if span_h > 0 else None
+        # That the load ran to the end: its ok cuts, the last of them and the
+        # history's end, in seconds from the history's first record (a rate
+        # over the cuts' own span reads the same for a load that died early).
+        rel = lambda t: None if t is None or rd.first_ns is None else round((t - rd.first_ns) / float(S), 3)
+        out['load_volume_ran'] = {'ok_cuts': len(cut_ts), 'last_ok_cut_s': rel(max(cut_ts) if cut_ts else None),
+                                  'history_end_s': rel(rd.last_ns)}
         if odd:
             out['row_unknowns'].append('the load volume %s: %d answer(s) other than ok or a declared environmental code, UNKNOWN '
                                        '(the first: %s)' % (load_volume, len(odd), '; '.join(odd[:MAX_NAMED])))
