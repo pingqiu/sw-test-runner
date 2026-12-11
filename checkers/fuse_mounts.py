@@ -1331,6 +1331,14 @@ def private_writer(h, path, client, op):
     return tag if tag not in (None, 'unsure') else None
 
 
+def combine(by, stray=()):
+    """A row's verdict from its arms' (RECORDED arms left out) and its cases
+    that fit no arm: FAIL if an arm fails; UNKNOWN if an arm is unknown or a
+    case fits no arm (stray); else PASS."""
+    vs = [v['verdict'] for v in by.values() if v['verdict'] != 'RECORDED']
+    return 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs or stray or not vs else 'PASS'
+
+
 def fc13_arm(h, first, second):
     """The arm of a pair of no-replace renames onto one name, with the
     overlap's delay in ns, or (None, None).
@@ -1569,9 +1577,7 @@ def fc15(h):
         ss.unknown("FC15 recreated_same_second unseen: 0 of %d cases show A's record after B's content: "
                    'the limit is not shown' % ss.judged)
     by = {a: rows[a].result('FC15 %s' % a) for a in FC15_ARMS}
-    vs = [v['verdict'] for v in by.values()]
-    verdict = 'FAIL' if 'FAIL' in vs else 'UNKNOWN' if 'UNKNOWN' in vs or stray else 'PASS'
-    return {'verdict': verdict, 'findings': stray + [f for v in by.values() for f in v['findings']], 'by_arm': by}
+    return {'verdict': combine(by, stray), 'findings': stray + [f for v in by.values() for f in v['findings']], 'by_arm': by}
 
 
 # ---- the control as the detector (r16 sections 20.1, 20.2) ----
@@ -1581,7 +1587,23 @@ def against_control(out, ctrl):
     run: FC15's unseen arms (the control's FAIL says the append reached the
     filer before the delete reached A) and FC13 overlap (the control's both
     ok says two renames reached the filer for a name both believed absent).
-    Without that, the product's PASS there is UNKNOWN; a FAIL stays a FAIL."""
+    Without that, the product's PASS there is UNKNOWN; a FAIL stays a FAIL.
+    ctrl None: no control history was given, and each such PASS is UNKNOWN."""
+    if ctrl is None:
+        why = ': no control history given (--control), so the path is not shown reached'
+        for n, arms in (('FC15', [a for a in FC15_ARMS if a.endswith(' unseen')]), ('FC13', ['overlap'])):
+            v = out.get(n)
+            if not v or 'by_arm' not in v:
+                continue
+            for arm in arms:
+                a = v['by_arm'][arm]
+                if a['verdict'] == 'PASS':
+                    a['verdict'] = 'UNKNOWN'
+                    a['findings'].insert(0, '%s %s%s' % (n, arm, why))
+                    v['findings'].insert(0, '%s %s%s' % (n, arm, why))
+            if v['verdict'] == 'PASS':
+                v['verdict'] = combine(v['by_arm'])
+        return out
     def demote(v, arm, why):
         a = v['by_arm'][arm]
         if a['verdict'] == 'PASS':
@@ -1676,6 +1698,8 @@ def main(argv):
     if a.control:
         with open(a.control, encoding='utf-8') as fh:
             out = against_control(out, check(fh, names))
+    else:
+        out = against_control(out, None)
     for n, v in out.items():
         print('%s %s' % (n, v['verdict']))
         for x in v['findings']:

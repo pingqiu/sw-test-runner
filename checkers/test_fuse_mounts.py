@@ -1918,5 +1918,68 @@ class AgainstControl(unittest.TestCase):
 
 
 
+class NoControl(unittest.TestCase):
+    def main(self, h, row, control=None):
+        d = tempfile.mkdtemp()
+        try:
+            hp, jp = os.path.join(d, 'h.jsonl'), os.path.join(d, 'v.json')
+            with open(hp, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(h.lines(row=row, planned=1)) + '\n')
+            argv = [hp, '--checkers', row, '--json', jp]
+            if control is not None:
+                cp = os.path.join(d, 'c.jsonl')
+                with open(cp, 'w', encoding='utf-8') as f:
+                    f.write('\n'.join(control.lines(row=row, planned=1)) + '\n')
+                argv += ['--control', cp]
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                fm.main(argv)
+            with open(jp, encoding='utf-8') as f:
+                return json.load(f)[row]
+        finally:
+            import shutil
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_without_a_control_history_the_detector_arms_are_unknown(self):
+        v = self.main(fc15_case('removed', unseen=True), 'FC15')
+        self.assertEqual(v['by_arm']['removed unseen']['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('no control history given' in f for f in v['findings']), v)
+        v = self.main(fc13_case(), 'FC13')
+        self.assertEqual((v['verdict'], v['by_arm']['overlap']['verdict']), ('UNKNOWN', 'UNKNOWN'), v)
+        self.assertTrue(any('no control history given' in f for f in v['findings']), v)
+
+    def test_with_the_control_history_they_count(self):
+        bad = fc15_case('removed', unseen=True, second_ok=True, end_present=True, file_res=whole('A:3'))
+        v = self.main(fc15_case('removed', unseen=True), 'FC15', control=bad)
+        self.assertEqual(v['by_arm']['removed unseen']['verdict'], 'PASS', v)
+        v = self.main(fc13_case(), 'FC13', control=fc13_case(outcomes=('ok', 'ok')))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_a_seen_arm_needs_no_control(self):
+        v = self.main(fc15_case('removed', second_ok=True), 'FC15')
+        self.assertEqual(v['by_arm']['removed seen']['verdict'], 'PASS', v)
+
+    def test_a_fail_stays_a_fail_without_a_control(self):
+        v = self.main(fc15_case('removed', unseen=True, second_ok=True), 'FC15')
+        self.assertEqual((v['verdict'], v['by_arm']['removed unseen']['verdict']), ('FAIL', 'FAIL'), v)
+
+
+class Combine(unittest.TestCase):
+    def test_one_stray_case_makes_the_row_unknown(self):
+        # a case that fits no arm (e.g. create stamps straddling a second) leaves the row short of a PASS
+        by = {'a': {'verdict': 'PASS'}, 'b': {'verdict': 'RECORDED'}}
+        self.assertEqual(fm.combine(by), 'PASS')
+        self.assertEqual(fm.combine(by, ['FC15 recreated /p: the create seconds are not decided']), 'UNKNOWN')
+        self.assertEqual(fm.combine(dict(by, c={'verdict': 'FAIL'}), ['stray']), 'FAIL')
+        self.assertEqual(fm.combine({'b': {'verdict': 'RECORDED'}}), 'UNKNOWN')
+
+    def test_fc15_reports_a_stray_case(self):
+        v = fc15_case('recreated', a_secs=(0, 1), b_secs=(1, 1)).check('FC15')
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual(sum(a['cases'] for a in v['by_arm'].values()), 0, v)
+        self.assertTrue(any('not decided' in f for f in v['findings']), v)
+
+
 if __name__ == '__main__':
     unittest.main()

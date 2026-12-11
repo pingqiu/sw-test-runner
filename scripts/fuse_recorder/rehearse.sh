@@ -25,6 +25,9 @@
 # down and checked. The bundle adds peer-facts (A's round trip to the filer, both chrony states) and the recorder's
 # host-clock.jsonl (the two clocks' offset and the ssh round trip at the start and end of each row).
 # REC_PARAMS: JSON over scenarios.P for the recorder (e.g. {"reps": {"FC12": 5}}).
+# CONTROL_REC=dir: the rec directory of the control binary's session of the same run (run it first); each row whose
+# history is there is judged against it (fuse_mounts.py --control). Without it, the arms the control must show
+# (FC13 overlap, FC15 unseen) cannot PASS.
 set -euo pipefail
 
 EXPECT=${1:?expected hostname}
@@ -341,7 +344,11 @@ IFS=, read -r -a rows <<<"$ROWS"
 for r in "${rows[@]}"; do
     h="$OUT/rec/$r/history.jsonl"
     if [ ! -s "$h" ]; then echo "$r: no history"; continue; fi
-    python3 -I "$RUNNER/checkers/fuse_mounts.py" "$h" --checkers "$r" --json "$OUT/rec/$r/verdict.json" || true
+    ctl=()
+    if [ -n "${CONTROL_REC:-}" ]; then
+        if [ -s "$CONTROL_REC/$r/history.jsonl" ]; then ctl=(--control "$CONTROL_REC/$r/history.jsonl"); else echo "$r: no control history in $CONTROL_REC"; fi
+    fi
+    python3 -I "$RUNNER/checkers/fuse_mounts.py" "$h" --checkers "$r" --json "$OUT/rec/$r/verdict.json" "${ctl[@]}" || true
 done
 
 step finished
