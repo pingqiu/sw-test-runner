@@ -1602,6 +1602,8 @@ type sdSummary struct {
 	Claim        string            `json:"claim"`
 	W4Gaps       []float64         `json:"window4_att_to_rec_ms,omitempty"` // the drawn-4 trials' object -> record gaps
 	Entry        *sdE              `json:"entry_census,omitempty"`          // att/ at P10's start (p10Entry)
+	DeleteBusy   int               `json:"delete_busy_waits"`               // snapshot deletes that waited out 409 layout_busy (whole run)
+	DeleteBusyMs float64           `json:"delete_busy_max_ms"`              // the longest such wait
 	Accepted     string            `json:"accepted_unknown,omitempty"`      // the UNKNOWN window accept_unknown names, with its gaps
 }
 
@@ -2156,7 +2158,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	}
 	sort.Float64s(answers)
 	p := func(q float64) float64 { return answers[int(q*float64(len(answers)-1)+0.5)] }
-	actx.Log("  p8 cell %s: n=%d answer p50 %.1f p99 %.1f max %.1f ms; idle waits %d, max %.0f ms", cell, len(answers), p(0.5), p(0.99), answers[len(answers)-1], idleWaits, idleMax)
+	actx.Log("  p8 cell %s: n=%d answer p50 %.1f p99 %.1f max %.1f ms; idle waits %d, max %.0f ms; delete busy waits %d, max %.0f ms (run so far)", cell, len(answers), p(0.5), p(0.99), answers[len(answers)-1], idleWaits, idleMax, r.st.DeleteBusyWaits, r.st.DeleteBusyMaxMs)
 	return map[string]string{"value": strconv.Itoa(len(answers)), "p50_ms": fmt.Sprintf("%.2f", p(0.5)), "p99_ms": fmt.Sprintf("%.2f", p(0.99)),
 		"max_ms": fmt.Sprintf("%.2f", answers[len(answers)-1])}, nil
 }
@@ -2424,11 +2426,12 @@ func (r *sdRun) p10Finish(actx *tr.ActionContext, sum *sdSummary, minPer int, re
 			actx.Log("  p10: %s", text)
 		}
 	}
+	sum.DeleteBusy, sum.DeleteBusyMs = r.st.DeleteBusyWaits, r.st.DeleteBusyMaxMs
 	if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
 		err = aerr
 	}
-	actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms",
-		sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
+	actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms; delete busy waits %d, max %.0f ms",
+		sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs, sum.DeleteBusy, sum.DeleteBusyMs)
 	out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
 	if sum.Accepted != "" {
 		out["accepted_unknown"] = accept
