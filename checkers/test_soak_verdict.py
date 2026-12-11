@@ -1694,6 +1694,28 @@ class V2Composed(unittest.TestCase):
         self.assertNotIn('the load volume ld', text(v))
         self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['write'], {'ok': 1, 'refused remote_full': 1})
 
+    def test_red_a_load_call_never_answered_is_unknown(self):
+        # A hung cut: its invoke with no completion.
+        r = self.run_()
+        self.load(r)
+        r.add({'kind': 'invoke', 'client': 'c1', 'op': 'HolderInterface.Cut', 'verb': 'cut', 'volume': 'ld', 'args': {}}, 800)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('(cut ld): never answered', text(v))
+
+    def test_the_load_ran_check_is_its_last_ok_cut_against_the_history_end(self):
+        # A rate over the ok cuts' own span reads the same for a load that
+        # died early: the check reports the count, the last ok cut and the
+        # history's end (seconds from its first record).
+        r = self.run_()
+        self.load(r)
+        r.op('cut', 'ld', {}, 'ok', {}, 760, opname='HolderInterface.Cut', row=None, generated=False)
+        v2 = r.judge(load_volume='ld')['conditions']['V2']
+        ran = v2['load_volume_ran']
+        self.assertEqual(ran['ok_cuts'], 2, ran)
+        self.assertAlmostEqual(ran['last_ok_cut_s'] + min(x['mono_ns'] for x in r.recs) / S, 760.1 + r.base / S, places=3)
+        self.assertGreater(ran['history_end_s'], ran['last_ok_cut_s'], ran)
+
     def test_cli_load_volume(self):
         r = self.run_()
         self.load(r)
