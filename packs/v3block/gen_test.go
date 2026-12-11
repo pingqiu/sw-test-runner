@@ -1382,7 +1382,7 @@ func horizonGaps(ops []GenOp) []string {
 		case o.Action == "v3_op_observe":
 			delete(stoppedUnseen, o.Volume)
 		case o.Action == "v3_op_delete" && (o.Negative == "" || o.Negative == "delete a source whose snapshot has a restore target") && stoppedUnseen[o.Volume]:
-			bad = append(bad, fmt.Sprintf("op %d delete %s (%q) with no observation since its stop", o.No, o.Volume, o.Negative))
+			bad = append(bad, fmt.Sprintf("op %d delete %s (%q) with no observation since its stop or move", o.No, o.Volume, o.Negative))
 		}
 	}
 	return bad
