@@ -110,7 +110,7 @@ func TestSnapattachRowsMatchHeaders(t *testing.T) {
 	if verdict(nil, true) != "skipped" || verdict(&sdVerify{BlocksCompared: 3}, false) != "FAIL/3" {
 		t.Error("verdict")
 	}
-	if cols(p8Header) != 8 {
+	if cols(p8Header) != 9 { // ... state, idle_ms
 		t.Errorf("p8 header has %d columns", cols(p8Header))
 	}
 }
