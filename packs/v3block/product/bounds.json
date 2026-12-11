@@ -5490,11 +5490,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "snapattach.go: sdLeaseRetryEvery 3 * time.Second",
-    "value": "3s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "snapattach.go: sdLeaseWaitBound 150 * time.Second",
     "value": "2m30s",
     "basis": "unmeasured"

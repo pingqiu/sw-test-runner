@@ -77,7 +77,8 @@ type sdState struct {
 	Trials               int `json:"trials"`
 	Restores             int `json:"restores"`
 	// Lease waits: targets whose delete was refused while their lease ran
-	// out, and the longest such wait (ms), first refusal to the admitted delete.
+	// out and then admitted, and the longest such wait (ms): the holder's
+	// stop to the delete's answer "deleted", a product number.
 	LeaseWaits     int     `json:"lease_waits"`
 	LeaseWaitMaxMs float64 `json:"lease_wait_max_ms"`
 }
@@ -304,6 +305,15 @@ func (r *sdRun) deleteSnapshot(name string) error {
 	}
 	if status != 200 {
 		return fmt.Errorf("delete %s: %d %s", name, status, setFirstLine(out))
+	}
+	// Only an answer naming this snapshot as deleted is a delete.
+	var a struct {
+		Volume string `json:"volumeID"`
+		Name   string `json:"name"`
+		State  string `json:"state"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(out)), &a) != nil || a.Name != name || a.State != "deleted" {
+		return fmt.Errorf("delete %s: 200 without state deleted for it: %s", name, setFirstLine(out))
 	}
 	return nil
 }
@@ -685,8 +695,9 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 	}
 	cmd := fmt.Sprintf("%s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --chunk-path %s --request-id %s --timeout 120s",
 		shellQuote(r.s.cli()), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath), shellQuote("delete-"+t.Name))
-	// The holder stays stopped; the same request is rerun while the lease
-	// runs out, and only on the two refusals that say so.
+	// The holder stays stopped; the same request is rerun at the time a
+	// typed, dated lease refusal names, and only then.
+	stopped := time.Now()
 	var first time.Time
 	var out, stderr string
 	var code int
@@ -696,25 +707,24 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 		if err != nil {
 			return fmt.Errorf("release %s: %w", t.Name, err)
 		}
-		live := leaseRefusal(code, out)
-		if live == "" {
+		kind, until, live := leaseRefusal(code, out)
+		if !live {
 			break
 		}
+		now := time.Now()
 		if first.IsZero() {
-			first = time.Now()
+			first = now
 		}
-		if waited := time.Since(first); waited >= sdLeaseWaitBound {
-			return fmt.Errorf("release %s: volume-delete still refused %.0f ms after the first refusal (bound %s): %s", t.Name, ms(waited), sdLeaseWaitBound, live)
+		at := until.Add(sdLeaseMargin)
+		if at.Sub(first) > sdLeaseWaitBound {
+			return fmt.Errorf("release %s: volume-delete refused (%s, live until %s), %.0f ms after the first refusal, beyond the bound %s", t.Name, kind,
+				until.UTC().Format(time.RFC3339Nano), ms(at.Sub(first)), sdLeaseWaitBound)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("release %s: %w while waiting out the lease (%s)", t.Name, ctx.Err(), live)
-		case <-time.After(sdLeaseRetryEvery):
+			return fmt.Errorf("release %s: %w while waiting out the lease (%s, live until %s)", t.Name, ctx.Err(), kind, until.UTC().Format(time.RFC3339Nano))
+		case <-time.After(max(at.Sub(now), 0)):
 		}
-	}
-	if !first.IsZero() && r.st != nil {
-		r.st.LeaseWaits++
-		r.st.LeaseWaitMaxMs = max(r.st.LeaseWaitMaxMs, ms(time.Since(first)))
 	}
 	var res struct {
 		State string `json:"state"`
@@ -722,8 +732,15 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &res) != nil || res.State != "deleted" {
 		return fmt.Errorf("release %s: volume-delete exit %d: %s", t.Name, code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
 	}
-	// A deleted target stays in its source's dependents until the operator's
-	// remove-dependent runs; only then can the snapshot be deleted.
+	// A wait counts once the delete it waited for is admitted: stop to deleted.
+	if !first.IsZero() && r.st != nil {
+		r.st.LeaseWaits++
+		r.st.LeaseWaitMaxMs = max(r.st.LeaseWaitMaxMs, ms(time.Since(stopped)))
+	}
+	// volume-delete drops the dependence it finds through the target's
+	// remaining refs; one it does not find stays (seen 65 s and more after
+	// "deleted"). The remove-dependent ends it either way: after the delete
+	// it is permitted, and it answers "released" for an edge already gone.
 	cmd = fmt.Sprintf("%s ops chunk release --source %s --target %s --master %s --chunk-filer %s --chunk-path %s",
 		shellQuote(r.s.cli()), shellQuote(r.v.Name), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath))
 	out, stderr, code, err = r.node.Run(ctx, cmd)
@@ -744,47 +761,62 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 const sdReleaseBound = 360 * time.Second
 
 // A stopped target's lease stays live to its horizon (about 60 s with default
-// flags), and volume-delete is refused until then; the product's procedure
-// for a holder stopped by a signal is to keep it stopped and rerun the same
-// request at or after the printed time. sdLeaseRetryEvery is the rerun
-// period, sdLeaseWaitBound the time the reruns may take from the first
-// refusal: twice the approximate horizon, plus a margin.
-var sdLeaseRetryEvery = 3 * time.Second
-
-// sdLeaseMargin: the rerun's lead past a refusal's printed time (used from the fix).
+// flags), and volume-delete is refused until then. The product's procedure
+// for a holder stopped by a signal (docs/volume-lifecycle.md) is to keep it
+// stopped and rerun the same request id at or after the time the refusal
+// prints. sdLeaseMargin is how long after that time the rerun is issued;
+// sdLeaseWaitBound is how far from the first refusal a printed time and the
+// reruns may reach: twice the approximate horizon, plus a margin. The time
+// is the master's clock; the harness's master runs on the node it waits on.
 var sdLeaseMargin = 1 * time.Second
 
 var sdLeaseWaitBound = 150 * time.Second
 
-// reLeaseUntil is the time a refusal names: "live until <T>" (Reserve) or
-// "after <T>" (the final barrier).
-var reLeaseUntil = regexp.MustCompile(`(live until|after) ([0-9T:.Z+-]+)`)
-
-// leaseRefusal is "" unless out is one of the two refusals the product's
-// procedure says to rerun with the same request id once the lease ends:
-// Reserve, exit 1, not_admitted naming "deletion refused before persistence";
-// the final barrier, exit 75, not_admitted. Then it is the refusal's clause,
-// with the time it names when it names one.
-func leaseRefusal(code int, out string) string {
+// leaseRefusal reports the time a volume-delete answer says to rerun at, and
+// which refusal it is, only for the two typed, dated refusals of a live lease
+// (cmd/sw-block/chunk_volume_delete.go leaseRefusal, at the product pin):
+//   - Reserve, the holder stopped without a seal: exit 1, code not_admitted,
+//     not retryable, message "stop the volume first: ... deletion refused
+//     before persistence: ... workspace delete: live until <T>: <reason>";
+//   - the final barrier: exit 75, code not_admitted, retryable, message
+//     "retry the same --request-id after <T>".
+//
+// <T> is RFC 3339 with nanoseconds. Anything else, the authority's other
+// refusals included (records skipped in recovery, lease persistence
+// uncertain: no time), is not one of them.
+func leaseRefusal(code int, out string) (kind string, until time.Time, ok bool) {
 	var a struct {
-		Code string `json:"code"`
+		Code      string `json:"code"`
+		Retryable *bool  `json:"retryable"`
+		Message   string `json:"message"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(out)), &a) != nil || a.Code != "not_admitted" {
-		return ""
+		return "", time.Time{}, false
 	}
-	var kind string
+	var stamp string
 	switch {
-	case code == 1 && strings.Contains(out, "deletion refused before persistence"):
-		kind = "Reserve refused: the lease is live"
-	case code == 75:
-		kind = "final barrier: the lease is live"
+	case code == 1 && (a.Retryable == nil || !*a.Retryable) && strings.HasPrefix(a.Message, "stop the volume first") &&
+		strings.Contains(a.Message, "deletion refused before persistence"):
+		_, rest, found := strings.Cut(a.Message, "workspace delete: live until ")
+		st, reason, found2 := strings.Cut(rest, ": ")
+		if !found || !found2 || reason == "" {
+			return "", time.Time{}, false
+		}
+		kind, stamp = "Reserve", st
+	case code == 75 && a.Retryable != nil && *a.Retryable:
+		rest, found := strings.CutPrefix(a.Message, "retry the same --request-id after ")
+		if !found || rest == "" || strings.ContainsAny(rest, " \t\n") {
+			return "", time.Time{}, false
+		}
+		kind, stamp = "final barrier", rest
 	default:
-		return ""
+		return "", time.Time{}, false
 	}
-	if m := reLeaseUntil.FindStringSubmatch(out); m != nil {
-		return kind + ", " + m[1] + " " + strings.TrimRight(m[2], ".:")
+	t, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return "", time.Time{}, false
 	}
-	return kind
+	return kind, t, true
 }
 
 // sdHeadSnapshots is the named snapshots one HEAD holds (the product's
