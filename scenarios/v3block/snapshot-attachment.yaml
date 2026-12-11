@@ -16,7 +16,8 @@
 #             survive), the status by token, (b) every named attachment, (d) a
 #             named S_k restored, (c) S0 restored on a sample, (e) orphans 0
 #             after a cleaning; any failure stops the run (store kept)
-#   p8        per cell: the client's time to the answer, pause to resume, to the record
+#   p8        per cell: the client's time to the answer, pause to resume, to the record;
+#             it runs before p10, so a p10 that stops the run leaves p8 measured
 #
 # Claim scope: images are compared on the writer's working set ("the written
 # set of every named snapshot reads back"), not the whole volume.
@@ -196,18 +197,6 @@ phases:
         timeout: 10m
         mode: selftest
 
-  - name: p10
-    actions:
-      - action: v3_vs_snapattach
-        node: host
-        timeout: 90m
-        save_as: p10
-        mode: p10
-        skip: "{{ p10_skip }}"
-        trials: "{{ p10_trials }}"
-        windows: "{{ p10_windows }}"
-        min_per_window: "{{ p10_min_per_window }}"
-
   - name: p8
     actions:
       - action: v3_vs_snapattach
@@ -244,6 +233,21 @@ phases:
         mem_bytes: "{{ p8_mem_bytes }}"
         count: "{{ p8_mem_count }}"
         skip: "{{ p8_mem_skip }}"
+
+  - name: p10
+    actions:
+      - action: v3_vs_snapattach
+        node: host
+        timeout: 90m
+        save_as: p10
+        mode: p10
+        skip: "{{ p10_skip }}"
+        trials: "{{ p10_trials }}"
+        windows: "{{ p10_windows }}"
+        min_per_window: "{{ p10_min_per_window }}"
+
+  - name: provenance
+    actions:
       - action: emit_provenance
         product: seaweed-block
         tested_sha: "{{ product_head }}"
