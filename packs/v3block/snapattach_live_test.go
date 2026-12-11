@@ -125,7 +125,7 @@ func TestSnapshotAttachmentTeardownStopsOwned(t *testing.T) {
 		go func() { _, _ = p.Process.Wait() }() // reap, so a stopped process leaves /proc
 		record(work, p.Process.Pid)
 		sh := exec.Command("bash", "-c", prefix+script)
-		sh.Env = append(os.Environ(), "WORK="+work, "STOP_WAIT_TRIES=2")
+		sh.Env = append(os.Environ(), "WORK="+work)
 		out, _ := sh.CombinedOutput()
 		t.Logf("teardown: %s", out)
 		return sh.ProcessState.ExitCode(), p
@@ -150,8 +150,9 @@ func TestSnapshotAttachmentTeardownStopsOwned(t *testing.T) {
 	t.Run("a survivor fails the teardown", func(t *testing.T) {
 		var pid int
 		var st string
-		// kill does nothing: the owned process survives TERM and KILL.
-		rc, _ := run(t, "kill() { return 0; }\n", func(work string, p int) {
+		// kill does nothing: the owned process survives TERM and KILL
+		// (sleep does nothing too, so the step's wait is not spent).
+		rc, _ := run(t, "kill() { return 0; }; sleep() { :; }\n", func(work string, p int) {
 			pid, st = p, startOf(p)
 			write(work, "volume", strconv.Itoa(p), st)
 		})

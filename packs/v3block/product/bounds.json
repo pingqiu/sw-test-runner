@@ -5458,5 +5458,15 @@
     "id": "snapattach.go: (*sdRun).trial 300 * time.Second",
     "value": "5m0s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).plainSnapshot string --timeout timeout %d %s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s --timeout 60s",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdPlainSnapshotBound 300 * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
   }
 ]
