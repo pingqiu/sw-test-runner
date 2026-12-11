@@ -711,6 +711,16 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 // remove-dependent (the CLI's 30 s default).
 const sdReleaseBound = 210 * time.Second
 
+// A stopped target's lease stays live to its horizon (about 60 s with default
+// flags), and volume-delete is refused until then; the product's procedure
+// for a holder stopped by a signal is to keep it stopped and rerun the same
+// request at or after the printed time. sdLeaseRetryEvery is the rerun
+// period, sdLeaseWaitBound the time the reruns may take from the first
+// refusal: twice the approximate horizon, plus a margin.
+var sdLeaseRetryEvery = 3 * time.Second
+
+var sdLeaseWaitBound = 150 * time.Second
+
 // sdHeadSnapshots is the named snapshots one HEAD holds (the product's
 // layout.MaxSnapshots); S0 is one of them for the whole run.
 const sdHeadSnapshots = 10
