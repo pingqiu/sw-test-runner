@@ -62,7 +62,11 @@ Validity conditions (the soak model's text, then how it is read here):
       the scenario's v3_capacity_load: its setup, writes and cuts, counted
       not_generated). A load volume that is the session's is refused; one any
       invoke with a row names is the generator's, not met (a scenario
-      defect). Every other product invoke, anywhere in the history,
+      defect). The load volume's answers are judged by V2 alone: tallied by
+      verb and outcome (load_volume_outcomes, with its ok cuts an hour), and
+      an answer other than ok, or a refusal with a code a row of its verb
+      declares env, or a call never answered, is UNKNOWN, named. Every other
+      product invoke, anywhere in the history,
       is the generator's and must carry args.expect_row
       (EXPECT_ROW_FIELD), and every invoke that carries one must name a row
       of the table, not marked proposed false, whose action lists the
@@ -1285,6 +1289,41 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
                                    % ('row' if len(rids) == 1 else 'rows', ', '.join(rids), x, sum(per.values()),
                                       '' if len(rids) == 1 else ': ' + ', '.join('%s %d' % (k, per[k]) for k in rids),
                                       FACT_RECORD.get(x, 'it')))
+    if load_volume:
+        # The load volume's calls carry no row, so its answers are judged
+        # here: tallied by verb and outcome (with code), and every answer
+        # other than ok, or a refusal whose code a table row of its verb
+        # declares environmental (env), or a call never answered, is a named
+        # reason that makes V2 UNKNOWN. The ok cuts an hour are its check that
+        # the load ran (the scenario's rate: about 14 an hour).
+        env = {}
+        for row in rows.values():
+            for a in row.get('action') or []:
+                env.setdefault(a, set()).update(row.get('env') or [])
+        mine = {seq: x for seq, x in rd.v2_invokes.items() if x[2] == load_volume}
+        tally, odd, answered, cut_ts = {}, [], set(), []
+        for t, of, cseq, outcome, code in rd.v2_completions:
+            if of not in mine:
+                continue
+            answered.add(of)
+            verb = mine[of][1]
+            key = outcome if outcome == 'ok' else '%s %s' % (outcome, code or 'uncoded')
+            tally.setdefault(verb, {})
+            tally[verb][key] = tally[verb].get(key, 0) + 1
+            if outcome == 'ok':
+                if verb == 'cut' and t is not None:
+                    cut_ts.append(t)
+            elif not (outcome == 'refused' and code in env.get(verb, ())):
+                odd.append('op seq %s (%s %s, invoke seq %s): %s%s' % (cseq, verb, load_volume, of, outcome,
+                                                                     (' code %s' % code) if code else ' with no code'))
+        for of in sorted(set(mine) - answered, key=str):
+            odd.append('invoke seq %s (%s %s): never answered' % (of, mine[of][1], load_volume))
+        out['load_volume_outcomes'] = tally
+        span_h = (max(cut_ts) - min(cut_ts)) / (3600.0 * S) if len(cut_ts) > 1 else 0.0
+        out['load_volume_ok_cuts_per_hour'] = round(len(cut_ts) / span_h, 1) if span_h > 0 else None
+        if odd:
+            out['row_unknowns'].append('the load volume %s: %d answer(s) other than ok or a declared environmental code, UNKNOWN '
+                                       '(the first: %s)' % (load_volume, len(odd), '; '.join(odd[:MAX_NAMED])))
     if stuck:
         out['row_unknowns'].append('%d answer(s) in an env class but not within its bound (a stuck intent, or a stall not settled), UNKNOWN (the first: %s)'
                                    % (len(stuck), '; '.join(stuck[:MAX_NAMED])))
