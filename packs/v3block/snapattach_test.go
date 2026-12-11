@@ -76,11 +76,6 @@ func TestSnapattachSampled(t *testing.T) {
 }
 
 func TestSnapattachOrphans(t *testing.T) {
-	for _, c := range []struct{ objects, named, want int }{{1, 1, 0}, {3, 1, 2}, {0, 1, 0}, {0, 0, 0}} {
-		if got := orphans(c.objects, c.named); got != c.want {
-			t.Errorf("orphans(%d,%d) = %d, want %d", c.objects, c.named, got, c.want)
-		}
-	}
 	if got := newNames([]string{"a", "b"}, []string{"b", "c", "a", "d"}); strings.Join(got, ",") != "c,d" {
 		t.Errorf("newNames = %v", got)
 	}

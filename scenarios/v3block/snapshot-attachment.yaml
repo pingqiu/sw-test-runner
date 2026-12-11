@@ -22,7 +22,7 @@
 # set of every named snapshot reads back"), not the whole volume.
 #
 # One host, run as root (kernel NVMe/TCP). Two runs cover both sizes: 16 GiB
-# (P10 + P8) and 128 GiB with p10_trials=0 and p8_mem_count=5 (P8 + the memory row).
+# (P10 + P8) and 128 GiB with p10_skip=true and p8_mem_skip=false (P8 + the memory row).
 # Work is retained as evidence; every run needs a fresh work directory.
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
@@ -43,7 +43,7 @@ env:
   weed: ""
   work: "/root/sd-run"
   size_bytes: "17179869184"
-  spares: "40"
+  spares: "64"         # (d) on every trial + (c) samples + the selftest's two: 50 + 10 + 2
   base_port: "20000"
   weed_master_port: "19333"
   weed_volume_port: "19380"
@@ -54,10 +54,13 @@ env:
   lock_dirs_test_only: "true"
   lbas: "4096"
   mem_bytes: "67108864"
+  p10_skip: "false"
   p10_trials: "10"
   p10_windows: "1,2,3,4,5"
+  p10_min_per_window: "5"   # a real window with fewer trials is UNKNOWN
   p8_count: "10"
-  p8_mem_count: "0"
+  p8_mem_skip: "true"
+  p8_mem_count: "5"
   p8_mem_bytes: "2147483648"
 
 topology:
@@ -117,11 +120,12 @@ phases:
           mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
           "$WEED" version > "$WORK/weed.version"
           # POSIX sh (no /dev/tcp): curl exits 7 when the port refuses; any other answer is a listener.
+          started() { s=$(cat /proc/$1/stat); s=${s##*) }; set -- $s; echo "${20}"; }
           up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null "http://127.0.0.1:$1/" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo "port $1 not listening" >&2; return 1; }
-          setsid "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000 >"$WORK/log/weed-master.log" 2>&1 </dev/null & echo $! > "$WORK/weed-master.pid"
+          setsid "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000 >"$WORK/log/weed-master.log" 2>&1 </dev/null & echo $! > "$WORK/weed-master.pid"; started $! > "$WORK/weed-master.pid.start"
           up $MP
-          setsid "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64 >"$WORK/log/weed-volume.log" 2>&1 </dev/null & echo $! > "$WORK/weed-volume.pid"
-          setsid "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" >"$WORK/log/weed-filer.log" 2>&1 </dev/null & echo $! > "$WORK/weed-filer.pid"
+          setsid "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64 >"$WORK/log/weed-volume.log" 2>&1 </dev/null & echo $! > "$WORK/weed-volume.pid"; started $! > "$WORK/weed-volume.pid.start"
+          setsid "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" >"$WORK/log/weed-filer.log" 2>&1 </dev/null & echo $! > "$WORK/weed-filer.pid"; started $! > "$WORK/weed-filer.pid.start"
           up $((FP+10000))
           for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/sd-probe/" >/dev/null && exit 0; sleep 0.5; done
           echo "filer never accepted a write" >&2; exit 1
@@ -198,8 +202,10 @@ phases:
         timeout: 70m
         save_as: p10
         mode: p10
+        skip: "{{ p10_skip }}"
         trials: "{{ p10_trials }}"
         windows: "{{ p10_windows }}"
+        min_per_window: "{{ p10_min_per_window }}"
 
   - name: p8
     actions:
@@ -236,6 +242,7 @@ phases:
         log_bytes: "1073741824"
         mem_bytes: "{{ p8_mem_bytes }}"
         count: "{{ p8_mem_count }}"
+        skip: "{{ p8_mem_skip }}"
       - action: emit_provenance
         product: seaweed-block
         tested_sha: "{{ product_head }}"
@@ -263,11 +270,15 @@ phases:
         env.WORK: "{{ work }}"
         cmd: |
           set -u; rc=0
+          # A pid is signalled only while it still names the process started (its recorded start time).
+          ours() { [ -r /proc/$1/stat ] || return 1; s=$(cat /proc/$1/stat) || return 1; s=${s##*) }; set -- $s; [ "${20}" = "$2" ]; }
           for p in "$WORK"/weed-filer.pid "$WORK"/weed-volume.pid "$WORK"/weed-master.pid; do
-            [ -f "$p" ] || continue; pid=$(cat "$p"); kill "$pid" 2>/dev/null
-            for i in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-            kill -0 "$pid" 2>/dev/null && { kill -9 "$pid"; sleep 1; }
-            kill -0 "$pid" 2>/dev/null && { echo "pid $pid of $p still running after KILL" >&2; rc=1; }
+            [ -f "$p" ] && [ -f "$p.start" ] || continue; pid=$(cat "$p"); st=$(cat "$p.start")
+            ours "$pid" "$st" || continue
+            kill "$pid" 2>/dev/null
+            for i in $(seq 1 60); do ours "$pid" "$st" || break; sleep 0.5; done
+            ours "$pid" "$st" && { kill -9 "$pid"; sleep 1; }
+            ours "$pid" "$st" && { echo "pid $pid of $p still running after KILL" >&2; rc=1; }
           done
           exit $rc
       - action: exec

@@ -60,7 +60,7 @@ func TestSnapshotAttachmentScenarioWiring(t *testing.T) {
 				}
 				switch a.Action {
 				case "v3_vs_spec":
-					if a.Params["count"] != "1" || a.Params["spares"] != "40" ||
+					if a.Params["count"] != "1" || a.Params["spares"] != "64" ||
 						a.Params["holder_extra_args"] != "--chunk-snapshot-attachments --chunk-snapshot-attachment-dir=/root/sd-run/att" {
 						t.Errorf("spec params %v", a.Params)
 					}

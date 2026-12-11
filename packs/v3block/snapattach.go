@@ -30,7 +30,8 @@ package v3block
 //	         attached snapshots; one row per snapshot (results/p8.jsonl, .csv).
 //	stop     teardown: the writer stopped by its owned pid (no state: nothing).
 //
-// p10 trials=0 and p8 count=0 skip the step (one scenario, two volume sizes).
+// p10 skip=true and p8 skip=true skip the step (one scenario, two volume
+// sizes); a count out of range is refused.
 //
 // Claim scope (stated in every row): images are compared on the writer's
 // working set ("the written set of every named snapshot reads back"), not the
@@ -47,6 +48,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -73,6 +75,7 @@ type sdState struct {
 	// Calibration (ms): memory dump, hand-over to the att/ object, hand-over to the record.
 	DumpMs, AttMs, RecMs float64
 	Trials               int `json:"trials"`
+	Restores             int `json:"restores"`
 }
 
 func loadSD(actx *tr.ActionContext) (*sdState, error) {
@@ -317,21 +320,22 @@ func (r *sdRun) plainSnapshot(name string) error {
 // fetchAttachment reads a snapshot's attachment: the HTTP status, the sha256
 // of the body, and the record's hash from the header.
 func (r *sdRun) fetchAttachment(name string) (int, string, string, error) {
-	hdr := path.Join(r.st.Work, "att-get.hdr")
-	cmd := fmt.Sprintf("curl -s -m 600 -D %s -o - %s | sha256sum | cut -c1-64; awk 'NR==1{print $2} tolower($1)==\"x-attachment-sha256:\"{print $2}' %s | tr -d '\\r'",
-		shellQuote(hdr), shellQuote(r.url("/chunk/snapshot/attachment?volumeID="+r.v.Name+"&name="+name)), shellQuote(hdr))
+	tag := fmt.Sprintf("att-get-%d", time.Now().UnixNano())
+	hdr, rc := path.Join(r.st.Work, tag+".hdr"), path.Join(r.st.Work, tag+".rc")
+	cmd := fmt.Sprintf("{ curl -s -m 600 -D %[1]s -o - %[3]s; echo $? > %[2]s; } | sha256sum | cut -c1-64; cat %[2]s; awk 'NR==1{print $2} tolower($1)==\"x-attachment-sha256:\"{print $2}' %[1]s | tr -d '\\r'; rm -f %[1]s %[2]s",
+		shellQuote(hdr), shellQuote(rc), shellQuote(r.url("/chunk/snapshot/attachment?volumeID="+r.v.Name+"&name="+name)))
 	out, stderr, code, err := r.node.Run(r.ctx, cmd)
 	if err != nil || code != 0 {
 		return 0, "", "", fmt.Errorf("attachment get %s: code %d %s %v", name, code, setFirstLine(stderr), err)
 	}
 	f := strings.Fields(out)
-	if len(f) < 2 {
-		return 0, "", "", fmt.Errorf("attachment get %s: %q", name, out)
+	if len(f) < 3 || f[1] != "0" {
+		return 0, "", "", fmt.Errorf("attachment get %s: curl %q", name, out)
 	}
-	status, _ := strconv.Atoi(f[1])
+	status, _ := strconv.Atoi(f[2])
 	rec := ""
-	if len(f) > 2 {
-		rec = f[2]
+	if len(f) > 3 {
+		rec = f[3]
 	}
 	return status, f[0], rec, nil
 }
@@ -451,13 +455,34 @@ func (r *sdRun) pause() error {
 func (r *sdRun) resume() error { return r.writerSignal("CONT") }
 
 // expectAt writes the expected image at this pause to a file and returns its path.
-func (r *sdRun) expectAt(name string) (string, error) {
+func (r *sdRun) expectAt(name string) (string, int, error) {
 	p := path.Join(r.st.Work, "expect-"+name+".json")
 	cmd := fmt.Sprintf("python3 -I %s expect %s %d > %s", shellQuote(r.st.Writer), shellQuote(r.journal()), r.st.LBAs, shellQuote(p))
 	if _, stderr, code, err := r.node.RunRoot(r.ctx, cmd); err != nil || code != 0 {
-		return "", fmt.Errorf("expect %s: %s", name, setFirstLine(stderr))
+		return "", 0, fmt.Errorf("expect %s: %s", name, setFirstLine(stderr))
 	}
-	return p, nil
+	n, err := r.expectSize(p)
+	return p, n, err
+}
+
+// expectSize reads an expectation file: the LBAs it names (completed or pending).
+func (r *sdRun) expectSize(p string) (int, error) {
+	out, _, code, err := r.node.Run(r.ctx, "cat "+shellQuote(p))
+	var e struct {
+		Gens    map[string]int `json:"gens"`
+		Pending []int          `json:"pending"`
+	}
+	if err != nil || code != 0 || json.Unmarshal([]byte(out), &e) != nil {
+		return 0, fmt.Errorf("expectation %s unreadable", p)
+	}
+	all := map[string]bool{}
+	for k := range e.Gens {
+		all[k] = true
+	}
+	for _, l := range e.Pending {
+		all[strconv.Itoa(l)] = true
+	}
+	return len(all), nil
 }
 
 // sdVerify is the writer's verify/settle row.
@@ -505,15 +530,17 @@ func (r *sdRun) removeMemory(file string) {
 // --- the holder ------------------------------------------------------------
 
 // killHolder sends KILL to the holder's owned pid and waits until it is gone.
-func (r *sdRun) killHolder() error {
+func (r *sdRun) killHolder() (time.Time, time.Time, error) {
+	lo := time.Now()
 	out, _, code, err := r.node.RunRoot(r.ctx, declared.SignalCmd("/proc", r.v.PID, r.v.PIDStart, "KILL"))
+	hi := time.Now()
 	if err != nil || code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "sent") {
-		return fmt.Errorf("holder %s: KILL not sent (%q code %d %v)", r.v.PID, strings.TrimSpace(out), code, err)
+		return lo, hi, fmt.Errorf("holder %s: KILL not sent (%q code %d %v)", r.v.PID, strings.TrimSpace(out), code, err)
 	}
 	if why := setWaitGone(r.ctx, r.node, r.v.PID, 15*time.Second); why != "" {
-		return errors.New(why)
+		return lo, hi, errors.New(why)
 	}
-	return nil
+	return lo, hi, nil
 }
 
 // restart disconnects the kernel host, stops the writer and starts the
@@ -535,50 +562,56 @@ func (r *sdRun) restart() error {
 
 // restoreVerify restores snapshot name into the next spare, attaches it,
 // verifies its working set against expect, and stops the spare.
-func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (sdVerify, error) {
+func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (sdVerify, int, int, error) {
 	var v sdVerify
+	size, err := r.expectSize(expect)
+	if err != nil {
+		return v, 0, -1, err
+	}
 	if r.st.SpareNext >= len(r.s.Spares) {
-		return v, errors.New("no spare left")
+		return v, size, -1, errors.New("no spare left")
 	}
 	t := &r.s.Spares[r.st.SpareNext]
 	r.st.SpareNext++
+	r.st.Restores++
 	cmd := fmt.Sprintf("%s ops chunk restore --source %s --snapshot %s --target %s --master %s --request-id %s", shellQuote(r.s.cli()),
 		shellQuote(r.v.Name), shellQuote(name), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote("restore-"+t.Name))
 	out, _, code, err := r.node.Run(r.ctx, cmd)
 	if err != nil {
-		return v, err
+		return v, size, -1, err
 	}
 	if res, det := setChunkOutcome(out, code); res != "ok" {
-		return v, fmt.Errorf("restore %s: %s %s", name, res, det)
+		return v, size, -1, fmt.Errorf("restore %s: %s %s", name, res, det)
 	}
 	stdout, _, code, err := r.node.Run(r.ctx, fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(r.s.v3ctl()), shellQuote(r.s.Master), shellQuote(t.Name)))
 	if err != nil {
-		return v, err
+		return v, size, -1, err
 	}
 	a, res := parseV3ctl(stdout, code, t.Name)
 	if res != "ok" {
-		return v, fmt.Errorf("resolve %s: %s %s", t.Name, res, a.Error)
+		return v, size, -1, fmt.Errorf("resolve %s: %s %s", t.Name, res, a.Error)
 	}
 	t.LayoutID = a.LayoutID
 	o := r.s.attach(r.ctx, r.node, t, 0, 90*time.Second)
 	defer r.stopSpare(t)
 	if o.Result != "ok" {
-		return v, fmt.Errorf("attach %s: %s %s", t.Name, o.Result, o.Detail)
+		return v, size, -1, fmt.Errorf("attach %s: %s %s", t.Name, o.Result, o.Detail)
 	}
 	dev, why := setDeviceOf(r.ctx, r.node, t.NQN, 10*time.Second)
 	if why != "" {
-		return v, errors.New(why)
+		return v, size, -1, errors.New(why)
 	}
+	lba := -1
 	if corrupt { // the selftest: one block of the expected set overwritten
-		lba, err := r.firstExpected(expect)
-		if err != nil {
-			return v, err
+		if lba, err = r.firstExpected(expect); err != nil {
+			return v, size, -1, err
 		}
 		if _, stderr, code, err := r.node.RunRoot(r.ctx, fmt.Sprintf("head -c 4096 /dev/urandom | dd of=%s bs=4096 seek=%d count=1 oflag=direct conv=notrunc status=none", shellQuote(dev), lba)); err != nil || code != 0 {
-			return v, fmt.Errorf("corrupt: %s", setFirstLine(stderr))
+			return v, size, lba, fmt.Errorf("corrupt: %s", setFirstLine(stderr))
 		}
 	}
-	return r.writerVerb(fmt.Sprintf("verify %s %s %s", shellQuote(dev), shellQuote(r.st.Seed), shellQuote(expect)))
+	v, err = r.writerVerb(fmt.Sprintf("verify %s %s %s", shellQuote(dev), shellQuote(r.st.Seed), shellQuote(expect)))
+	return v, size, lba, err
 }
 
 func (r *sdRun) firstExpected(expect string) (int, error) {
@@ -656,62 +689,73 @@ func short(s string) string {
 
 // sdE is check (e): att/ objects no snapshot names, before and after a cleaning.
 type sdE struct {
-	OK       bool `json:"ok"`
-	Objects  int  `json:"att_objects"`
-	Named    int  `json:"attached_named"`
-	Before   int  `json:"orphans_before"`
-	After    int  `json:"orphans_after"`
-	Cleaned  bool `json:"cleaning_ran"`
-	WaitedMs int  `json:"waited_ms"`
+	OK       bool     `json:"ok"`
+	Objects  int      `json:"att_objects"`
+	Named    int      `json:"attached_named"`
+	Before   int      `json:"orphans_before"`
+	After    int      `json:"orphans_after"`
+	Orphans  []string `json:"orphan_names,omitempty"`
+	Missing  []string `json:"missing_names,omitempty"`
+	Cleaned  bool     `json:"cleaning_ran"`
+	WaitedMs int      `json:"waited_ms"`
 }
 
 // orphans is the objects att/ holds beyond the named attached snapshots.
-func orphans(objects, named int) int {
-	if objects < named {
-		return 0 // a missing object is (b)'s failure, not an orphan
-	}
-	return objects - named
-}
 
 // checkE counts the orphans, runs a cleaning (deleting cleanName, a snapshot
 // taken for it when the trial named none), and waits until att/ holds the
 // named objects alone. clean=false (the selftest) counts without a cleaning.
-func (r *sdRun) checkE(named int, cleanName string, clean bool) (sdE, error) {
-	e := sdE{Named: named}
-	n, err := r.attCount()
-	if err != nil {
-		return e, err
-	}
-	e.Objects, e.Before = n, orphans(n, named)
-	if !clean {
-		e.After = e.Before
-		e.OK = e.After == 0
-		return e, nil
-	}
-	if cleanName == "" {
-		cleanName = fmt.Sprintf("clean-%d", time.Now().UnixNano())
-		if err := r.plainSnapshot(cleanName); err != nil {
-			return e, err
-		}
-	}
-	if err := r.deleteSnapshot(cleanName); err != nil {
-		return e, err
-	}
-	e.Cleaned = true
-	start := time.Now()
-	for end := start.Add(120 * time.Second); ; time.Sleep(500 * time.Millisecond) {
-		n, err := r.attCount()
+func (r *sdRun) checkE(expected map[string]bool, cleanName string, clean bool) (sdE, error) {
+	e := sdE{Named: len(expected)}
+	census := func() error {
+		names, err := r.attNames()
 		if err != nil {
+			return err
+		}
+		e.Objects = len(names)
+		e.Orphans, e.Missing = attCensus(names, expected)
+		return nil
+	}
+	if err := census(); err != nil {
+		return e, err
+	}
+	e.Before = len(e.Orphans)
+	if clean {
+		if cleanName == "" {
+			cleanName = fmt.Sprintf("clean-%d", time.Now().UnixNano())
+			if err := r.plainSnapshot(cleanName); err != nil {
+				return e, err
+			}
+		}
+		if err := r.deleteSnapshot(cleanName); err != nil {
 			return e, err
 		}
-		e.Objects, e.After = n, orphans(n, named)
-		if e.After == 0 || time.Now().After(end) {
-			break
+		e.Cleaned = true
+		start := time.Now()
+		for end := start.Add(120 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+			if err := census(); err != nil {
+				return e, err
+			}
+			if len(e.Orphans) == 0 || time.Now().After(end) {
+				break
+			}
+		}
+		e.WaitedMs = int(time.Since(start).Milliseconds())
+	}
+	e.After = len(e.Orphans)
+	e.OK = e.After == 0 && len(e.Missing) == 0
+	return e, nil
+}
+
+// attachedExpected is the att/ names the listed attached snapshots name.
+func (r *sdRun) attachedExpected(list []sdListed, except string) map[string]bool {
+	exp := map[string]bool{}
+	for _, l := range list {
+		if sha, ok := r.st.Att[l.Name]; ok && l.Name != except {
+			exp[sha] = true
 		}
 	}
-	e.WaitedMs = int(time.Since(start).Milliseconds())
-	e.OK = e.After == 0
-	return e, nil
+	return exp
 }
 
 // --- setup -----------------------------------------------------------------
@@ -760,10 +804,11 @@ func (r *sdRun) attached(name string, mem int64, guest, await, watchAtt bool) (s
 		}
 	}
 	if watchAtt {
-		for end := time.Now().Add(120 * time.Second); time.Now().Before(end); {
+		for end := time.Now().Add(120 * time.Second); t.ToAtt == 0; time.Sleep(50 * time.Millisecond) {
 			if n, err := r.attCount(); err == nil && n > before {
 				t.ToAtt = time.Since(h0)
-				break
+			} else if time.Now().After(end) {
+				return a, t, fmt.Errorf("%s: the attachment object was not seen within 120 s of the hand-over", name)
 			}
 		}
 	}
@@ -798,8 +843,10 @@ func (r *sdRun) setup(actx *tr.ActionContext) (map[string]string, error) {
 	if err := r.pause(); err != nil {
 		return nil, err
 	}
-	if _, err := r.expectAt(r.st.S0); err != nil {
+	if _, n, err := r.expectAt(r.st.S0); err != nil {
 		return nil, err
+	} else if n == 0 {
+		return nil, errors.New("setup: S0's expectation is empty (the writer wrote nothing)")
 	}
 	if _, _, err := r.attached(r.st.S0, r.st.MemBytes, false, true, false); err != nil {
 		return nil, fmt.Errorf("S0: %w", err)
@@ -819,6 +866,9 @@ func (r *sdRun) setup(actx *tr.ActionContext) (map[string]string, error) {
 		recs = append(recs, ms(t.ToRec))
 	}
 	r.st.DumpMs, r.st.AttMs, r.st.RecMs = median(dumps), median(atts), median(recs)
+	if r.st.DumpMs <= 0 || r.st.AttMs <= 0 || r.st.RecMs <= r.st.AttMs {
+		return nil, fmt.Errorf("setup: calibration dump %.0f ms, object %.0f ms, record %.0f ms: a window would be empty", r.st.DumpMs, r.st.AttMs, r.st.RecMs)
+	}
 	for i := 1; i <= 3; i++ {
 		name := fmt.Sprintf("cal-%d", i)
 		if err := r.deleteSnapshot(name); err != nil {
@@ -826,14 +876,14 @@ func (r *sdRun) setup(actx *tr.ActionContext) (map[string]string, error) {
 		}
 		delete(r.st.Att, name)
 	}
-	e, err := r.checkE(1, "", true)
+	e, err := r.checkE(map[string]bool{r.st.Att[r.st.S0]: true}, "", true)
 	if err != nil {
 		return nil, err
 	}
 	actx.Log("  v3_vs_snapattach setup: S0=%s dump %.0f ms, hand-over to att/ %.0f ms, to record %.0f ms; att/ %d object(s), orphans after cleaning %d",
 		r.st.S0, r.st.DumpMs, r.st.AttMs, r.st.RecMs, e.Objects, e.After)
 	if !e.OK {
-		return nil, fmt.Errorf("setup: %d orphan(s) after the calibration snapshots' cleaning", e.After)
+		return nil, fmt.Errorf("setup: orphans %v, missing %v after the calibration snapshots' cleaning", e.Orphans, e.Missing)
 	}
 	return map[string]string{"value": "1", "dump_ms": f0(r.st.DumpMs), "att_ms": f0(r.st.AttMs), "rec_ms": f0(r.st.RecMs)}, nil
 }
@@ -853,12 +903,28 @@ func median(xs []float64) float64 {
 // --- selftest --------------------------------------------------------------
 
 func (r *sdRun) selftest(actx *tr.ActionContext) (map[string]string, error) {
-	var seen []string
-	// (b): an attached snapshot whose att/ object is removed.
-	before, err := r.attNames()
+	s0Exp := path.Join(r.st.Work, "expect-"+r.st.S0+".json")
+	s0Set := map[string]bool{r.st.Att[r.st.S0]: true}
+	// The baseline: every detector passes on the untouched state.
+	list, err := r.list()
 	if err != nil {
 		return nil, err
 	}
+	if b := r.checkB(list); !b.OK {
+		return nil, fmt.Errorf("selftest baseline: (b) fails with no fault: %v", b.Failures)
+	}
+	if v, size, _, err := r.restoreVerify(r.st.S0, s0Exp, false); err != nil {
+		return nil, fmt.Errorf("selftest baseline: (c) %w", err)
+	} else if err := verifyCovers(v, size); err != nil {
+		return nil, fmt.Errorf("selftest baseline: (c) fails with no fault: %w", err)
+	}
+	if e, err := r.checkE(s0Set, "", false); err != nil {
+		return nil, err
+	} else if !e.OK {
+		return nil, fmt.Errorf("selftest baseline: (e) orphans %v missing %v with no fault", e.Orphans, e.Missing)
+	}
+	var seen []string
+	// (b): an attached snapshot whose att/ object is removed; the failure names it.
 	if err := r.pause(); err != nil {
 		return nil, err
 	}
@@ -868,51 +934,43 @@ func (r *sdRun) selftest(actx *tr.ActionContext) (map[string]string, error) {
 	if err := r.resume(); err != nil {
 		return nil, err
 	}
-	after, err := r.attNames()
-	if err != nil {
-		return nil, err
-	}
-	added := newNames(before, after)
-	if len(added) != 1 {
-		return nil, fmt.Errorf("selftest: st-b added %d att/ objects, want 1", len(added))
-	}
 	u, _ := r.attURL()
-	if _, stderr, code, err := r.node.Run(r.ctx, fmt.Sprintf("curl -s -f -X DELETE %s", shellQuote(u+"/"+added[0]))); err != nil || code != 0 {
-		return nil, fmt.Errorf("selftest: remove %s: %s", added[0], setFirstLine(stderr))
+	obj := r.st.Att["st-b"]
+	if _, stderr, code, err := r.node.Run(r.ctx, fmt.Sprintf("curl -s -f -X DELETE %s", shellQuote(u+"/"+obj))); err != nil || code != 0 {
+		return nil, fmt.Errorf("selftest: remove %s: %s", obj, setFirstLine(stderr))
 	}
-	list, err := r.list()
-	if err != nil {
+	if list, err = r.list(); err != nil {
 		return nil, err
 	}
-	if b := r.checkB(list); !b.OK {
+	if b := r.checkB(list); !b.OK && strings.Contains(strings.Join(b.Failures, " "), "st-b") {
 		seen = append(seen, "b")
 	}
 	if err := r.deleteSnapshot("st-b"); err != nil {
 		return nil, err
 	}
 	delete(r.st.Att, "st-b")
-	// (c): S0 restored, one block of its working set corrupted.
-	if v, err := r.restoreVerify(r.st.S0, path.Join(r.st.Work, "expect-"+r.st.S0+".json"), true); err != nil {
+	// (c): S0 restored, one block of its working set corrupted; the failure names that block.
+	if v, size, lba, err := r.restoreVerify(r.st.S0, s0Exp, true); err != nil {
 		return nil, err
-	} else if !v.OK {
+	} else if verifyCovers(v, size) != nil && len(v.Mismatched) == 1 && v.Mismatched[0] == lba {
 		seen = append(seen, "c")
 	}
-	// (e): a stray att/ object, counted with no cleaning.
+	// (e): a stray att/ object, counted with no cleaning; the failure names it.
 	stray := path.Join(r.st.Work, "stray")
 	if _, stderr, code, err := r.node.Run(r.ctx, fmt.Sprintf("head -c 4096 /dev/urandom > %s && curl -s -f -F file=@%s %s/", shellQuote(stray), shellQuote(stray), shellQuote(u))); err != nil || code != 0 {
 		return nil, fmt.Errorf("selftest: stray object: %s", setFirstLine(stderr))
 	}
-	if e, err := r.checkE(1, "", false); err != nil {
+	if e, err := r.checkE(s0Set, "", false); err != nil {
 		return nil, err
-	} else if !e.OK {
+	} else if !e.OK && strings.Join(e.Orphans, ",") == "stray" && len(e.Missing) == 0 {
 		seen = append(seen, "e")
 	}
 	if _, stderr, code, err := r.node.Run(r.ctx, fmt.Sprintf("curl -s -f -X DELETE %s", shellQuote(u+"/stray"))); err != nil || code != 0 {
 		return nil, fmt.Errorf("selftest: remove the stray object: %s", setFirstLine(stderr))
 	}
-	actx.Log("  v3_vs_snapattach selftest: detectors that failed on their fault: %v (want [b c e])", seen)
+	actx.Log("  v3_vs_snapattach selftest: baseline clean; detectors that failed naming their fault: %v (want [b c e])", seen)
 	if strings.Join(seen, ",") != "b,c,e" {
-		return nil, fmt.Errorf("selftest: only %v of [b c e] failed on an injected fault", seen)
+		return nil, fmt.Errorf("selftest: only %v of [b c e] failed naming the injected fault", seen)
 	}
 	return map[string]string{"value": "3"}, nil
 }
@@ -971,35 +1029,45 @@ func sampled(i, n int) bool { return i%5 == 4 || i == n-1 }
 
 // sdRow is one P10 trial's result.
 type sdRow struct {
-	Trial       int       `json:"trial"`
-	Window      int       `json:"window"`
-	DelayMs     float64   `json:"delay_ms"`
-	From        string    `json:"delay_from"`
-	Name        string    `json:"name"`
-	H           uint64    `json:"h"`
-	HandedOver  bool      `json:"handed_over"`
-	TokenStatus int       `json:"status_by_token_after_restart"`
-	Named       bool      `json:"s1_named"`
-	NamedAtLSN  uint64    `json:"s1_cut_lsn,omitempty"`
-	Settle      sdVerify  `json:"settle"`
-	B           sdB       `json:"b"`
-	C           *sdVerify `json:"c,omitempty"`
-	CSkipped    bool      `json:"c_skipped"`
-	D           *sdVerify `json:"d,omitempty"`
-	DSkipped    string    `json:"d_skipped,omitempty"`
-	E           sdE       `json:"e"`
-	Claim       string    `json:"claim"`
-	Fail        string    `json:"fail,omitempty"`
+	Trial       int                `json:"trial"`
+	Window      int                `json:"window_drawn"`
+	Real        string             `json:"window_real"`
+	DelayMs     float64            `json:"delay_ms"`
+	From        string             `json:"delay_from"`
+	Instants    map[string]float64 `json:"instants_ms"` // since the answer; absent = not seen
+	PollMs      map[string]float64 `json:"poll_ms"`     // mean observer period
+	Name        string             `json:"name"`
+	H           uint64             `json:"h"`
+	HandedOver  bool               `json:"handed_over"`
+	HandOverErr string             `json:"handover_error,omitempty"`
+	RecState    string             `json:"status_before_kill,omitempty"`
+	TokenStatus int                `json:"status_by_token_after_restart"`
+	Named       bool               `json:"s1_named"`
+	NamedAtLSN  uint64             `json:"s1_cut_lsn,omitempty"`
+	Lost        bool               `json:"s1_lost"`
+	SettleSize  int                `json:"settle_expected"`
+	Settle      sdVerify           `json:"settle"`
+	B           sdB                `json:"b"`
+	C           *sdVerify          `json:"c,omitempty"`
+	CSize       int                `json:"c_expected,omitempty"`
+	CSkipped    bool               `json:"c_skipped"`
+	D           *sdVerify          `json:"d,omitempty"`
+	DSize       int                `json:"d_expected,omitempty"`
+	DSkipped    string             `json:"d_skipped,omitempty"`
+	E           sdE                `json:"e"`
+	Claim       string             `json:"claim"`
+	Fail        string             `json:"fail,omitempty"`
 }
 
 const sdClaim = "the written set of every named snapshot reads back (working set only)"
 
 func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-	per := actions.ParseInt(optionalParam(act, "trials"), 10)
-	if per == 0 {
-		actx.Log("  v3_vs_snapattach p10: trials=0, skipped")
+	if optionalParam(act, "skip") == "true" {
+		actx.Log("  v3_vs_snapattach p10: skip=true")
 		return map[string]string{"value": "0", "skipped": "1"}, nil
 	}
+	per := actions.ParseInt(optionalParam(act, "trials"), 10)
+	minPer := actions.ParseInt(optionalParam(act, "min_per_window"), 5)
 	ws := optionalParam(act, "windows")
 	if ws == "" {
 		ws = "1,2,3,4,5"
@@ -1013,29 +1081,112 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		}
 		order = append(order, w)
 	}
-	if per < 1 || per > 50 {
-		return nil, errors.New("v3_vs_snapattach p10: trials 1..50 per window")
+	if per < 1 || per > 50 || minPer < 1 {
+		return nil, errors.New("v3_vs_snapattach p10: trials 1..50 per window, min_per_window >= 1 (skip=true to skip)")
+	}
+	if need, have := sparesNeeded(per, len(order)), len(r.s.Spares)-r.st.SpareNext; have < need {
+		return nil, fmt.Errorf("v3_vs_snapattach p10: %d spares left, %d restores possible ((d) on every trial, (c) on each window's sample)", have, need)
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	done, failed := 0, 0
+	sum := sdSummary{Real: map[string]int{}, RealFails: map[string]int{}}
+	finish := func(err error) (map[string]string, error) {
+		sum.Verdicts = windowVerdicts(sum.Real, sum.RealFails, minPer)
+		for _, k := range sdRequiredWindows {
+			if _, ok := sum.Verdicts[k]; !ok {
+				sum.Verdicts[k] = "UNKNOWN" // no trial fell in it
+			}
+		}
+		sum.MinPerWindow = minPer
+		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
+			err = aerr
+		}
+		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d",
+			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost)
+		out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
+		if err != nil {
+			return out, err
+		}
+		var unknown []string
+		for _, k := range sdRequiredWindows {
+			if sum.Verdicts[k] != "PASS" {
+				unknown = append(unknown, k+"="+sum.Verdicts[k])
+			}
+		}
+		if len(unknown) > 0 {
+			return out, fmt.Errorf("p10: real windows not PASS: %s (min %d trials each)", strings.Join(unknown, " "), minPer)
+		}
+		return out, nil
+	}
 	for _, w := range order {
 		for i := 0; i < per; i++ {
 			r.st.Trials++
 			row := r.trial(r.st.Trials, w, win[w], rng, sampled(i, per))
+			sum.add(row)
 			if err := r.appendRow("p10", row, p10CSV(row)); err != nil {
-				return nil, err
+				return finish(err)
 			}
-			done++
-			actx.Log("  p10 trial %d window %d delay %.0f ms: named=%v b=%v c=%s d=%s e=%d->%d %s", row.Trial, w, row.DelayMs, row.Named,
-				row.B.OK, verdict(row.C, row.CSkipped), verdict(row.D, row.DSkipped != ""), row.E.Before, row.E.After, row.Fail)
+			actx.Log("  p10 trial %d drawn %d real %s delay %.0f ms: named=%v lost=%v b=%v c=%s d=%s e=%d->%d %s", row.Trial, w, row.Real, row.DelayMs,
+				row.Named, row.Lost, row.B.OK, verdict(row.C, row.CSkipped), verdict(row.D, row.DSkipped != ""), row.E.Before, row.E.After, row.Fail)
 			if row.Fail != "" {
-				failed++
-				return map[string]string{"value": strconv.Itoa(done - failed), "failed": strconv.Itoa(failed)},
-					fmt.Errorf("p10 trial %d (window %d): %s (stop rule: store and logs kept)", row.Trial, w, row.Fail)
+				return finish(fmt.Errorf("p10 trial %d (drawn %d, real %s): %s (stop rule: store and logs kept)", row.Trial, w, row.Real, row.Fail))
 			}
 		}
 	}
-	return map[string]string{"value": strconv.Itoa(done), "failed": "0"}, nil
+	return finish(nil)
+}
+
+// sdRequiredWindows are the real windows a P10 verdict needs.
+var sdRequiredWindows = []string{"1", "2-3", "4"}
+
+// sdSummary totals a p10 run (results/p10-summary.jsonl).
+type sdSummary struct {
+	Trials       int               `json:"trials"`
+	Failed       int               `json:"failed"`
+	Real         map[string]int    `json:"trials_per_real_window"`
+	RealFails    map[string]int    `json:"fails_per_real_window"`
+	Verdicts     map[string]string `json:"verdicts"`
+	MinPerWindow int               `json:"min_per_window"`
+	CDone        int               `json:"c_done"`
+	CSkipped     int               `json:"c_skipped"`
+	DDone        int               `json:"d_done"`
+	DSkipped     int               `json:"d_skipped"`
+	Named        int               `json:"s1_named"`
+	Lost         int               `json:"s1_lost"`
+	Pending      int               `json:"pending_blocks"`
+	Landed       int               `json:"pending_landed"`
+	Blocks       int               `json:"blocks_compared"`
+	Claim        string            `json:"claim"`
+}
+
+func (s *sdSummary) add(r sdRow) {
+	s.Trials++
+	s.Claim = sdClaim
+	s.Real[r.Real]++
+	if r.Fail != "" {
+		s.Failed++
+		s.RealFails[r.Real]++
+	}
+	if r.C != nil {
+		s.CDone++
+		s.Blocks += r.C.BlocksCompared
+	} else {
+		s.CSkipped++
+	}
+	if r.D != nil {
+		s.DDone++
+		s.Blocks += r.D.BlocksCompared
+	} else {
+		s.DSkipped++
+	}
+	if r.Named {
+		s.Named++
+	}
+	if r.Lost {
+		s.Lost++
+	}
+	s.Pending += r.Settle.Pending
+	s.Landed += r.Settle.PendingLanded
+	s.Blocks += r.Settle.BlocksCompared
 }
 
 func verdict(v *sdVerify, skipped bool) string {
@@ -1053,7 +1204,7 @@ func verdict(v *sdVerify, skipped bool) string {
 // trial runs one P10 trial; Fail is set on any (b)-(d) or settle failure,
 // or a step that could not run.
 func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow {
-	row := sdRow{Trial: n, Window: w, From: win.From, Name: fmt.Sprintf("p10-%03d", n), Claim: sdClaim}
+	row := sdRow{Trial: n, Window: w, From: win.From, Name: fmt.Sprintf("p10-%03d", n), Claim: sdClaim, Real: "none"}
 	fail := func(f string, a ...any) sdRow { row.Fail = fmt.Sprintf(f, a...); return row }
 	if r.st.WriterPID == "" {
 		if err := r.writerStart(); err != nil {
@@ -1064,82 +1215,120 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 	if err := r.pause(); err != nil {
 		return fail("%v", err)
 	}
-	expect, err := r.expectAt(row.Name)
+	expect, dSize, err := r.expectAt(row.Name)
 	if err != nil {
 		return fail("%v", err)
 	}
 	delay := win.draw(rng)
 	row.DelayMs = ms(delay)
 	a, _, err := r.snapshot(row.Name)
-	t0 := time.Now()
+	var in sdInstants
+	in.Answer = time.Now()
 	if err != nil {
+		_ = r.resume()
 		return fail("%v", err)
 	}
 	row.H = a.H
 	r.st.H[row.Name] = a.H
-	killed := make(chan error, 1)
+
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	type kill struct {
+		lo, hi time.Time
+		err    error
+		off    bool
+	}
+	killed := make(chan kill, 1)
+	armed := false
 	killAt := func(origin time.Time) {
+		armed = true
 		go func() {
-			time.Sleep(time.Until(origin.Add(delay)))
-			killed <- r.killHolder()
+			select {
+			case <-time.After(time.Until(origin.Add(delay))):
+			case <-ctx.Done():
+				killed <- kill{off: true}
+				return
+			}
+			lo, hi, err := r.killHolder()
+			killed <- kill{lo: lo, hi: hi, err: err}
 		}()
 	}
+	obs := r.observe(ctx, a.Token)
 	if win.From == "answer" {
-		killAt(t0)
+		killAt(in.Answer)
 	}
 	file, sum, _, err := r.memory(row.Name, r.st.MemBytes)
 	if err != nil {
+		cancel() // the scheduled kill is called off
+		if armed {
+			<-killed
+		}
+		obs.stop()
+		_ = r.resume()
 		return fail("%v", err)
 	}
 	r.st.Att[row.Name] = sum
 	defer r.removeMemory(file)
-	var kerr error
+	obs.watchAtt(sum)
+	var k kill
+	got := false
 	select {
-	case kerr = <-killed: // the kill came during the memory dump
+	case k = <-killed: // the kill came during the memory dump
+		got = true
 	default:
-		if win.NoHandOver {
-			kerr = <-killed
-			break
+	}
+	if !got && win.NoHandOver {
+		k, got = <-killed, true
+	}
+	if !got {
+		in.HandStart = time.Now()
+		if win.From == "handover" {
+			killAt(in.HandStart) // the timer runs before the call: a kill may fall inside it
 		}
-		attBefore := 0
-		if win.From == "att" {
-			if attBefore, err = r.attCount(); err != nil {
-				return fail("%v", err)
-			}
-		}
-		h0 := time.Now()
-		if _, err := r.handOver(a.Token, file); err == nil {
+		if _, err := r.handOver(a.Token, file); err != nil {
+			row.HandOverErr = err.Error()
+		} else {
 			row.HandedOver = true
 		}
+		in.HandEnd = time.Now()
 		_ = r.resume()
-		switch win.From {
-		case "handover":
-			killAt(h0)
-		case "att":
-			for end := time.Now().Add(120 * time.Second); time.Now().Before(end); {
-				if c, err := r.attCount(); err == nil && c > attBefore {
-					break
-				}
+		if win.From == "att" {
+			select {
+			case <-obs.attCh:
+				killAt(obs.attSeen())
+			case <-time.After(120 * time.Second):
+				obs.stop()
+				return fail("the attachment object was not seen within 120 s of the hand-over: no kill sent")
 			}
-			killAt(time.Now())
 		}
-		kerr = <-killed
+		k = <-killed
 	}
 	_ = r.resume() // a stopped writer would not act on the restart's TERM
-	if kerr != nil {
-		return fail("%v", kerr)
+	obs.stop()
+	obs.merge(&in)
+	in.KillLo, in.KillHi = k.lo, k.hi
+	row.Real = classifyKill(w, in)
+	row.Instants, row.PollMs, row.RecState = obs.report(in)
+	if k.off || k.err != nil {
+		return fail("kill: %v", k.err)
 	}
 	if err := r.restart(); err != nil {
 		return fail("%v", err)
 	}
 	row.TokenStatus, _, _ = r.status(a.Token)
+	jexp, jsize, err := r.expectAt(fmt.Sprintf("journal-%03d", n))
+	_ = jexp
+	if err != nil {
+		return fail("%v", err)
+	}
+	row.SettleSize = jsize
 	settle, err := r.writerVerb(fmt.Sprintf("settle %s %s %s %d", shellQuote(r.dev), shellQuote(r.st.Seed), shellQuote(r.journal()), r.st.LBAs))
 	row.Settle = settle
 	if err != nil {
 		return fail("settle: %v", err)
 	}
-	if !settle.OK {
-		return fail("settle: %d acknowledged block(s) did not survive the kill", settle.MismatchedCount)
+	if err := verifyCovers(settle, jsize); err != nil {
+		return fail("settle (acknowledged writes after the kill): %v", err)
 	}
 	list, err := r.list()
 	if err != nil {
@@ -1149,6 +1338,9 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 		if s.Name == row.Name {
 			row.Named, row.NamedAtLSN = true, s.CutLSN
 		}
+	}
+	if row.Lost = lostSnapshot(in, row.Named); row.Lost {
+		return fail("(d) %s succeeded before the kill (status seen at %+.0f ms) and is not listed after the restart", row.Name, ms(in.RecSeen.Sub(in.Answer)))
 	}
 	if !row.Named {
 		delete(r.st.Att, row.Name)
@@ -1161,55 +1353,214 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 		if row.NamedAtLSN != row.H {
 			return fail("(d) %s named at LSN %d, answered H %d", row.Name, row.NamedAtLSN, row.H)
 		}
-		v, err := r.restoreVerify(row.Name, expect, false)
+		v, size, _, err := r.restoreVerify(row.Name, expect, false)
 		if err != nil {
 			return fail("(d) %v", err)
 		}
-		row.D = &v
-		if !v.OK {
-			return fail("(d) %d of %d blocks differ", v.MismatchedCount, v.BlocksCompared)
+		row.D, row.DSize = &v, size
+		if size != dSize {
+			return fail("(d) expectation read %d blocks, %d at the pause", size, dSize)
+		}
+		if err := verifyCovers(v, size); err != nil {
+			return fail("(d) %v", err)
 		}
 	} else {
 		row.DSkipped = "not named"
 	}
 	if sample {
-		v, err := r.restoreVerify(r.st.S0, path.Join(r.st.Work, "expect-"+r.st.S0+".json"), false)
+		v, size, _, err := r.restoreVerify(r.st.S0, path.Join(r.st.Work, "expect-"+r.st.S0+".json"), false)
 		if err != nil {
 			return fail("(c) %v", err)
 		}
-		row.C = &v
-		if !v.OK {
-			return fail("(c) %d of %d blocks differ", v.MismatchedCount, v.BlocksCompared)
+		row.C, row.CSize = &v, size
+		if err := verifyCovers(v, size); err != nil {
+			return fail("(c) %v", err)
 		}
 	} else {
 		row.CSkipped = true
 	}
 	clean := ""
 	if row.Named {
-		clean = row.Name
+		clean = row.Name // its deletion runs the cleaning
 	}
-	named := row.B.Named
+	e, err := r.checkE(r.attachedExpected(list, clean), clean, true)
+	row.E = e
 	if row.Named {
-		named-- // deleted by the cleaning below
 		delete(r.st.Att, row.Name)
 	}
-	e, err := r.checkE(named, clean, true)
-	row.E = e
 	if err != nil {
 		return fail("(e) %v", err)
 	}
 	if !e.OK {
-		return fail("(e) %d orphan(s) after a cleaning", e.After)
+		return fail("(e) orphans %v, missing %v after a cleaning", e.Orphans, e.Missing)
 	}
 	return row
 }
 
+// sdObserver polls the run's status and the att/ listing from the answer
+// until the kill. A transition lies between the last poll that did not see it
+// (taken when that request was sent) and the first that did (taken when it
+// returned).
+type sdObserver struct {
+	r       *sdRun
+	mu      sync.Mutex
+	in      sdInstants
+	state   string
+	polls   map[string]int
+	busy    map[string]time.Duration
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+	attCh   chan struct{}
+	once    sync.Once
+	stopped bool
+}
+
+func (r *sdRun) observe(ctx context.Context, token string) *sdObserver {
+	o := &sdObserver{r: r, stopCh: make(chan struct{}), attCh: make(chan struct{}), polls: map[string]int{}, busy: map[string]time.Duration{}}
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		for {
+			select {
+			case <-o.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
+			sent := time.Now()
+			status, a, err := r.status(token)
+			back := time.Now()
+			o.mu.Lock()
+			o.polls["rec"]++
+			o.busy["rec"] += back.Sub(sent)
+			if err == nil && status == 200 {
+				switch a.State {
+				case "running":
+					o.in.RecNotSeen = sent
+				case "succeeded":
+					if o.in.RecSeen.IsZero() {
+						o.in.RecSeen, o.state = back, a.State
+					}
+				default:
+					if o.state == "" {
+						o.state = a.State + " " + a.Code
+					}
+				}
+			}
+			done := !o.in.RecSeen.IsZero()
+			o.mu.Unlock()
+			if done {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	return o
+}
+
+// watchAtt starts polling att/ for the object named sha.
+func (o *sdObserver) watchAtt(sha string) {
+	o.wg.Add(1)
+	go func() {
+		defer o.wg.Done()
+		for {
+			select {
+			case <-o.stopCh:
+				return
+			default:
+			}
+			sent := time.Now()
+			names, err := o.r.attNames()
+			back := time.Now()
+			o.mu.Lock()
+			o.polls["att"]++
+			o.busy["att"] += back.Sub(sent)
+			seen := false
+			if err == nil {
+				for _, nm := range names {
+					seen = seen || nm == sha
+				}
+				if seen {
+					o.in.AttSeen = back
+				} else {
+					o.in.AttNotSeen = sent
+				}
+			}
+			o.mu.Unlock()
+			if seen {
+				o.once.Do(func() { close(o.attCh) })
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+}
+
+func (o *sdObserver) attSeen() time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.in.AttSeen
+}
+
+func (o *sdObserver) stop() {
+	o.mu.Lock()
+	if o.stopped {
+		o.mu.Unlock()
+		return
+	}
+	o.stopped = true
+	o.mu.Unlock()
+	close(o.stopCh)
+	o.wg.Wait()
+}
+
+// merge copies the observed instants into in; an observation after the kill
+// was sent is not used to place it.
+func (o *sdObserver) merge(in *sdInstants) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	in.AttNotSeen, in.AttSeen, in.RecNotSeen, in.RecSeen = o.in.AttNotSeen, o.in.AttSeen, o.in.RecNotSeen, o.in.RecSeen
+}
+
+// report renders the instants (ms since the answer), the mean poll periods
+// and the status state seen before the kill.
+func (o *sdObserver) report(in sdInstants) (map[string]float64, map[string]float64, string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	inst := map[string]float64{}
+	put := func(k string, t time.Time) {
+		if !t.IsZero() {
+			inst[k] = ms(t.Sub(in.Answer))
+		}
+	}
+	put("handover_start", in.HandStart)
+	put("handover_end", in.HandEnd)
+	put("att_not_seen", in.AttNotSeen)
+	put("att_seen", in.AttSeen)
+	put("rec_not_seen", in.RecNotSeen)
+	put("rec_seen", in.RecSeen)
+	put("kill_lo", in.KillLo)
+	put("kill_hi", in.KillHi)
+	poll := map[string]float64{}
+	for k, n := range o.polls {
+		if n > 0 {
+			poll[k] = ms(o.busy[k]) / float64(n)
+		}
+	}
+	state := o.state
+	if state == "" && !in.RecNotSeen.IsZero() {
+		state = "running"
+	}
+	return inst, poll, state
+}
+
 func p10CSV(r sdRow) string {
-	return fmt.Sprintf("%d,%d,%.1f,%v,%v,%v,%s,%s,%d,%d,%q", r.Trial, r.Window, r.DelayMs, r.Named, r.Settle.OK, r.B.OK,
+	return fmt.Sprintf("%d,%d,%s,%.1f,%v,%v,%v,%v,%s,%s,%d,%d,%q", r.Trial, r.Window, r.Real, r.DelayMs, r.Named, r.Lost, r.Settle.OK, r.B.OK,
 		verdict(r.C, r.CSkipped), verdict(r.D, r.DSkipped != ""), r.E.Before, r.E.After, r.Fail)
 }
 
-const p10Header = "trial,window,delay_ms,s1_named,settle_ok,b_ok,c,d,e_orphans_before,e_orphans_after,fail"
+const p10Header = "trial,window_drawn,window_real,delay_ms,s1_named,s1_lost,settle_ok,b_ok,c,d,e_orphans_before,e_orphans_after,fail"
 const p8Header = "cell,trial,log_bytes,mem_bytes,answer_ms,pause_ms,record_ms,state"
 
 // appendRow appends a JSON line and a CSV line to results/<kind>.jsonl/.csv.
@@ -1222,6 +1573,9 @@ func (r *sdRun) appendRow(kind string, row any, csv string) error {
 	}
 	cmd := fmt.Sprintf("mkdir -p %[1]s && printf '%%s\\n' %[2]s >> %[1]s/%[3]s.jsonl && { [ -s %[1]s/%[3]s.csv ] || printf '%%s\\n' %[4]s > %[1]s/%[3]s.csv; } && printf '%%s\\n' %[5]s >> %[1]s/%[3]s.csv",
 		shellQuote(dir), shellQuote(string(b)), kind, shellQuote(header), shellQuote(csv))
+	if csv == "" {
+		cmd = fmt.Sprintf("mkdir -p %[1]s && printf '%%s\\n' %[2]s >> %[1]s/%[3]s.jsonl", shellQuote(dir), shellQuote(string(b)), kind)
+	}
 	if _, stderr, code, err := r.node.Run(r.ctx, cmd); err != nil || code != 0 {
 		return fmt.Errorf("results: %s", setFirstLine(stderr))
 	}
@@ -1249,8 +1603,8 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	logBytes := int64(actions.ParseInt(optionalParam(act, "log_bytes"), 0))
 	mem := int64(actions.ParseInt(optionalParam(act, "mem_bytes"), int(r.st.MemBytes)))
 	count := actions.ParseInt(optionalParam(act, "count"), 10)
-	if count == 0 {
-		actx.Log("  v3_vs_snapattach p8 %s: count=0, skipped", cell)
+	if optionalParam(act, "skip") == "true" {
+		actx.Log("  v3_vs_snapattach p8 %s: skip=true", cell)
 		return map[string]string{"value": "0", "skipped": "1"}, nil
 	}
 	if !regexp.MustCompile(`^[a-z0-9-]{1,32}$`).MatchString(cell) || logBytes < 0 || logBytes%(1<<20) != 0 || count < 1 || count > 100 {
@@ -1294,7 +1648,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 		"max_ms": fmt.Sprintf("%.2f", answers[len(answers)-1])}, nil
 }
 
-// --- checks as pure functions (red: today's behaviour) -----------------------
+// --- checks as pure functions ------------------------------------------------
 
 // sdInstants are the instants observed around one trial's kill (zero: not seen).
 type sdInstants struct {
@@ -1310,35 +1664,103 @@ type sdInstants struct {
 // attCensus compares att/ by name: orphans are objects no named attached
 // snapshot names; missing are named attachments with no object.
 func attCensus(names []string, expected map[string]bool) (orphanNames, missing []string) {
-	n := orphans(len(names), len(expected))
-	return names[len(names)-n:], nil
+	have := map[string]bool{}
+	for _, n := range names {
+		have[n] = true
+		if !expected[n] {
+			orphanNames = append(orphanNames, n)
+		}
+	}
+	for n := range expected {
+		if !have[n] {
+			missing = append(missing, n)
+		}
+	}
+	sort.Strings(orphanNames)
+	sort.Strings(missing)
+	return orphanNames, missing
 }
 
 // verifyCovers: a verify passes only when it compared the whole expectation.
 func verifyCovers(v sdVerify, size int) error {
-	if !v.OK {
-		return fmt.Errorf("%d of %d blocks differ", v.MismatchedCount, v.BlocksCompared)
+	switch {
+	case size <= 0:
+		return errors.New("an empty expectation: nothing was compared")
+	case v.BlocksCompared != size:
+		return fmt.Errorf("compared %d blocks of an expectation of %d", v.BlocksCompared, size)
+	case v.ReadErrors > 0:
+		return fmt.Errorf("%d read errors", v.ReadErrors)
+	case !v.OK:
+		return fmt.Errorf("%d of %d blocks differ (first %v)", v.MismatchedCount, v.BlocksCompared, v.Mismatched)
 	}
 	return nil
 }
 
 // classifyKill names the window the kill really fell in, from the instants.
-func classifyKill(drawn int, in sdInstants) string { return strconv.Itoa(drawn) }
+func classifyKill(drawn int, in sdInstants) string {
+	lo, hi := in.KillLo, in.KillHi
+	// the kill's interval overlaps the open interval (a, b)
+	straddles := func(a, b time.Time) bool { return !a.IsZero() && !b.IsZero() && hi.After(a) && lo.Before(b) }
+	switch {
+	case in.HandStart.IsZero(), hi.Before(in.HandStart):
+		return "1" // answer to hand-over
+	case lo.Before(in.HandStart):
+		return "ambiguous"
+	}
+	if !in.RecSeen.IsZero() {
+		if !lo.Before(in.RecSeen) {
+			return "after-record"
+		}
+		if straddles(in.RecNotSeen, in.RecSeen) {
+			return "ambiguous"
+		}
+	}
+	if !in.AttSeen.IsZero() {
+		if !lo.Before(in.AttSeen) {
+			return "4" // the object stored, before the record
+		}
+		if straddles(in.AttNotSeen, in.AttSeen) {
+			return "ambiguous"
+		}
+		return "2-3" // hand-over to the object stored
+	}
+	if !in.RecSeen.IsZero() {
+		return "ambiguous" // the record seen, its object never: the kill cannot be placed
+	}
+	return "2-3"
+}
 
 // lostSnapshot: success was observed before the kill, and the snapshot is not
 // listed after the restart.
-func lostSnapshot(in sdInstants, listed bool) bool { return false }
+func lostSnapshot(in sdInstants, listed bool) bool {
+	return !listed && !in.RecSeen.IsZero() && in.RecSeen.Before(in.KillLo)
+}
 
 // sparesNeeded is the restores a p10 run may need: (d) on every trial, (c)
 // on each window's sample.
-func sparesNeeded(per, windows int) int { return 0 }
+func sparesNeeded(per, windows int) int {
+	samples := 0
+	for i := 0; i < per; i++ {
+		if sampled(i, per) {
+			samples++
+		}
+	}
+	return windows * (per + samples)
+}
 
 // windowVerdicts: per real window, PASS with at least min trials and no
 // failure, UNKNOWN with fewer, FAIL with any failure.
 func windowVerdicts(counts, fails map[string]int, min int) map[string]string {
 	out := map[string]string{}
-	for k := range counts {
-		out[k] = "PASS"
+	for k, n := range counts {
+		switch {
+		case fails[k] > 0:
+			out[k] = "FAIL"
+		case n < min:
+			out[k] = "UNKNOWN"
+		default:
+			out[k] = "PASS"
+		}
 	}
 	return out
 }
