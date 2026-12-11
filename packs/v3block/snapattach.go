@@ -1041,6 +1041,7 @@ type sdRow struct {
 	HandedOver  bool               `json:"handed_over"`
 	HandOverErr string             `json:"handover_error,omitempty"`
 	RecState    string             `json:"status_before_kill,omitempty"`
+	InstClass   string             `json:"window_by_instants"`
 	TokenStatus int                `json:"status_by_token_after_restart"`
 	Named       bool               `json:"s1_named"`
 	NamedAtLSN  uint64             `json:"s1_cut_lsn,omitempty"`
@@ -1763,4 +1764,37 @@ func windowVerdicts(counts, fails map[string]int, min int) map[string]string {
 		}
 	}
 	return out
+}
+
+// --- the trial's decisions (red: today's behaviour) ---------------------------
+
+// sdFacts are what judge decides a trial from, beyond its row.
+type sdFacts struct {
+	KillErr            string
+	Restarted, Settled bool
+	Listed, EndRead    bool
+	ObjPresent         bool
+	BChecked, EChecked bool
+	DExpected          int
+}
+
+// judge returns the trial's first failure among the facts gathered so far,
+// and sets its real window and lost flag.
+func judge(row *sdRow, f sdFacts, in sdInstants) string {
+	if f.KillErr != "" {
+		return f.KillErr
+	}
+	return ""
+}
+
+// finalClass combines the instants' class with what the restart found.
+func finalClass(inst string, present, named bool) string { return inst }
+
+// requiredWindows are the real windows a P10 verdict needs for the drawn windows.
+func requiredWindows(order []int) []string { return []string{"1", "2-3", "4"} }
+
+// summarize sets the verdicts and fails unless every required window passes.
+func summarize(sum *sdSummary, minPer int, required []string) error {
+	sum.Verdicts = windowVerdicts(sum.Real, sum.RealFails, minPer)
+	return nil
 }

@@ -36,8 +36,9 @@ func TestSnapattachWindows(t *testing.T) {
 		3: {From: "handover", Lo: 200, Hi: 2000},
 		4: {From: "att", Lo: 0, Hi: 600},
 		5: {From: "answer", Lo: 0, Hi: 3000},
+		6: {From: "rec", Lo: 0, Hi: 100},
 	}
-	if len(w) != 5 {
+	if len(w) != 6 {
 		t.Fatalf("%d windows", len(w))
 	}
 	for k, v := range want {
