@@ -233,3 +233,48 @@ func TestSnapattachDeleteWaitsOutLayoutBusy(t *testing.T) {
 		t.Errorf("busy throughout took %s, past the bound", took)
 	}
 }
+
+// --- P10's finish: the accepted window stays UNKNOWN; every wait reported ---
+
+func TestSnapattachP10FinishKeepsTheAcceptedWindowUnknown(t *testing.T) {
+	n := &routeNode{}
+	r := headroomRun(n)
+	r.st.Work = "/w/sd"
+	r.st.LeaseWaits, r.st.LeaseWaitMaxMs = 2, 900
+	r.st.DeleteBusyWaits, r.st.DeleteBusyMaxMs = 3, 1500
+	var lines []string
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(f string, a ...interface{}) { lines = append(lines, fmt.Sprintf(f, a...)) }}
+	sum := &sdSummary{Trials: 15, Real: map[string]int{"1": 5, "2-3": 5, "after-record": 5}, RealFails: map[string]int{}, W4Gaps: []float64{0.1, 0.3}}
+	out, err := r.p10Finish(actx, sum, 5, []string{"1", "2-3", "4", "after-record"}, "4", nil)
+	if err != nil {
+		t.Fatalf("the ruled outcome failed: %v", err)
+	}
+	if sum.Verdicts["4"] != "UNKNOWN" || out["accepted_unknown"] != "4" {
+		t.Errorf("verdict %q, output %q; want 4 still UNKNOWN and the output naming it", sum.Verdicts["4"], out["accepted_unknown"])
+	}
+	row := ""
+	for _, c := range n.cmds {
+		if strings.Contains(c, "p10-summary") {
+			row = c
+		}
+	}
+	if !strings.Contains(row, `"4":"UNKNOWN"`) || !strings.Contains(row, `"accepted_unknown":"window 4 UNKNOWN accepted`) || strings.Contains(row, `"4":"PASS"`) {
+		t.Errorf("the summary row does not keep 4 UNKNOWN with its acceptance: %s", row)
+	}
+	if !strings.Contains(row, `"delete_busy_waits":3`) || !strings.Contains(row, `"delete_busy_max_ms":1500`) {
+		t.Errorf("the summary row does not carry the delete waits: %s", row)
+	}
+	all := strings.Join(lines, "\n")
+	if !strings.Contains(all, "lease waits 2, max 900 ms; delete busy waits 3, max 1500 ms") {
+		t.Errorf("the summary line does not give the delete waits beside the lease waits: %q", all)
+	}
+	// strict: the same summary fails, and nothing says accepted
+	n2 := &routeNode{}
+	r2 := headroomRun(n2)
+	r2.st.Work = "/w/sd"
+	sum2 := &sdSummary{Trials: 15, Real: map[string]int{"1": 5, "2-3": 5, "after-record": 5}, RealFails: map[string]int{}, W4Gaps: []float64{0.1}}
+	out2, err := r2.p10Finish(actx, sum2, 5, []string{"1", "2-3", "4", "after-record"}, "", nil)
+	if err == nil || out2["accepted_unknown"] != "" || sum2.Accepted != "" {
+		t.Errorf("strict: err %v, output %q; want the failure as before", err, out2["accepted_unknown"])
+	}
+}
