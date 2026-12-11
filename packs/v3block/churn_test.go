@@ -238,49 +238,46 @@ func TestL1SnapshotChurnSendsOverlappingDeletesAndDrainObserves(t *testing.T) {
 // achieved rate (completions / duration) near the target. The value is the
 // achieved rate, as the load_summary records it.
 func TestSnapshotChurnOpenLoopHitsItsRate(t *testing.T) {
-	f := &churnFake{latency: 30 * time.Millisecond}
-	actx, p := churnCtx(t, f)
-	t0 := time.Now()
-	out, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "1s", "rate": "40", "max_inflight": "8"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wall := time.Since(t0)
-	_ = actx.History.Close()
-	sums := churnSummaries(t, p)
-	if len(sums) != 1 {
-		t.Fatalf("%d load_summary records, want 1", len(sums))
-	}
-	s := sums[0]
-	if s["mode"] != "rate" || churnNum(t, s, "target_rate") != 40 {
-		t.Fatalf("summary %v", s)
-	}
-	started := churnNum(t, s, "started")
-	if got := started + churnNum(t, s, "shed"); got < 39 || got > 41 {
-		t.Errorf("started %v + shed %v, want the window's 40 slots", started, s["shed"])
-	}
-	if stalled(t, wall, time.Second) {
-		return
-	}
-	if churnNum(t, s, "shed") != 0 {
-		t.Errorf("shed %v below the cap", s["shed"])
-	}
-	if started < 38 || started > 42 {
-		t.Errorf("started %v in 1 s at 40/s", started)
-	}
-	if ops := churnOps(t, p); float64(len(ops)) != started {
-		t.Errorf("summary started %v, history has %d operations", started, len(ops))
-	}
-	ach := churnNum(t, s, "achieved_rate")
-	if math.Abs(ach-40)/40 > 0.15 {
-		t.Errorf("achieved rate %v, want 40 within 15%%", ach)
-	}
-	if v, err := strconv.ParseFloat(out["value"], 64); err != nil || math.Abs(v-ach) > 1e-3 {
-		t.Errorf("value %q, want the achieved rate %v", out["value"], ach)
-	}
-	if peak := f.peak.Load(); peak > 8 {
-		t.Errorf("peak in flight %d above max_inflight 8", peak)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := &churnFake{latency: 30 * time.Millisecond}
+		actx, p := churnCtx(t, f)
+		out, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "1s", "rate": "40", "max_inflight": "8"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		sums := churnSummaries(t, p)
+		if len(sums) != 1 {
+			t.Fatalf("%d load_summary records, want 1", len(sums))
+		}
+		s := sums[0]
+		if s["mode"] != "rate" || churnNum(t, s, "target_rate") != 40 {
+			t.Fatalf("summary %v", s)
+		}
+		started := churnNum(t, s, "started")
+		if got := started + churnNum(t, s, "shed"); got < 39 || got > 41 {
+			t.Errorf("started %v + shed %v, want the window's 40 slots", started, s["shed"])
+		}
+		if churnNum(t, s, "shed") != 0 {
+			t.Errorf("shed %v below the cap", s["shed"])
+		}
+		if started < 38 || started > 42 {
+			t.Errorf("started %v in 1 s at 40/s", started)
+		}
+		if ops := churnOps(t, p); float64(len(ops)) != started {
+			t.Errorf("summary started %v, history has %d operations", started, len(ops))
+		}
+		ach := churnNum(t, s, "achieved_rate")
+		if math.Abs(ach-40)/40 > 0.15 {
+			t.Errorf("achieved rate %v, want 40 within 15%%", ach)
+		}
+		if v, err := strconv.ParseFloat(out["value"], 64); err != nil || math.Abs(v-ach) > 1e-3 {
+			t.Errorf("value %q, want the achieved rate %v", out["value"], ach)
+		}
+		if peak := f.peak.Load(); peak > 8 {
+			t.Errorf("peak in flight %d above max_inflight 8", peak)
+		}
+	})
 }
 
 // stalled says the host stalled the test process (the action took over

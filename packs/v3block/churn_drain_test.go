@@ -6,9 +6,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // The open loop's base rate: rate (the recorded baseline) when it is
@@ -182,74 +184,95 @@ func TestSnapshotChurnDrainSettlesAbsentNamesFromListing(t *testing.T) {
 		{"earlier not found followed by absence", "", []eqAnswer{absent}, 0, 1, 0, true},
 		{"earlier not found but still listed", "", []eqAnswer{shown}, churnBusyBudget, 0, 1, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-				h := actx.History
-				for _, name := range []string{live, gone} {
-					seq, err := h.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.Commit", Verb: "snapshot", Volume: "v1",
-						Args: map[string]any{"name": name}})
-					if err != nil {
-						return nil, err
+		t.Run(tc.name, func(realTest *testing.T) {
+			synctest.Test(realTest, func(t *testing.T) {
+				original := churnHandler
+				churnHandler = func(name string) tr.ActionHandlerFunc {
+					handler := original(name)
+					return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+						// Commands in this fixture are sequential. Keep the next
+						// read's start strictly after the prior mutation's answer.
+						// The fake clock advances without waiting on the host.
+						elapsed, cancel := testkit.Deadline(realTest, ctx, time.Nanosecond)
+						defer cancel()
+						select {
+						case <-elapsed.Done():
+							if err := ctx.Err(); err != nil {
+								return nil, err
+							}
+						}
+						return handler(ctx, actx, act)
 					}
-					outcome, evidence := tr.OutcomeOK, map[string]any(nil)
-					if name == gone {
-						outcome = tr.OutcomeUnknown
-						if tc.createCode != "" {
-							evidence = map[string]any{"code": tc.createCode}
+				}
+				defer func() { churnHandler = original }()
+				result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+					h := actx.History
+					for _, name := range []string{live, gone} {
+						seq, err := h.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.Commit", Verb: "snapshot", Volume: "v1",
+							Args: map[string]any{"name": name}})
+						if err != nil {
+							return nil, err
+						}
+						outcome, evidence := tr.OutcomeOK, map[string]any(nil)
+						if name == gone {
+							outcome = tr.OutcomeUnknown
+							if tc.createCode != "" {
+								evidence = map[string]any{"code": tc.createCode}
+							}
+						}
+						if err := h.Complete(seq, outcome, evidence); err != nil {
+							return nil, err
 						}
 					}
-					if err := h.Complete(seq, outcome, evidence); err != nil {
+					// Keep an acknowledged leftover so the drain exercises its
+					// normal ordering before handling the absent target.
+					if err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "load_summary",
+						Result: map[string]any{"step": "2x", "load": "snapshot", "name_prefix": prefix}}); err != nil {
 						return nil, err
 					}
-				}
-				// Keep an acknowledged leftover so the drain exercises its
-				// normal ordering before handling the absent target.
-				if err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "load_summary",
-					Result: map[string]any{"step": "2x", "load": "snapshot", "name_prefix": prefix}}); err != nil {
-					return nil, err
-				}
-				if tc.priorNotFound {
-					seq, err := h.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.DeleteSnap", Verb: "snapshot_delete", Volume: "v1",
-						Args: map[string]any{"name": gone}})
-					if err != nil {
-						return nil, err
+					if tc.priorNotFound {
+						seq, err := h.Invoke(tr.HistoryRecord{Op: "SnapshotRemoval.DeleteSnap", Verb: "snapshot_delete", Volume: "v1",
+							Args: map[string]any{"name": gone}})
+						if err != nil {
+							return nil, err
+						}
+						if err := h.Complete(seq, tr.OutcomeUnknown, map[string]any{"code": "not_found"}); err != nil {
+							return nil, err
+						}
 					}
-					if err := h.Complete(seq, tr.OutcomeUnknown, map[string]any{"code": "not_found"}); err != nil {
-						return nil, err
+					return v3SnapshotChurn(ctx, actx, act)
+				}, eqCase{
+					params: map[string]string{"mode": "drain", "step": "2x", "volumes": "v1", "source": "snapshot"},
+					rules: []eqRule{
+						{"ops chunk show", tc.shows},
+						{"snapshot-delete --volume v1 --name " + gone, []eqAnswer{chunkErr("not_found", "missing snapshot")}},
+						{"snapshot-delete --volume v1 --name " + live, []eqAnswer{{}}},
+					},
+				}, true)
+				if result.err != nil {
+					t.Fatal(result.err)
+				}
+				sent := 0
+				var settled, spent float64
+				draining := false
+				for _, r := range result.records {
+					switch {
+					case r.Kind == tr.HistoryObserve && r.Verb == "drain_start":
+						draining = true
+					case draining && r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete" && nameOf(r) == gone:
+						sent++
+					case r.Kind == tr.HistoryObserve && r.Verb == "drain_summary":
+						volumes := r.Result["per_volume"].(map[string]any)
+						deletes := volumes["v1"].(map[string]any)["deletes"].(map[string]any)
+						settled, _ = deletes["settled_absent"].(float64)
+						spent, _ = r.Result["budget_spent"].(float64)
 					}
 				}
-				return v3SnapshotChurn(ctx, actx, act)
-			}, eqCase{
-				params: map[string]string{"mode": "drain", "step": "2x", "volumes": "v1", "source": "snapshot"},
-				rules: []eqRule{
-					{"ops chunk show", tc.shows},
-					{"snapshot-delete --volume v1 --name " + gone, []eqAnswer{chunkErr("not_found", "missing snapshot")}},
-					{"snapshot-delete --volume v1 --name " + live, []eqAnswer{{}}},
-				},
-			}, true)
-			if result.err != nil {
-				t.Fatal(result.err)
-			}
-			sent := 0
-			var settled, spent float64
-			draining := false
-			for _, r := range result.records {
-				switch {
-				case r.Kind == tr.HistoryObserve && r.Verb == "drain_start":
-					draining = true
-				case draining && r.Kind == tr.HistoryInvoke && r.Verb == "snapshot_delete" && nameOf(r) == gone:
-					sent++
-				case r.Kind == tr.HistoryObserve && r.Verb == "drain_summary":
-					volumes := r.Result["per_volume"].(map[string]any)
-					deletes := volumes["v1"].(map[string]any)["deletes"].(map[string]any)
-					settled, _ = deletes["settled_absent"].(float64)
-					spent, _ = r.Result["budget_spent"].(float64)
+				if sent != tc.wantSends || settled != tc.wantSettled || spent != tc.wantSpent {
+					t.Fatalf("delete requests %d, settlements %g, spent budgets %g, want %d/%g/%g",
+						sent, settled, spent, tc.wantSends, tc.wantSettled, tc.wantSpent)
 				}
-			}
-			if sent != tc.wantSends || settled != tc.wantSettled || spent != tc.wantSpent {
-				t.Fatalf("delete requests %d, settlements %g, spent budgets %g, want %d/%g/%g",
-					sent, settled, spent, tc.wantSends, tc.wantSettled, tc.wantSpent)
-			}
+			})
 		})
 	}
 }
