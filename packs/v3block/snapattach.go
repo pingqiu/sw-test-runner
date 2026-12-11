@@ -670,8 +670,8 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 			return fmt.Errorf("release %s: %s", t.Name, why)
 		}
 	}
-	cmd := fmt.Sprintf("%s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --request-id %s --timeout 120s",
-		shellQuote(r.s.cli()), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote("delete-"+t.Name))
+	cmd := fmt.Sprintf("%s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --chunk-path %s --request-id %s --timeout 120s",
+		shellQuote(r.s.cli()), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath), shellQuote("delete-"+t.Name))
 	out, stderr, code, err := r.node.Run(ctx, cmd)
 	if err != nil {
 		return fmt.Errorf("release %s: %w", t.Name, err)
@@ -688,6 +688,73 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 // sdReleaseBound bounds one target's release: the disconnect, TERM then KILL
 // (15 s + 10 s), and one volume-delete (its own 120 s sweep bound).
 const sdReleaseBound = 180 * time.Second
+
+// sdHeadSnapshots is the named snapshots one HEAD holds (the product's
+// layout.MaxSnapshots); S0 is one of them for the whole run.
+const sdHeadSnapshots = 10
+
+// p8Room refuses a P8 cell of count snapshots before its first one when the
+// names already in HEAD and the cell's would pass the cap: a cell keeps its
+// names until it ends.
+func (r *sdRun) p8Room(count int) error {
+	list, err := r.list()
+	if err != nil {
+		return err
+	}
+	if len(list)+count > sdHeadSnapshots {
+		return fmt.Errorf("p8: HEAD holds %d named snapshots and the cell takes %d; a HEAD holds %d", len(list), count, sdHeadSnapshots)
+	}
+	return nil
+}
+
+// releaseNames deletes names oldest first, dropping each one's attachment
+// from the expected census; the first refused delete stops the release.
+func (r *sdRun) releaseNames(names []string) error {
+	for _, n := range names {
+		if err := r.deleteSnapshot(n); err != nil {
+			return fmt.Errorf("release %s: %w", n, err)
+		}
+		delete(r.st.Att, n)
+	}
+	return nil
+}
+
+// headIdle waits, bounded, until HEAD has no open transaction: a snapshot is
+// refused (409 layout_busy) while a cleaning session is open, and a delete
+// opens one. HEAD is read with the product's ops chunk show on the run's
+// store; a HEAD that cannot be read is never taken as idle.
+func (r *sdRun) headIdle(bound time.Duration) error {
+	cmd := fmt.Sprintf("%s ops chunk show --volume %s --master %s --chunk-filer %s --chunk-path %s --timeout 10s", shellQuote(r.s.cli()),
+		shellQuote(r.v.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath))
+	last := ""
+	for end := time.Now().Add(bound); ; time.Sleep(250 * time.Millisecond) {
+		out, stderr, code, err := r.node.Run(r.ctx, cmd)
+		var b struct {
+			Head *struct {
+				Activity struct {
+					Kind    string `json:"kind"`
+					Session string `json:"session"`
+				} `json:"activity"`
+			} `json:"head"`
+		}
+		switch {
+		case err != nil:
+			last = err.Error()
+		case code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &b) != nil || b.Head == nil:
+			last = fmt.Sprintf("show exit %d: %s", code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
+		case b.Head.Activity.Kind == "idle":
+			return nil
+		default:
+			last = fmt.Sprintf("HEAD activity %s(%s)", b.Head.Activity.Kind, b.Head.Activity.Session)
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("HEAD not idle within %s: %s", bound, last)
+		}
+	}
+}
+
+// sdIdleBound bounds the wait for HEAD to be idle before a snapshot.
+const sdIdleBound = 120 * time.Second
 
 func (r *sdRun) stopSpare(t *vsVolume) {
 	ctx, cancel := cleanupCtx(90 * time.Second)
@@ -826,6 +893,9 @@ type sdTimes struct {
 
 func (r *sdRun) attached(name string, mem int64, guest, await, watchAtt bool) (sdAnswer, sdTimes, error) {
 	var t sdTimes
+	if err := r.headIdle(sdIdleBound); err != nil { // outside every measured span
+		return sdAnswer{}, t, fmt.Errorf("%s: %w", name, err)
+	}
 	if guest {
 		if err := r.pause(); err != nil {
 			return sdAnswer{}, t, err
@@ -1268,6 +1338,9 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 		}
 	}
 	time.Sleep(time.Duration(200+rng.Intn(800)) * time.Millisecond)
+	if err := r.headIdle(sdIdleBound); err != nil {
+		return fail("%v", err)
+	}
 	if err := r.pause(); err != nil {
 		return fail("%v", err)
 	}
@@ -1696,12 +1769,16 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	if uint64(off+logBytes) > r.s.SizeBytes {
 		return nil, fmt.Errorf("p8: log_bytes %d past the volume", logBytes)
 	}
+	if err := r.p8Room(count); err != nil {
+		return nil, err
+	}
 	if r.st.WriterPID != "" { // the writer stays stopped through P8
 		if err := r.pause(); err != nil {
 			return nil, err
 		}
 	}
 	var answers []float64
+	var kept []string
 	for i := 1; i <= count; i++ {
 		if logBytes > 0 {
 			cmd := fmt.Sprintf("dd if=/dev/urandom of=%s bs=1M seek=%d count=%d oflag=direct conv=notrunc status=none", shellQuote(r.dev), off>>20, logBytes>>20)
@@ -1710,6 +1787,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 			}
 		}
 		name := fmt.Sprintf("p8-%s-%02d", cell, i)
+		kept = append(kept, name)
 		end, t, err := r.attached(name, mem, false, true, false)
 		row := sdP8Row{Cell: cell, Trial: i, LogBytes: logBytes, MemBytes: mem, AnswerMs: ms(t.Answer), PauseMs: ms(t.Pause), RecordMs: ms(t.ToRec), State: end.State}
 		if err != nil {
@@ -1722,6 +1800,10 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 			return nil, fmt.Errorf("p8 %s: %w", name, err)
 		}
 		answers = append(answers, row.AnswerMs)
+	}
+	// The cell's names leave HEAD, so the next cell has room.
+	if err := r.releaseNames(kept); err != nil {
+		return nil, fmt.Errorf("p8 %s: %w", cell, err)
 	}
 	sort.Float64s(answers)
 	p := func(q float64) float64 { return answers[int(q*float64(len(answers)-1)+0.5)] }

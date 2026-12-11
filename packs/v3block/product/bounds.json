@@ -5245,6 +5245,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "snapattach.go: (*sdRun).headIdle 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).headIdle string --timeout %s ops chunk show --volume %s --master %s --chunk-filer %s --chunk-path %s --timeout 10s",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "snapattach.go: (*sdRun).killHolder 15 * time.Second",
     "value": "15s",
     "basis": "unmeasured"
@@ -5262,6 +5272,16 @@
   {
     "id": "snapattach.go: (*sdRun).pause 10 * time.Second",
     "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).releaseTarget 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).releaseTarget string --timeout %s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --chunk-path %s --request-id %s --timeout 120s",
+    "value": "120s",
     "basis": "unmeasured"
   },
   {
@@ -5465,8 +5485,18 @@
     "basis": "unmeasured"
   },
   {
+    "id": "snapattach.go: sdIdleBound 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "snapattach.go: sdPlainSnapshotBound 300 * time.Second",
     "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdReleaseBound 180 * time.Second",
+    "value": "3m0s",
     "basis": "unmeasured"
   }
 ]
