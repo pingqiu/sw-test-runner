@@ -105,6 +105,7 @@ func TestSoakUmountRefusesATruncatedOrMalformedTable(t *testing.T) {
 		"no source":             {proc + "100 30 259:9 / /other rw,relatime - ext4\n", true, "malformed"},
 		"mount id not a number": {proc + "1x0 30 259:9 / /other rw,relatime - ext4 /dev/sdb1 rw\n", true, "malformed"},
 		"major:minor malformed": {proc + "100 30 2599 / /other rw,relatime - ext4 /dev/sdb1 rw\n", true, "malformed"},
+		"a name root on ext4":   {proc + "100 30 259:9 net:[4026532979] /other rw - ext4 /dev/sdb1 rw\n", true, "malformed"},
 	} {
 		code, out := run(c.table, c.present)
 		if code == 0 || calls() != "" || strings.Contains(out, "not mounted") || !strings.Contains(out, c.say) {
@@ -114,5 +115,11 @@ func TestSoakUmountRefusesATruncatedOrMalformedTable(t *testing.T) {
 	code, out := run(proc+"100 30 259:9 / /other rw,relatime shared:1 - ext4 /dev/sdb1 rw\n", true)
 	if code != 0 || !strings.Contains(out, "not mounted") {
 		t.Fatalf("a whole table without the mount point: exit %d: %s", code, out)
+	}
+	// A namespace file bound by a container runtime (nsfs, root "net:[N]")
+	// is a well-formed line.
+	code, out = run(proc+"877 31 0:4 net:[4026532979] /run/docker/netns/d5d792931e3b rw shared:738 - nsfs nsfs rw\n", true)
+	if code != 0 || !strings.Contains(out, "not mounted") {
+		t.Fatalf("a table with a namespace file: exit %d: %s", code, out)
 	}
 }

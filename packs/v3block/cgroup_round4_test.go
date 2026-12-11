@@ -190,6 +190,23 @@ func TestCgroupHoldersOfASameDeviceBind(t *testing.T) {
 	if got, err := mountHolders(scan("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n", nil), "/mnt/bench"); err != nil || len(got) != 0 {
 		t.Fatalf("not mounted: holders %v, error %v", got, err)
 	}
+	// A namespace file bound by a container runtime (nsfs): its root is the
+	// namespace's name (proc_pid_mountinfo(5) prints the dentry, "net:[N]"),
+	// not a path. The table is well formed; a root that is not a path on any
+	// other filesystem is still malformed.
+	nsfs := "877 31 0:4 net:[4026532979] /run/docker/netns/d5d792931e3b rw shared:738 - nsfs nsfs rw\n"
+	if got, err := mountHolders(scan("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"+nsfs, nil), "/mnt/bench"); err != nil || len(got) != 0 {
+		t.Fatalf("a table with a namespace file: holders %v, error %v; want not mounted", got, err)
+	}
+	for name, line := range map[string]string{
+		"a name root on ext4":    "877 31 0:4 net:[4026532979] /run/x rw - ext4 /dev/sda1 rw\n",
+		"nsfs with a name mount": "877 31 0:4 net:[4026532979] net:[1] rw - nsfs nsfs rw\n",
+		"nsfs with a loose root": "877 31 0:4 net:4026532979 /run/x rw - nsfs nsfs rw\n",
+	} {
+		if got, err := mountHolders(scan("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"+line, nil), "/mnt/bench"); err == nil {
+			t.Errorf("%s: holders %v, no error", name, got)
+		}
+	}
 }
 
 // A refusal after the probe child started ends it: its leaf's cgroup.kill
