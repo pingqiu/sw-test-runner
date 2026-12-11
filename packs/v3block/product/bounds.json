@@ -5290,12 +5290,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "snapattach.go: (*sdRun).restoreVerify 10 * time.Second",
+    "id": "snapattach.go: (*sdRun).restoreOn 10 * time.Second",
     "value": "10s",
     "basis": "unmeasured"
   },
   {
-    "id": "snapattach.go: (*sdRun).restoreVerify 90 * time.Second",
+    "id": "snapattach.go: (*sdRun).restoreOn 90 * time.Second",
     "value": "1m30s",
     "basis": "unmeasured"
   },

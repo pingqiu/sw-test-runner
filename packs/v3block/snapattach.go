@@ -580,17 +580,33 @@ func (r *sdRun) restart() error {
 
 // restoreVerify restores snapshot name into the next spare, attaches it,
 // verifies its working set against expect, and stops the spare.
-func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (v sdVerify, size, lba int, err error) {
-	size, err = r.expectSize(expect)
-	if err != nil {
-		return v, 0, -1, err
-	}
+// sdRestoreOn is (*sdRun).restoreOn; a test replaces it to reach the release.
+var sdRestoreOn = (*sdRun).restoreOn
+
+// restoreVerify restores name onto the next spare and verifies it, then
+// releases the spare: the target depends on the snapshot, and the snapshot
+// cannot be deleted while it does. A failed release fails the restore,
+// named as the release, unless the restore had already failed.
+func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (sdVerify, int, int, error) {
 	if r.st.SpareNext >= len(r.s.Spares) {
-		return v, size, -1, errors.New("no spare left")
+		return sdVerify{}, 0, -1, errors.New("no spare left")
 	}
 	t := &r.s.Spares[r.st.SpareNext]
 	r.st.SpareNext++
 	r.st.Restores++
+	v, size, lba, err := sdRestoreOn(r, name, expect, corrupt, t)
+	if rerr := r.releaseTarget(t); rerr != nil && err == nil {
+		err = rerr
+	}
+	return v, size, lba, err
+}
+
+// restoreOn restores name onto t, attaches t and verifies its image.
+func (r *sdRun) restoreOn(name, expect string, corrupt bool, t *vsVolume) (v sdVerify, size, lba int, err error) {
+	size, err = r.expectSize(expect)
+	if err != nil {
+		return v, 0, -1, err
+	}
 	cmd := fmt.Sprintf("%s ops chunk restore --source %s --snapshot %s --target %s --master %s --request-id %s", shellQuote(r.s.cli()),
 		shellQuote(r.v.Name), shellQuote(name), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote("restore-"+t.Name))
 	out, _, code, err := r.node.Run(r.ctx, cmd)
@@ -610,14 +626,6 @@ func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (v sdVerify, si
 	}
 	t.LayoutID = a.LayoutID
 	o := r.s.attach(r.ctx, r.node, t, 0, 90*time.Second)
-	// The target depends on the snapshot: release it (holder stopped, volume
-	// deleted), or the snapshot can never be deleted. A failed release fails
-	// the restore.
-	defer func() {
-		if rerr := r.releaseTarget(t); rerr != nil && err == nil {
-			err = rerr
-		}
-	}()
 	if o.Result != "ok" {
 		return v, size, -1, fmt.Errorf("attach %s: %s %s", t.Name, o.Result, o.Detail)
 	}
@@ -723,11 +731,12 @@ func (r *sdRun) releaseNames(names []string) error {
 // refused (409 layout_busy) while a cleaning session is open, and a delete
 // opens one. HEAD is read with the product's ops chunk show on the run's
 // store; a HEAD that cannot be read is never taken as idle.
-func (r *sdRun) headIdle(bound time.Duration) error {
+func (r *sdRun) headIdle(bound time.Duration) (time.Duration, error) {
 	cmd := fmt.Sprintf("%s ops chunk show --volume %s --master %s --chunk-filer %s --chunk-path %s --timeout 10s", shellQuote(r.s.cli()),
 		shellQuote(r.v.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath))
-	last := ""
-	for end := time.Now().Add(bound); ; time.Sleep(250 * time.Millisecond) {
+	last, busy := "", false
+	start := time.Now()
+	for i, end := 0, start.Add(bound); ; i++ {
 		out, stderr, code, err := r.node.Run(r.ctx, cmd)
 		var b struct {
 			Head *struct {
@@ -739,17 +748,24 @@ func (r *sdRun) headIdle(bound time.Duration) error {
 		}
 		switch {
 		case err != nil:
-			last = err.Error()
+			last, busy = err.Error(), false
 		case code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &b) != nil || b.Head == nil:
-			last = fmt.Sprintf("show exit %d: %s", code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
+			last, busy = fmt.Sprintf("show exit %d: %s", code, setFirstLine(strings.TrimSpace(out+" "+stderr))), false
 		case b.Head.Activity.Kind == "idle":
-			return nil
+			if i == 0 {
+				return 0, nil
+			}
+			return time.Since(start), nil
 		default:
-			last = fmt.Sprintf("HEAD activity %s(%s)", b.Head.Activity.Kind, b.Head.Activity.Session)
+			last, busy = fmt.Sprintf("%s(%s)", b.Head.Activity.Kind, b.Head.Activity.Session), true
 		}
 		if time.Now().After(end) {
-			return fmt.Errorf("HEAD not idle within %s: %s", bound, last)
+			if busy { // the product's own behaviour, not the harness's
+				return time.Since(start), fmt.Errorf("product finding: HEAD kept %s open for %s; a snapshot is refused (409 layout_busy) meanwhile", last, bound)
+			}
+			return time.Since(start), fmt.Errorf("HEAD unreadable for %s: %s", bound, last)
 		}
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 
@@ -889,11 +905,14 @@ func (r *sdRun) attachedExpected(list []sdListed, except string) map[string]bool
 // hand-over, resume, and (await) its end. It returns the timings.
 type sdTimes struct {
 	Answer, Dump, HandOver, Pause, ToAtt, ToRec time.Duration
+	Idle                                        time.Duration // the wait for an idle HEAD before the snapshot, outside every other span
 }
 
 func (r *sdRun) attached(name string, mem int64, guest, await, watchAtt bool) (sdAnswer, sdTimes, error) {
 	var t sdTimes
-	if err := r.headIdle(sdIdleBound); err != nil { // outside every measured span
+	idle, err := r.headIdle(sdIdleBound) // outside every measured span
+	t.Idle = idle
+	if err != nil {
 		return sdAnswer{}, t, fmt.Errorf("%s: %w", name, err)
 	}
 	if guest {
@@ -1159,6 +1178,7 @@ func sampled(i, n int) bool { return i%5 == 4 || i == n-1 }
 // sdRow is one P10 trial's result.
 type sdRow struct {
 	Trial       int                `json:"trial"`
+	IdleMs      float64            `json:"idle_ms"` // the wait for an idle HEAD before the trial
 	Window      int                `json:"window_drawn"`
 	Real        string             `json:"window_real"`
 	DelayMs     float64            `json:"delay_ms"`
@@ -1228,8 +1248,8 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
 			err = aerr
 		}
-		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d",
-			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost)
+		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms",
+			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs)
 		out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
 		if err != nil {
 			return out, err
@@ -1266,6 +1286,8 @@ func strictInt(raw string, def int) (int, error) {
 // sdSummary totals a p10 run (results/p10-summary.jsonl).
 type sdSummary struct {
 	Trials       int               `json:"trials"`
+	IdleWaits    int               `json:"idle_waits_nonzero"` // trials that waited for an idle HEAD
+	IdleMaxMs    float64           `json:"idle_max_ms"`
 	Failed       int               `json:"failed"`
 	Real         map[string]int    `json:"trials_per_real_window"`
 	RealFails    map[string]int    `json:"fails_per_real_window"`
@@ -1286,6 +1308,10 @@ type sdSummary struct {
 
 func (s *sdSummary) add(r sdRow) {
 	s.Trials++
+	if r.IdleMs > 0 {
+		s.IdleWaits++
+		s.IdleMaxMs = max(s.IdleMaxMs, r.IdleMs)
+	}
 	s.Claim = sdClaim
 	s.Real[r.Real]++
 	if r.Fail != "" {
@@ -1338,7 +1364,9 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 		}
 	}
 	time.Sleep(time.Duration(200+rng.Intn(800)) * time.Millisecond)
-	if err := r.headIdle(sdIdleBound); err != nil {
+	idle, err := r.headIdle(sdIdleBound)
+	row.IdleMs = ms(idle)
+	if err != nil {
 		return fail("%v", err)
 	}
 	if err := r.pause(); err != nil {
@@ -1711,12 +1739,12 @@ func (o *sdObserver) report(in sdInstants) (map[string]float64, map[string]float
 }
 
 func p10CSV(r sdRow) string {
-	return fmt.Sprintf("%d,%d,%s,%.1f,%v,%v,%v,%v,%s,%s,%d,%d,%q", r.Trial, r.Window, r.Real, r.DelayMs, r.Named, r.Lost, r.Settle.OK, r.B.OK,
-		verdict(r.C, r.CSkipped), verdict(r.D, r.DSkipped != ""), r.E.Before, r.E.After, r.Fail)
+	return fmt.Sprintf("%d,%d,%s,%.1f,%v,%v,%v,%v,%s,%s,%d,%d,%.0f,%q", r.Trial, r.Window, r.Real, r.DelayMs, r.Named, r.Lost, r.Settle.OK, r.B.OK,
+		verdict(r.C, r.CSkipped), verdict(r.D, r.DSkipped != ""), r.E.Before, r.E.After, r.IdleMs, r.Fail)
 }
 
-const p10Header = "trial,window_drawn,window_real,delay_ms,s1_named,s1_lost,settle_ok,b_ok,c,d,e_orphans_before,e_orphans_after,fail"
-const p8Header = "cell,trial,log_bytes,mem_bytes,answer_ms,pause_ms,record_ms,state"
+const p10Header = "trial,window_drawn,window_real,delay_ms,s1_named,s1_lost,settle_ok,b_ok,c,d,e_orphans_before,e_orphans_after,idle_ms,fail"
+const p8Header = "cell,trial,log_bytes,mem_bytes,answer_ms,pause_ms,record_ms,state,idle_ms"
 
 // appendRow appends a JSON line and a CSV line to results/<kind>.jsonl/.csv.
 func (r *sdRun) appendRow(kind string, row any, csv string) error {
@@ -1748,7 +1776,11 @@ type sdP8Row struct {
 	PauseMs  float64 `json:"pause_ms"`
 	RecordMs float64 `json:"record_ms"`
 	State    string  `json:"state"`
+	IdleMs   float64 `json:"idle_ms"` // the wait for an idle HEAD before the snapshot
 }
+
+// sdAttached is (*sdRun).attached; a test replaces it to run a P8 cell.
+var sdAttached = (*sdRun).attached
 
 // p8 runs one cell: before each snapshot, log_bytes of random data are
 // written past the writer's working set (the log since the last cut), the
@@ -1779,6 +1811,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	}
 	var answers []float64
 	var kept []string
+	idleWaits, idleMax := 0, 0.0
 	for i := 1; i <= count; i++ {
 		if logBytes > 0 {
 			cmd := fmt.Sprintf("dd if=/dev/urandom of=%s bs=1M seek=%d count=%d oflag=direct conv=notrunc status=none", shellQuote(r.dev), off>>20, logBytes>>20)
@@ -1788,12 +1821,16 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 		}
 		name := fmt.Sprintf("p8-%s-%02d", cell, i)
 		kept = append(kept, name)
-		end, t, err := r.attached(name, mem, false, true, false)
-		row := sdP8Row{Cell: cell, Trial: i, LogBytes: logBytes, MemBytes: mem, AnswerMs: ms(t.Answer), PauseMs: ms(t.Pause), RecordMs: ms(t.ToRec), State: end.State}
+		end, t, err := sdAttached(r, name, mem, false, true, false)
+		row := sdP8Row{Cell: cell, Trial: i, LogBytes: logBytes, MemBytes: mem, AnswerMs: ms(t.Answer), PauseMs: ms(t.Pause), RecordMs: ms(t.ToRec), State: end.State, IdleMs: ms(t.Idle)}
+		if row.IdleMs > 0 {
+			idleWaits++
+			idleMax = max(idleMax, row.IdleMs)
+		}
 		if err != nil {
 			row.State = "error: " + err.Error()
 		}
-		if aerr := r.appendRow("p8", row, fmt.Sprintf("%s,%d,%d,%d,%.2f,%.2f,%.2f,%q", cell, i, logBytes, mem, row.AnswerMs, row.PauseMs, row.RecordMs, row.State)); aerr != nil {
+		if aerr := r.appendRow("p8", row, fmt.Sprintf("%s,%d,%d,%d,%.2f,%.2f,%.2f,%q,%.0f", cell, i, logBytes, mem, row.AnswerMs, row.PauseMs, row.RecordMs, row.State, row.IdleMs)); aerr != nil {
 			return nil, aerr
 		}
 		if err != nil {
@@ -1807,7 +1844,7 @@ func (r *sdRun) p8(actx *tr.ActionContext, act tr.Action) (map[string]string, er
 	}
 	sort.Float64s(answers)
 	p := func(q float64) float64 { return answers[int(q*float64(len(answers)-1)+0.5)] }
-	actx.Log("  p8 cell %s: n=%d answer p50 %.1f p99 %.1f max %.1f ms", cell, len(answers), p(0.5), p(0.99), answers[len(answers)-1])
+	actx.Log("  p8 cell %s: n=%d answer p50 %.1f p99 %.1f max %.1f ms; idle waits %d, max %.0f ms", cell, len(answers), p(0.5), p(0.99), answers[len(answers)-1], idleWaits, idleMax)
 	return map[string]string{"value": strconv.Itoa(len(answers)), "p50_ms": fmt.Sprintf("%.2f", p(0.5)), "p99_ms": fmt.Sprintf("%.2f", p(0.99)),
 		"max_ms": fmt.Sprintf("%.2f", answers[len(answers)-1])}, nil
 }

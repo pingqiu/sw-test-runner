@@ -148,7 +148,7 @@ func TestSnapattachHeadIdleWaitsOutACleaning(t *testing.T) {
 		}
 	}
 	n := &routeNode{routes: []route{{" ops chunk show ", show("clean", "clean", "idle")}}}
-	if err := headroomRun(n).headIdle(5 * time.Second); err != nil {
+	if _, err := headroomRun(n).headIdle(5 * time.Second); err != nil {
 		t.Fatalf("idle on the third read: %v", err)
 	}
 	var reads int
@@ -167,11 +167,11 @@ func TestSnapattachHeadIdleWaitsOutACleaning(t *testing.T) {
 		t.Errorf("%d reads, want 3", reads)
 	}
 	n = &routeNode{routes: []route{{" ops chunk show ", show("clean")}}}
-	if err := headroomRun(n).headIdle(time.Second); err == nil || !strings.Contains(err.Error(), "clean") {
+	if _, err := headroomRun(n).headIdle(time.Second); err == nil || !strings.Contains(err.Error(), "clean") {
 		t.Errorf("a cleaning that never ends: %v", err)
 	}
 	n = &routeNode{routes: []route{{" ops chunk show ", func(string) (string, int) { return `{"code":"unavailable"}`, 1 }}}}
-	if err := headroomRun(n).headIdle(time.Second); err == nil {
+	if _, err := headroomRun(n).headIdle(time.Second); err == nil {
 		t.Error("an unreadable HEAD counted as idle")
 	}
 }
