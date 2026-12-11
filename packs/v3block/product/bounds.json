@@ -5208,5 +5208,255 @@
     "id": "l5-restart-storm.yaml: timeout",
     "value": "2h",
     "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attNames string timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(sys.argv[1]+\"/?limit=10000\",headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attached 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attached 300 * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).await 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).checkE 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).checkE 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).device 20 * time.Second",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).killHolder 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).p8 string unclassified dd if=/dev/urandom of=%s bs=1M seek=%d count=%d oflag=direct conv=notrunc status=none",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).pause 10 * time.Millisecond",
+    "value": "10ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).pause 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).restart 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).restoreVerify 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).restoreVerify 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).stopSpare 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).stopSpare 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial time.Duration(200 + rng.Intn(800)) * time.Millisecond",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).writerStart 300 * time.Millisecond",
+    "value": "300ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).writerStop 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (sdWindow).draw (w.Lo + rng.Float64() * (w.Hi - w.Lo)) * float64(time.Millisecond)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: parseCurlTail secs * float64(time.Second)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: build[0] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p10[0] v3_vs_snapattach timeout",
+    "value": "90m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[0] v3_vs_snapattach timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[1] v3_vs_snapattach timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[2] v3_vs_snapattach timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[3] v3_vs_snapattach timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: attach-selftest[0] v3_vs_snapattach timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: attach-setup[0] v3_vs_snapattach timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/sd-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/sd-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[0] v3_vs_snapattach timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[2] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[3] exec cmd poll for i in $(seq 1 20); do kill -0 \"$PID\" 2>/dev/null || exit 0; sleep 0.5; done",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: timeout",
+    "value": "150m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdObserver).watchAtt 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attached 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).fetchAttachment string -m { curl -s -m 600 -D %[1]s -o - %[3]s; echo $? > %[2]s; } | sha256sum | cut -c1-64; cat %[2]s; awk 'NR==1{print $2} tolower($1)==\"x-attachment-sha256:\"{print $2}' %[1]s | tr -d '\\r'; rm -f %[1]s %[2]s",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).observe 20 * time.Millisecond",
+    "value": "20ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do ours \"$pid\" \"$st\" || break; sleep 0.5; done",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[2] exec cmd unclassified ours \"$pid\" \"$st\" && { kill -9 \"$pid\"; sleep 1; }",
+    "value": "9,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "test_stamped_writer.py: timeout= env=env, capture_output=True, timeout=30)",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial 300 * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
   }
 ]
