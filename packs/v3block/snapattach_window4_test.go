@@ -48,6 +48,28 @@ func TestSnapattachAttHasStatsTheOnePath(t *testing.T) {
 	}
 }
 
+func TestSnapattachAttHasFailingCommandIsAnError(t *testing.T) {
+	// a curl that fails (refused, timed out) is not "absent", whatever it
+	// printed: an absent
+	// would stamp "not seen" and could move a kill's class
+	for _, code := range []int{7, 28} {
+		n := &routeNode{routes: []route{{"/att/" + w4sha, func(string) (string, int) { return "404", code }}}}
+		if has, err := w4Run(n).attHas(w4sha); has || err == nil {
+			t.Errorf("curl exit %d: has %v err %v, want an error", code, has, err)
+		}
+	}
+	n := headAtt(0)
+	n.routes = append([]route{{"/att/" + w4sha, func(string) (string, int) { return "404", 7 }}}, n.routes...)
+	r := w4Run(n)
+	o := &sdObserver{r: r, stopCh: make(chan struct{}), attCh: make(chan struct{}), recCh: make(chan struct{}), polls: map[string]int{}, busy: map[string]time.Duration{}}
+	o.watchAtt(w4sha)
+	time.Sleep(150 * time.Millisecond)
+	o.stop()
+	if !o.in.AttNotSeen.IsZero() || !o.in.AttSeen.IsZero() {
+		t.Errorf("a failing check stamped instants: not seen %v, seen %v", o.in.AttNotSeen, o.in.AttSeen)
+	}
+}
+
 func TestSnapattachWatchAttPollsAtTheRecordPeriod(t *testing.T) {
 	// four misses: at the record poll's 20 ms the object is seen in about
 	// 80 ms; at the old 50 ms it would take 200 ms or more
