@@ -202,12 +202,12 @@ func TestSoak24hDeclaresItsSpares(t *testing.T) {
 		}
 	}
 	for _, c := range []struct{ action, param, want string }{
-		{"v3_run_plan", "volumes", "{{ gen_pool }} {{ session_volume }}"},
+		{"v3_run_plan", "volumes", "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"},
 		{"v3_run_plan", "spares", "{{ gen_spares }}"},
-		{"v3_op_spec", "volumes", "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }}"},
+		{"v3_op_spec", "volumes", "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }} {{ load_volume }}"},
 		{"v3_gen_run", "pool", "{{ gen_pool }}"},
 		{"v3_gen_run", "spares", "{{ spare_volumes }}"},
-		{"v3_sample_resources", "volumes", "{{ gen_pool }} {{ session_volume }}"},
+		{"v3_sample_resources", "volumes", "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"},
 	} {
 		if got := by[c.action].Params[c.param]; got != c.want {
 			t.Errorf("%s %s = %q, want %q", c.action, c.param, got, c.want)

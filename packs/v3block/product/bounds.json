@@ -2986,8 +2986,8 @@
   },
   {
     "id": "soak-24h.yaml: always_timeout",
-    "value": "60m",
-    "basis": "unmeasured"
+    "value": "240m",
+    "basis": "measured: 79m at soak 4f's judge steps on its 24 h history (checkers 77m and verdict under 1m on one core), run soak-4f"
   },
   {
     "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
@@ -3012,6 +3012,11 @@
   {
     "id": "soak-24h.yaml: build[4] exec timeout",
     "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env load_cut_timeout_seconds",
+    "value": "60s",
     "basis": "unmeasured"
   },
   {
@@ -3091,8 +3096,8 @@
   },
   {
     "id": "soak-24h.yaml: judge[3] exec timeout",
-    "value": "10m",
-    "basis": "unmeasured"
+    "value": "180m",
+    "basis": "measured: 77m at soak 4f's checkers on its 24 h history of 877736935 bytes on one core, run soak-4f"
   },
   {
     "id": "soak-24h.yaml: judge[4] exec timeout",
@@ -3106,6 +3111,11 @@
   },
   {
     "id": "soak-24h.yaml: session-volume[2] v3_op_attach chunk_maintenance_interval unclassified 1h",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: load-volume[2] v3_op_attach chunk_maintenance_interval unclassified 1h",
     "value": "1",
     "basis": "unmeasured"
   },
