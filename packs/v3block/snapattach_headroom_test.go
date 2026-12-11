@@ -179,7 +179,8 @@ func TestSnapattachHeadIdleWaitsOutACleaning(t *testing.T) {
 // The restore target is deleted in the run's own store: volume-delete is
 // given the run's --chunk-path (its default is another directory).
 func TestSnapattachReleaseTargetUsesTheRunsStore(t *testing.T) {
-	n := &routeNode{routes: []route{{" ops chunk volume-delete ", func(string) (string, int) { return `{"volume":"vr1-0a","state":"deleted"}`, 0 }}}}
+	n := &routeNode{routes: []route{{" ops chunk volume-delete ", func(string) (string, int) { return `{"volume":"vr1-0a","state":"deleted"}`, 0 }},
+		{" ops chunk release ", func(string) (string, int) { return `{"state":"released"}`, 0 }}}}
 	r := headroomRun(n)
 	if err := r.releaseTarget(&vsVolume{Name: "vr1", NQN: "nqn.test:vr1"}); err != nil {
 		t.Fatal(err)

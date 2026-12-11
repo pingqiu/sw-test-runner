@@ -5495,8 +5495,8 @@
     "basis": "unmeasured"
   },
   {
-    "id": "snapattach.go: sdReleaseBound 180 * time.Second",
-    "value": "3m0s",
+    "id": "snapattach.go: sdReleaseBound 210 * time.Second",
+    "value": "3m30s",
     "basis": "unmeasured"
   }
 ]

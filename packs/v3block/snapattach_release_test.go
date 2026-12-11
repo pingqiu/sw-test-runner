@@ -67,6 +67,9 @@ func (n *deleteNode) Run(_ context.Context, cmd string) (string, string, int, er
 	if strings.Contains(cmd, " ops chunk volume-delete ") {
 		return n.out, "", n.code, nil
 	}
+	if strings.Contains(cmd, " ops chunk release ") {
+		return `{"state":"released"}`, "", 0, nil
+	}
 	return "", "", 0, nil
 }
 

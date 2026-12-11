@@ -21,7 +21,8 @@ func TestSnapattachRestoreFailsWhenItsTargetIsNotReleased(t *testing.T) {
 		return sdVerify{}, 4096, -1, nil // restored and verified
 	}
 	for state, ok := range map[string]bool{"deleted": true, "deleting": false} {
-		n := &routeNode{routes: []route{{" ops chunk volume-delete ", func(string) (string, int) { return `{"volume":"vr001-0a","state":"` + state + `"}`, 0 }}}}
+		n := &routeNode{routes: []route{{" ops chunk volume-delete ", func(string) (string, int) { return `{"volume":"vr001-0a","state":"` + state + `"}`, 0 }},
+			{" ops chunk release ", func(string) (string, int) { return `{"state":"released"}`, 0 }}}}
 		r := headroomRun(n)
 		r.s.Spares = []vsVolume{{Name: "vr001", NQN: "nqn.test:vr001"}}
 		_, _, _, err := r.restoreVerify("p10-001", "/w/expect.json", false)
@@ -47,6 +48,7 @@ func TestSnapattachReleaseStopsTheHolderFirst(t *testing.T) {
 			return "start 99", 0
 		}},
 		{" ops chunk volume-delete ", func(string) (string, int) { return `{"volume":"vr001-0a","state":"deleted"}`, 0 }},
+		{" ops chunk release ", func(string) (string, int) { return `{"state":"released"}`, 0 }},
 	}}
 	if err := headroomRun(n).releaseTarget(&vsVolume{Name: "vr001", NQN: "nqn.test:vr001", PID: "4242", PIDStart: "99"}); err != nil {
 		t.Fatal(err)

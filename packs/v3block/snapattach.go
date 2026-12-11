@@ -665,8 +665,9 @@ func (r *sdRun) firstExpected(expect string) (int, error) {
 
 // releaseTarget ends a restore's target: its NVMe controller disconnected,
 // its holder stopped (the product deletes only a cleanly stopped volume),
-// then the volume deleted through the product's own command. Only an answer
-// that the volume is deleted counts.
+// the volume deleted through the product's own command (only "deleted"
+// counts), then removed from the source's dependents (only "released"
+// counts).
 func (r *sdRun) releaseTarget(t *vsVolume) error {
 	ctx, cancel := cleanupCtx(sdReleaseBound)
 	defer cancel()
@@ -690,12 +691,25 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &res) != nil || res.State != "deleted" {
 		return fmt.Errorf("release %s: volume-delete exit %d: %s", t.Name, code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
 	}
+	// A deleted target stays in its source's dependents until the operator's
+	// remove-dependent runs; only then can the snapshot be deleted.
+	cmd = fmt.Sprintf("%s ops chunk release --source %s --target %s --master %s --chunk-filer %s --chunk-path %s",
+		shellQuote(r.s.cli()), shellQuote(r.v.Name), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath))
+	out, stderr, code, err = r.node.Run(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("release %s: %w", t.Name, err)
+	}
+	res.State = ""
+	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &res) != nil || res.State != "released" {
+		return fmt.Errorf("release %s: ops chunk release exit %d: %s", t.Name, code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
+	}
 	return nil
 }
 
 // sdReleaseBound bounds one target's release: the disconnect, TERM then KILL
-// (15 s + 10 s), and one volume-delete (its own 120 s sweep bound).
-const sdReleaseBound = 180 * time.Second
+// (15 s + 10 s), one volume-delete (its own 120 s sweep bound) and the
+// remove-dependent (the CLI's 30 s default).
+const sdReleaseBound = 210 * time.Second
 
 // sdHeadSnapshots is the named snapshots one HEAD holds (the product's
 // layout.MaxSnapshots); S0 is one of them for the whole run.
