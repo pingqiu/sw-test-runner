@@ -814,7 +814,7 @@ var sdLeaseWaitBound = 150 * time.Second
 //     not retryable, message "stop the volume first: ... deletion refused
 //     before persistence: ... workspace delete: live until <T>: <reason>";
 //   - the final barrier: exit 75, code not_admitted, retryable, message
-//     "retry the same --request-id after <T>".
+//     "retry the same --request-id after <T>: <cause>".
 //
 // <T> is RFC 3339 with nanoseconds. Anything else, the authority's other
 // refusals included (records skipped in recovery, lease persistence
@@ -839,11 +839,13 @@ func leaseRefusal(code int, out string) (kind string, until time.Time, ok bool) 
 		}
 		kind, stamp = "Reserve", st
 	case code == 75 && a.Retryable != nil && *a.Retryable:
+		// the product appends ": <cause>" (its dated lease error) after the time
 		rest, found := strings.CutPrefix(a.Message, "retry the same --request-id after ")
-		if !found || rest == "" || strings.ContainsAny(rest, " \t\n") {
+		st, cause, hasCause := strings.Cut(rest, ": ")
+		if !found || st == "" || strings.ContainsAny(st, " \t\n") || hasCause && strings.TrimSpace(cause) == "" {
 			return "", time.Time{}, false
 		}
-		kind, stamp = "final barrier", rest
+		kind, stamp = "final barrier", st
 	default:
 		return "", time.Time{}, false
 	}
