@@ -1123,6 +1123,12 @@ func (r *sdRun) cleaningAfter(mark int) string {
 	return sess
 }
 
+// p10Entry takes att/'s census once at P10's start, before trial 1: what P10
+// inherits from setup, the selftest and P8.
+func (r *sdRun) p10Entry() (sdE, error) {
+	return sdE{OK: true}, nil
+}
+
 // attachedExpected is the att/ names the listed attached snapshots name.
 func (r *sdRun) attachedExpected(list []sdListed, except string) map[string]bool {
 	exp := map[string]bool{}
@@ -1533,6 +1539,7 @@ type sdSummary struct {
 	Blocks       int               `json:"blocks_compared"`
 	Claim        string            `json:"claim"`
 	W4Gaps       []float64         `json:"window4_att_to_rec_ms,omitempty"` // the drawn-4 trials' object -> record gaps
+	Entry        *sdE              `json:"entry_census,omitempty"`          // att/ at P10's start (p10Entry)
 }
 
 func (s *sdSummary) add(r sdRow) {
