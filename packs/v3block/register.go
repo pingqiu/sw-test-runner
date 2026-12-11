@@ -62,6 +62,7 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_vs_guest", tr.TierBlock, v3VsGuest)
 	r.RegisterFunc("v3_vs_storm", tr.TierBlock, v3VsStorm)
 	r.RegisterFunc("v3_vs_sample", tr.TierBlock, v3VsSample)
+	r.RegisterFunc("v3_vs_snapattach", tr.TierBlock, v3VsSnapattach)
 	// Typed operations (ops.go): one operator operation on one volume, each
 	// recording invoke and complete in the run's history; they decide nothing.
 	r.RegisterFunc("v3_op_spec", tr.TierDevOps, v3OpSpec)

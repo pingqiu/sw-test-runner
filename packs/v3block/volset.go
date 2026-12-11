@@ -58,16 +58,19 @@ type vsVolume struct {
 
 // vsSet is the set and the configuration every action shares.
 type vsSet struct {
-	Bin       string     `json:"bin"`
-	Master    string     `json:"master"`
-	Filer     string     `json:"filer"`
-	ChunkPath string     `json:"chunk_path"`
-	Root      string     `json:"root"`
-	SizeBytes uint64     `json:"size_bytes"`
-	Blocks    uint64     `json:"blocks"`
-	Parallel  int        `json:"parallel"`
-	LockDirs  bool       `json:"lock_dirs_test_only"`
-	Volumes   []vsVolume `json:"volumes"`
+	Bin       string `json:"bin"`
+	Master    string `json:"master"`
+	Filer     string `json:"filer"`
+	ChunkPath string `json:"chunk_path"`
+	Root      string `json:"root"`
+	SizeBytes uint64 `json:"size_bytes"`
+	Blocks    uint64 `json:"blocks"`
+	Parallel  int    `json:"parallel"`
+	LockDirs  bool   `json:"lock_dirs_test_only"`
+	// HolderExtraArgs are appended to every blockvolume's command line
+	// (v3_vs_spec holder_extra_args): flags the set does not pass itself.
+	HolderExtraArgs []string   `json:"holder_extra_args,omitempty"`
+	Volumes         []vsVolume `json:"volumes"`
 	// Spares are placed in the cluster spec but not created: the targets of
 	// restores (v3_vs_storm), each used once.
 	Spares []vsVolume `json:"spares,omitempty"`
@@ -129,7 +132,9 @@ func vsClusterSpec(s *vsSet) string {
 // restore targets), prefix (default "v"), base_port (default 20000), size_bytes
 // (default 16 MiB), parallel (default 16), nqn_prefix, lock_dirs_test_only
 // ("true": pass blockvolume's test-only lock directory flag, for a host
-// without the product's systemd lock directory).
+// without the product's systemd lock directory), holder_extra_args
+// (whitespace-separated --flag or --flag=value tokens appended to every
+// blockvolume's command line; a flag the set already passes is refused).
 func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := actions.GetNode(actx, act.Node)
 	if err != nil {
@@ -164,6 +169,11 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	s.Blocks = s.SizeBytes / 4096
 	s.Parallel = actions.ParseInt(optionalParam(act, "parallel"), 16)
 	s.LockDirs = optionalParam(act, "lock_dirs_test_only") == "true"
+	extra, err := holderExtraArgs(s, optionalParam(act, "holder_extra_args"))
+	if err != nil {
+		return nil, fmt.Errorf("v3_vs_spec: %w", err)
+	}
+	s.HolderExtraArgs = extra
 	nqn := optionalParam(act, "nqn_prefix")
 	if nqn == "" {
 		sum := sha256.Sum256([]byte(s.Root))
@@ -388,7 +398,37 @@ func (s *vsSet) volumeArgs(v *vsVolume, h setVsHost) []string {
 	if s.LockDirs {
 		args = append([]string{"--volume-lock-dir-test-only", s.Root + "/" + h.Server + ".locks"}, args...)
 	}
-	return args
+	return append(args, s.HolderExtraArgs...)
+}
+
+// holderExtraArgs parses v3_vs_spec's holder_extra_args: each token a
+// --flag or --flag=value, none a flag the set passes itself (so a scenario
+// cannot override the set's own launch silently).
+func holderExtraArgs(s *vsSet, raw string) ([]string, error) {
+	tokens := strings.Fields(raw)
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	own := map[string]bool{"--volume-lock-dir-test-only": true}
+	probe := vsVolume{Name: "v000", Hosts: vsSpecHosts(20000, 1, "v000")}
+	for _, a := range (&vsSet{Root: s.Root}).volumeArgs(&probe, probe.Hosts[0]) {
+		if strings.HasPrefix(a, "--") {
+			own[a] = true
+		}
+	}
+	flag := regexp.MustCompile(`^(--[a-z0-9][a-z0-9-]*)(=[^\s]+)?$`)
+	seen := map[string]bool{}
+	for _, t := range tokens {
+		m := flag.FindStringSubmatch(t)
+		if m == nil {
+			return nil, fmt.Errorf("holder_extra_args: %q is not --flag or --flag=value", t)
+		}
+		if own[m[1]] || seen[m[1]] {
+			return nil, fmt.Errorf("holder_extra_args: %s is passed by the set or twice", m[1])
+		}
+		seen[m[1]] = true
+	}
+	return tokens, nil
 }
 
 // vsStatus is the part of blockvolume's /status the actions read.
