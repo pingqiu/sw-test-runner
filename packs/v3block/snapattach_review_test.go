@@ -88,7 +88,7 @@ func (h *fakeHead) routes() []route {
 				return `{"code":"not_found"}` + "\n404 0.001", 0
 			}
 			delete(h.live, m[1])
-			return "{}\n200 0.001", 0
+			return `{"volumeID":"v1","name":"` + m[1] + `","state":"deleted"}` + "\n200 0.001", 0
 		}},
 	}
 }

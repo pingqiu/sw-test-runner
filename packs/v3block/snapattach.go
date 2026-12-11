@@ -76,6 +76,11 @@ type sdState struct {
 	DumpMs, AttMs, RecMs float64
 	Trials               int `json:"trials"`
 	Restores             int `json:"restores"`
+	// Lease waits: targets whose delete was refused while their lease ran
+	// out and then admitted, and the longest such wait (ms): the holder's
+	// stop to the delete's answer "deleted", a product number.
+	LeaseWaits     int     `json:"lease_waits"`
+	LeaseWaitMaxMs float64 `json:"lease_wait_max_ms"`
 }
 
 func loadSD(actx *tr.ActionContext) (*sdState, error) {
@@ -300,6 +305,15 @@ func (r *sdRun) deleteSnapshot(name string) error {
 	}
 	if status != 200 {
 		return fmt.Errorf("delete %s: %d %s", name, status, setFirstLine(out))
+	}
+	// Only an answer naming this snapshot as deleted is a delete.
+	var a struct {
+		Volume string `json:"volumeID"`
+		Name   string `json:"name"`
+		State  string `json:"state"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(out)), &a) != nil || a.Name != name || a.State != "deleted" {
+		return fmt.Errorf("delete %s: 200 without state deleted for it: %s", name, setFirstLine(out))
 	}
 	return nil
 }
@@ -681,9 +695,36 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 	}
 	cmd := fmt.Sprintf("%s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --chunk-path %s --request-id %s --timeout 120s",
 		shellQuote(r.s.cli()), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath), shellQuote("delete-"+t.Name))
-	out, stderr, code, err := r.node.Run(ctx, cmd)
-	if err != nil {
-		return fmt.Errorf("release %s: %w", t.Name, err)
+	// The holder stays stopped; the same request is rerun at the time a
+	// typed, dated lease refusal names, and only then.
+	stopped := time.Now()
+	var first time.Time
+	var out, stderr string
+	var code int
+	var err error
+	for {
+		out, stderr, code, err = r.node.Run(ctx, cmd)
+		if err != nil {
+			return fmt.Errorf("release %s: %w", t.Name, err)
+		}
+		kind, until, live := leaseRefusal(code, out)
+		if !live {
+			break
+		}
+		now := time.Now()
+		if first.IsZero() {
+			first = now
+		}
+		at := until.Add(sdLeaseMargin)
+		if at.Sub(first) > sdLeaseWaitBound {
+			return fmt.Errorf("release %s: volume-delete refused (%s, live until %s), %.0f ms after the first refusal, beyond the bound %s", t.Name, kind,
+				until.UTC().Format(time.RFC3339Nano), ms(at.Sub(first)), sdLeaseWaitBound)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("release %s: %w while waiting out the lease (%s, live until %s)", t.Name, ctx.Err(), kind, until.UTC().Format(time.RFC3339Nano))
+		case <-time.After(max(at.Sub(now), 0)):
+		}
 	}
 	var res struct {
 		State string `json:"state"`
@@ -691,8 +732,15 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &res) != nil || res.State != "deleted" {
 		return fmt.Errorf("release %s: volume-delete exit %d: %s", t.Name, code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
 	}
-	// A deleted target stays in its source's dependents until the operator's
-	// remove-dependent runs; only then can the snapshot be deleted.
+	// A wait counts once the delete it waited for is admitted: stop to deleted.
+	if !first.IsZero() && r.st != nil {
+		r.st.LeaseWaits++
+		r.st.LeaseWaitMaxMs = max(r.st.LeaseWaitMaxMs, ms(time.Since(stopped)))
+	}
+	// volume-delete drops the dependence it finds through the target's
+	// remaining refs; one it does not find stays (seen 65 s and more after
+	// "deleted"). The remove-dependent ends it either way: after the delete
+	// it is permitted, and it answers "released" for an edge already gone.
 	cmd = fmt.Sprintf("%s ops chunk release --source %s --target %s --master %s --chunk-filer %s --chunk-path %s",
 		shellQuote(r.s.cli()), shellQuote(r.v.Name), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote(r.s.ChunkPath))
 	out, stderr, code, err = r.node.Run(ctx, cmd)
@@ -707,9 +755,69 @@ func (r *sdRun) releaseTarget(t *vsVolume) error {
 }
 
 // sdReleaseBound bounds one target's release: the disconnect, TERM then KILL
-// (15 s + 10 s), one volume-delete (its own 120 s sweep bound) and the
-// remove-dependent (the CLI's 30 s default).
-const sdReleaseBound = 210 * time.Second
+// (15 s + 10 s), the reruns while the lease runs out (sdLeaseWaitBound,
+// 150 s), the admitted volume-delete (its own 120 s sweep bound) and the
+// remove-dependent (the CLI's 30 s default): 325 s, rounded up.
+const sdReleaseBound = 360 * time.Second
+
+// A stopped target's lease stays live to its horizon (about 60 s with default
+// flags), and volume-delete is refused until then. The product's procedure
+// for a holder stopped by a signal (docs/volume-lifecycle.md) is to keep it
+// stopped and rerun the same request id at or after the time the refusal
+// prints. sdLeaseMargin is how long after that time the rerun is issued;
+// sdLeaseWaitBound is how far from the first refusal a printed time and the
+// reruns may reach: twice the approximate horizon, plus a margin. The time
+// is the master's clock; the harness's master runs on the node it waits on.
+var sdLeaseMargin = 1 * time.Second
+
+var sdLeaseWaitBound = 150 * time.Second
+
+// leaseRefusal reports the time a volume-delete answer says to rerun at, and
+// which refusal it is, only for the two typed, dated refusals of a live lease
+// (cmd/sw-block/chunk_volume_delete.go leaseRefusal, at the product pin):
+//   - Reserve, the holder stopped without a seal: exit 1, code not_admitted,
+//     not retryable, message "stop the volume first: ... deletion refused
+//     before persistence: ... workspace delete: live until <T>: <reason>";
+//   - the final barrier: exit 75, code not_admitted, retryable, message
+//     "retry the same --request-id after <T>".
+//
+// <T> is RFC 3339 with nanoseconds. Anything else, the authority's other
+// refusals included (records skipped in recovery, lease persistence
+// uncertain: no time), is not one of them.
+func leaseRefusal(code int, out string) (kind string, until time.Time, ok bool) {
+	var a struct {
+		Code      string `json:"code"`
+		Retryable *bool  `json:"retryable"`
+		Message   string `json:"message"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(out)), &a) != nil || a.Code != "not_admitted" {
+		return "", time.Time{}, false
+	}
+	var stamp string
+	switch {
+	case code == 1 && (a.Retryable == nil || !*a.Retryable) && strings.HasPrefix(a.Message, "stop the volume first") &&
+		strings.Contains(a.Message, "deletion refused before persistence"):
+		_, rest, found := strings.Cut(a.Message, "workspace delete: live until ")
+		st, reason, found2 := strings.Cut(rest, ": ")
+		if !found || !found2 || reason == "" {
+			return "", time.Time{}, false
+		}
+		kind, stamp = "Reserve", st
+	case code == 75 && a.Retryable != nil && *a.Retryable:
+		rest, found := strings.CutPrefix(a.Message, "retry the same --request-id after ")
+		if !found || rest == "" || strings.ContainsAny(rest, " \t\n") {
+			return "", time.Time{}, false
+		}
+		kind, stamp = "final barrier", rest
+	default:
+		return "", time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return kind, t, true
+}
 
 // sdHeadSnapshots is the named snapshots one HEAD holds (the product's
 // layout.MaxSnapshots); S0 is one of them for the whole run.
@@ -1129,7 +1237,7 @@ func (r *sdRun) selftest(actx *tr.ActionContext) (map[string]string, error) {
 	if _, stderr, code, err := r.node.Run(r.ctx, fmt.Sprintf("curl -s -f -X DELETE %s", shellQuote(u+"/stray"))); err != nil || code != 0 {
 		return nil, fmt.Errorf("selftest: remove the stray object: %s", setFirstLine(stderr))
 	}
-	actx.Log("  v3_vs_snapattach selftest: baseline clean; detectors that failed naming their fault: %v (want [b c e])", seen)
+	actx.Log("  v3_vs_snapattach selftest: baseline clean; detectors that failed naming their fault: %v (want [b c e]); lease waits %d, max %.0f ms", seen, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
 	if strings.Join(seen, ",") != "b,c,e" {
 		return nil, fmt.Errorf("selftest: only %v of [b c e] failed naming the injected fault", seen)
 	}
@@ -1262,8 +1370,8 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
 			err = aerr
 		}
-		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms",
-			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs)
+		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms",
+			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
 		out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
 		if err != nil {
 			return out, err

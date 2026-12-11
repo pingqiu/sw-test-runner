@@ -103,7 +103,7 @@ func TestSnapattachReleaseNamesOldestFirst(t *testing.T) {
 			if m[1] == refuse {
 				return `{"code":"layout_refused"}` + "\n409 0.001", 0
 			}
-			return "{}\n200 0.001", 0
+			return `{"volumeID":"v1","name":"` + m[1] + `","state":"deleted"}` + "\n200 0.001", 0
 		}
 	}
 	n := &routeNode{routes: []route{{"/chunk/snapshot/delete", del("")}}}
