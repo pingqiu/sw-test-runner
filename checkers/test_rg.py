@@ -1469,3 +1469,40 @@ class RGReceipts(unittest.TestCase):
         # A snapshot writes its receipt changed image or not, at either version.
         v = rg(self.history(verb='snapshot', head_version=0))
         self.assertEqual(self.sv_unbounded(v), [], v['findings'])
+
+
+class RGSteadyLoadVolume(unittest.TestCase):
+    """The 24 h soak's steady load volume (soak-24h.yaml load_volume ld,
+    v3_capacity_load): set up about 0.02 h into the history (its create,
+    attach and first cut, as soak 4f's session volume at 0.013 h), then
+    written at a fixed rate to the end. RG judges its holder's series and
+    its objects series on its own load: the setup calls are the same kind
+    (gen_ops) as the load that goes on, so they never count as a load that
+    ended. The control: the same volume whose load ends before the late
+    window is not judged (late window lighter)."""
+
+    base = RGRefined.base
+    shape = dict(holders=('blockvolume-a-ld',), volumes=('ld',), load_volume='ld', t0_h=0.02,
+                 per_owner={'blockvolume-a-ld': {'volume': lambda t: 'ld'}})
+
+    def history(self, load):
+        h = RGHist().start()
+        for k, verb in enumerate(('create', 'attach', 'cut', 'observe')):
+            h.op(int(0.013 * H) + k, 'ld', verb=verb)
+        return h.run(24, load=load, **dict(self.base, **self.shape)).end()
+
+    def test_green_a_steady_load_volume_on_4fs_clock_is_judged(self):
+        v = rg(self.history(lambda t: 3))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['judged'], 6, v)   # rss, heap_inuse, fds, threads, wal of ld's holder; objects of ld
+        for name in ('rss', 'heap_inuse', 'fds', 'threads'):
+            load = v['coverage'][name]['load']
+            key = next(k for k in load if k.startswith('blockvolume-a-ld '))
+            self.assertTrue(load[key]['comparable'], (name, load))
+            self.assertEqual(load[key]['attributed'], 'volume ld', (name, load))
+
+    def test_red_the_same_volume_with_its_load_ended_before_the_late_window_is_not_judged(self):
+        v = rg(self.history(lambda t: 3 if t < 12 else 0))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'late window lighter than the early hours' in f and 'blockvolume-a-ld' in f],
+                        v['findings'])
