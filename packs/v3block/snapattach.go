@@ -1541,26 +1541,7 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 	sum := sdSummary{Real: map[string]int{}, RealFails: map[string]int{}}
 	required := requiredWindows(order)
 	finish := func(err error) (map[string]string, error) {
-		serr := summarize(&sum, minPer, required)
-		if serr != nil && err == nil {
-			if ok, text := acceptUnknown(&sum, accept, required); ok {
-				sum.Accepted, serr = text, nil
-				actx.Log("  p10: %s", text)
-			}
-		}
-		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
-			err = aerr
-		}
-		actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms",
-			sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
-		out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
-		if sum.Accepted != "" {
-			out["accepted_unknown"] = accept
-		}
-		if err != nil {
-			return out, err
-		}
-		return out, serr
+		return r.p10Finish(actx, &sum, minPer, required, accept, err)
 	}
 	entry, err := r.p10Entry()
 	sum.Entry = &entry
@@ -2431,6 +2412,31 @@ func finalClass(inst string, present, named bool) string {
 		return inst
 	}
 	return "ambiguous" // the instants and the end state disagree, or the instants could not place the kill
+}
+
+// p10Finish summarizes P10, applies the accepted UNKNOWN window, writes the
+// summary row and gives the step's outputs.
+func (r *sdRun) p10Finish(actx *tr.ActionContext, sum *sdSummary, minPer int, required []string, accept string, err error) (map[string]string, error) {
+	serr := summarize(sum, minPer, required)
+	if serr != nil && err == nil {
+		if ok, text := acceptUnknown(sum, accept, required); ok {
+			sum.Accepted, serr = text, nil
+			actx.Log("  p10: %s", text)
+		}
+	}
+	if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
+		err = aerr
+	}
+	actx.Log("  p10 summary: trials %d, real windows %v, verdicts %v, restores c %d/%d skipped, d %d/%d skipped, pending %d (landed %d), lost %d; idle waits %d, max %.0f ms; lease waits %d, max %.0f ms",
+		sum.Trials, sum.Real, sum.Verdicts, sum.CDone, sum.CSkipped, sum.DDone, sum.DSkipped, sum.Pending, sum.Landed, sum.Lost, sum.IdleWaits, sum.IdleMaxMs, r.st.LeaseWaits, r.st.LeaseWaitMaxMs)
+	out := map[string]string{"value": strconv.Itoa(sum.Trials - sum.Failed), "failed": strconv.Itoa(sum.Failed)}
+	if sum.Accepted != "" {
+		out["accepted_unknown"] = accept
+	}
+	if err != nil {
+		return out, err
+	}
+	return out, serr
 }
 
 // acceptParam reads p10's accept_unknown: the one real window whose UNKNOWN

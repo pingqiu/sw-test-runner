@@ -127,7 +127,7 @@ phases:
           up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null "http://127.0.0.1:$1/" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo "port $1 not listening" >&2; return 1; }
           setsid "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000 >"$WORK/log/weed-master.log" 2>&1 </dev/null & echo $! > "$WORK/weed-master.pid"; started $! > "$WORK/weed-master.pid.start"
           up $MP
-          setsid "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64 -fileSizeLimitMB={{ weed_file_size_limit_mb }} >"$WORK/log/weed-volume.log" 2>&1 </dev/null & echo $! > "$WORK/weed-volume.pid"; started $! > "$WORK/weed-volume.pid.start"
+          setsid "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=0 -fileSizeLimitMB={{ weed_file_size_limit_mb }} >"$WORK/log/weed-volume.log" 2>&1 </dev/null & echo $! > "$WORK/weed-volume.pid"; started $! > "$WORK/weed-volume.pid.start"
           setsid "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" >"$WORK/log/weed-filer.log" 2>&1 </dev/null & echo $! > "$WORK/weed-filer.pid"; started $! > "$WORK/weed-filer.pid.start"
           up $((FP+10000))
           for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/sd-probe/" >/dev/null && exit 0; sleep 0.5; done
