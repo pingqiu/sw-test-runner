@@ -993,7 +993,7 @@ func newNames(before, after []string) []string {
 
 // sdWindow is a kill window: the delay's origin and its bounds (ms).
 type sdWindow struct {
-	From       string  // answer | handover | att (the att/ object seen)
+	From       string  // answer | handover | att (the att/ object seen) | rec (the record seen)
 	Lo, Hi     float64 // the delay is uniform in [Lo, Hi)
 	NoHandOver bool    // the kill comes before the hand-over (window 1)
 }
@@ -1009,6 +1009,7 @@ func windows(dumpMs, attMs, recMs float64) map[int]sdWindow {
 		3: {From: "handover", Lo: put, Hi: attMs},
 		4: {From: "att", Lo: 0, Hi: maxf(recMs-attMs, 1)},
 		5: {From: "answer", Lo: 0, Hi: dumpMs + recMs},
+		6: {From: "rec", Lo: 0, Hi: 100}, // after the record is seen: where a lost snapshot shows
 	}
 }
 
@@ -1067,18 +1068,21 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		actx.Log("  v3_vs_snapattach p10: skip=true")
 		return map[string]string{"value": "0", "skipped": "1"}, nil
 	}
-	per := actions.ParseInt(optionalParam(act, "trials"), 10)
-	minPer := actions.ParseInt(optionalParam(act, "min_per_window"), 5)
+	per, err1 := strictInt(optionalParam(act, "trials"), 10)
+	minPer, err2 := strictInt(optionalParam(act, "min_per_window"), 5)
+	if err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("v3_vs_snapattach p10: trials and min_per_window are integers (%v %v)", err1, err2)
+	}
 	ws := optionalParam(act, "windows")
 	if ws == "" {
-		ws = "1,2,3,4,5"
+		ws = "1,2,3,4,5,6"
 	}
 	win := windows(r.st.DumpMs, r.st.AttMs, r.st.RecMs)
 	var order []int
 	for _, f := range strings.Split(ws, ",") {
 		w, err := strconv.Atoi(strings.TrimSpace(f))
 		if _, ok := win[w]; err != nil || !ok {
-			return nil, fmt.Errorf("v3_vs_snapattach p10: windows %q (of 1-5)", ws)
+			return nil, fmt.Errorf("v3_vs_snapattach p10: windows %q (of 1-6)", ws)
 		}
 		order = append(order, w)
 	}
@@ -1090,14 +1094,9 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	sum := sdSummary{Real: map[string]int{}, RealFails: map[string]int{}}
+	required := requiredWindows(order)
 	finish := func(err error) (map[string]string, error) {
-		sum.Verdicts = windowVerdicts(sum.Real, sum.RealFails, minPer)
-		for _, k := range sdRequiredWindows {
-			if _, ok := sum.Verdicts[k]; !ok {
-				sum.Verdicts[k] = "UNKNOWN" // no trial fell in it
-			}
-		}
-		sum.MinPerWindow = minPer
+		serr := summarize(&sum, minPer, required)
 		if aerr := r.appendRow("p10-summary", sum, ""); aerr != nil && err == nil {
 			err = aerr
 		}
@@ -1107,16 +1106,7 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 		if err != nil {
 			return out, err
 		}
-		var unknown []string
-		for _, k := range sdRequiredWindows {
-			if sum.Verdicts[k] != "PASS" {
-				unknown = append(unknown, k+"="+sum.Verdicts[k])
-			}
-		}
-		if len(unknown) > 0 {
-			return out, fmt.Errorf("p10: real windows not PASS: %s (min %d trials each)", strings.Join(unknown, " "), minPer)
-		}
-		return out, nil
+		return out, serr
 	}
 	for _, w := range order {
 		for i := 0; i < per; i++ {
@@ -1136,8 +1126,14 @@ func (r *sdRun) p10(actx *tr.ActionContext, act tr.Action) (map[string]string, e
 	return finish(nil)
 }
 
-// sdRequiredWindows are the real windows a P10 verdict needs.
-var sdRequiredWindows = []string{"1", "2-3", "4"}
+// strictInt reads an integer parameter: empty is the default, anything
+// else must parse.
+func strictInt(raw string, def int) (int, error) {
+	if raw == "" {
+		return def, nil
+	}
+	return strconv.Atoi(raw)
+}
 
 // sdSummary totals a p10 run (results/p10-summary.jsonl).
 type sdSummary struct {
@@ -1147,6 +1143,7 @@ type sdSummary struct {
 	RealFails    map[string]int    `json:"fails_per_real_window"`
 	Verdicts     map[string]string `json:"verdicts"`
 	MinPerWindow int               `json:"min_per_window"`
+	Required     []string          `json:"required_windows"`
 	CDone        int               `json:"c_done"`
 	CSkipped     int               `json:"c_skipped"`
 	DDone        int               `json:"d_done"`
@@ -1293,13 +1290,22 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 		}
 		in.HandEnd = time.Now()
 		_ = r.resume()
-		if win.From == "att" {
+		switch win.From {
+		case "att":
 			select {
 			case <-obs.attCh:
 				killAt(obs.attSeen())
 			case <-time.After(120 * time.Second):
 				obs.stop()
 				return fail("the attachment object was not seen within 120 s of the hand-over: no kill sent")
+			}
+		case "rec":
+			select {
+			case <-obs.recCh:
+				killAt(obs.recSeen())
+			case <-time.After(300 * time.Second):
+				obs.stop()
+				return fail("the record was not seen within 300 s of the hand-over: no kill sent")
 			}
 		}
 		k = <-killed
@@ -1308,29 +1314,36 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 	obs.stop()
 	obs.merge(&in)
 	in.KillLo, in.KillHi = k.lo, k.hi
-	row.Real = classifyKill(w, in)
+	row.InstClass = classifyKill(w, in)
+	row.Real = row.InstClass
 	row.Instants, row.PollMs, row.RecState = obs.report(in)
+	var f sdFacts
 	if k.off || k.err != nil {
-		return fail("kill: %v", k.err)
+		f.KillErr = fmt.Sprintf("kill: %v (called off: %v)", k.err, k.off)
+	}
+	decide := func() bool { row.Fail = judge(&row, f, in); return row.Fail != "" }
+	if decide() {
+		return row
 	}
 	if err := r.restart(); err != nil {
 		return fail("%v", err)
 	}
+	f.Restarted = true
 	row.TokenStatus, _, _ = r.status(a.Token)
-	jexp, jsize, err := r.expectAt(fmt.Sprintf("journal-%03d", n))
-	_ = jexp
+	_, jsize, err := r.expectAt(fmt.Sprintf("journal-%03d", n))
 	if err != nil {
 		return fail("%v", err)
 	}
 	row.SettleSize = jsize
 	settle, err := r.writerVerb(fmt.Sprintf("settle %s %s %s %d", shellQuote(r.dev), shellQuote(r.st.Seed), shellQuote(r.journal()), r.st.LBAs))
-	row.Settle = settle
 	if err != nil {
 		return fail("settle: %v", err)
 	}
-	if err := verifyCovers(settle, jsize); err != nil {
-		return fail("settle (acknowledged writes after the kill): %v", err)
+	row.Settle, f.Settled = settle, true
+	if decide() {
+		return row
 	}
+	// The end state, before any cleaning: is the snapshot named, is its object present?
 	list, err := r.list()
 	if err != nil {
 		return fail("%v", err)
@@ -1340,33 +1353,35 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 			row.Named, row.NamedAtLSN = true, s.CutLSN
 		}
 	}
-	if row.Lost = lostSnapshot(in, row.Named); row.Lost {
-		return fail("(d) %s succeeded before the kill (status seen at %+.0f ms) and is not listed after the restart", row.Name, ms(in.RecSeen.Sub(in.Answer)))
+	names, err := r.attNames()
+	if err != nil {
+		return fail("%v", err)
+	}
+	for _, nm := range names {
+		f.ObjPresent = f.ObjPresent || nm == sum
+	}
+	f.Listed, f.EndRead = true, true
+	if decide() {
+		return row
 	}
 	if !row.Named {
 		delete(r.st.Att, row.Name)
 	}
-	row.B = r.checkB(list)
-	if !row.B.OK {
-		return fail("(b) %v", row.B.Failures)
+	row.B, f.BChecked = r.checkB(list), true
+	if decide() {
+		return row
 	}
 	if row.Named {
-		if row.NamedAtLSN != row.H {
-			return fail("(d) %s named at LSN %d, answered H %d", row.Name, row.NamedAtLSN, row.H)
-		}
 		v, size, _, err := r.restoreVerify(row.Name, expect, false)
 		if err != nil {
 			return fail("(d) %v", err)
 		}
-		row.D, row.DSize = &v, size
-		if size != dSize {
-			return fail("(d) expectation read %d blocks, %d at the pause", size, dSize)
-		}
-		if err := verifyCovers(v, size); err != nil {
-			return fail("(d) %v", err)
-		}
+		row.D, row.DSize, f.DExpected = &v, size, dSize
 	} else {
 		row.DSkipped = "not named"
+	}
+	if decide() {
+		return row
 	}
 	if sample {
 		v, size, _, err := r.restoreVerify(r.st.S0, path.Join(r.st.Work, "expect-"+r.st.S0+".json"), false)
@@ -1374,27 +1389,25 @@ func (r *sdRun) trial(n, w int, win sdWindow, rng *rand.Rand, sample bool) sdRow
 			return fail("(c) %v", err)
 		}
 		row.C, row.CSize = &v, size
-		if err := verifyCovers(v, size); err != nil {
-			return fail("(c) %v", err)
-		}
 	} else {
 		row.CSkipped = true
+	}
+	if decide() {
+		return row
 	}
 	clean := ""
 	if row.Named {
 		clean = row.Name // its deletion runs the cleaning
 	}
 	e, err := r.checkE(r.attachedExpected(list, clean), clean, true)
-	row.E = e
+	row.E, f.EChecked = e, true
 	if row.Named {
 		delete(r.st.Att, row.Name)
 	}
 	if err != nil {
 		return fail("(e) %v", err)
 	}
-	if !e.OK {
-		return fail("(e) orphans %v, missing %v after a cleaning", e.Orphans, e.Missing)
-	}
+	decide()
 	return row
 }
 
@@ -1412,12 +1425,14 @@ type sdObserver struct {
 	stopCh  chan struct{}
 	wg      sync.WaitGroup
 	attCh   chan struct{}
+	recCh   chan struct{}
 	once    sync.Once
+	recOnce sync.Once
 	stopped bool
 }
 
 func (r *sdRun) observe(ctx context.Context, token string) *sdObserver {
-	o := &sdObserver{r: r, stopCh: make(chan struct{}), attCh: make(chan struct{}), polls: map[string]int{}, busy: map[string]time.Duration{}}
+	o := &sdObserver{r: r, stopCh: make(chan struct{}), attCh: make(chan struct{}), recCh: make(chan struct{}), polls: map[string]int{}, busy: map[string]time.Duration{}}
 	o.wg.Add(1)
 	go func() {
 		defer o.wg.Done()
@@ -1452,6 +1467,7 @@ func (r *sdRun) observe(ctx context.Context, token string) *sdObserver {
 			done := !o.in.RecSeen.IsZero()
 			o.mu.Unlock()
 			if done {
+				o.recOnce.Do(func() { close(o.recCh) })
 				return
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -1498,6 +1514,12 @@ func (o *sdObserver) watchAtt(sha string) {
 	}()
 }
 
+func (o *sdObserver) recSeen() time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.in.RecSeen
+}
+
 func (o *sdObserver) attSeen() time.Time {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1516,8 +1538,9 @@ func (o *sdObserver) stop() {
 	o.wg.Wait()
 }
 
-// merge copies the observed instants into in; an observation after the kill
-// was sent is not used to place it.
+// merge copies every observed instant into in, including those after the
+// kill: classifyKill places the kill by its own interval, so a later
+// observation only shows a transition the polls could not place (ambiguous).
 func (o *sdObserver) merge(in *sdInstants) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1766,16 +1789,16 @@ func windowVerdicts(counts, fails map[string]int, min int) map[string]string {
 	return out
 }
 
-// --- the trial's decisions (red: today's behaviour) ---------------------------
+// --- the trial's decisions ---------------------------------------------------
 
 // sdFacts are what judge decides a trial from, beyond its row.
 type sdFacts struct {
 	KillErr            string
 	Restarted, Settled bool
-	Listed, EndRead    bool
-	ObjPresent         bool
+	Listed, EndRead    bool // the snapshot list and the att/ names read after the restart, before any cleaning
+	ObjPresent         bool // the trial's attachment object is in att/ after the restart
 	BChecked, EChecked bool
-	DExpected          int
+	DExpected          int // the expectation's size at the pause
 }
 
 // judge returns the trial's first failure among the facts gathered so far,
@@ -1784,17 +1807,94 @@ func judge(row *sdRow, f sdFacts, in sdInstants) string {
 	if f.KillErr != "" {
 		return f.KillErr
 	}
+	if row.HandOverErr != "" && !killDuring(in, in.HandStart, in.HandEnd) {
+		row.Real = "harness-fault"
+		return "hand-over failed while the holder was alive: " + row.HandOverErr
+	}
+	if f.Settled {
+		if err := verifyCovers(row.Settle, row.SettleSize); err != nil {
+			return "settle (acknowledged writes after the kill): " + err.Error()
+		}
+	}
+	if !f.Listed || !f.EndRead {
+		return ""
+	}
+	if row.Lost = lostSnapshot(in, row.Named); row.Lost {
+		return fmt.Sprintf("(d) %s succeeded before the kill (status seen) and is not listed after the restart", row.Name)
+	}
+	row.Real = finalClass(row.InstClass, f.ObjPresent, row.Named)
+	if f.BChecked && !row.B.OK {
+		return fmt.Sprintf("(b) %v", row.B.Failures)
+	}
+	if row.Named && row.NamedAtLSN != row.H {
+		return fmt.Sprintf("(d) %s named at LSN %d, answered H %d", row.Name, row.NamedAtLSN, row.H)
+	}
+	if row.D != nil {
+		if row.DSize != f.DExpected {
+			return fmt.Sprintf("(d) expectation read %d blocks, %d at the pause", row.DSize, f.DExpected)
+		}
+		if err := verifyCovers(*row.D, row.DSize); err != nil {
+			return "(d) " + err.Error()
+		}
+	}
+	if row.C != nil {
+		if err := verifyCovers(*row.C, row.CSize); err != nil {
+			return "(c) " + err.Error()
+		}
+	}
+	if f.EChecked && !row.E.OK {
+		return fmt.Sprintf("(e) orphans %v, missing %v after a cleaning", row.E.Orphans, row.E.Missing)
+	}
 	return ""
 }
 
+// killDuring: the kill's interval overlaps [a, b].
+func killDuring(in sdInstants, a, b time.Time) bool {
+	return !a.IsZero() && !b.IsZero() && !in.KillHi.Before(a) && !in.KillLo.After(b)
+}
+
 // finalClass combines the instants' class with what the restart found.
-func finalClass(inst string, present, named bool) string { return inst }
+func finalClass(inst string, present, named bool) string {
+	end := "before-object"
+	switch {
+	case named:
+		end = "after-record"
+	case present:
+		end = "4"
+	}
+	switch {
+	case inst == "1" && end == "before-object", inst == "2-3" && end == "before-object", inst == "4" && end == "4", inst == "after-record" && end == "after-record":
+		return inst
+	}
+	return "ambiguous" // the instants and the end state disagree, or the instants could not place the kill
+}
 
 // requiredWindows are the real windows a P10 verdict needs for the drawn windows.
-func requiredWindows(order []int) []string { return []string{"1", "2-3", "4"} }
+func requiredWindows(order []int) []string {
+	req := []string{"1", "2-3", "4"}
+	for _, w := range order {
+		if w == 5 || w == 6 {
+			return append(req, "after-record") // where a lost snapshot is detected
+		}
+	}
+	return req
+}
 
 // summarize sets the verdicts and fails unless every required window passes.
 func summarize(sum *sdSummary, minPer int, required []string) error {
 	sum.Verdicts = windowVerdicts(sum.Real, sum.RealFails, minPer)
+	sum.MinPerWindow, sum.Required = minPer, required
+	var bad []string
+	for _, k := range required {
+		if _, ok := sum.Verdicts[k]; !ok {
+			sum.Verdicts[k] = "UNKNOWN" // no trial fell in it
+		}
+		if sum.Verdicts[k] != "PASS" {
+			bad = append(bad, k+"="+sum.Verdicts[k])
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("p10: real windows not PASS: %s (min %d trials each)", strings.Join(bad, " "), minPer)
+	}
 	return nil
 }

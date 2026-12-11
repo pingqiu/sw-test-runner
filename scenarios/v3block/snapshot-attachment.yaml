@@ -30,7 +30,7 @@
 #     -env work=/root/sd-run scenarios/v3block/snapshot-attachment.yaml
 
 name: v3block-snapshot-attachment
-timeout: 120m
+timeout: 150m
 always_timeout: 10m
 
 env:
@@ -43,7 +43,7 @@ env:
   weed: ""
   work: "/root/sd-run"
   size_bytes: "17179869184"
-  spares: "64"         # (d) on every trial + (c) samples + the selftest's two: 50 + 10 + 2
+  spares: "80"         # (d) on every trial + (c) samples + the selftest's two: 60 + 12 + 2
   base_port: "20000"
   weed_master_port: "19333"
   weed_volume_port: "19380"
@@ -56,7 +56,7 @@ env:
   mem_bytes: "67108864"
   p10_skip: "false"
   p10_trials: "10"
-  p10_windows: "1,2,3,4,5"
+  p10_windows: "1,2,3,4,5,6"   # 6: a kill after the record is seen (the lost-snapshot check)
   p10_min_per_window: "5"   # a real window with fewer trials is UNKNOWN
   p8_count: "10"
   p8_mem_skip: "true"
@@ -199,7 +199,7 @@ phases:
     actions:
       - action: v3_vs_snapattach
         node: host
-        timeout: 70m
+        timeout: 90m
         save_as: p10
         mode: p10
         skip: "{{ p10_skip }}"

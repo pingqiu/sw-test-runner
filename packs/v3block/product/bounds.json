@@ -5331,7 +5331,7 @@
   },
   {
     "id": "snapshot-attachment.yaml: p10[0] v3_vs_snapattach timeout",
-    "value": "70m",
+    "value": "90m",
     "basis": "unmeasured"
   },
   {
@@ -5416,7 +5416,7 @@
   },
   {
     "id": "snapshot-attachment.yaml: timeout",
-    "value": "120m",
+    "value": "150m",
     "basis": "unmeasured"
   },
   {
@@ -5452,6 +5452,11 @@
   {
     "id": "test_stamped_writer.py: timeout= env=env, capture_output=True, timeout=30)",
     "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial 300 * time.Second",
+    "value": "5m0s",
     "basis": "unmeasured"
   }
 ]
