@@ -580,9 +580,8 @@ func (r *sdRun) restart() error {
 
 // restoreVerify restores snapshot name into the next spare, attaches it,
 // verifies its working set against expect, and stops the spare.
-func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (sdVerify, int, int, error) {
-	var v sdVerify
-	size, err := r.expectSize(expect)
+func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (v sdVerify, size, lba int, err error) {
+	size, err = r.expectSize(expect)
 	if err != nil {
 		return v, 0, -1, err
 	}
@@ -611,7 +610,14 @@ func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (sdVerify, int,
 	}
 	t.LayoutID = a.LayoutID
 	o := r.s.attach(r.ctx, r.node, t, 0, 90*time.Second)
-	defer r.stopSpare(t)
+	// The target depends on the snapshot: release it (holder stopped, volume
+	// deleted), or the snapshot can never be deleted. A failed release fails
+	// the restore.
+	defer func() {
+		if rerr := r.releaseTarget(t); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
 	if o.Result != "ok" {
 		return v, size, -1, fmt.Errorf("attach %s: %s %s", t.Name, o.Result, o.Detail)
 	}
@@ -619,7 +625,7 @@ func (r *sdRun) restoreVerify(name, expect string, corrupt bool) (sdVerify, int,
 	if why != "" {
 		return v, size, -1, errors.New(why)
 	}
-	lba := -1
+	lba = -1
 	if corrupt { // the selftest: one block of the expected set overwritten
 		if lba, err = r.firstExpected(expect); err != nil {
 			return v, size, -1, err
@@ -648,6 +654,40 @@ func (r *sdRun) firstExpected(expect string) (int, error) {
 	sort.Ints(keys)
 	return keys[0], nil
 }
+
+// releaseTarget ends a restore's target: its NVMe controller disconnected,
+// its holder stopped (the product deletes only a cleanly stopped volume),
+// then the volume deleted through the product's own command. Only an answer
+// that the volume is deleted counts.
+func (r *sdRun) releaseTarget(t *vsVolume) error {
+	ctx, cancel := cleanupCtx(sdReleaseBound)
+	defer cancel()
+	if why := setNvmeDisconnect(ctx, r.node, t.NQN); why != "" {
+		return fmt.Errorf("release %s: %s", t.Name, why)
+	}
+	if t.PID != "" {
+		if why := stopOwned(ctx, r.node, t.PID, t.PIDStart, 15*time.Second); why != "" {
+			return fmt.Errorf("release %s: %s", t.Name, why)
+		}
+	}
+	cmd := fmt.Sprintf("%s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --request-id %s --timeout 120s",
+		shellQuote(r.s.cli()), shellQuote(t.Name), shellQuote(r.s.Master), shellQuote(r.s.Filer), shellQuote("delete-"+t.Name))
+	out, stderr, code, err := r.node.Run(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("release %s: %w", t.Name, err)
+	}
+	var res struct {
+		State string `json:"state"`
+	}
+	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(out)), &res) != nil || res.State != "deleted" {
+		return fmt.Errorf("release %s: volume-delete exit %d: %s", t.Name, code, setFirstLine(strings.TrimSpace(out+" "+stderr)))
+	}
+	return nil
+}
+
+// sdReleaseBound bounds one target's release: the disconnect, TERM then KILL
+// (15 s + 10 s), and one volume-delete (its own 120 s sweep bound).
+const sdReleaseBound = 180 * time.Second
 
 func (r *sdRun) stopSpare(t *vsVolume) {
 	ctx, cancel := cleanupCtx(90 * time.Second)
