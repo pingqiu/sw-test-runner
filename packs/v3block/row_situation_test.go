@@ -89,4 +89,16 @@ func TestRowSituationRedControls(t *testing.T) {
 	if p := panics(func() { m.row(op("v3_op_snapshot_delete", "g3", "name", "g3-s1"), "snapdel.free") }); p == nil {
 		t.Error("a delete inside the pending-intent window routed to snapdel.free: no panic")
 	}
+	// A moved, free volume is delete.free only once the lease the move
+	// issued is seen lapsed (TestMovedVolumeDeleteWaitsForTheLeaseLapse).
+	m = situationModel(t)
+	v := m.vols["g4"]
+	v.state, v.leaseLapsed = stMoved, false
+	if p := panics(func() { m.row(op("v3_op_delete", "g4"), "delete.free") }); p == nil {
+		t.Error("a moved volume with its lease not seen lapsed routed to delete.free: no panic")
+	}
+	v.leaseLapsed = true
+	if p := panics(func() { m.row(op("v3_op_delete", "g4"), "delete.free") }); p != nil {
+		t.Errorf("a moved volume with its lease seen lapsed under delete.free: %v", p)
+	}
 }
