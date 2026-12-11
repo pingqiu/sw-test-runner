@@ -395,25 +395,27 @@ func TestSnapshotChurnRateFactorDoublesTheRate(t *testing.T) {
 // to back: the peak is exactly inflight (reached, never exceeded), and
 // nothing is shed.
 func TestSnapshotChurnClosedLoopNeverExceedsInflight(t *testing.T) {
-	for _, n := range []int{1, 3} {
-		f := &churnFake{latency: 10 * time.Millisecond}
-		actx, p := churnCtx(t, f)
-		if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1 tgt", "duration": "400ms", "inflight": strconv.Itoa(n)}); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		for _, n := range []int{1, 3} {
+			f := &churnFake{latency: 10 * time.Millisecond}
+			actx, p := churnCtx(t, f)
+			if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1 tgt", "duration": "180ms", "inflight": strconv.Itoa(n)}); err != nil {
+				t.Fatal(err)
+			}
+			_ = actx.History.Close()
+			if peak := f.peak.Load(); int(peak) != n {
+				t.Errorf("inflight %d: peak in flight %d", n, peak)
+			}
+			s := churnSummaries(t, p)[0]
+			if s["mode"] != "inflight" || churnNum(t, s, "inflight") != float64(n) || churnNum(t, s, "shed") != 0 || s["target_rate"] != nil {
+				t.Errorf("inflight %d: summary %v", n, s)
+			}
+			// Back to back: about duration / latency operations per slot.
+			if st := churnNum(t, s, "started"); st < float64(n)*15 {
+				t.Errorf("inflight %d: only %v operations in 180 ms at 10 ms each", n, st)
+			}
 		}
-		_ = actx.History.Close()
-		if peak := f.peak.Load(); int(peak) != n {
-			t.Errorf("inflight %d: peak in flight %d", n, peak)
-		}
-		s := churnSummaries(t, p)[0]
-		if s["mode"] != "inflight" || churnNum(t, s, "inflight") != float64(n) || churnNum(t, s, "shed") != 0 || s["target_rate"] != nil {
-			t.Errorf("inflight %d: summary %v", n, s)
-		}
-		// Back to back: about duration / latency operations per slot.
-		if st := churnNum(t, s, "started"); st < float64(n)*15 {
-			t.Errorf("inflight %d: only %v operations in 400 ms at 10 ms each", n, st)
-		}
-	}
+	})
 }
 
 // When the in-flight cap blocks an operation's start at its time, it is
@@ -507,54 +509,56 @@ func TestSnapshotChurnDeletesOnlyOkCreates(t *testing.T) {
 // answered busy BUSY_BUDGET (3) times; then it is left and counted as
 // delete_budget_spent. Any other answer is not re-issued.
 func TestSnapshotChurnReissuesABusyDeleteWithinTheBudget(t *testing.T) {
-	f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
-		if verb != "snapshot_delete" {
-			return tr.OutcomeOK, ""
-		}
-		switch {
-		case strings.HasSuffix(name, "-1"): // two busy, then ok
-			if n <= 2 {
-				return tr.OutcomeUnknown, []string{"layout_busy", "queue_full"}[n-1]
+	synctest.Test(t, func(t *testing.T) {
+		f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+			if verb != "snapshot_delete" {
+				return tr.OutcomeOK, ""
 			}
-		case strings.HasSuffix(name, "-2"): // busy forever: the budget spends
-			return tr.OutcomeUnknown, "layout_busy"
-		case strings.HasSuffix(name, "-3"): // untyped: never re-issued
-			return tr.OutcomeUnknown, ""
+			switch {
+			case strings.HasSuffix(name, "-1"): // two busy, then ok
+				if n <= 2 {
+					return tr.OutcomeUnknown, []string{"layout_busy", "queue_full"}[n-1]
+				}
+			case strings.HasSuffix(name, "-2"): // busy forever: the budget spends
+				return tr.OutcomeUnknown, "layout_busy"
+			case strings.HasSuffix(name, "-3"): // untyped: never re-issued
+				return tr.OutcomeUnknown, ""
+			}
+			return tr.OutcomeOK, ""
+		}}
+		actx, p := churnCtx(t, f)
+		if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1", "duration": "22ms", "inflight": "1"}); err != nil {
+			t.Fatal(err)
 		}
-		return tr.OutcomeOK, ""
-	}}
-	actx, p := churnCtx(t, f)
-	if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1", "duration": "200ms", "inflight": "1"}); err != nil {
-		t.Fatal(err)
-	}
-	_ = actx.History.Close()
-	per := map[string][]string{}
-	var delOrder []string
-	for _, o := range churnOps(t, p) {
-		if o.inv.Verb == "snapshot_delete" {
-			n := nameOf(o.inv)
-			suffix := n[strings.LastIndex(n, "-"):]
-			per[suffix] = append(per[suffix], codeOfRec(o.comp)+"|"+o.comp.Outcome)
-			delOrder = append(delOrder, suffix)
+		_ = actx.History.Close()
+		per := map[string][]string{}
+		var delOrder []string
+		for _, o := range churnOps(t, p) {
+			if o.inv.Verb == "snapshot_delete" {
+				n := nameOf(o.inv)
+				suffix := n[strings.LastIndex(n, "-"):]
+				per[suffix] = append(per[suffix], codeOfRec(o.comp)+"|"+o.comp.Outcome)
+				delOrder = append(delOrder, suffix)
+			}
 		}
-	}
-	if got := strings.Join(per["-1"], " "); got != "layout_busy|unknown queue_full|unknown |ok" {
-		t.Errorf("deletes of #1: %s", got)
-	}
-	if got := len(per["-2"]); got != churnBusyBudget {
-		t.Errorf("deletes of #2 (always busy): %d, want the budget %d", got, churnBusyBudget)
-	}
-	if got := len(per["-3"]); got != 1 {
-		t.Errorf("deletes of #3 (untyped unknown): %d, want 1", got)
-	}
-	// The judge's rule: after a busy answer the volume's next delete names the same snapshot.
-	if len(delOrder) < 7 || strings.Join(delOrder[:7], " ") != "-1 -1 -1 -2 -2 -2 -3" {
-		t.Fatalf("delete order %v: a busy delete not re-issued next", delOrder)
-	}
-	s := churnSummaries(t, p)[0]
-	if churnNum(t, s, "delete_budget_spent") != 1 {
-		t.Errorf("delete_budget_spent %v, want 1", s["delete_budget_spent"])
-	}
+		if got := strings.Join(per["-1"], " "); got != "layout_busy|unknown queue_full|unknown |ok" {
+			t.Errorf("deletes of #1: %s", got)
+		}
+		if got := len(per["-2"]); got != churnBusyBudget {
+			t.Errorf("deletes of #2 (always busy): %d, want the budget %d", got, churnBusyBudget)
+		}
+		if got := len(per["-3"]); got != 1 {
+			t.Errorf("deletes of #3 (untyped unknown): %d, want 1", got)
+		}
+		// The judge's rule: after a busy answer the volume's next delete names the same snapshot.
+		if len(delOrder) < 7 || strings.Join(delOrder[:7], " ") != "-1 -1 -1 -2 -2 -2 -3" {
+			t.Fatalf("delete order %v: a busy delete not re-issued next", delOrder)
+		}
+		s := churnSummaries(t, p)[0]
+		if churnNum(t, s, "delete_budget_spent") != 1 {
+			t.Errorf("delete_budget_spent %v, want 1", s["delete_budget_spent"])
+		}
+	})
 }
 
 // busy_clear_s_max is the storm's REFUSALS measure on the typed codes: per
@@ -563,117 +567,122 @@ func TestSnapshotChurnReissuesABusyDeleteWithinTheBudget(t *testing.T) {
 // any other answer ending the run; the longest run, in seconds, computed
 // from the history's own records. With no busy answer it is 0.
 func TestSnapshotChurnBusyClearFromTheHistory(t *testing.T) {
-	script := func(verb, name string, n int) (string, string) {
-		if verb == "snapshot_delete" && strings.HasSuffix(name, "-1") && n <= 2 {
-			return tr.OutcomeUnknown, "layout_busy"
+	synctest.Test(t, func(t *testing.T) {
+		script := func(verb, name string, n int) (string, string) {
+			if verb == "snapshot_delete" && strings.HasSuffix(name, "-1") && n <= 2 {
+				return tr.OutcomeUnknown, "layout_busy"
+			}
+			if verb == "snapshot_delete" && strings.HasSuffix(name, "-3") && n == 1 {
+				return tr.OutcomeUnknown, "queue_full"
+			}
+			return tr.OutcomeOK, ""
 		}
-		if verb == "snapshot_delete" && strings.HasSuffix(name, "-3") && n == 1 {
-			return tr.OutcomeUnknown, "queue_full"
-		}
-		return tr.OutcomeOK, ""
-	}
-	for _, c := range []struct {
-		name   string
-		answer func(string, string, int) (string, string)
-	}{{"scripted", script}, {"no busy", nil}} {
-		f := &churnFake{latency: 15 * time.Millisecond, answer: c.answer}
-		actx, p := churnCtx(t, f)
-		if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1", "duration": "250ms", "inflight": "1"}); err != nil {
-			t.Fatal(err)
-		}
-		_ = actx.History.Close()
-		ops := churnOps(t, p)
-		sort.Slice(ops, func(i, j int) bool { return ops[i].inv.MonoNs < ops[j].inv.MonoNs })
-		var want, start int64
-		in := false
-		for _, o := range ops {
-			if o.comp != nil && (codeOfRec(o.comp) == "layout_busy" || codeOfRec(o.comp) == "queue_full") {
-				if !in {
-					start, in = o.inv.MonoNs, true
+		for _, c := range []struct {
+			name   string
+			answer func(string, string, int) (string, string)
+		}{{"scripted", script}, {"no busy", nil}} {
+			f := &churnFake{latency: 15 * time.Millisecond, answer: c.answer}
+			actx, p := churnCtx(t, f)
+			if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1", "duration": "250ms", "inflight": "1"}); err != nil {
+				t.Fatal(err)
+			}
+			_ = actx.History.Close()
+			ops := churnOps(t, p)
+			sort.Slice(ops, func(i, j int) bool { return ops[i].inv.MonoNs < ops[j].inv.MonoNs })
+			var want, start int64
+			in := false
+			for _, o := range ops {
+				if o.comp != nil && (codeOfRec(o.comp) == "layout_busy" || codeOfRec(o.comp) == "queue_full") {
+					if !in {
+						start, in = o.inv.MonoNs, true
+					}
+					if d := o.comp.MonoNs - start; d > want {
+						want = d
+					}
+				} else {
+					in = false
 				}
-				if d := o.comp.MonoNs - start; d > want {
-					want = d
-				}
-			} else {
-				in = false
+			}
+			got := churnNum(t, churnSummaries(t, p)[0], "busy_clear_s_max")
+			if math.Abs(got-float64(want)/1e9) > 1e-6 {
+				t.Errorf("%s: busy_clear_s_max %v, the history's %v", c.name, got, float64(want)/1e9)
+			}
+			if c.answer == nil && got != 0 {
+				t.Errorf("no busy answer: busy_clear_s_max %v", got)
+			}
+			if c.answer != nil && got < 0.025 {
+				t.Errorf("two busy answers of 15 ms each: busy_clear_s_max %v", got)
 			}
 		}
-		got := churnNum(t, churnSummaries(t, p)[0], "busy_clear_s_max")
-		if math.Abs(got-float64(want)/1e9) > 1e-6 {
-			t.Errorf("%s: busy_clear_s_max %v, the history's %v", c.name, got, float64(want)/1e9)
-		}
-		if c.answer == nil && got != 0 {
-			t.Errorf("no busy answer: busy_clear_s_max %v", got)
-		}
-		if c.answer != nil && got < 0.025 {
-			t.Errorf("two busy answers of 15 ms each: busy_clear_s_max %v", got)
-		}
-	}
+	})
 }
 
 // One load_summary per run with every field the scenario and the judge's
 // readers need; by_outcome counts each completion by verb and outcome (and
 // code), and they add up to completed.
 func TestSnapshotChurnSummaryFields(t *testing.T) {
-	f := &churnFake{latency: 3 * time.Millisecond, answer: func(verb, name string, n int) (string, string) {
-		if verb == "snapshot" && strings.HasSuffix(name, "0") {
-			return tr.OutcomeRefused, "snapshot_limit"
+	synctest.Test(t, func(t *testing.T) {
+		const duration = 70 * time.Millisecond
+		f := &churnFake{latency: 3 * time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+			if verb == "snapshot" && strings.HasSuffix(name, "0") {
+				return tr.OutcomeRefused, "snapshot_limit"
+			}
+			return tr.OutcomeOK, ""
+		}}
+		actx, p := churnCtx(t, f)
+		if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1 tgt", "duration": duration.String(), "inflight": "1"}); err != nil {
+			t.Fatal(err)
 		}
-		return tr.OutcomeOK, ""
-	}}
-	actx, p := churnCtx(t, f)
-	if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1 tgt", "duration": "300ms", "inflight": "1"}); err != nil {
-		t.Fatal(err)
-	}
-	_ = actx.History.Close()
-	s := churnSummaries(t, p)[0]
-	for _, k := range []string{"step", "mode", "target_rate", "achieved_rate", "started", "completed", "by_outcome", "shed", "busy_clear_s_max",
-		"delete_budget_spent", "volumes", "duration_seconds", "name_prefix"} {
-		if _, ok := s[k]; !ok {
-			t.Errorf("load_summary has no %s: %v", k, s)
+		_ = actx.History.Close()
+		s := churnSummaries(t, p)[0]
+		for _, k := range []string{"step", "mode", "target_rate", "achieved_rate", "started", "completed", "by_outcome", "shed", "busy_clear_s_max",
+			"delete_budget_spent", "volumes", "duration_seconds", "name_prefix"} {
+			if _, ok := s[k]; !ok {
+				t.Errorf("load_summary has no %s: %v", k, s)
+			}
 		}
-	}
-	if s["step"] != "baseline" {
-		t.Errorf("step %v", s["step"])
-	}
-	if vs, _ := s["volumes"].([]any); len(vs) != 2 {
-		t.Errorf("volumes %v", s["volumes"])
-	}
-	by, ok := s["by_outcome"].(map[string]any)
-	if !ok {
-		t.Fatalf("by_outcome %#v", s["by_outcome"])
-	}
-	want := map[string]map[string]float64{}
-	completed := 0.0
-	for _, o := range churnOps(t, p) {
-		if o.comp == nil {
-			continue
+		if s["step"] != "baseline" {
+			t.Errorf("step %v", s["step"])
 		}
-		k := o.comp.Outcome
-		if c := codeOfRec(o.comp); c != "" {
-			k += "/" + c
+		if vs, _ := s["volumes"].([]any); len(vs) != 2 {
+			t.Errorf("volumes %v", s["volumes"])
 		}
-		if want[o.inv.Verb] == nil {
-			want[o.inv.Verb] = map[string]float64{}
+		by, ok := s["by_outcome"].(map[string]any)
+		if !ok {
+			t.Fatalf("by_outcome %#v", s["by_outcome"])
 		}
-		want[o.inv.Verb][k]++
-		completed++
-	}
-	if want["snapshot"]["refused/snapshot_limit"] == 0 {
-		t.Fatal("the seeded snapshot_limit answers did not happen")
-	}
-	if fmt.Sprint(by) != fmt.Sprint(map[string]any{"snapshot": churnAny(want["snapshot"]), "snapshot_delete": churnAny(want["snapshot_delete"])}) {
-		t.Errorf("by_outcome %v, the history's %v", by, want)
-	}
-	if churnNum(t, s, "completed") != completed {
-		t.Errorf("completed %v, the history's %v", s["completed"], completed)
-	}
-	if d := churnNum(t, s, "duration_seconds"); d != 0.3 {
-		t.Errorf("duration_seconds %v", d)
-	}
-	if a := churnNum(t, s, "achieved_rate"); math.Abs(a-completed/0.3) > 1e-3 {
-		t.Errorf("achieved_rate %v, want completed / duration %v", a, completed/0.3)
-	}
+		want := map[string]map[string]float64{}
+		completed := 0.0
+		for _, o := range churnOps(t, p) {
+			if o.comp == nil {
+				continue
+			}
+			k := o.comp.Outcome
+			if c := codeOfRec(o.comp); c != "" {
+				k += "/" + c
+			}
+			if want[o.inv.Verb] == nil {
+				want[o.inv.Verb] = map[string]float64{}
+			}
+			want[o.inv.Verb][k]++
+			completed++
+		}
+		if want["snapshot"]["refused/snapshot_limit"] == 0 {
+			t.Fatal("the seeded snapshot_limit answers did not happen")
+		}
+		if fmt.Sprint(by) != fmt.Sprint(map[string]any{"snapshot": churnAny(want["snapshot"]), "snapshot_delete": churnAny(want["snapshot_delete"])}) {
+			t.Errorf("by_outcome %v, the history's %v", by, want)
+		}
+		if churnNum(t, s, "completed") != completed {
+			t.Errorf("completed %v, the history's %v", s["completed"], completed)
+		}
+		if d := churnNum(t, s, "duration_seconds"); d != duration.Seconds() {
+			t.Errorf("duration_seconds %v", d)
+		}
+		if a := churnNum(t, s, "achieved_rate"); math.Abs(a-completed/duration.Seconds()) > 1e-3 {
+			t.Errorf("achieved_rate %v, want completed / duration %v", a, completed/duration.Seconds())
+		}
+	})
 }
 
 func churnAny(m map[string]float64) map[string]any {
