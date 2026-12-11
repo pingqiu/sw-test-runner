@@ -1658,6 +1658,42 @@ class V2Composed(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.judge(load_volume='sv')
 
+    def test_green_the_load_volumes_outcomes_are_tallied(self):
+        r = self.run_()
+        self.load(r)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['load_volume_outcomes'],
+                         {'create': {'ok': 1}, 'write': {'ok': 1}, 'cut': {'ok': 1}}, v['conditions']['V2'])
+
+    def test_red_a_refused_cut_on_the_load_volume_is_unknown(self):
+        r = self.run_()
+        self.load(r)
+        r.op('cut', 'ld', {}, 'refused', {'code': 'layout_busy', 'detail': 'busy'}, 800, opname='HolderInterface.Cut', row=None,
+             generated=False)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('the load volume ld', text(v))
+        self.assertIn('refused code layout_busy', text(v))
+        self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['cut'], {'ok': 1, 'refused layout_busy': 1})
+
+    def test_red_an_uncoded_write_error_on_the_load_volume_is_unknown(self):
+        r = self.run_()
+        self.load(r)
+        r.op('write', 'ld', {'lba': 2}, 'unknown', {'detail': 'timeout after 30s'}, 800, row=None, generated=False)
+        v = r.judge(load_volume='ld', untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('the load volume ld', text(v))
+
+    def test_a_declared_environmental_code_on_the_load_volume_is_counted_not_a_reason(self):
+        # write.attached lists remote_full as its environment's: a full store.
+        r = self.run_()
+        self.load(r)
+        r.op('write', 'ld', {'lba': 2}, 'refused', {'code': 'remote_full', 'detail': 'full'}, 800, row=None, generated=False)
+        v = r.judge(load_volume='ld')
+        self.assertNotIn('the load volume ld', text(v))
+        self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['write'], {'ok': 1, 'refused remote_full': 1})
+
     def test_cli_load_volume(self):
         r = self.run_()
         self.load(r)
