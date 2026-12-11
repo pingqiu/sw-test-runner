@@ -868,8 +868,14 @@ func TestGeneratorShadowFollowsTheDocumentedRefusals(t *testing.T) {
 	if has(g.ordinary(), "v3_op_attach", "g1", "") {
 		t.Error("moved back: an attach proposed on the earlier root")
 	}
+	// Its delete waits for the lease the move issued to lapse
+	// (TestMovedVolumeDeleteWaitsForTheLeaseLapse).
+	if has(g.ordinary(), "v3_op_delete", "g1", "") {
+		t.Error("a moved volume is deleted before its lease is seen expired")
+	}
+	g.m.Observed(leaseRec("g1", "expired"))
 	if !has(g.ordinary(), "v3_op_delete", "g1", "") {
-		t.Error("a moved volume is not deleted")
+		t.Error("a moved volume with its lease seen expired is not deleted")
 	}
 	for _, c := range append(g.negatives(), g.ordinary()...) {
 		if c.op.Action == "v3_op_attach" {
