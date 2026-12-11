@@ -108,6 +108,8 @@ type sdRun struct {
 	v    *vsVolume
 	st   *sdState
 	dev  string
+	// restarted: the holder started again since its last cut.
+	restarted bool
 }
 
 func v3VsSnapattach(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -819,6 +821,10 @@ func leaseRefusal(code int, out string) (kind string, until time.Time, ok bool) 
 	return kind, t, true
 }
 
+// sdCleanBound is how long (e) waits for att/ to hold the named objects alone
+// after its delete.
+var sdCleanBound = 120 * time.Second
+
 // sdHeadSnapshots is the named snapshots one HEAD holds (the product's
 // layout.MaxSnapshots); S0 is one of them for the whole run.
 const sdHeadSnapshots = 10
@@ -961,6 +967,10 @@ type sdE struct {
 	Missing  []string `json:"missing_names,omitempty"`
 	Cleaned  bool     `json:"cleaning_ran"`
 	WaitedMs int      `json:"waited_ms"`
+	// Cut is the cut (e) made the restarted holder take before its delete,
+	// as the product answered it; CleanSession the cleaning seen afterwards.
+	Cut          string `json:"cut,omitempty"`
+	CleanSession string `json:"cleaning_session,omitempty"`
 }
 
 // orphans is the objects att/ holds beyond the named attached snapshots.
@@ -995,7 +1005,7 @@ func (r *sdRun) checkE(expected map[string]bool, cleanName string, clean bool) (
 		}
 		e.Cleaned = true
 		start := time.Now()
-		for end := start.Add(120 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		for end := start.Add(sdCleanBound); ; time.Sleep(500 * time.Millisecond) {
 			if err := census(); err != nil {
 				return e, err
 			}

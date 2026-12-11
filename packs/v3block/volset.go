@@ -54,6 +54,7 @@ type vsVolume struct {
 	Expect   map[string][]string `json:"expect,omitempty"`  // lba -> the sha256 values the block may hold
 	Deleted  map[string]bool     `json:"deleted,omitempty"` // snapshots deleted by an earlier step
 	Moved    bool                `json:"moved,omitempty"`
+	Log      string              `json:"log,omitempty"` // the running holder's log (attach)
 }
 
 // vsSet is the set and the configuration every action shares.
