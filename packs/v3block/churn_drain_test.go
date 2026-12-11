@@ -278,105 +278,110 @@ func TestSnapshotChurnDrainSettlesAbsentNamesFromListing(t *testing.T) {
 }
 
 func TestSnapshotChurnDrainDeletesTheLeftovers(t *testing.T) {
-	var draining atomic.Bool
-	var firstV1, firstTgt atomic.Value
-	firstV1.Store("")
-	firstTgt.Store("")
-	f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
-		if verb != "snapshot_delete" {
-			return tr.OutcomeOK, ""
-		}
-		if !draining.Load() {
-			return tr.OutcomeUnknown, "" // the load leaves every snapshot behind
-		}
-		switch name {
-		case firstV1.Load().(string): // the load's call was n 1: busy twice in the drain, then ok
-			if n <= 3 {
-				return tr.OutcomeUnknown, "layout_busy"
+	synctest.Test(t, func(t *testing.T) {
+		var draining atomic.Bool
+		var firstV1, firstTgt atomic.Value
+		firstV1.Store("")
+		firstTgt.Store("")
+		f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+			if verb != "snapshot_delete" {
+				return tr.OutcomeOK, ""
 			}
-		case firstTgt.Load().(string): // busy forever: the budget spends
-			return tr.OutcomeUnknown, "queue_full"
+			if !draining.Load() {
+				return tr.OutcomeUnknown, "" // the load leaves every snapshot behind
+			}
+			switch name {
+			case firstV1.Load().(string): // the load's call was n 1: busy twice in the drain, then ok
+				if n <= 3 {
+					return tr.OutcomeUnknown, "layout_busy"
+				}
+			case firstTgt.Load().(string): // busy forever: the budget spends
+				return tr.OutcomeUnknown, "queue_full"
+			}
+			return tr.OutcomeOK, ""
+		}}
+		actx, p := churnCtx(t, f)
+		defer actx.History.Close()
+		if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "20ms", "inflight": "1"}); err != nil {
+			t.Fatal(err)
 		}
-		return tr.OutcomeOK, ""
-	}}
-	actx, p := churnCtx(t, f)
-	if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "150ms", "inflight": "1"}); err != nil {
-		t.Fatal(err)
-	}
-	// The load's leftovers per volume, in creation order.
-	left := map[string][]string{}
-	for _, o := range churnOpsLive(t, actx, p) {
-		if o.inv.Verb == "snapshot" && o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
-			left[o.inv.Volume] = append(left[o.inv.Volume], nameOf(o.inv))
+		// The load's leftovers per volume, in creation order.
+		left := map[string][]string{}
+		for _, o := range churnOpsLive(t, actx, p) {
+			if o.inv.Verb == "snapshot" && o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
+				left[o.inv.Volume] = append(left[o.inv.Volume], nameOf(o.inv))
+			}
 		}
-	}
-	if len(left["v1"]) < 2 || len(left["tgt"]) < 2 {
-		t.Fatalf("leftovers %v: the load made too few", left)
-	}
-	firstV1.Store(left["v1"][0])
-	firstTgt.Store(left["tgt"][0])
-	draining.Store(true)
-	anchor := actx.History.NextSeq()
-	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_step", Result: map[string]any{"step": "1x", "edge": "stop"}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "1x", "volumes": "v1 tgt"}); err != nil {
-		t.Fatal(err)
-	}
-	_ = actx.History.Close()
-	ops := churnOps(t, p)
-	okDeleted := map[string][]string{}
-	var tgtFirst []string
-	for _, o := range ops {
-		if o.inv.Seq <= anchor {
-			continue
+		if len(left["v1"]) < 2 || len(left["tgt"]) < 2 {
+			t.Fatalf("leftovers %v: the load made too few", left)
 		}
-		if o.inv.Verb == "snapshot" {
-			t.Fatalf("a create in the drain of volumes with leftovers: %+v", o.inv)
+		firstV1.Store(left["v1"][0])
+		firstTgt.Store(left["tgt"][0])
+		draining.Store(true)
+		anchor := actx.History.NextSeq()
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_step", Result: map[string]any{"step": "1x", "edge": "stop"}}); err != nil {
+			t.Fatal(err)
 		}
-		if o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
-			okDeleted[o.inv.Volume] = append(okDeleted[o.inv.Volume], nameOf(o.inv))
+		if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "1x", "volumes": "v1 tgt"}); err != nil {
+			t.Fatal(err)
 		}
-		if nameOf(o.inv) == left["tgt"][0] {
-			tgtFirst = append(tgtFirst, codeOfRec(o.comp))
+		if err := actx.History.Close(); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if strings.Join(okDeleted["v1"], " ") != strings.Join(left["v1"], " ") {
-		t.Errorf("v1: deleted ok %v, leftovers %v", okDeleted["v1"], left["v1"])
-	}
-	if strings.Join(okDeleted["tgt"], " ") != strings.Join(left["tgt"][1:], " ") {
-		t.Errorf("tgt: deleted ok %v, leftovers but the spent one %v", okDeleted["tgt"], left["tgt"][1:])
-	}
-	if len(tgtFirst) != churnBusyBudget {
-		t.Errorf("tgt's always-busy leftover: %d deletes, want the budget %d", len(tgtFirst), churnBusyBudget)
-	}
-	if got := intentLikeTheJudge(ops, "v1", anchor); got != "ok" {
-		t.Errorf("v1 as the judge reads it: %s", got)
-	}
-	if got := intentLikeTheJudge(ops, "tgt", anchor); got != "spent" {
-		t.Errorf("tgt as the judge reads it: %s", got)
-	}
-	ds := drainSummaries(t, p)
-	if len(ds) != 1 {
-		t.Fatalf("%d drain_summary records, want 1", len(ds))
-	}
-	s := ds[0]
-	if s["step"] != "1x" || churnNum(t, s, "budget_spent") != 1 {
-		t.Errorf("drain_summary %v", s)
-	}
-	if cf, _ := s["created_for_check"].([]any); len(cf) != 0 {
-		t.Errorf("created_for_check %v, want none", s["created_for_check"])
-	}
-	pv, _ := s["per_volume"].(map[string]any)
-	v1, _ := pv["v1"].(map[string]any)
-	dv1, _ := v1["deletes"].(map[string]any)
-	if dv1["ok"] != float64(len(left["v1"])) || dv1["unknown/layout_busy"] != 2.0 || churnNum(t, v1, "leftovers") != float64(len(left["v1"])) {
-		t.Errorf("per_volume v1 %v", v1)
-	}
-	tg, _ := pv["tgt"].(map[string]any)
-	if dt, _ := tg["deletes"].(map[string]any); dt["unknown/queue_full"] != float64(churnBusyBudget) || churnNum(t, tg, "budget_spent") != 1 {
-		t.Errorf("per_volume tgt %v", tg)
-	}
+		ops := churnOps(t, p)
+		okDeleted := map[string][]string{}
+		var tgtFirst []string
+		for _, o := range ops {
+			if o.inv.Seq <= anchor {
+				continue
+			}
+			if o.inv.Verb == "snapshot" {
+				t.Fatalf("a create in the drain of volumes with leftovers: %+v", o.inv)
+			}
+			if o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
+				okDeleted[o.inv.Volume] = append(okDeleted[o.inv.Volume], nameOf(o.inv))
+			}
+			if nameOf(o.inv) == left["tgt"][0] {
+				tgtFirst = append(tgtFirst, codeOfRec(o.comp))
+			}
+		}
+		if strings.Join(okDeleted["v1"], " ") != strings.Join(left["v1"], " ") {
+			t.Errorf("v1: deleted ok %v, leftovers %v", okDeleted["v1"], left["v1"])
+		}
+		if strings.Join(okDeleted["tgt"], " ") != strings.Join(left["tgt"][1:], " ") {
+			t.Errorf("tgt: deleted ok %v, leftovers but the spent one %v", okDeleted["tgt"], left["tgt"][1:])
+		}
+		if len(tgtFirst) != churnBusyBudget {
+			t.Errorf("tgt's always-busy leftover: %d deletes, want the budget %d", len(tgtFirst), churnBusyBudget)
+		}
+		if got := intentLikeTheJudge(ops, "v1", anchor); got != "ok" {
+			t.Errorf("v1 as the judge reads it: %s", got)
+		}
+		if got := intentLikeTheJudge(ops, "tgt", anchor); got != "spent" {
+			t.Errorf("tgt as the judge reads it: %s", got)
+		}
+		ds := drainSummaries(t, p)
+		if len(ds) != 1 {
+			t.Fatalf("%d drain_summary records, want 1", len(ds))
+		}
+		s := ds[0]
+		if s["step"] != "1x" || churnNum(t, s, "budget_spent") != 1 {
+			t.Errorf("drain_summary %v", s)
+		}
+		if cf, _ := s["created_for_check"].([]any); len(cf) != 0 {
+			t.Errorf("created_for_check %v, want none", s["created_for_check"])
+		}
+		pv, _ := s["per_volume"].(map[string]any)
+		v1, _ := pv["v1"].(map[string]any)
+		dv1, _ := v1["deletes"].(map[string]any)
+		if dv1["ok"] != float64(len(left["v1"])) || dv1["unknown/layout_busy"] != 2.0 || churnNum(t, v1, "leftovers") != float64(len(left["v1"])) {
+			t.Errorf("per_volume v1 %v", v1)
+		}
+		tg, _ := pv["tgt"].(map[string]any)
+		if dt, _ := tg["deletes"].(map[string]any); dt["unknown/queue_full"] != float64(churnBusyBudget) || churnNum(t, tg, "budget_spent") != 1 {
+			t.Errorf("per_volume tgt %v", tg)
+		}
+	})
 }
 
 // churnOpsLive reads the history while it is still open.
