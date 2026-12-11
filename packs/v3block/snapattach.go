@@ -261,7 +261,8 @@ func killAfterDump(killed <-chan sdKill, sent *atomic.Bool, noHandOver bool) (sd
 		return k, true
 	default:
 	}
-	if noHandOver {
+	// a kill whose timer fired is on its way: never hand over after it
+	if noHandOver || sent.Load() {
 		return <-killed, true
 	}
 	return sdKill{}, false
@@ -2363,7 +2364,10 @@ func judge(row *sdRow, f sdFacts, in sdInstants) string {
 	if f.KillErr != "" {
 		return f.KillErr
 	}
-	if row.HandOverErr != "" && !killDuring(in, in.HandStart, in.HandEnd) {
+	// a transport error after a kill that completed before the call is the
+	// kill's doing: a window-1 trial, held to window 1's end state below
+	afterKill := row.HandOverErr != "" && row.HandOverStatus == 0 && !in.KillHi.IsZero() && !in.HandStart.IsZero() && in.KillHi.Before(in.HandStart)
+	if row.HandOverErr != "" && !afterKill && !killDuring(in, in.HandStart, in.HandEnd) {
 		row.Real = "harness-fault"
 		return "hand-over failed while the holder was alive: " + row.HandOverErr
 	}
@@ -2377,6 +2381,9 @@ func judge(row *sdRow, f sdFacts, in sdInstants) string {
 	}
 	if row.Lost = lostSnapshot(in, row.Named); row.Lost {
 		return fmt.Sprintf("(d) %s succeeded before the kill (status seen) and is not listed after the restart", row.Name)
+	}
+	if afterKill && (row.Named || f.ObjPresent) {
+		return fmt.Sprintf("the hand-over never reached the holder (killed before it), yet after the restart named %v, attachment object %v", row.Named, f.ObjPresent)
 	}
 	row.Real = finalClass(row.InstClass, f.ObjPresent, row.Named)
 	if f.BChecked && !row.B.OK {
