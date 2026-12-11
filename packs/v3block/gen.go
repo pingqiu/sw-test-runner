@@ -733,11 +733,13 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 		case stMoved:
 			// Attach only where no earlier local root lies (VL:190-192). A
 			// clean move to a host that never started is deleted without a
-			// seal (VL:486-494).
+			// seal (VL:486-494), once the lease the move issued has lapsed:
+			// the master refuses it "live until" before, as after a stop
+			// (core/authority/workspace.go:485-498).
 			if !v.held[v.host] {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
-			if m.free(v) {
+			if m.free(v) && v.leaseLapsed {
 				add(op("v3_op_delete", n))
 			}
 		case stServing:
@@ -1175,7 +1177,10 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		v.state, v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = stStopped, false, 0, m.drawn
 		m.coverStopped = true
 	case "v3_op_move":
+		// The move issues the new holder's lease (core/authority/
+		// workspace.go:504): a lapse seen before it was the old lease's.
 		v.state, v.host, v.moved = stMoved, 1-v.host, true
+		v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = false, 0, m.drawn
 	case "v3_op_delete":
 		v.state = stDeleted
 		if v.source != "" {
@@ -1342,11 +1347,11 @@ func (m *blockModel) Due() []GenOp {
 		return []GenOp{o}
 	}
 	// The lease horizon is learnt from observations, never from the clock: a
-	// stopped volume whose lease is not seen expired is observed every
-	// leaseObserveEvery drawn operations.
+	// stopped or moved volume whose lease is not seen expired is observed
+	// every leaseObserveEvery drawn operations.
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state == stStopped && !v.leaseLapsed && v.lapseSeenMono == 0 && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
+		if (v.state == stStopped || v.state == stMoved) && !v.leaseLapsed && v.lapseSeenMono == 0 && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
 			return []GenOp{forced(m.Observe(n), "lease")}
 		}
 	}

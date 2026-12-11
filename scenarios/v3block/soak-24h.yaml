@@ -200,12 +200,13 @@ env:
   #   - weed volumes: the store budget in 1024 MB volumes, 433 of the 440
   #     slots;
   budget_weed_volumes: "433"
-  #   - names: 0.0008 a drawn operation: five seeded dry runs lose at most
-  #     56 by the 75000th (the budget test re-runs them at gen_ops); x 72000
-  #     = 57.6, x 1.5 = 86.4, so 87, within the 117 spares (at the measured
+  #   - names: 0.0009 a drawn operation: five seeded dry runs lose at most
+  #     58 by gen_ops (the budget test re-runs them; a moved volume's delete
+  #     waits for its lease lapse, which keeps a few more names out); x 72000
+  #     = 64.8, x 1.5 = 97.2, so 98, within the 117 spares (at the measured
   #     speed 24 h loses at most 40);
-  names_per_op: "0.0008"
-  budget_names: "87"
+  names_per_op: "0.0009"
+  budget_names: "98"
   #   - the work directory (with the store, on the filesystem that holds
   #     work_prefix): the logs, assumed 0.4 GiB an hour (not measured: the
   #     capacity sampler's free bytes measure it in the run), and the
