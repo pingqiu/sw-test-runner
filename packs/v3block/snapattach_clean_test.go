@@ -21,6 +21,7 @@ type cleanHead struct {
 	cutAnswer string
 	cutCode   int
 	never     bool // the holder never cleans
+	logLag    int  // reads of the log that miss the pass after att/ shows it
 }
 
 func (h *cleanHead) node() *routeNode {
@@ -45,6 +46,10 @@ func (h *cleanHead) node() *routeNode {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			if !strings.Contains(cmd, "tail -n +41 ") {
+				return "", 1
+			}
+			if h.cleaned && h.logLag > 0 {
+				h.logLag--
 				return "", 1
 			}
 			if h.cleaned {
@@ -166,5 +171,20 @@ func TestSnapattachECutMustSucceed(t *testing.T) {
 		if indexOf(n.cmds, "/chunk/snapshot/delete") >= 0 {
 			t.Errorf("%s: the delete ran after a failed cut", name)
 		}
+	}
+}
+
+func TestSnapattachEWaitsForTheCleaningLine(t *testing.T) {
+	// att/ is clean before the holder's log reports the pass: (e) still
+	// waits for the pass, so cleaning_ran is never a guess
+	shortClean(t, 5*time.Second)
+	h := &cleanHead{logLag: 2}
+	r, _ := cleanRun(h)
+	e, err := r.checkE(map[string]bool{"s0sha": true}, "p10-002", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.OK || !e.Cleaned || e.CleanSession != "c-0123abcd" {
+		t.Errorf("e = %+v; want OK with the pass seen once the log reports it", e)
 	}
 }

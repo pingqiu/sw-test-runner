@@ -506,6 +506,7 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Checked: checked, Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
 	v.PID, v.PIDStart = pid, ownedStart(ctx, node, pid)
+	v.Log = logPath
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
