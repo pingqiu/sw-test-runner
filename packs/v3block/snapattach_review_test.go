@@ -176,3 +176,50 @@ func TestSnapattachP10SummaryCountsIdleWaits(t *testing.T) {
 		t.Error("the p10 csv does not carry idle_ms")
 	}
 }
+
+// Deleting a restore target does not take it out of its source snapshot's
+// dependents: the product keeps it there (a real run: still listed 65 s after
+// volume-delete answered deleted) until the operator's remove-dependent,
+// ops chunk release --source --target, runs. releaseTarget runs it after the
+// delete, in the run's store, and counts only an answer of state released.
+func TestSnapattachReleaseRemovesTheDependent(t *testing.T) {
+	answer := func(out string, code int) func(string) (string, int) {
+		return func(string) (string, int) { return out, code }
+	}
+	for name, c := range map[string]struct {
+		release func(string) (string, int)
+		ok      bool
+	}{
+		"released":     {answer(`{"source":"v1-0a","state":"released","target":"vr001-0b"}`, 0), true},
+		"not released": {answer(`{"source":"v1-0a","state":"pending","target":"vr001-0b"}`, 0), false},
+		"refused":      {answer(`{"code":"not_admitted","message":"target still names the source"}`, 1), false},
+		"no answer":    {answer("", 0), false},
+	} {
+		n := &routeNode{routes: []route{
+			{" ops chunk volume-delete ", answer(`{"volume":"vr001-0b","state":"deleted"}`, 0)},
+			{" ops chunk release ", c.release},
+		}}
+		err := headroomRun(n).releaseTarget(&vsVolume{Name: "vr001", NQN: "nqn.test:vr001"})
+		if (err == nil) != c.ok {
+			t.Errorf("%s: release %v, want ok=%v", name, err, c.ok)
+		}
+		del, rel := -1, -1
+		for i, cmd := range n.cmds {
+			if strings.Contains(cmd, " ops chunk volume-delete ") {
+				del = i
+			}
+			if strings.Contains(cmd, " ops chunk release ") {
+				rel = i
+				for _, want := range []string{"--source " + shellQuote("v1"), "--target " + shellQuote("vr001"), "--master " + shellQuote("localhost:19400"),
+					"--chunk-filer " + shellQuote("localhost:29388"), "--chunk-path " + shellQuote("/sd-chunks")} {
+					if !strings.Contains(cmd, want) {
+						t.Errorf("%s: release lacks %q: %s", name, want, cmd)
+					}
+				}
+			}
+		}
+		if rel < 0 || rel < del {
+			t.Errorf("%s: volume-delete at %d, release at %d: the release must follow the delete", name, del, rel)
+		}
+	}
+}
