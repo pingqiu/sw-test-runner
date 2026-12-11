@@ -235,3 +235,32 @@ func TestSnapattachDeleteSnapshotNeedsItsDeletedAnswer(t *testing.T) {
 	}
 
 }
+
+// The product's own wire text (its error-family test, the committed
+// reservation's final barrier and the Reserve refusal): the advice carries
+// the cause after the time.
+func TestSnapattachLeaseRefusalReadsTheProductsText(t *testing.T) {
+	const cause = "chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed"
+	at := time.Date(2026, 12, 3, 13, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, out, kind string
+		code            int
+	}{
+		{"final barrier", `{"code":"not_admitted","retryable":true,"message":"retry the same --request-id after 2026-12-03T13:00:00Z: ` + cause + `"}`, "final barrier", 75},
+		{"Reserve", `{"code":"not_admitted","message":"stop the volume first: ` + strings.Replace(cause, "chunkstore: volume delete not admitted", "chunkstore: volume delete not admitted: deletion refused before persistence", 1) + `"}`, "Reserve", 1},
+	} {
+		kind, until, ok := leaseRefusal(c.code, c.out)
+		if !ok || kind != c.kind || !until.Equal(at) {
+			t.Errorf("%s: %q %v %v; want %s at %v", c.name, kind, until, ok, c.kind, at)
+		}
+	}
+	for name, msg := range map[string]string{
+		"barrier, empty cause":      "retry the same --request-id after 2026-12-03T13:00:00Z: ",
+		"barrier, undated cause":    "retry the same --request-id after soon: " + cause,
+		"barrier, words after time": "retry the same --request-id after 2026-12-03T13:00:00Z or later",
+	} {
+		if kind, _, ok := leaseRefusal(75, `{"code":"not_admitted","retryable":true,"message":"`+msg+`"}`); ok {
+			t.Errorf("%s: read as %s", name, kind)
+		}
+	}
+}
