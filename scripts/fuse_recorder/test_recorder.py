@@ -91,6 +91,41 @@ class RehearseScript(unittest.TestCase):
         self.assertIn('version | grep -q "$COMMIT"', body)
         self.assertIn('one kernel, two network namespaces', text)
 
+    @unittest.skipUnless(LINUX, 'runs the judge step with bash')
+    def test_the_judge_step_passes_the_controls_history(self):
+        # the arms the control must show (FC13 overlap, FC15 unseen) need the control's history of the same run
+        with open(os.path.join(HERE, 'rehearse.sh')) as f:
+            text = f.read()
+        judge = text[text.index('step judge\n'):text.index('step finished')]
+        d = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(d, 'runner', 'checkers'))
+            with open(os.path.join(d, 'runner', 'checkers', 'fuse_mounts.py'), 'w') as f:
+                f.write('import sys\nopen(%r, "a").write(" ".join(sys.argv[1:]) + "\\n")\n' % os.path.join(d, 'argv'))
+            for row in ('FC13', 'FC15'):
+                for side in ('out/rec', 'ctl'):
+                    os.makedirs(os.path.join(d, side, row))
+                    with open(os.path.join(d, side, row, 'history.jsonl'), 'w') as f:
+                        f.write('{}\n')
+            os.remove(os.path.join(d, 'ctl', 'FC15', 'history.jsonl'))
+
+            def run(env):
+                if os.path.exists(os.path.join(d, 'argv')):
+                    os.remove(os.path.join(d, 'argv'))
+                script = 'set -euo pipefail\nstep() { :; }\nOUT=%s/out ROWS=FC13,FC15 RUNNER=%s/runner\n%s' % (d, d, judge)
+                p = subprocess.run(['bash', '-c', script], env=dict(os.environ, **env), capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                with open(os.path.join(d, 'argv')) as f:
+                    return f.read().splitlines(), p.stdout
+            argv, out = run({'CONTROL_REC': os.path.join(d, 'ctl')})
+            self.assertTrue(argv[0].endswith('--control %s/ctl/FC13/history.jsonl' % d), argv)
+            self.assertNotIn('--control', argv[1])
+            self.assertIn('FC15: no control history in', out)
+            argv, _ = run({})
+            self.assertFalse(any('--control' in a for a in argv), argv)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_every_namespace_is_deleted_after_its_veth(self):
         # a namespace's teardown is asynchronous: its veth's host end outlives `ip netns del` for a while, and a
         # session started right after the previous one's cleanup failed its `ip link add` with File exists
