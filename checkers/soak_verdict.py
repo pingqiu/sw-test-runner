@@ -406,6 +406,20 @@ UNAVAILABLE_CODE = 'remote_unavailable'
 STALL_CODE = 'cut_stalled'
 REQUEST_ARGS = ('request', 'request_id')
 BOUNDED_ENV = BUSY_CODES + ('remote_full', UNAVAILABLE_CODE, STALL_CODE)
+# A row's rerun_codes: refusals the product's own procedure answers with a
+# rerun of the same request id (a delete refused "live until T" by the lease
+# barrier, core/authority/workspace.go:485-498). Such a refusal is inside
+# only when an ok on the same request id follows and its "live until T" is
+# after the invoke (the harness sent it early: a harness gap, counted); one
+# refused past its own T is a product finding (FAIL).
+LIVE_UNTIL = re.compile(r'live until (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z')
+# A busy snapshot delete answered by a holder in its startup wait stays
+# exempt across a runner kill and restart of that holder when the new holder
+# is in its own startup wait, at most this many times per snapshot delete
+# (volume, snapshot name): each restart starts one more wait; the next
+# answer that spans a restart is judged by the ordinary rule.
+STARTUP_RESTARTS_MAX = 2
+HOLDER_PROCESS = 'blockvolume'
 MASTER_PROCESS = 'blockmaster'
 MASTER_FAULT_VERBS = ('kill', 'restart')
 OUTAGE_ROW = 'fault.outage_write'
@@ -511,6 +525,9 @@ class Reading:
         self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
         self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
+        self.v2_live_until = {}       # invoke seq -> the wall ns of "live until T" in its refusal's detail
+        self.wall_anchors = []        # (mono_ns, wall_ns) pairs the records carry (from_mono_ns, from_wall_ns)
+        self.holder_kills = {}        # volume -> [(kill invoke seq, restart invoke seq or None)] of its holder
         self.master_faults = []       # [start ns, end ns or None, the first invoke's seq] of each master-fault span
         # The restart table's evidence, kept raw and parsed once, strictly, at
         # judgement (ingest_evidence): blockmaster kill/restart invokes, every
@@ -669,8 +686,22 @@ class Reading:
                 self.v2_targets[r.get('seq')] = args['name']
             self.v2_invokes[r.get('seq')] = (t if isinstance(t, int) else None, verb, r.get('volume', ''),
                                              row if isinstance(row, str) and row else None, None)
+        fm, fw = r.get('from_mono_ns'), r.get('from_wall_ns')
+        if type(fm) is int and type(fw) is int:
+            self.wall_anchors.append((fm, fw))
+        if kind == 'invoke' and verb in ('kill', 'restart') and isinstance(args.get('volume'), str) \
+                and str(args.get('process', '')).startswith(HOLDER_PROCESS + ':') and type(r.get('seq')) is int:
+            kills = self.holder_kills.setdefault(args['volume'], [])
+            if verb == 'kill':
+                kills.append([r['seq'], None])
+            elif kills and kills[-1][1] is None:
+                kills[-1][1] = r['seq']
         if kind == 'complete' and r.get('op') and module not in RUNNER_MODULES:
             code = res.get('code')
+            m = LIVE_UNTIL.search(str(res.get('detail', ''))) if r.get('outcome') != 'ok' else None
+            if m:
+                base = datetime.datetime.strptime(m.group(1), '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+                self.v2_live_until[r.get('of')] = int(base.timestamp()) * S + int((m.group(2) or '0').ljust(9, '0'))
             if code == FULL_CODE and isinstance(t, int) and (self.first_full is None or t < self.first_full[0]):
                 self.first_full = (t, r.get('seq'))
             self.v2_completions.append((t if isinstance(t, int) else None, r.get('of'), r.get('seq'), r.get('outcome'),
@@ -960,7 +991,7 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
     return 'fail', ''
 
 
-def busy_startup_wait(records, invoke_seq, complete_seq):
+def busy_startup_wait(records, invoke_seq, complete_seq, kills=(), restarts_left=0):
     """Whether a snapshot delete answered layout_busy was answered by a holder
     in its startup wait (the architect's form, sec. 6): the readable
     observation of the volume just before its invoke and the first readable
@@ -975,7 +1006,16 @@ def busy_startup_wait(records, invoke_seq, complete_seq):
     faf420c1); a delete asks for a pass for 30 s, then answers busy
     (core/host/volume/chunk_control.go:1183-1209); the slot stays taken until
     a pass retires the intent (catalog_snapshot_delete_intent.go:38-40). Such
-    an answer is inside with no time bound and no answer cap."""
+    an answer is inside with no time bound and no answer cap.
+
+    Across a holder restart: when the observation after names another
+    process, the answer is still in the startup wait if a runner kill of the
+    volume's holder and its restart (kills, the volume's (kill seq, restart
+    seq) pairs) lie between the invoke and that observation, the new holder
+    is in its own startup wait (no cut attempt, dirty chunks, no pass and no
+    list-advance yet), and restarts_left > 0 (STARTUP_RESTARTS_MAX per
+    snapshot delete). Returns 'restart' for such an answer, True for one in
+    a single holder's wait, False otherwise."""
     ops = list(hc.operations(records))
     inv, comp = next(((i, c) for i, c in ops if i['seq'] == invoke_seq), (None, None))
     if inv is None or comp is None or inv['verb'] != 'snapshot_delete' or (comp.get('result') or {}).get('code') != 'layout_busy':
@@ -1010,9 +1050,47 @@ def busy_startup_wait(records, invoke_seq, complete_seq):
     b, a = facts(before), facts(after)
     if b is None or a is None:
         return False
-    if b[0] != a[0] or b[3] != 0 or a[3] != 0 or b[4] <= 0 or a[1] > b[1] or a[2] > b[2]:
+    if b[3] != 0 or a[3] != 0 or b[4] <= 0:
         return False
-    return hc.resolve_unknown(records, ops, inv, comp, (), set())[-1] == 'did not'
+    if b[0] == a[0]:
+        if a[1] > b[1] or a[2] > b[2]:
+            return False
+        got = True
+    else:
+        restarted = any(k > invoke_seq and rs is not None and rs < after['seq'] for k, rs in kills)
+        if not restarted or restarts_left <= 0 or a[4] <= 0 or a[1] != 0 or a[2] != 0:
+            return False
+        got = 'restart'
+    return got if hc.resolve_unknown(records, ops, inv, comp, (), set())[-1] == 'did not' else False
+
+
+def wall_at(rd, t):
+    """The wall ns of mono t from the nearest (mono, wall) anchor at or before
+    it (else the first after it), or None with no anchor."""
+    if t is None or not rd.wall_anchors:
+        return None
+    before = [a for a in rd.wall_anchors if a[0] <= t]
+    m, w = max(before) if before else min(rd.wall_anchors)
+    return w + (t - m)
+
+
+def judge_rerun(rd, of, verb, vol, req, t, it, settles, reruns, why):
+    """A refusal in its row's rerun_codes: inside when an ok on the same request
+    id follows and the refusal's "live until T" is after the invoke (counted
+    a harness gap); a FAIL when no ok follows, when T is not known, or when T
+    is at or before the invoke (refused past its own barrier: a product
+    finding)."""
+    if req is None or t is None or not any(o == 'ok' and t2 is not None and t2 > t for t2, o, _ in settles.get((verb, vol, req), ())):
+        return 'fail', (why + '; ' if why else '') + 'no ok on the same request id after it'
+    until, sent = rd.v2_live_until.get(of), wall_at(rd, it)
+    if until is None or sent is None:
+        return 'fail', (why + '; ' if why else '') + 'its "live until" or the invoke\'s wall time is not recorded'
+    note = '%s %s invoke seq %s: live until %+.1f s after the invoke' % (verb, vol, of, (until - sent) / S)
+    if until > sent:
+        reruns['harness'].append(note)
+        return 'inside', ''
+    reruns['product'].append(note)
+    return 'fail', 'refused past its own "live until" (%s): a product finding' % note
 
 
 def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
@@ -1086,7 +1164,9 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
     fails, stuck, missing = [], [], {}
     busy = {}
     startup_wait = 0
+    startup_restarts = {}  # (volume, name) -> startup-wait answers that spanned a holder restart
     startup_names = {}   # (volume, name) -> a later ok delete of it was seen
+    reruns = {'harness': [], 'product': []}  # rerun_codes refusals followed by an ok on the same request id
     pending = {}  # (volume, verb, target) -> [(line, request)] busy answers inside their bound, credited only when settled
     settles = {}
     for t, of, cseq, outcome, code in rd.v2_completions:
@@ -1107,8 +1187,12 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
         # A busy snapshot delete from a holder in its startup wait (sec. 6) is
         # inside with no time bound and no answer cap: it neither starts nor
         # extends a busy sequence.
+        name = (vol, rd.v2_targets.get(of))
         waiting = (verb == 'snapshot_delete' and code == 'layout_busy'
-                   and busy_startup_wait(rd.v2_volume_records.get(vol, ()), of, cseq))
+                   and busy_startup_wait(rd.v2_volume_records.get(vol, ()), of, cseq, rd.holder_kills.get(vol, ()),
+                                         STARTUP_RESTARTS_MAX - startup_restarts.get(name, 0)))
+        if waiting == 'restart':
+            startup_restarts[name] = startup_restarts.get(name, 0) + 1
         if verb == 'snapshot_delete' and outcome == 'ok' and (vol, rd.v2_targets.get(of)) in startup_names:
             startup_names[(vol, rd.v2_targets.get(of))] = True
         if waiting:
@@ -1158,6 +1242,8 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
             startup_names.setdefault((vol, rd.v2_targets.get(of)), False)
             continue
         got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles)
+        if got == 'fail' and outcome != 'ok' and code in (row.get('rerun_codes') or ()):
+            got, why = judge_rerun(rd, of, verb, vol, req, t, it, settles, reruns, why)
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
@@ -1179,7 +1265,13 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
             stuck.append(line + ': L2 stuck intent: never cleared (the runner re-issues a busy answer at most %d times; '
                          'an exhausted sequence with no clearing answer is not credited as inside)' % BUSY_MAX_ANSWERS)
     out['rows'] = counts
+    out['declared_reruns'] = {k: len(v) for k, v in reruns.items()}
+    if reruns['harness']:
+        reasons.append('V2 declared reruns: %d refusal(s) sent before the product\'s own "live until" and answered ok on '
+                       'their rerun (a harness gap: the generator\'s rule does not know the product\'s): %s'
+                       % (len(reruns['harness']), '; '.join(reruns['harness'][:MAX_NAMED])))
     out['busy_startup_wait'] = startup_wait
+    out['busy_startup_wait_restarts'] = sum(startup_restarts.values())
     if startup_wait:
         reasons.append('V2 busy, holder in its startup wait: %d; names never deleted by the end of the run: %d'
                        % (startup_wait, sum(1 for v in startup_names.values() if not v)))

@@ -130,7 +130,7 @@ var rowSituation = map[string]func(m *blockModel, v *genVol, o GenOp) bool{
 	"attach.created": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stCreated && !v.held[v.host] },
 	"attach.moved":   func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stMoved && !v.held[v.host] },
 	"delete.free": func(m *blockModel, v *genVol, o GenOp) bool {
-		return m.free(v) && (v.state == stCreated || v.state == stMoved || (v.state == stStopped && v.leaseLapsed))
+		return m.free(v) && (v.state == stCreated || ((v.state == stMoved || v.state == stStopped) && v.leaseLapsed))
 	},
 	"delete.rerun": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stReserved && m.free(v) },
 	"write.attached": func(m *blockModel, v *genVol, o GenOp) bool {
