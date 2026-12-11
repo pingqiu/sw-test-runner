@@ -399,6 +399,23 @@ func (r *sdRun) attCount() (int, error) {
 	return n, nil
 }
 
+// attHas says whether att/ holds the object named sha.
+func (r *sdRun) attHas(sha string) (bool, error) {
+	names, err := r.attNames()
+	for _, nm := range names {
+		if nm == sha {
+			return true, err
+		}
+	}
+	return false, err
+}
+
+// attToRec is the gap from the attachment object first seen to the record
+// first seen, when both were seen (negative: the record was seen first).
+func attToRec(in sdInstants) *float64 {
+	return nil
+}
+
 // attNames lists the names directly under att/.
 func (r *sdRun) attNames() ([]string, error) {
 	u, err := r.attURL()
@@ -1386,8 +1403,9 @@ type sdRow struct {
 	Real        string             `json:"window_real"`
 	DelayMs     float64            `json:"delay_ms"`
 	From        string             `json:"delay_from"`
-	Instants    map[string]float64 `json:"instants_ms"` // since the answer; absent = not seen
-	PollMs      map[string]float64 `json:"poll_ms"`     // mean observer period
+	Instants    map[string]float64 `json:"instants_ms"`             // since the answer; absent = not seen
+	PollMs      map[string]float64 `json:"poll_ms"`                 // mean observer period
+	AttToRecMs  *float64           `json:"att_to_rec_ms,omitempty"` // object first seen -> record first seen
 	Name        string             `json:"name"`
 	H           uint64             `json:"h"`
 	HandedOver  bool               `json:"handed_over"`
@@ -1506,6 +1524,7 @@ type sdSummary struct {
 	Landed       int               `json:"pending_landed"`
 	Blocks       int               `json:"blocks_compared"`
 	Claim        string            `json:"claim"`
+	W4Gaps       []float64         `json:"window4_att_to_rec_ms,omitempty"` // the drawn-4 trials' object -> record gaps
 }
 
 func (s *sdSummary) add(r sdRow) {
