@@ -950,7 +950,7 @@ def settled(rd, settles, row, of, t):
     _, verb, vol, _, _ = rd.v2_invokes[of]
     codes = row.get('codes') or []
     return any(t2 is not None and t2 > t and (o == 'ok' or (o in ('refused', 'refused_effect') and c in codes))
-               for t2, o, c in settles.get((verb, vol, req), ()))
+               for t2, o, c, _ in settles.get((verb, vol, req), ()))
 
 
 def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=None, create_windows=()):
@@ -1102,10 +1102,10 @@ def wall_at(rd, t):
 def judge_rerun(rd, of, verb, vol, req, t, it, outcome, settles, reruns, why):
     """A declared rerun must settle by the same request ID. An admitted
     delete also promises a horizon, with room for skew and one replay poll."""
-    success = None if req is None or t is None else min(
-        (at for at, answer, _ in settles.get((verb, vol, req), ())
-         if answer == 'ok' and at is not None and at > t), default=None)
-    if success is None:
+    successes = [] if req is None or t is None else [
+        (at, invoke) for at, answer, _, invoke in settles.get((verb, vol, req), ())
+        if answer == 'ok' and at is not None and at > t]
+    if not successes:
         return 'fail', (why + '; ' if why else '') + 'no ok on the same request id after it'
     until, sent = rd.v2_live_until.get(of), wall_at(rd, it)
     if until is None or sent is None:
@@ -1117,12 +1117,15 @@ def judge_rerun(rd, of, verb, vol, req, t, it, outcome, settles, reruns, why):
             skew = rd.header.get('workspace_max_clock_skew_ns')
             if not _int(skew) or skew < 0:
                 return 'unknown', 'cannot judge the admitted delete horizon without recorded workspace clock skew'
+            replay = min((start for end, start in successes if start is not None and t <= start <= end), default=None)
+            if replay is None:
+                return 'unknown', 'cannot judge the admitted delete horizon without a successful replay invoke after the barrier answer'
             # Measure elapsed time against the same wall anchor as the original
             # invoke, so a later wall-clock adjustment cannot move the deadline.
-            late = sent + (success - it) - (until + skew + DELETE_REPLAY_PERIOD_S * S)
+            late = sent + (replay - it) - (until + skew + DELETE_REPLAY_PERIOD_S * S)
             if late > 0:
                 reruns['product'].append(note)
-                return 'fail', ('admitted delete completed after its printed horizon plus skew and one replay period '
+                return 'fail', ('admitted delete successful replay was invoked after its printed horizon plus skew and one replay period '
                                 '(%.9f s late): a product finding' % (late / S))
         reruns['harness'].append(note)
         return 'inside', ''
@@ -1209,8 +1212,8 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
     for t, of, cseq, outcome, code in rd.v2_completions:
         req = rd.v2_requests.get(of)
         if req is not None and of in rd.v2_invokes:
-            _, verb, vol, _, _ = rd.v2_invokes[of]
-            settles.setdefault((verb, vol, req), []).append((t, outcome, code))
+            invoked_at, verb, vol, _, _ = rd.v2_invokes[of]
+            settles.setdefault((verb, vol, req), []).append((t, outcome, code, invoked_at))
     done = sorted((x for x in rd.v2_completions if x[1] in rd.v2_invokes),
                   key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
     create_windows = ()

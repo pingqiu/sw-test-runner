@@ -177,7 +177,7 @@ class SoakJudgeability(unittest.TestCase):
                     self.assertTrue(row["bound"].strip())
                     rd = SimpleNamespace(master_faults=[(start, end, 1)], first_full=(start, 1),
                                          v2_requests={1: "request"}, v2_invokes={1: (start, row["action"][0], "v1", row["id"], None)})
-                    settled = {(row["action"][0], "v1", "request"): [(end + 1, "ok", None)]}
+                    settled = {(row["action"][0], "v1", "request"): [(end + 1, "ok", None, end)]}
 
                     def assertion(want, invoke_time, complete_time, busy=(1, start), settles=None):
                         result, why = sv.judge_answer(rd, row, "unknown", code, complete_time, invoke_time,
@@ -210,7 +210,7 @@ class SoakJudgeability(unittest.TestCase):
                     elif code == sv.STALL_CODE:
                         assertion("inside", start, end, settles=settled)
                         # Settling another request does not establish this one.
-                        unrelated = {(row["action"][0], "v1", "other"): [(end + 1, "ok", None)]}
+                        unrelated = {(row["action"][0], "v1", "other"): [(end + 1, "ok", None, end)]}
                         assertion("unknown", start, end, settles=unrelated)
                     else:
                         self.fail(f"environment allowance {code} lacks a boundary witness")

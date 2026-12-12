@@ -79,7 +79,7 @@ class DeclaredRerunsTest(unittest.TestCase):
         delete = next(action for action in actions if action['action'] == 'v3_op_delete')
         self.assertEqual(delete['retry']['replay']['every_seconds'], sv.DELETE_REPLAY_PERIOD_S)
 
-        def candidate(completes_at, admitted=True, skew_ns=2 * sv.S):
+        def candidate(replay_at, admitted=True, skew_ns=2 * sv.S, sweep_ns=20 * sv.S):
             run = Run()
             # Wall 2026-12-12T00:00:00Z is the invoke for the first attempt.
             wall = datetime.datetime(2026, 12, 12, tzinfo=datetime.timezone.utc)
@@ -97,9 +97,11 @@ class DeclaredRerunsTest(unittest.TestCase):
             first = run.op('delete', 'v02', args, outcome, dict(body, code='not_admitted'), 500, **rule)
             next(rec for rec in run.recs if rec['seq'] == first).update(
                 from_mono_ns=run.base + 500 * sv.S, from_wall_ns=int(wall.timestamp()) * sv.S)
-            # Record the exact completion in monotonic nanoseconds to test the inclusive bound.
+            # Keep the sweep separate from the exact admission timestamp.
             finish = run.op('delete', 'v02', args, 'ok', {}, 511, **rule)
-            next(rec for rec in run.recs if rec.get('of') == finish)['mono_ns'] = run.base + 500 * sv.S + completes_at
+            invoke_ns = run.base + 500 * sv.S + replay_at
+            next(rec for rec in run.recs if rec['seq'] == finish)['mono_ns'] = invoke_ns
+            next(rec for rec in run.recs if rec.get('of') == finish)['mono_ns'] = invoke_ns + sweep_ns
             table = real_table()
             table['rows'].append(next(row for row in run.table['rows'] if row['id'] == 'test.any'))
             return v2(run.recs, table)[0]
@@ -108,7 +110,7 @@ class DeclaredRerunsTest(unittest.TestCase):
         self.assertEqual(candidate(bound)['row_fail_count'], 0)
         late = candidate(bound + 1)
         self.assertEqual(late['row_fail_count'], 1, late['row_fails'])
-        self.assertIn('completed after its printed horizon', late['row_fails'][0])
+        self.assertIn('successful replay was invoked after its printed horizon', late['row_fails'][0])
         self.assertEqual(late['declared_reruns']['product'], 1)
         self.assertEqual(candidate(bound + sv.S, admitted=False)['row_fail_count'], 0)
         self.assertEqual(candidate(bound, skew_ns=None)['rows']['unknown'], 1)
