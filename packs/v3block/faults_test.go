@@ -2139,3 +2139,48 @@ func TestSuperviseDoesNotReadAnUnconfiguredLastExitFile(t *testing.T) {
 		t.Fatalf("unit records %+v", us)
 	}
 }
+
+// With the holder on a slot node, supervise reads its exit and relaunches
+// it on that node, never on the step's node.
+func TestSuperviseRelaunchesOnTheSlotsNode(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	exited(t, actx)
+	v := vol1(t, actx)
+	v.Hosts[v.Cur].Node = "h2"
+	saveVolume(actx, v)
+	slot := unitNode(exitAnswer(75, 10*time.Second))
+	step := &fakeNode{}
+	old := opNode
+	opNode = func(_ *tr.ActionContext, name string) (runner, error) {
+		if name == "h2" {
+			return slot, nil
+		}
+		return nil, fmt.Errorf("node %q", name)
+	}
+	defer func() { opNode = old }()
+	if err := e.supervise(context.Background(), actx, step); err != nil {
+		t.Fatal(err)
+	}
+	if v := vol1(t, actx); v.PID != "5555" || !slot.issued("' sh "+strings.Join(quoteAll(holderArgv), " ")+" >/dev/null") {
+		t.Fatalf("not relaunched on the slot's node: pid %q", v.PID)
+	}
+	for _, c := range step.calls {
+		if strings.Contains(c, "4242") || strings.Contains(c, oldExit) || strings.Contains(c, "setsid") {
+			t.Fatalf("the step's node read or launched the holder: %q", c)
+		}
+	}
+}
+
+// Holders that are units are read on the step's node: with a slot node the
+// supervision refuses instead of reading another host's units.
+func TestSuperviseRefusesUnitsOnSlotNodes(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	v := vol1(t, actx)
+	v.Hosts[0].Node = "h2"
+	saveVolume(actx, v)
+	actx.Vars["holder_unit"] = "true"
+	step := &fakeNode{}
+	if err := e.supervise(context.Background(), actx, step); err == nil || !strings.Contains(err.Error(), "slot_nodes") || len(step.calls) != 0 {
+		t.Fatalf("err %v, step calls %q", err, step.calls)
+	}
+}

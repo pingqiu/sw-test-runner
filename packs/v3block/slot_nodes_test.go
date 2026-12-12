@@ -294,3 +294,69 @@ var errNodeAsked = errNodeAskedT("node asked")
 type errNodeAskedT string
 
 func (e errNodeAskedT) Error() string { return string(e) }
+
+// hostNode, the node every Go-side reader of a holder (healthy, faults,
+// holder exit, host return, maintenance wait, resource samples) looks at
+// it with: the host's slot node when it has one, else the node given; an
+// unknown slot node refuses every command rather than reading another
+// host.
+func TestHostNodeIsTheSlotsNode(t *testing.T) {
+	step, slot := &eqNode{}, &eqNode{}
+	old := opNode
+	opNode = func(_ *tr.ActionContext, name string) (runner, error) {
+		if name == "h2" {
+			return slot, nil
+		}
+		return nil, fmt.Errorf("no node %q", name)
+	}
+	t.Cleanup(func() { opNode = old })
+	actx := &tr.ActionContext{Vars: map[string]string{}}
+	if n := hostNode(actx, step, vsHost{Status: "127.0.0.1:20012"}); n != runner(step) {
+		t.Fatalf("no slot node: %T, want the node given", n)
+	}
+	if n := hostNode(actx, step, vsHost{Status: "127.0.0.1:20016", Node: "h2"}); n != runner(slot) {
+		t.Fatalf("slot node h2: %T, want h2's", n)
+	}
+	n := hostNode(actx, step, vsHost{Node: "h9"})
+	if _, _, _, err := n.Run(context.Background(), "true"); err == nil || len(step.calls) != 0 {
+		t.Fatalf("unknown slot node: err %v, step node ran %q", err, step.calls)
+	}
+}
+
+// A reader end to end: v3_op_holder_exit of a holder on slot b reads its
+// exit on h2, never on the step's node.
+func TestHolderExitReadsOnTheSlotsNode(t *testing.T) {
+	nodes := map[string]*eqNode{"h1": {}, "h2": {}, "h3": {}}
+	old := opNode
+	opNode = func(_ *tr.ActionContext, name string) (runner, error) {
+		if n := nodes[name]; n != nil {
+			return n, nil
+		}
+		return nil, fmt.Errorf("node %q", name)
+	}
+	t.Cleanup(func() { opNode = old })
+	h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "history.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	actx := &tr.ActionContext{History: h, Vars: eqBaseVars(), Log: func(string, ...any) {},
+		Nodes: map[string]tr.NodeRunner{"h1": nil, "h2": nil, "h3": nil}}
+	v := startedVolume()
+	v.Hosts = append(v.Hosts, vsHost{Server: "b-v1", Data: "10.0.0.2:21014", Ctrl: "10.0.0.2:21015", Status: "127.0.0.1:21016", NVMe: "127.0.0.1:21017", Node: "h2"})
+	v.Hosts[0].Node = "h1"
+	v.Cur = 1
+	saveVolume(actx, v)
+	_, _ = v3OpHolderExit(context.Background(), actx, tr.Action{Node: "h3", Params: map[string]string{"volume": "v1", "wait_seconds": "0"}})
+	read := func(n string) bool {
+		for _, c := range nodes[n].calls {
+			if strings.Contains(c, "5001") || strings.Contains(c, ".exit") {
+				return true
+			}
+		}
+		return false
+	}
+	if !read("h2") || read("h1") || read("h3") {
+		t.Fatalf("holder reads: h1 %v, h2 %v, h3 %v; want h2 only (h3 calls %q)", read("h1"), read("h2"), read("h3"), nodes["h3"].calls)
+	}
+}
