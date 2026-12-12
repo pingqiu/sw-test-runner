@@ -1,0 +1,119 @@
+name: v3block-release-b4-density
+timeout: 1h
+always_timeout: 15m
+env:
+  mode: "density"
+  product_src_old: ""
+  product_src_new: ""
+  prebuilt_bin_old: ""
+  prebuilt_bin_new: ""
+  runner_src: ""
+  weed: ""
+  port_base: "21000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/release-b4-density-"
+  product_loop_interval: ""
+  chunk_path: "/release-b4-density"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin/host"
+  builds: "{{ work }}/bin/new"
+  build_srcs: "{{ product_src_new }}"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  density_volumes: "v01 v02 v03 v04 v05 v06 v07 v08 v09 v10 v11 v12 v13 v14 v15 v16"
+  size_bytes: "4194304"
+  durable_blocks: "1024"
+env_enums:
+  mode: ["density"]
+topology:
+  nodes:
+    host:
+      is_local: true
+phases:
+  - include: ../templates/release-b4-fixture.yaml
+  - name: create
+    actions:
+      - {action: v3_op_create, node: host, volume: v01, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v02, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v03, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v04, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v05, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v06, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v07, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v08, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v09, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v10, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v11, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v12, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v13, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v14, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v15, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v16, size_bytes: "{{ size_bytes }}"}
+  - name: attach
+    actions:
+      - {action: v3_op_attach, node: host, volume: v01, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v02, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v03, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v04, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v05, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v06, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v07, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v08, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v09, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v10, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v11, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v12, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v13, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v14, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v15, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v16, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+  - name: concurrent-holders
+    actions:
+      - {action: v3_op_healthy, node: host, look: single}
+  - name: snapshot
+    actions:
+      - {action: v3_op_write, node: host, volume: v01, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v01, name: s0}
+      - {action: v3_op_write, node: host, volume: v02, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v02, name: s0}
+      - {action: v3_op_write, node: host, volume: v03, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v03, name: s0}
+      - {action: v3_op_write, node: host, volume: v04, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v04, name: s0}
+      - {action: v3_op_write, node: host, volume: v05, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v05, name: s0}
+      - {action: v3_op_write, node: host, volume: v06, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v06, name: s0}
+      - {action: v3_op_write, node: host, volume: v07, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v07, name: s0}
+      - {action: v3_op_write, node: host, volume: v08, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v08, name: s0}
+      - {action: v3_op_write, node: host, volume: v09, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v09, name: s0}
+      - {action: v3_op_write, node: host, volume: v10, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v10, name: s0}
+      - {action: v3_op_write, node: host, volume: v11, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v11, name: s0}
+      - {action: v3_op_write, node: host, volume: v12, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v12, name: s0}
+      - {action: v3_op_write, node: host, volume: v13, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v13, name: s0}
+      - {action: v3_op_write, node: host, volume: v14, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v14, name: s0}
+      - {action: v3_op_write, node: host, volume: v15, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v15, name: s0}
+      - {action: v3_op_write, node: host, volume: v16, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v16, name: s0}
+  - include: ../templates/release-b4-teardown.yaml
+  - name: numbers
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 30s
+        cmd: |
+          python3 -I "{{ runner_src }}/checkers/release_b4.py" density "{{ bundle_dir }}/history.jsonl" "{{ artifacts_dir }}/density.json"
