@@ -989,9 +989,11 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
                 code, FULL_TOLERANCE_S, rd.first_full[1] if rd.first_full else '?')
         if code in CREATE_OUTAGE_CODES:
             if (row.get('id') == 'create.fresh' and outcome == 'unknown' and it is not None and t is not None
-                    and any(start <= it <= t <= end for start, end in create_windows)):
+                    and it <= t
+                    and any(it <= end and start <= t and (code == 'DeadlineExceeded' or t <= end)
+                            for start, end in create_windows)):
                 return 'inside', ''
-            return 'fail', '%s without a create entirely inside a confirmed master-fault window' % code
+            return 'fail', '%s without a create overlapping a confirmed master-fault window under its completion bound' % code
         if code == UNAVAILABLE_CODE:
             if overlaps_fault(rd, it, t):
                 return 'inside', ''

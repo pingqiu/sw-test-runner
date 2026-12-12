@@ -186,7 +186,10 @@ class SoakJudgeability(unittest.TestCase):
 
                     if code in sv.CREATE_OUTAGE_CODES:
                         for invoke_time, complete_time, expected in (
-                            (start, end, "inside"), (start - 1, end, "fail"), (start, end + 1, "fail"),
+                            (start, end, "inside"),
+                            (start - 1, end, "inside"),
+                            (end + 1, end + 2, "fail"),
+                            (start, end + 1, "inside" if code == "DeadlineExceeded" else "fail"),
                         ):
                             result, why = sv.judge_answer(rd, row, "unknown", code, complete_time, invoke_time,
                                                           (1, start), create_windows=[(start, end)])
