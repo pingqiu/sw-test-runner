@@ -339,7 +339,7 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("v3_op_await_maintenance: %w", err)
 	}
 	h := v.Hosts[v.Cur]
-	node = hostNode(node, h)
+	node = hostNode(actx, node, h)
 
 	rec := map[string]any{"volume": vol, "every_ms": every, "within_seconds": within, "trigger_mono_ns": trig.triggerMono}
 	if useSince {

@@ -2139,3 +2139,110 @@ func TestSuperviseDoesNotReadAnUnconfiguredLastExitFile(t *testing.T) {
 		t.Fatalf("unit records %+v", us)
 	}
 }
+
+// With the holder on a slot node, supervise reads its exit and relaunches
+// it on that node, never on the step's node.
+func TestSuperviseRelaunchesOnTheSlotsNode(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	exited(t, actx)
+	v := vol1(t, actx)
+	v.Hosts[v.Cur].Node = "h2"
+	saveVolume(actx, v)
+	slot := unitNode(exitAnswer(75, 10*time.Second))
+	step := &fakeNode{}
+	old := opNode
+	opNode = func(_ *tr.ActionContext, name string) (runner, error) {
+		if name == "h2" {
+			return slot, nil
+		}
+		return nil, fmt.Errorf("node %q", name)
+	}
+	defer func() { opNode = old }()
+	if err := e.supervise(context.Background(), actx, step); err != nil {
+		t.Fatal(err)
+	}
+	if v := vol1(t, actx); v.PID != "5555" || !slot.issued("' sh "+strings.Join(quoteAll(holderArgv), " ")+" >/dev/null") {
+		t.Fatalf("not relaunched on the slot's node: pid %q", v.PID)
+	}
+	for _, c := range step.calls {
+		if strings.Contains(c, "4242") || strings.Contains(c, oldExit) || strings.Contains(c, "setsid") {
+			t.Fatalf("the step's node read or launched the holder: %q", c)
+		}
+	}
+}
+
+// Holders that are units are read on the step's node: with a slot node the
+// supervision refuses instead of reading another host's units.
+func TestSuperviseRefusesUnitsOnSlotNodes(t *testing.T) {
+	actx, _, e := faultSetup(t)
+	v := vol1(t, actx)
+	v.Hosts[0].Node = "h2"
+	saveVolume(actx, v)
+	actx.Vars["holder_unit"] = "true"
+	step := &fakeNode{}
+	if err := e.supervise(context.Background(), actx, step); err == nil || !strings.Contains(err.Error(), "slot_nodes") || len(step.calls) != 0 {
+		t.Fatalf("err %v, step calls %q", err, step.calls)
+	}
+}
+
+// settle reads the holder's pid and its status on the same node, the
+// holder's slot node: a holder alive and serving on slot b is HELD even
+// when the step's node has no such pid and the workspace shows the lease
+// revoking (which, read on the step's node, would place it NOT HELD).
+func TestSettleReadsTheHolderOnItsSlotNode(t *testing.T) {
+	actx, _, e := unsettledSetup(t)
+	v := vol1(t, actx)
+	v.Hosts[v.Cur].Node = "h2"
+	saveVolume(actx, v)
+	slot := healthNode()
+	slot.rules = append([]fakeRule{{match: "/status?volume=v1", answers: []fakeAnswer{ok(statusAt(3, true))}}}, slot.rules...)
+	step := (&fakeNode{}).on("/proc/4242", ok("absent\n")).on("ops workspace show", wsShow("revoking", "none"))
+	old := opNode
+	opNode = func(_ *tr.ActionContext, name string) (runner, error) {
+		if name == "h2" {
+			return slot, nil
+		}
+		return nil, fmt.Errorf("node %q", name)
+	}
+	defer func() { opNode = old }()
+	state, _, why := e.settle(context.Background(), actx, step, vol1(t, actx))
+	if state != intentHeld {
+		t.Fatalf("settle: %q (%s), want held: the holder serves on its slot node", state, why)
+	}
+	for _, c := range step.calls {
+		if strings.Contains(c, "/proc/4242") {
+			t.Fatalf("the holder's pid was read on the step's node: %q", c)
+		}
+	}
+}
+
+// Go-side holder readers that are not routed, and the random and loop runs,
+// refuse with slot_nodes rather than read another host; without slot nodes
+// they run.
+func TestUnroutedReadersRefuseOnSlotNodes(t *testing.T) {
+	r := tr.NewRegistry()
+	r.AllowMutating = true
+	RegisterPack(r)
+	handler := func(name string) tr.ActionHandler {
+		h, err := r.Get(name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return h
+	}
+	actx, _, _ := faultSetup(t)
+	v := vol1(t, actx)
+	v.Hosts[0].Node = "h2"
+	saveVolume(actx, v)
+	for _, name := range []string{"v3_op_kill_cut", "v3_op_heap_profile", "v3_op_cpu_profile", "v3_op_kill_starting",
+		"v3_op_holder_liveness", "v3_op_identity_probe", "v3_op_guest_disconnect", "v3_gen_run", "v3_gen_replay", "v3_loop_run", "v3_loop_replay"} {
+		if _, err := handler(name).Execute(context.Background(), actx, tr.Action{Action: name, Params: map[string]string{"volume": "v1"}}); err == nil || !strings.Contains(err.Error(), "slot_nodes") {
+			t.Errorf("%s with slot nodes: %v, want a slot_nodes refusal", name, err)
+		}
+	}
+	v.Hosts[0].Node = ""
+	saveVolume(actx, v)
+	if _, err := handler("v3_op_heap_profile").Execute(context.Background(), actx, tr.Action{Action: "v3_op_heap_profile", Params: map[string]string{"volume": "v1"}}); err != nil && strings.Contains(err.Error(), "slot_nodes") {
+		t.Errorf("without slot nodes: %v", err)
+	}
+}
