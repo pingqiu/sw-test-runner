@@ -55,8 +55,6 @@ env:
   sqlite_mb: "200"
   repo: "repo"
   ws0_tree: ""
-  # scenario 10: from the dry run refused before the re-grant barrier to past its ceiling (as t8-netcut-loss)
-  move_wait_seconds: "70"
   # every typed operation reads these as vars
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"

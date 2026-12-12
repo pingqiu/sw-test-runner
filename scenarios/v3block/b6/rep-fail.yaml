@@ -2,13 +2,16 @@
 # index in the spec's volume list, for blockvolume:<idx>): vol, restored from
 # ws0, serves on slot 0 and is mounted; 20 rounds are written (each a line of
 # b6-work.log and 1 MiB of data, synced), then a cut (the last save point),
-# then 5 more rounds (synced, not cut). Then slot 0's holder is SIGKILLed
-# (v0: a holder kill, no network cut, not a power-off; same-host slots), the
-# guest drops its path, a forced move to slot 1 past the re-grant barrier,
-# slot 1 starts it; mount (ext4 replays its journal), git status, and the
-# rounds that survived are counted: rounds after the last cut are expected
-# lost in v1.1.x. Rows: before, request (start_ms right before the kill),
-# ready (recovered/written/lost rounds, fsck), after_teardown.
+# then 5 more rounds (synced, not cut). Each round's sha256 is recorded on the
+# host (not on the volume) when it is written. Then slot 0's holder is
+# SIGKILLed (v0: a holder kill, no network cut, not a power-off; same-host
+# slots), the guest drops its path, the forced move's dry run is polled until
+# the master accepts it (the barrier the product imposes, recorded), the move
+# to slot 1, slot 1 starts it; mount (ext4 replays its journal), git status,
+# and a round counts as recovered only when its log line AND its sha256 match
+# what was written: rounds after the last cut are expected lost in v1.1.x.
+# Rows: before, request (start_ms right before the kill), barrier (kill to
+# accepted), ready (recovered/written/lost rounds, fsck), after_teardown.
 phases:
   - name: "fail-{{ rep }}"
     actions:
@@ -21,14 +24,17 @@ phases:
         env.NQN: "{{ nqn_prefix }}{{ vol }}"
         env.MNT: "{{ work }}/mnt/{{ vol }}"
         env.REPO: "{{ repo }}"
+        env.HASHES: "{{ work }}/b6-fail-{{ vol }}.sha256"
         cmd: |
           set -eu
+          : > "$HASHES"
           dev=$(bash "$G" dev "$NQN")
           bash "$G" ready "$dev" "$MNT" "$REPO" > /dev/null
           for i in $(seq 1 20); do
             head -c 1048576 /dev/urandom > "$MNT/b6-round-$i.bin"
             printf 'round %s\n' "$i" >> "$MNT/b6-work.log"
             sync -f "$MNT"
+            printf '%s %s\n' "$i" "$(sha256sum "$MNT/b6-round-$i.bin" | cut -d' ' -f1)" >> "$HASHES"
           done
       # the last save point: rounds 1-20
       - {action: v3_op_cut, node: host, volume: "{{ vol }}"}
@@ -37,6 +43,7 @@ phases:
         timeout: 5m
         env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
         env.MNT: "{{ work }}/mnt/{{ vol }}"
+        env.HASHES: "{{ work }}/b6-fail-{{ vol }}.sha256"
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
@@ -51,6 +58,7 @@ phases:
             head -c 1048576 /dev/urandom > "$MNT/b6-round-$i.bin"
             printf 'round %s\n' "$i" >> "$MNT/b6-work.log"
             sync -f "$MNT"
+            printf '%s %s\n' "$i" "$(sha256sum "$MNT/b6-round-$i.bin" | cut -d' ' -f1)" >> "$HASHES"
           done
           bash "$G" acct '{"scenario":"host_failure","rep":{{ rep }},"at":"before","placement":"same-host slots","fault":"holder kill, no network cut, not a power-off"}'
           bash "$G" mark '{"scenario":"host_failure","rep":{{ rep }},"at":"request","placement":"same-host slots","fault":"holder kill, no network cut, not a power-off"}'
@@ -61,13 +69,21 @@ phases:
         env.MNT: "{{ work }}/mnt/{{ vol }}"
         cmd: umount -l "$MNT"
       - {action: v3_op_guest_disconnect, node: host, volume: "{{ vol }}"}
-      # before the barrier the dry run is refused; past its ceiling, the dry run and the move (slot 1)
+      # right after the kill the dry run is refused (the barrier); then it is polled until the master
+      # accepts it (recorded: the barrier the product imposes), then the move (slot 1)
       - {action: v3_op_force_move, node: host, volume: "{{ vol }}", dry_run: "true", expect: refused}
       - action: exec
         node: host
-        timeout: 3m
-        cmd: sleep {{ move_wait_seconds }}
-      - {action: v3_op_force_move, node: host, volume: "{{ vol }}", dry_run: "true"}
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.CLI: "{{ work }}/bin/sw-block"
+        env.M: "{{ master }}"
+        env.SPEC: "{{ work }}/cluster-spec.yaml"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          b=$(bash "$G" barrier "$CLI" "$M" "$SPEC" "{{ vol }}" 200)
+          printf '{"label":{"scenario":"host_failure","rep":{{ rep }},"at":"barrier"},"barrier":%s}\n' "$b" >> "$ROWS"
       - {action: v3_op_force_move, node: host, volume: "{{ vol }}", dry_run: "false"}
       - {action: v3_op_attach, node: host, volume: "{{ vol }}", host: "1"}
       - action: exec
@@ -77,6 +93,7 @@ phases:
         env.NQN: "{{ nqn_prefix }}{{ vol }}"
         env.MNT: "{{ work }}/mnt/{{ vol }}"
         env.REPO: "{{ repo }}"
+        env.HASHES: "{{ work }}/b6-fail-{{ vol }}.sha256"
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
@@ -89,16 +106,21 @@ phases:
           set -eu
           dev=$(bash "$G" dev "$NQN")
           r=$(bash "$G" ready "$dev" "$MNT" "$REPO")
-          got=$(grep -c '^round ' "$MNT/b6-work.log" 2>/dev/null || true)
-          got=${got:-0}
-          # every surviving round's data file is whole (1 MiB)
-          whole=0; for i in $(seq 1 "$got"); do [ "$(stat -c %s "$MNT/b6-round-$i.bin" 2>/dev/null || echo 0)" = 1048576 ] && whole=$((whole + 1)); done
+          # a round is recovered only when its log line AND its content (sha256 recorded when written) match
+          rec=0; saved_ok=0
+          while read -r i want; do
+            grep -qx "round $i" "$MNT/b6-work.log" 2>/dev/null || continue
+            got=$(sha256sum "$MNT/b6-round-$i.bin" 2>/dev/null | cut -d' ' -f1 || true)
+            [ "$got" = "$want" ] || continue
+            rec=$((rec + 1)); [ "$i" -le 20 ] && saved_ok=$((saved_ok + 1))
+          done < "$HASHES"
+          lines=$(grep -c '^round ' "$MNT/b6-work.log" 2>/dev/null || true)
           fsck=0; git -C "$MNT/$REPO" fsck --full >/dev/null 2>&1 || fsck=$?
           bash "$G" acct '{"scenario":"host_failure","rep":{{ rep }},"at":"ready","placement":"same-host slots","fault":"holder kill, no network cut, not a power-off"}' ready \
-            "$(printf '{"times":%s,"written_rounds":25,"saved_rounds":20,"recovered_rounds":%s,"lost_rounds":%s,"whole_files":%s,"fsck_exit":%s}' "$r" "$got" "$((25 - got))" "$whole" "$fsck")"
+            "$(printf '{"times":%s,"written_rounds":25,"saved_rounds":20,"recovered_rounds":%s,"saved_recovered":%s,"lost_rounds":%s,"log_lines":%s,"fsck_exit":%s}' "$r" "$rec" "$saved_ok" "$((25 - rec))" "${lines:-0}" "$fsck")"
           bash "$G" umount "$MNT"
-          # the saved rounds must all be back and whole; the repository intact
-          [ "$got" -ge 20 ] && [ "$whole" -eq "$got" ] && [ "$fsck" -eq 0 ]
+          # every saved round must come back with its content; the repository intact
+          [ "$saved_ok" -eq 20 ] && [ "$fsck" -eq 0 ]
       - {action: v3_op_stop, node: host, volume: "{{ vol }}"}
       - {action: v3_op_delete, node: host, volume: "{{ vol }}"}
       - {action: v3_op_release, node: host, volume: src, target_volume: "{{ vol }}"}

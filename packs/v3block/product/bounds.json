@@ -5655,11 +5655,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "b6-lifecycle.yaml: env move_wait_seconds",
-    "value": "70s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "b6-restart.sh: poll for _ in $(seq 1 600); do [ -e \"/proc/$pid\" ] || break; sleep 0.1; done",
     "value": "60s",
     "basis": "unmeasured"
@@ -5892,6 +5887,16 @@
   {
     "id": "b6-suite.sh: unclassified timeout -k 60 \"$cap\" bash \"$B\" \"$@\" > \"$OUT/baseline-$name.log\" 2>&1 || rc=$?",
     "value": "60,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 2",
+    "value": "2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: volumes[1] exec timeout",
+    "value": "10s",
     "basis": "unmeasured"
   }
 ]

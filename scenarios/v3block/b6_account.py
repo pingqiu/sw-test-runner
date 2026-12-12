@@ -214,7 +214,8 @@ def cg_read(d):
     return one
 
 def cgroup(d):
-    out={"dir":d,"total":None,"children":{},"why":""}
+    out={"dir":d,"total":None,"children":{},"why":"",
+         "memory_peak_scope":"since the cgroup's creation: the run's peak so far, not one scenario's"}
     if not os.path.isdir(d):
         out["why"]="not a directory: %s"%d; return out
     out["total"]=cg_read(d)

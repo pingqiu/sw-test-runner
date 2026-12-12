@@ -8,7 +8,8 @@
 #   b6-baseline.sh image DIR MIRROR COMMIT MODTAR SQLITE_MB SIZE_BYTES
 #       DIR/ws0.img: the workspace image built exactly as b6-lifecycle's ws0
 #       (b6-guest.sh populate on a loop device of the file); prints its tree.
-#   b6-baseline.sh cold DIR REP TREE      copy ws0.img (the "restore"), losetup,
+#   b6-baseline.sh cold DIR REP TREE      a FULL copy of ws0.img (16 GiB by default;
+#       the local stand-in for a restore, which on the product is lazy), losetup,
 #       drop the page cache, mount + git status, verify; the copy is removed
 #   b6-baseline.sh warm DIR REP TREE      umount and mount ws0.img again with the
 #       page cache dropped between; git status, verify
@@ -20,6 +21,10 @@
 #
 # Every loop device and mount this script makes is released before it exits
 # (a trap), and only those: each is recorded in DIR/.b6-baseline-own.
+#
+# drop_caches is host-wide (it evicts every process's page cache): run this
+# only on a host nothing else uses during the run, and say so in the run
+# header; the rows carry "page_cache":"dropped host-wide".
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 G="$HERE/b6-guest.sh"
@@ -69,7 +74,7 @@ cold)
   dev=$(attach "$img"); drop
   r=$(bash "$G" ready "$dev" "$mnt" repo); mounted "$mnt"
   v=$(bash "$G" verify "$mnt" repo "$tree") || true
-  printf '{"label":{"scenario":"cold_boot","rep":%s,"baseline":true,"at":"ready"},"start_ms":%s,"ready":%s,"verify":%s}\n' \
+  printf '{"label":{"scenario":"cold_boot","rep":%s,"baseline":true,"at":"ready","restore":"full image copy","page_cache":"dropped host-wide"},"start_ms":%s,"ready":%s,"verify":%s}\n' \
     "$rep" "$t0" "$r" "${v:-null}" >> "$B6_ROWS"
   bash "$G" umount "$mnt"; cleanup; rm -f "$img"
   ;;
@@ -80,7 +85,7 @@ warm)
   t0=$(now); drop
   r=$(bash "$G" ready "$dev" "$mnt" repo); mounted "$mnt"
   v=$(bash "$G" verify "$mnt" repo "$tree") || true
-  printf '{"label":{"scenario":"warm_boot","rep":%s,"baseline":true,"at":"ready"},"start_ms":%s,"ready":%s,"verify":%s}\n' \
+  printf '{"label":{"scenario":"warm_boot","rep":%s,"baseline":true,"at":"ready","page_cache":"dropped host-wide"},"start_ms":%s,"ready":%s,"verify":%s}\n' \
     "$rep" "$t0" "$r" "${v:-null}" >> "$B6_ROWS"
   bash "$G" umount "$mnt"; cleanup
   ;;
@@ -97,7 +102,7 @@ copies)
   for i in $(seq 1 "$n"); do mounted "$dir/mnt-copy-$i"; done
   t1=$(now); fails=0
   for i in $(seq 1 "$n"); do bash "$G" verify "$dir/mnt-copy-$i" repo "$tree" > /dev/null || fails=$((fails + 1)); done
-  printf '{"label":{"scenario":"parallel_restores","n":%s,"baseline":true,"at":"all_ready","note":"N image copies"},"start_ms":%s,"all_ready_ms":%s,"verify_failures":%s}\n' \
+  printf '{"label":{"scenario":"parallel_restores","n":%s,"baseline":true,"at":"all_ready","note":"N full image copies","page_cache":"dropped host-wide"},"start_ms":%s,"all_ready_ms":%s,"verify_failures":%s}\n' \
     "$n" "$t0" "$t1" "$fails" >> "$B6_ROWS"
   cleanup; rm -f "$dir"/copy-*.img; rm -rf "$d"
   ;;

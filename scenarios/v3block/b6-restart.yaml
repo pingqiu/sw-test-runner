@@ -3,11 +3,14 @@
 # fresh work directory and its own blockmaster, against SeaweedFS on its own
 # host (b6-store.sh). All `names` volumes are created; only the first
 # `serving` are attached, mounted and written by storm guests (4 KiB fsynced
-# block writes and file replacements) while the master is restarted
-# `restarts` times (b6-restart.sh cycle: SIGTERM, start again, then each
-# serving volume's first renewal answered after the restart, from its lease
-# expiry_ns in `ops workspace show`; the holders' fence and failed-renewal
-# lines added). On v1.1.2+ (#13458) this confirms a restart stays short up to
+# block writes and file replacements), and one more (the control) is attached
+# with no guest, while the master is restarted `restarts` times (b6-restart.sh
+# cycle: SIGTERM, start again, then each serving volume's first renewal
+# answered after the restart, from its lease expiry_ns in `ops workspace
+# show`, every time from the SIGTERM; the holders' fence and failed-renewal
+# lines added). The control's holder is frozen across each restart: no holder
+# can renew it, so its expiry must not rise (detector_valid), which shows the
+# detector sees holder renewals and not an expiry the restarted master set. On v1.1.2+ (#13458) this confirms a restart stays short up to
 # 817 names. Rows in WORK/b6-rows.jsonl; the guests' ledgers are verified after.
 # The spec declares ten ports per volume from base_port for every name; only
 # the serving volumes' ports are bound (12210.. for 5 serving from 12200).
@@ -76,7 +79,7 @@ phases:
           set -eu
           case "$IP" in ''|127.*) echo "store_ip must be the store host's LAN address: '$IP'" >&2; exit 2 ;; esac
           case "$N$S" in *[!0-9]*) echo "names and serving are whole numbers" >&2; exit 2 ;; esac
-          [ "$S" -ge 1 ] && [ "$S" -le "$N" ] || { echo "serving $S must be 1..names $N" >&2; exit 2; }
+          [ "$S" -ge 1 ] && [ "$S" -lt "$N" ] || { echo "serving $S must be 1..names-1 (one more is the control): names $N" >&2; exit 2; }
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
           printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
           mkdir -p "$WORK/src" "$WORK/runner"
@@ -153,7 +156,14 @@ phases:
   - name: volumes
     actions:
       - {action: v3_vs_create, node: host, save_as: create}
-      - {action: v3_vs_attach, node: host, first: "{{ serving }}", ready_seconds: "120", save_as: attach}
+      # the serving volumes and the control (the next one), started
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: attached
+        env.S: "{{ serving }}"
+        cmd: echo $(( S + 1 ))
+      - {action: v3_vs_attach, node: host, first: "{{ attached }}", ready_seconds: "120", save_as: attach}
       - {action: v3_vs_mount, node: host, first: "{{ serving }}", mount_root: "{{ work }}/mnt", save_as: mount}
 
   # The guests write throughout; beside them, the restarts, one row each.
@@ -189,11 +199,12 @@ phases:
         env.ROWS: "{{ work }}/b6-rows.jsonl"
         cmd: |
           set -eu
-          # the serving volumes: the set's first S (v3_vs_spec names them v001, v002, ...)
+          # the serving volumes: the set's first S (v3_vs_spec names them v001, v002, ...); the control: the next
           vols=$(for i in $(seq 1 "$S"); do printf 'v%03d ' "$i"; done)
+          control=$(printf 'v%03d' "$((S + 1))")
           sleep "$P"
           for k in $(seq 1 "$K"); do
-            row=$(bash "$R" cycle "$WORK" "$TOK" "$WORK/bin/sw-block" "127.0.0.1:$MP" "$WORK/vol" "$vols" -- \
+            row=$(bash "$R" cycle "$WORK" "$TOK" "$WORK/bin/sw-block" "127.0.0.1:$MP" "$WORK/vol" "$vols" "$control" -- \
               "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
               --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
               --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \

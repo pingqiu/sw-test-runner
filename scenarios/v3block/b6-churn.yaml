@@ -3,8 +3,11 @@
 # umount -> stop -> volume delete (repeated with the same request id through
 # the documented lease wait). Rows in WORK/b6-rows.jsonl: accounting before,
 # after the writes, after the deletes; each delete's ms from its first call to
-# "deleted"; the cleaning: ms from the last delete until fs.du of chunk_path is
-# back at or below its value before the run (bounded); and the leak census:
+# "deleted"; the cleaning, LOGICAL: ms from the last delete until fs.du of
+# chunk_path (the files' logical size) is back at or below its value before the
+# run (bounded); the same row carries the volume servers' stored bytes
+# (volume.list), which do not fall until a vacuum, so the space not yet
+# reclaimed is beside it; and the leak census:
 # this run's holder processes still running, kernel controllers of its NQN
 # prefix, and mounts left. Not a continuous loop (labelled "batched"): the
 # runner's set actions take every volume through each stage together.
@@ -265,7 +268,7 @@ phases:
             if [ "$cur" -le "$base" ]; then ms=$(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); break; fi
             sleep 5
           done
-          bash "$G" acct '{"scenario":"churn","at":"cleaned","note":"batched"}' cleaning_ms "$ms"
+          bash "$G" acct '{"scenario":"churn","at":"cleaned_logical","note":"batched; fs.du logical size, stored bytes (until a vacuum) beside it"}' cleaning_ms "$ms"
       # the leak census: this run's holders, controllers and mounts left
       - action: exec
         node: host
