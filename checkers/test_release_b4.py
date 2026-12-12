@@ -56,6 +56,72 @@ class B4(unittest.TestCase):
         self.history_for(steps)
         self.assertIn("rollback_reads_v114: hash mismatch at block 1023", release_b4.upgrade(self.history)["failures"])
 
+    def upgrade_steps(self):
+        steps = []
+        for verb, byte in [("write", "a"), ("read", "a"), ("read", "a"),
+                           ("write", "b"), ("read", "b"), ("read", "b")]:
+            for lba in range(1024):
+                if verb == "write":
+                    steps.append((verb, "v1", {"lba": lba, "sha256": byte*64}, {}))
+                else:
+                    steps.append((verb, "v1", {"lba": lba}, {"sha256": byte*64}))
+        return steps
+
+    def test_upgrade_control_is_rejected_on_the_runs_own_history(self):
+        self.history_for(self.upgrade_steps())
+        before = self.history.read_text(encoding="utf-8")
+        report = release_b4.upgrade_control(self.history, self.root / "control.jsonl")
+        self.assertTrue(report["rejected"], report)
+        self.assertEqual(report["block"], 1023)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["control_failures"], ["rollback_reads_v114: hash mismatch at block 1023"])
+        self.assertEqual(self.history.read_text(encoding="utf-8"), before, "the control changed the run's history")
+        self.assertEqual(release_b4.upgrade(self.history)["verdict"], "PASS")
+
+    def test_upgrade_control_without_a_read_digest_is_an_error(self):
+        self.history_for([("write", "v1", {"lba": 0, "sha256": "a"*64}, {})])
+        with self.assertRaises(ValueError):
+            release_b4.upgrade_control(self.history, self.root / "control.jsonl")
+
+    def test_upgrade_control_cli_fails_when_not_rejected(self):
+        self.history_for(self.upgrade_steps())
+        out = self.root / "mismatch-control.json"
+        argv = ["release_b4.py", "upgrade-control", str(self.history), str(out)]
+        blind = {"verdict": "PASS", "failures": []}
+        with mock.patch.object(release_b4, "upgrade", return_value=blind), mock.patch.object(sys, "argv", argv):
+            self.assertTrue(release_b4.main())
+        self.assertFalse(json.loads(out.read_text(encoding="utf-8"))["rejected"])
+
+    def test_teardown_proof_needs_this_runs_certificate(self):
+        work, out = self.root / "work", self.root / "teardown.json"
+        work.mkdir()
+        cert = work / "teardown.certified"
+        cases = [("missing", None, "tok"), ("another run's", "other\n", "tok"),
+                 ("no token", "tok\n", ""), ("partial", "to", "tok")]
+        for name, content, token in cases:
+            with self.subTest(name):
+                cert.unlink(missing_ok=True)
+                if content is not None:
+                    cert.write_text(content, encoding="utf-8")
+                out.write_text("stale", encoding="utf-8")
+                self.assertIsNotNone(release_b4.teardown_proof(work, token, out))
+                self.assertFalse(out.exists(), "a refused proof left an earlier one")
+        cert.write_text("tok\n", encoding="utf-8")
+        self.assertIsNone(release_b4.teardown_proof(work, "tok", out))
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")), {"teardown_certified": True, "token": "tok"})
+
+    def test_teardown_command_exits_3_without_a_certificate(self):
+        work, out = self.root / "work", self.root / "teardown.json"
+        work.mkdir()
+        for argv, want in [(["teardown", str(work), "tok", str(out)], 3),
+                           (["teardown", str(work), "tok"], 2)]:
+            with mock.patch.object(sys, "argv", ["release_b4.py", *argv]):
+                self.assertEqual(release_b4.main(), want)
+        (work / "teardown.certified").write_text("tok\n", encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["release_b4.py", "teardown", str(work), "tok", str(out)]):
+            self.assertEqual(release_b4.main(), 0)
+        self.assertTrue(out.exists())
+
     def test_density_only_reports_complete_timings(self):
         steps = [(verb, f"v{n:02}", {}, {}) for verb in ("create", "attach", "snapshot") for n in range(1,17)]
         health = {"healthy": True, "holders": {

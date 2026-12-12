@@ -5985,6 +5985,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "release-b4-upgrade.yaml: judge-blocks[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "release-b4-upgrade.yaml: rollback[6] v3_op_restart_holder timeout",
     "value": "3m",
     "basis": "unmeasured"

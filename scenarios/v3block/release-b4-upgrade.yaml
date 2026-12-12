@@ -72,16 +72,47 @@ phases:
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "95", timeout: 3m, expect: ok}
       - {action: v3_op_read, node: host, volume: v1, lbas: "{{ all_lbas }}", timeout: 12m, expect: ok}
   - include: ../templates/release-b4-teardown.yaml
+  # Judged only after the teardown certified its cleanup with this run's
+  # token (m0-own.sh writes WORK/teardown.certified on exit 0). An always
+  # phase runs every step even after one fails, so each judge checks the
+  # certificate itself (release_b4.py teardown: publishes teardown.json
+  # atomically, or removes it and exits 3) after removing its own output;
+  # without it the step exits 3 (UNKNOWN) and leaves no verdict file. The
+  # mismatch control then runs the block judge on this run's own history
+  # with the last rollback read changed; a control not rejected fails.
   - name: judge-blocks
     always: true
     actions:
       - action: exec
         node: host
         timeout: 5m
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.B4: "{{ runner_src }}/checkers/release_b4.py"
+        env.PROOF: "{{ artifacts_dir }}/teardown.json"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
         cmd: |
-          python3 -I "{{ runner_src }}/checkers/history_check.py" "{{ bundle_dir }}/history.jsonl" --json "{{ artifacts_dir }}/checks.json" --product "{{ runner_src }}/packs/v3block/product" --checkers C0,C1 --only
+          rm -f "$OUT" && python3 -I "$B4" teardown "$WORK" "$TOK" "$PROOF" || exit 3
+          python3 -I "{{ runner_src }}/checkers/history_check.py" "{{ bundle_dir }}/history.jsonl" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers C0,C1 --only
       - action: exec
         node: host
         timeout: 30s
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.B4: "{{ runner_src }}/checkers/release_b4.py"
+        env.PROOF: "{{ artifacts_dir }}/teardown.json"
+        env.OUT: "{{ artifacts_dir }}/block-verification.json"
         cmd: |
-          python3 -I "{{ runner_src }}/checkers/release_b4.py" upgrade "{{ bundle_dir }}/history.jsonl" "{{ artifacts_dir }}/block-verification.json"
+          rm -f "$OUT" && python3 -I "$B4" teardown "$WORK" "$TOK" "$PROOF" || exit 3
+          python3 -I "$B4" upgrade "{{ bundle_dir }}/history.jsonl" "$OUT"
+      - action: exec
+        node: host
+        timeout: 30s
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.B4: "{{ runner_src }}/checkers/release_b4.py"
+        env.PROOF: "{{ artifacts_dir }}/teardown.json"
+        env.OUT: "{{ artifacts_dir }}/mismatch-control.json"
+        cmd: |
+          rm -f "$OUT" && python3 -I "$B4" teardown "$WORK" "$TOK" "$PROOF" || exit 3
+          python3 -I "$B4" upgrade-control "{{ bundle_dir }}/history.jsonl" "$OUT"
