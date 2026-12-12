@@ -3,6 +3,7 @@ package v3block
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 // slotSpecCtx runs v3_op_spec for w1 and w2 on a scenario with nodes h1,
@@ -52,9 +54,16 @@ func TestSpecPutsTheTwoSlotsOnTwoNodes(t *testing.T) {
 			if h.Node != want.node {
 				t.Fatalf("%s slot %d: node %q, want %q", name, i, h.Node, want.node)
 			}
-			for _, a := range []string{h.Data, h.Ctrl, h.Status, h.NVMe} {
+			for _, a := range []string{h.Data, h.Ctrl} {
 				if !strings.HasPrefix(a, want.addr) {
 					t.Fatalf("%s slot %d: endpoint %q not on %s", name, i, a, want.addr)
+				}
+			}
+			// Status and NVMe stay on the node's loopback: the holder
+			// refuses an external bind of either without a flag.
+			for _, a := range []string{h.Status, h.NVMe} {
+				if !strings.HasPrefix(a, "127.0.0.1:") {
+					t.Fatalf("%s slot %d: node-local endpoint %q off loopback", name, i, a)
 				}
 			}
 		}
@@ -182,6 +191,20 @@ func TestDrivenActionsRunOnTheSlotsNode(t *testing.T) {
 	if got := ask("v3_op_kill", map[string]string{"process": "blockvolume:1"}); got != "h2" {
 		t.Errorf("kill of a holder on slot b ran on %q, want h2", got)
 	}
+	// A param is read as the action reads it: host and process are not
+	// vars params, so a run var of that name is not the step's. With w1
+	// on slot a and a stale run var host=1, the attach renders slot a's
+	// argv and so must run on h1; a kill without a process param names
+	// no holder and runs where its step says.
+	actx.Vars["host"], actx.Vars["process"] = "1", "blockvolume:1"
+	if got := ask("v3_op_attach", map[string]string{"volume": "w1"}); got != "h1" {
+		t.Errorf("attach with a stale run var host=1 ran on %q, want h1 (the slot it renders)", got)
+	}
+	if got := ask("v3_op_kill", map[string]string{}); got != "h3" {
+		t.Errorf("kill without a process param, a stale run var process, ran on %q, want the step's h3", got)
+	}
+	delete(actx.Vars, "host")
+	delete(actx.Vars, "process")
 	// Without slot nodes: the step's node.
 	one, _, err := slotSpecCtx(t, nil)
 	if err != nil {
@@ -196,6 +219,73 @@ func TestDrivenActionsRunOnTheSlotsNode(t *testing.T) {
 	actx = one
 	if got := ask("v3_op_attach", map[string]string{"volume": "w1", "host": "1"}); got != "h3" {
 		t.Errorf("one-host attach ran on %q, want the step's h3", got)
+	}
+}
+
+// The attach a two-node run launches, rendered: on the slot's node, data
+// and ctrl on the slot's address, status and NVMe on its loopback with no
+// external-bind flag, and the guest connect to that loopback.
+func TestTwoNodeAttachRendersLoopbackNodeSurfaces(t *testing.T) {
+	nodes := map[string]*eqNode{}
+	for _, n := range []string{"h1", "h2", "h3"} {
+		nodes[n] = &eqNode{rules: attachRules(map[string][]eqAnswer{"ss -Hltnp": {{}, {out: strings.NewReplacer("20012", "20016", "20013", "20017").Replace(ownListeners)}}})}
+		nodes[n].n = make([]int, len(nodes[n].rules))
+	}
+	old := opNode
+	opNode = func(_ *tr.ActionContext, name string) (runner, error) {
+		n := nodes[name]
+		if n == nil {
+			return nil, fmt.Errorf("node %q", name)
+		}
+		return &declared.SimHost{Inner: n}, nil
+	}
+	t.Cleanup(func() { opNode = old })
+	h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "history.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	vars := eqBaseVars()
+	vars["guest_connect_variant"] = "csi_plain"
+	actx := &tr.ActionContext{History: h, Vars: vars, Log: func(string, ...any) {},
+		Nodes: map[string]tr.NodeRunner{"h1": nil, "h2": nil, "h3": nil}}
+	vs := eqVolumes()
+	if err := placeOnNodes(vs, []string{"h1", "h2"}, []string{"10.0.0.1", "10.0.0.2"}, map[string]bool{"h1": true, "h2": true, "h3": true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vs {
+		saveVolume(actx, v)
+	}
+	out, err := driven("v3_op_attach")(context.Background(), actx, tr.Action{Action: "v3_op_attach", Node: "h3", Params: map[string]string{"volume": "v1", "host": "1"}})
+	if err != nil {
+		t.Fatalf("attach: %v %v", out, err)
+	}
+	if len(nodes["h1"].calls) != 0 || len(nodes["h3"].calls) != 0 {
+		t.Fatalf("commands off the slot's node: h1 %q, h3 %q", nodes["h1"].calls, nodes["h3"].calls)
+	}
+	var launch, connect string
+	for _, c := range nodes["h2"].calls {
+		if strings.Contains(c, "setsid") {
+			launch = c
+		}
+		if strings.Contains(c, "nvme-fabrics") {
+			connect = c
+		}
+	}
+	for _, want := range []string{"--data-addr 10.0.0.2:20014", "--ctrl-addr 10.0.0.2:20015", "--status-addr 127.0.0.1:20016", "--nvme-listen 127.0.0.1:20017"} {
+		if !strings.Contains(launch, want) {
+			t.Errorf("launch lacks %q:\n%s", want, launch)
+		}
+	}
+	if strings.Contains(launch, "allow-external") {
+		t.Errorf("launch opts into an external bind:\n%s", launch)
+	}
+	if !strings.Contains(connect, "traddr=127.0.0.1,trsvcid=20017") {
+		t.Errorf("guest connect %q, want the slot node's loopback", connect)
+	}
+	v, _ := loadVolume(actx, "v1")
+	if v.Cur != 1 || v.PID != "5555" {
+		t.Fatalf("after the attach: cur %d pid %q", v.Cur, v.PID)
 	}
 }
 
