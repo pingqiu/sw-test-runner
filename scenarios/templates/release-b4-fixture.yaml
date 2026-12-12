@@ -1,0 +1,124 @@
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ density_volumes }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The run's settings a checker reads: whether the product loop is on
+      # (an unknown cut's placement tells a product move from a holder
+      # changed unasked by it).
+      - action: v3_run_header
+        node: host
+        product_loop_interval: "{{ product_loop_interval }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before any daemon starts (DAG F5): refused when a listener of the run
+      # plan cannot be bound, a port lies in the kernel's ephemeral range, a
+      # controller already carries this run's NQN prefix, or the run's
+      # network namespace exists.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      # The two builds, each from its own commit (T5 R1); bin/host starts as
+      # a copy of bin/old.
+      - action: exec
+        node: host
+        timeout: 40m
+        env.PAIR: "{{ runner_src }}/scenarios/v3block/build-pair.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.OLD: "{{ product_src_old }}"
+        env.NEW: "{{ product_src_new }}"
+        env.OLDPRE: "{{ prebuilt_bin_old }}"
+        env.NEWPRE: "{{ prebuilt_bin_new }}"
+        env.MODE: "{{ mode }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log" "$WORK/bin/host"
+          if [ "$MODE" = upgrade ]; then
+            bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE" "" "" "" ""
+            initial=old
+          else
+            STORE_FORMAT= bash "$RUNNER/scenarios/v3block/build-bins.sh" "$NEW" "$RUNNER" "$WORK/bin/new" "$NEWPRE"
+            initial=new
+          fi
+          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/$initial/$b" "$WORK/bin/host/$b"; done
+          cp "$WORK/bin/$initial/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -fsS -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/release-b4-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ density_volumes }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      # The blockmaster from bin/host: loop OFF unless
+      # product_loop_interval is set.
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.LOOP: "{{ product_loop_interval }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            ${LOOP:+--lifecycle-product-loop-interval "$LOOP"}
+          # The stall watch (m0-own.sh spawn --stall): a stall at the first
+          # start fails the step, its facts and the master's stacks in WORK/log.
+          # A log directory that cannot be listed is not "no stall".
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi

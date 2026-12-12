@@ -72,7 +72,8 @@ phases:
         resource: "deploy/sw-blockmaster"
         namespace: "kube-system"
         condition: "Available=True"
-        timeout: "120s"
+        within: 120s
+        timeout: 3m
 
   - name: wait_blockvolume_r1_ready
     actions:
@@ -80,7 +81,8 @@ phases:
         resource: "deploy/sw-blockvolume-r1"
         namespace: "kube-system"
         condition: "Available=True"
-        timeout: "120s"
+        within: 120s
+        timeout: 3m
 
   - name: wait_blockvolume_r2_ready
     actions:
@@ -88,7 +90,8 @@ phases:
         resource: "deploy/sw-blockvolume-r2"
         namespace: "kube-system"
         condition: "Available=True"
-        timeout: "120s"
+        within: 120s
+        timeout: 3m
 
   - name: apply_csi_manifests
     actions:
@@ -107,7 +110,8 @@ phases:
         resource: "deploy/sw-block-csi-controller"
         namespace: "kube-system"
         condition: "Available=True"
-        timeout: "120s"
+        within: 120s
+        timeout: 3m
 
   - name: wait_csi_node_rolled_out
     actions:

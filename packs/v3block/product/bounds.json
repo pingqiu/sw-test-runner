@@ -1,0 +1,6082 @@
+[
+  {
+    "id": "actions.json:v3_op_attach param ready_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_attach/process/after[1]/within_seconds",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_attach/process/ready/probes[0]/command words -m curl -s -m 2 http://{{volume.status_addr}}/status?volume={{volume.name}}",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_attach/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_create/variants[0]/runner_deadline_seconds",
+    "value": "90s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_cut param timeout_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_cut/variants[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete param admit_seconds",
+    "value": "3813s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete param extra_deadline_seconds",
+    "value": "0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete param sweep_timeout_seconds",
+    "value": "25s",
+    "basis": "progress: the delete's --timeout is its no-progress window; each confirmed removal extends it and a sweep ends at the last progress + it"
+  },
+  {
+    "id": "actions.json:v3_op_delete/retry/every_seconds",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete/variants[0]/runner_deadline_seconds",
+    "value": "90s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_apply_net/variants[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_apply_net/variants[1]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_apply_store param bound_seconds",
+    "value": "75s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_apply_store/variants[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_restore_net/variants[0]/runner_deadline_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_restore_net/variants[1]/runner_deadline_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_restore_store/variants[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fill param io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fill/device/within_seconds",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fill/io/runner_deadline_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fill/runner_deadline_seconds",
+    "value": "7260s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_flush/device/within_seconds",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_flush/io/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_flush/runner_deadline_seconds",
+    "value": "150s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/command words --timeout {{config.bin_dir}}/sw-block cluster format-level --master {{config.master}} --timeout 20s",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_kill param kill_seconds",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_kill/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_kill_term param stop_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_kill_term/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_maintenance/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_move/runner_deadline_seconds",
+    "value": "360s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_move_same/runner_deadline_seconds",
+    "value": "360s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[10]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[11]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[12]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[13]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[1]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[2]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[3]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[4]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[5]/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[6]/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[7]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[8]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[9]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_read param io_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_read/device/within_seconds",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_read/io/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_read/runner_deadline_seconds",
+    "value": "150s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_ready/steps[0]/runner_deadline_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_release/variants[0]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_restart_holder param ready_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_restart_holder/process/after[1]/within_seconds",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_restart_holder/process/ready/probes[0]/command words -m curl -s -m 2 http://{{process.status_addr}}/status?volume={{process.volume}}",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_restart_holder/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_restore/variants[0]/runner_deadline_seconds",
+    "value": "420s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_retain param timeout_seconds",
+    "value": "300s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain/variants[0]/runner_deadline_seconds",
+    "value": "330s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy param keep_younger_seconds",
+    "value": "3600s",
+    "basis": "param: keep_younger_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy param timeout_seconds",
+    "value": "30s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy/variants[0]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete/retry/replay/every_seconds",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete/retry/replay/within_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot/retry/replay/every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot/retry/replay/within_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot/retry/every_seconds",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot/variants[0]/runner_deadline_seconds",
+    "value": "90s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot_delete/variants[0]/command words -m curl -s -m 60 -X POST -H Content-Type: application/json --data -w \\n%{http_code} http://{{volume.status_addr}}/chunk/snapshot/delete",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot_delete/variants[0]/runner_deadline_seconds",
+    "value": "90s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_snapshot_delete/variants[1]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_stop/runner_deadline_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_stop/sequence/steps[1]/command words --timeout {{config.bin_dir}}/sw-block ops chunk detach --plain --volume {{volume.name}} --status-addr {{volume.status_addr}} --timeout 120s",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_stop/sequence/steps[3]/within_seconds",
+    "value": "40s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_stop/sequence/steps[4]/within_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_verify param timeout_minutes",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_verify/steps[0]/runner_deadline_seconds",
+    "value": "100s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_verify_orphans param timeout_minutes",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_verify_orphans/steps[0]/runner_deadline_seconds",
+    "value": "100s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_write param io_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_write/device/within_seconds",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_write/io/after_ok/command words --max-time curl -sS --max-time 5 http://{{volume.status_addr}}/status/durable?volume={{volume.name}}",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_write/io/after_ok/runner_deadline_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_write/io/runner_deadline_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_write/runner_deadline_seconds",
+    "value": "150s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: timeout= check=True, timeout=240)",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: timeout= str(args.ledger), \"before\", \"during-loss\"], check=True, timeout=240)",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: timeout= with urllib.request.urlopen(args.url, timeout=5) as response:",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: unclassified end = time.monotonic()+(240 if args.command == \"peers\" else 120)",
+    "value": "240,120",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: unclassified if not 0 < args.seconds <= 600:",
+    "value": "0,600",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: unclassified p.error(\"wait must be positive and <=600s\")",
+    "value": "600",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: unclassified time.sleep(.5)",
+    "value": ".5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "auto-p2.py: unclassified time.sleep(min(0.5, max(0, end-time.monotonic())))",
+    "value": "0.5,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: (*awaitCoverage).into gap / int64(time.Millisecond)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: v3OpAwait 2 * lastProbe + 50 * time.Millisecond",
+    "value": "derived",
+    "basis": "progress: the last probe's own duration"
+  },
+  {
+    "id": "await.go: v3OpAwait every + time.Second",
+    "value": "derived",
+    "basis": "param: max_gap_seconds"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(g, 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: max_gap_seconds"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(optionalParam(act, \"back_within_seconds\"), int(within / time.Second))) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(optionalParam(act, \"every_seconds\"), 2)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(optionalParam(act, \"within_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Millisecond",
+    "value": "1ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await_maintenance.go: awaitMaintEveryMS const awaitMaintEveryMS",
+    "value": "100ms",
+    "basis": "param: every_ms"
+  },
+  {
+    "id": "await_maintenance.go: awaitMaintEveryMS const awaitMaintMaxSeconds",
+    "value": "3600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await_maintenance.go: awaitMaintEveryMS const awaitMaintWithinSeconds",
+    "value": "180s",
+    "basis": "param: within_seconds"
+  },
+  {
+    "id": "await_maintenance.go: readMaint string -m curl -s -m 2 %s",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await_maintenance.go: v3OpAwaitMaintenance time.Duration(every) * time.Millisecond",
+    "value": "derived",
+    "basis": "param: every_ms"
+  },
+  {
+    "id": "await_maintenance.go: v3OpAwaitMaintenance time.Duration(within) * time.Second",
+    "value": "derived",
+    "basis": "param: within_seconds"
+  },
+  {
+    "id": "background.go: v3Background time.Duration(wait) * time.Second",
+    "value": "derived",
+    "basis": "param: wait_seconds"
+  },
+  {
+    "id": "bench-coding-session.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[2] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip; do command -v \"$t\" >/dev/null || { echo \"$t is not on PATH\" >&2; exit 2; }; done",
+    "value": "4,256,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[5] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env interval_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env session_seconds",
+    "value": "14400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env step_timeout_seconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env sync_timeout_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: release[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: session[0] v3_op_session timeout",
+    "value": "5h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: timeout",
+    "value": "6h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[4] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[4] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[5] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity.go: capReadSeconds const capReadSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity.go: v3CapacityPreflight 6 * capReadSeconds * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity_load.go: capacityPoll const capacityCutTimeoutMax",
+    "value": "3600",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity_load.go: capacityPoll time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupDaemonsEnd 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKill 5 * time.Millisecond",
+    "value": "5ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKillBound cgroupKillBoundSeconds * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKillBoundSeconds const cgroupKillBoundSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup_actions.go: v3CgroupEnd cgroupKillBound + cgroupOpSettle + time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup_ops.go: cgroupOpEnd 10 * time.Millisecond",
+    "value": "10ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup_ops.go: cgroupOpSettle time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "churn.go: (*loadRun).openLoop float64(time.Second) / target",
+    "value": "derived",
+    "basis": "param: rate"
+  },
+  {
+    "id": "churn.go: churnBusyBudget time.Millisecond",
+    "value": "1ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "churn.go: loadDuration sampleMaxSeconds * time.Second",
+    "value": "168h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "churn_drain.go: churnRetryMin 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "churn_drain.go: churnRetryMin time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cloud-pack.py: deadline end = time.monotonic()+300",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cloud-pack.py: timeout r = subprocess.run(ssh+['sudo timeout 240 cloud-init status --wait'], capture_output=True, timeout=255)",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cloud-pack.py: timeout= r = subprocess.run(ssh+['sudo timeout 240 cloud-init status --wait'], capture_output=True, timeout=255)",
+    "value": "255s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cloud-pack.py: unclassified time.sleep(5)",
+    "value": "5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: build[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: negative[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: negative[2] exec cmd unclassified for i in $(seq 1 {{ io_wait }}); do [ -s \"$f.done\" ] && break; sleep 1; done",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: negative[2] exec timeout",
+    "value": "{{ io_wait }}s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: positive[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: positive[4] exec cmd unclassified for i in $(seq 1 {{ io_wait }}); do [ -s \"$f.done\" ] && break; sleep 1; done",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: positive[4] exec timeout",
+    "value": "{{ io_wait }}s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "connect-settings.yaml: timeout",
+    "value": "6h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cpuprofile.go: v3OpCpuProfile 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cpuprofile.go: v3OpCpuProfile 200 * time.Millisecond #2",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cpuprofile.go: v3OpCpuProfile time.Duration(actions.ParseInt(optionalParam(act, \"wait_seconds\"), 10)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: faultKilledTargetDetect 1 * time.Second",
+    "value": "1s",
+    "basis": "measured: 28ms at soak 4d write 136972 kill after its invoke (one record), run soak-4d"
+  },
+  {
+    "id": "declared.go: faultKilledTargetAttempt 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: faultKilledTargetSeen 6 * time.Second",
+    "value": "6s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: killedTargetWindow const maxSeconds",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "declared.go: killedTargetWindow time.Duration(n) * time.Second",
+    "value": "derived",
+    "basis": "param: ctrl_loss_tmo"
+  },
+  {
+    "id": "expect_rows.go: intentBusyBound const intentBusyBound",
+    "value": "3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: (opEnv).healthy 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: recoveryTerms r.Seconds * float64(time.Second)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: stopMaster 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: stopMaster 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: stopMaster time.Duration(actions.ParseInt(optionalParam(act, \"stop_seconds\"), 20)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: v3OpHealthy time.Duration(actions.ParseInt(optionalParam(act, \"wait_seconds\"), 0)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: v3OpRestart time.Duration(actions.ParseInt(optionalParam(act, \"ready_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filer_dirs.py: timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(d+\"/?\"+q,headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filer_files.py: timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(d+\"/?\"+q,headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filer_head_size.py: timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(d+\"/?\"+q,headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "filer_metrics.py: timeout= text=urllib.request.urlopen(url,timeout=10).read().decode(\"utf-8\",\"replace\")",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[6] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[7] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env cut_timeout",
+    "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: always_timeout",
+    "value": "25m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: build[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: judge[3] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: timeout",
+    "value": "14h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: (*blockModel).CutLook cutLookSeconds * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: (*blockModel).OpBound time.Duration(a.Retry.Replay.WithinSeconds) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: (*blockModel).OpBound d * n + time.Duration(a.Retry.EverySeconds) * time.Second * (n - 1)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: cutLookSeconds const cutLookSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: cutProbeIOSeconds const cutProbeIOSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen.go: lapseSlackNs 2 * time.Second",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "param: group_grace_seconds"
+  },
+  {
+    "id": "gotest.go: goTestGroupCleanup string unclassified 2>/dev/null; sleep 1; fi; fi; m=$(",
+    "value": "2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestGroupCleanup string unclassified while [ $i -lt %d ] && [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestBuildDefaultSeconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestGroupGraceDefaultSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestKillGraceSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestOuterSlackSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestSetupSeconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun g.runTimeout / time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: goTestOneRun goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun string unclassified ]; do sleep 1; done;",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds + g.groupGrace) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: readGoTestParams goTestBuildDefaultSeconds * time.Second",
+    "value": "15m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: readGoTestParams time.Duration(b) * time.Second",
+    "value": "derived",
+    "basis": "param: build_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: readGoTestParams time.Duration(sec) * time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: v3GoTest g.runTimeout / time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: v3GoTest goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: v3GoTestTeardown goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "heapprofile.go: v3OpHeapProfile string unclassified (28: timeout, 7: no connection)",
+    "value": "28,7",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_counters.py: timeout= b=json.load(urllib.request.urlopen(\"http://\"+addr+\"/status/durable?\"+urllib.parse.urlencode({\"volume\":vol}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_maintenance.py: timeout= b=json.load(urllib.request.urlopen(u,timeout=5))",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_metrics.py: timeout= return json.load(urllib.request.urlopen(\"http://\"+addr+route+\"?\"+q,timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_ready.py: timeout= b=json.load(urllib.request.urlopen(\"http://\"+addr+\"/status?\"+urllib.parse.urlencode({\"volume\":vol}),timeout=2))",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_serving.py: timeout= b=json.load(urllib.request.urlopen(\"http://\"+addr+\"/status?\"+urllib.parse.urlencode({\"volume\":vol}),timeout=3))",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master_outage.go: recordMasterOutage time.Duration(genOutage.maxSeconds) * time.Second",
+    "value": "derived",
+    "basis": "param: master_outage.max_seconds"
+  },
+  {
+    "id": "master_outage.go: waitMasterServing 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master_outage.go: waitMasterServing 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "weedversion.go: weedVersionBound 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: holderExitWaitSeconds const holderExitMaxSeconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: holderExitWaitSeconds const holderExitWaitSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: v3OpHolderExit 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: v3OpHolderExit 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holderexit.go: v3OpHolderExit time.Duration(secs) * time.Second",
+    "value": "derived",
+    "basis": "param: wait_seconds"
+  },
+  {
+    "id": "hostreturn.go: holderStatusAt string -m curl -s -m 2",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "hostreturn.go: v3OpHostReturn 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "hostreturn.go: v3OpHostReturn 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "hostreturn.go: v3OpHostReturn time.Duration(actions.ParseInt(optionalParam(act, \"wait_seconds\"), 120)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "identityprobe.go: v3OpIdentityProbe 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "identityprobe.go: v3OpIdentityProbe 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "identityprobe.go: v3OpIdentityProbe time.Duration(actions.ParseInt(optionalParam(act, \"wait_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: cutCrashSampleInterval cutCrashSampleMS * time.Millisecond",
+    "value": "20ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: cutCrashSampleInterval time.Duration(n) * time.Millisecond",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: cutCrashSampleMS const cutCrashSampleMS",
+    "value": "20ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: v3OpKillCut 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: v3OpKillCut 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: v3OpKillCut string --max-time curl -fsS --max-time 2",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killcut.go: v3OpKillCut string unclassified 5s",
+    "value": "5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killstart.go: killStartCatchCmd string -m r=$(curl -s -m 1 \"$url\" 2>/dev/null | grep -o '\"FrontendPrimaryReady\": *[a-z]*' | grep -o '[a-z]*$')",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killstart.go: killStartStopBound 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killstart.go: v3OpKillStarting 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "killstart.go: waitStopped 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[0] exec cmd unclassified for n in \"$PRE\" \"$HOLD\" \"$AFTER\" \"$RH\"; do case \"$n\" in ''|*[!0-9]*) echo \"not a number of seconds: $n\" >&2; exit 2 ;; esac; done",
+    "value": "0,9,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[5] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[6] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env after_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env baseline_duration unclassified 15m",
+    "value": "15",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env cut_failsafe_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env cut_max_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env cut_timeout_seconds",
+    "value": "50s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env hold_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env pre_seconds",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env recovery_hold_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env regrant_seconds",
+    "value": "65s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[6] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[7] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[8] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[4] exec cmd --timeout got=$(\"$WORK/bin/sw-block\" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo \"the format level could not be read: refused\" >&2; exit 2; }",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[4] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[5] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[6] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[7] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[8] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[9] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[10] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: build[11] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env after_duration unclassified 300s",
+    "value": "300",
+    "basis": "param: after_duration"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env baseline_duration unclassified 15m",
+    "value": "15",
+    "basis": "param: baseline_duration"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env baseline_op_seconds",
+    "value": "2s",
+    "basis": "param: baseline_op_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env cut_timeout_seconds",
+    "value": "50s",
+    "basis": "param: cut_timeout_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env fill_max unclassified 30m",
+    "value": "30",
+    "basis": "param: fill_max"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env hold unclassified 300s",
+    "value": "300",
+    "basis": "param: hold"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "param: probe_lead"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "param: recovery_hold"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "param: sample_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "param: series_cap_seconds"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: judge[6] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l7-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l7-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[4] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "param: probe_lead"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "param: recovery_hold"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "param: sample_seconds"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "param: series_cap_seconds"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env step_duration unclassified 10m",
+    "value": "10",
+    "basis": "param: step_duration"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[2] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll for i in $(seq 1 100); do [ -s \"$rcpt\" ] && break; [ \"$(proc_state \"$fpid\" \"$fst\")\" = running ] || break; sleep 0.05; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll for i in $(seq 1 200); do",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll for i in $(seq 1 200); do [ -s \"$pidf\" ] || [ -s \"$pidf.fail\" ] && break; sleep 0.05; done",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll for i in $(seq 1 240); do",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll for i in $(seq 1 40); do",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll for i in $(seq 1 60); do [ \"$(proc_state \"$pid\" \"$st\")\" = running ] || break; sleep 0.5; done",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: poll if [ -n \"${OWN_TEST_PUBLISH_WAIT:-}\" ]; then for _ in $(seq 1 400); do [ -e \"$OWN_TEST_PUBLISH_WAIT\" ] && break; sleep 0.05; done; fi",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: timeout out=$(ip netns exec \"$1\" timeout 3 bash -c \"exec 3<>/dev/tcp/$2/$3\" 2>&1); rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified [ \"$(proc_state \"$pid\" \"$st\")\" = running ] && kill -9 \"$pid\" 2>/dev/null && sleep 1",
+    "value": "9,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots ) > /dev/null 2>&1 < /dev/null &",
+    "value": "2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified if [ \"$listed\" = yes ] && all_answered \"$pstate\" timeout; then cut_json ok \"\"; exit 0; fi",
+    "value": "0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified sleep \"${OWN_ACK_DELAY:-0}\"",
+    "value": "0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified sleep 0.05",
+    "value": "0.05",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified sleep 0.1",
+    "value": "0.1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified sleep 0.25",
+    "value": "0.25",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified time.sleep(int(sys.argv[1]))",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-own.sh: unclassified while [ ! -e \"$ack\" ] && [ \"$i\" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do sleep 0.1; i=$((i + 1)); done",
+    "value": "5,10,0.1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: build[1] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m0-sequence.yaml: timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: build[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m1-random.yaml: timeout",
+    "value": "6h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: build[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: env fault_store_bound",
+    "value": "75",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-faults.yaml: timeout",
+    "value": "6h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: build[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: build[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: build[6] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/m2c-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/m2c-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "m2-netcut.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: build[0] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: master-restart[0] exec cmd poll kill {{ bm_pid }} && for i in $(seq 1 60); do kill -0 {{ bm_pid }} 2>/dev/null || exit 0; sleep 0.5; done; echo 'master still running' >&2; exit 1",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: master-restart[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: run-class[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: snapshot-delete-and-cleaning[3] v3_vs_objects timeout",
+    "value": "6m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/vs-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/vs-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: store[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.5; done",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: teardown[2] exec cmd unclassified kill -0 \"$pid\" 2>/dev/null && { kill -9 \"$pid\"; sleep 1; }",
+    "value": "0,2,9,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: teardown[2] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: teardown[3] exec cmd poll for i in $(seq 1 20); do kill -0 \"$PID\" 2>/dev/null || exit 0; sleep 0.5; done",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: teardown[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "many-volumes.yaml: timeout",
+    "value": "120m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[5] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env x3_reattach_seconds",
+    "value": "30s",
+    "basis": "param: x3_reattach_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env attach_ready_seconds",
+    "value": "120s",
+    "basis": "param: attach_ready_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env await_bound",
+    "value": "150",
+    "basis": "param: await_bound"
+  },
+  {
+    "id": "master-restart-scale.yaml: env back_bound",
+    "value": "150",
+    "basis": "param: back_bound"
+  },
+  {
+    "id": "master-restart-scale.yaml: env every_seconds",
+    "value": "1s",
+    "basis": "param: every_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env restart_ready_seconds",
+    "value": "180s",
+    "basis": "param: restart_ready_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env stop_delay unclassified 10s",
+    "value": "10",
+    "basis": "param: stop_delay"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: master-restart[0] v3_op_stop_master timeout",
+    "value": "8m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: names[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: names[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: names[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env workspace_max_clock_skew unclassified 20s",
+    "value": "20",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env workspace_ttl unclassified 30s",
+    "value": "30",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env pause_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env restore_delay unclassified 71s",
+    "value": "71",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[6] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[7] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[7] exec cmd unclassified python3 -I \"$JUDGE\" \"$HIST\" --fault \"$FAULT\" --every \"$EVERY\" --checks \"$OUT/checks.json\" --gating \"$GATING\" --reattach-seconds \"$REATTACH\" --back-bound \"$BACK\" --json \"$OUT/x3.json\"; echo \"x3 judge exit $?\"",
+    "value": "3,3,3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: env run_timeout_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: header[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "ops.go: (opEnv).launchHolder 20 * time.Second",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "ops.go: (opEnv).launchHolder 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "ops.go: listDirs string timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(d+\"/?\"+q,headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "ops.go: listFiles string timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(d+\"/?\"+q,headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "ops.go: recordBounded e.deadline / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "opsurface.go: readStatus string -m curl -s -m 2 %s",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "owned.go: stopOwned 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "owned.go: stopOwned 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "probeseries.go: probeEverySeconds const probeEverySeconds",
+    "value": "10s",
+    "basis": "param: every_seconds"
+  },
+  {
+    "id": "probeseries.go: probeSecond time.Second",
+    "value": "1s",
+    "basis": "param: every_seconds"
+  },
+  {
+    "id": "r4-node-loss.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: build[0] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: collect[7] exec cmd timeout timeout 30 sudo nvme disconnect -n nqn.2026-11.io.seaweedfs:r4-{{ run_id }}-rf{{ rf }} >/dev/null 2>&1; T={{ run_id }}-rf{{ rf }}; S=/var/lib/r4/$T/r4.sh; [ -f $S ] || S=/tmp/r4-$T-x/r4.sh; [ -f $S ] || { echo nothing installed; exit 0; }; sudo bash $S cleanup $T",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: env hold_seconds",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: fenced-successor[0] exec cmd unclassified T={{ run_id }}-rf{{ rf }}; W=/var/lib/r4/$T; DATA=$([ {{ rf }} = 3 ] && echo {{ n1_data }} || echo {{ n3_data }}); EXTRA=$([ {{ rf }} = 3 ] && echo '--candidate r3={{ n3_data }}:{{ data_port }}' || true); sudo python3 $W/auto-p2.py wait --authority $W/master/authority/v1.v3auth.json --seconds {{ hold_seconds }} --mode {{ failover_mode }} --calls $W/operator-calls --candidate r2=$DATA:{{ data_port }} $EXTRA --out $W/promotion.json",
+    "value": "4,3,1,3,3,3,3,3,2,1,3,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: fenced-successor[0] exec timeout",
+    "value": "6m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: fenced-successor[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: fenced-successor[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: fenced-successor[3] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: fenced-successor[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: hold[0] exec cmd --max-time [ '{{ failover_mode }}' = operator ] || exit 0; bash /var/lib/r4/{{ run_id }}-rf{{ rf }}/r4.sh held 'curl -sf --max-time 5 http://127.0.0.1:{{ status_port }}/status?volume=v1' -- {{ hold_seconds }} 1",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: hold[0] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: hold[1] exec cmd --max-time [ '{{ failover_mode }}' = operator ] && [ {{ rf }} = 3 ] || exit 0; bash /var/lib/r4/{{ run_id }}-rf{{ rf }}/r4.sh held 'curl -sf --max-time 5 http://127.0.0.1:{{ status_port }}/status?volume=v1' -- {{ hold_seconds }} 1",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: hold[1] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: lose-the-primary[1] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: operator-failover[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: preflight[0] exec cmd timeout= return subprocess.check_output(['git','-C',repo,'show',sha+':'+path],text=True,timeout=20)",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: preflight[0] exec timeout",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: rejoin[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: rejoin[2] exec cmd --max-time bash /var/lib/r4/{{ run_id }}-rf{{ rf }}/r4.sh wait-role 'curl -sf --max-time 5 http://127.0.0.1:{{ status_port }}/status?volume=v1' replica 2 240",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: rejoin[2] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: rejoin[3] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: rejoin[4] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: rejoin[5] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[0] exec cmd unclassified T={{ run_id }}-rf{{ rf }}; W=/var/lib/r4/$T; sudo bash $W/r4.sh spec $T {{ rf }} {{ n1_data }} {{ n2_data }} {{ n3_data }} {{ data_port }} {{ ctrl_port }} && sudo bash $W/r4.sh unit $T master -- $W/bin/blockmaster --authority-store $W/master/authority --lifecycle-store $W/master/lifecycle --cluster-spec $W/cluster-spec.yaml --expected-slots-per-volume {{ rf }} --lifecycle-product-loop-interval 100ms --launcher-replication-ack sync-quorum --listen 0.0.0.0:{{ master_port }} --tls-cert $W/tls/master.crt --tls-key $W/tls/master.key --tls-client-ca $W/tls/ca.crt --role-file $W/tls/roles --audit-log $W/master/audit.jsonl --failback-runtime-rpc && sudo bash $W/r4.sh start $T master",
+    "value": "4,4,1,2,3,4,100,0.0,0.0,4",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[4] exec cmd --max-time bash /var/lib/r4/{{ run_id }}-rf{{ rf }}/r4.sh wait-role 'curl -sf --max-time 5 http://127.0.0.1:{{ status_port }}/status?volume=v1' primary 1 150",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: start[4] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: timeout",
+    "value": "60m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: write-before-loss[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4-node-loss.yaml: writer-through-loss[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: timeout timeout 30 nvme disconnect -n \"$nqn\" >/dev/null 2>&1 || true",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: timeout timeout 45 \"$systemctl_bin\" stop \"$u\" || die \"writer stop is unknown; retained\"",
+    "value": "45s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: timeout timeout 60 nvme \"${args[@]}\" >&2 || die \"connect: nvme connect $addr:$port $nqn failed\"",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: timeout= with socket.create_connection((host,int(port)),timeout=1): pass",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified RestartSec=5s",
+    "value": "5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified TimeoutStopSec=30s",
+    "value": "30",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified j=$(timeout \"${R4_STATUS_TIMEOUT:-10}\" bash -c \"$1\") || return 1",
+    "value": "4,10,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified local end=$(( SECONDS + 5 ))",
+    "value": "5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified local nqn=\"$1\" addr=\"$2\" end=$(( SECONDS + $3 ))",
+    "value": "1,2,3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified local s=\"$1\" want=\"$2\" epoch=\"$3\" end=$(( SECONDS + $4 )) r",
+    "value": "1,2,3,4",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified local secs=\"$2\" epoch=\"$3\" end=$(( SECONDS + $2 )) s r",
+    "value": "2,3,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified local tag=\"$1\" end=$(( SECONDS + $2 )) w=\"$root/$1\"",
+    "value": "1,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified sleep \"${R4_POLL:-1}\"",
+    "value": "4,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified sleep \"${R4_POLL:-2}\"",
+    "value": "4,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified sleep \"${R4_POLL:-5}\"",
+    "value": "4,5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified sleep 0.2",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified sleep 0.2 #2",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified time.sleep(1) # journal capture below includes the Go dump",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified while [[ ! -e \"$d/rc\" ]] && (( SECONDS < end )); do sleep 0.2; done",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "r4.sh: unclassified while kill -0 \"$pid\" 2>/dev/null && (( SECONDS < end )); do sleep 0.2; done",
+    "value": "0,2,0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).endpoints string -m curl -fsS -m 10",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).run sampleReadTimeoutSeconds * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).run sampleReadTimeoutSeconds * time.Second #2",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleIntervalSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleMaxSeconds",
+    "value": "604800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleReadTimeoutSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(budget) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(duration) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(interval) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).dropCaches sessionDropTimeoutSeconds * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).inputs sessionCacheTimeoutSeconds * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).isolation bound + (sessionKillAfterSeconds + sessionWaitGraceSeconds) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).isolation sessionProbeTimeoutSeconds * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).tree sessionTreeTimeoutSeconds * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).tree sessionTreeTimeoutSeconds * time.Second #2",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCheckpoint time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound del / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound obs / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound retain / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound snapshot / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration((attempts - 1) * every + replaySeconds) * time.Second + 2 * obs",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound del / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound obs / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound obs / time.Second #2",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound why + fmt.Sprintf(\"; per pending name a resubmit of %ds\", int(resubmit / time.Second))",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound retain / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionLookBound time.Duration(attempts) * snap + time.Duration((attempts - 1) * every + replaySeconds) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionPendingRereadSeconds const sessionPendingRereadSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionCacheTimeoutSeconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionDropTimeoutSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionKillAfterSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionProbeTimeoutSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionSecondsDefault",
+    "value": "14400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionStepTimeoutSeconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionSyncTimeoutSeconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionTreeTimeoutSeconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionWaitGraceSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: always_timeout",
+    "value": "240m",
+    "basis": "measured: 79m at soak 4f's judge steps on its 24 h history (checkers 77m and verdict under 1m on one core), run soak-4f"
+  },
+  {
+    "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v \"$t\" >/dev/null || { echo \"$t is not on PATH\" >&2; exit 2; }; done",
+    "value": "4,256,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[3] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: checker-preflight[0] exec timeout",
+    "value": "120s",
+    "basis": "measured: 0.51s at 10 configured soak checkers including 2 recorded-history controls, run B2-row-audit-linux-20261212"
+  },
+  {
+    "id": "soak-24h.yaml: env load_cut_timeout_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env soak_gap_limit_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env soak_window_seconds",
+    "value": "86400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env fault_store_bound",
+    "value": "75",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env gen_seconds",
+    "value": "86400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env interval_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env plan_seconds",
+    "value": "86400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env sample_duration_seconds",
+    "value": "98400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env sample_interval_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env session_seconds",
+    "value": "97200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env step_timeout_seconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env sync_timeout_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env workspace_max_clock_skew unclassified 20s",
+    "value": "20",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env workspace_ttl unclassified 30s",
+    "value": "30",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: judge[3] exec timeout",
+    "value": "180m",
+    "basis": "measured: 77m at soak 4f's checkers on its 24 h history of 877736935 bytes on one core, run soak-4f"
+  },
+  {
+    "id": "soak-24h.yaml: judge[4] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[2] v3_op_attach chunk_maintenance_interval unclassified 1h",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: load-volume[2] v3_op_attach chunk_maintenance_interval unclassified 1h",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[4] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[4] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[5] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: soak[1] v3_op_session timeout",
+    "value": "28h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: timeout",
+    "value": "29h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified if timeout -k 1 \"$(left)\" umount -- \"$cmnt\" 2> /dev/null; then say \"unmounted $cmnt ($want)\"; exit 0; fi",
+    "value": "1,2,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified if timeout -k 1 5 umount -l -- \"$cmnt\" 2> /dev/null; then",
+    "value": "1,5,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified list=$(timeout -k 1 5 fuser -m -- \"$cmnt\" 2> /dev/null | tr -cs '0-9' '\\n' | grep -x '[0-9][0-9]*')",
+    "value": "1,5,2,0,9,0,9,0,9",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified sleep 1",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified t=$(timeout -k 1 \"$(left)\" cat -- \"$MOUNTINFO\" 2> /dev/null) || return 2",
+    "value": "1,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: build[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: timeout",
+    "value": "6h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "spawn.go: spawnDaemon 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "spawn.go: v3StartBlockcsi time.Duration(readyTimeout) * time.Second / 5",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "spawn.go: v3StartBlockvolume string unclassified 200ms",
+    "value": "200",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "spawn.go: waitForLogLine 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "spawn.go: waitForLogLine time.Duration(timeoutSec) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: timeout= p.wait(timeout=5)",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: timeout= p.wait(timeout=5) #2",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: timeout= with socket.create_connection((host, int(p)), timeout=1):",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: unclassified def smoke(root, seconds=10):",
+    "value": "10",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: unclassified receipts = dict(pins=pins, seconds=seconds, binary_sha256={b: hashlib.sha256((binaries/b).read_bytes()).hexdigest() for b in ('blockmaster','blockvolume')}, rounds=[])",
+    "value": "256,256",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: unclassified require(seconds >= 10, 'start observation must be at least 10 seconds')",
+    "value": "10,10",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: unclassified time.sleep(.1)",
+    "value": ".1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "start-preflight.py: unclassified watch([p], [log], ['listening'], seconds, ['127.0.0.1:'+values['master_port']])",
+    "value": "127.0,0.1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "status.go: fetchStatus string -m curl -s -m 2 %q 2>/dev/null",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "status.go: v3WaitPrimary time.Duration(pollMs) * time.Millisecond",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "status.go: v3WaitPrimary time.Duration(timeoutSec) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restartMaster 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).settleCreate string -m curl -s -m 10 -w '\\n%%{http_code}' %s",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).unmount 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormRetryEvery 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormRetryTries time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormSparesNeeded (time.Duration(secs) * time.Second + every - 1) / every",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 5 * time.Minute",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"master_restart_seconds\"), 900)) * time.Second",
+    "value": "derived",
+    "basis": "param: master_restart_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"restore_every_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"start_after_seconds\"), 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: start_after_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(secs) * time.Second",
+    "value": "derived",
+    "basis": "param: duration_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: claim-work[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env host_cpu_minutes",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env idle_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env master_restart_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env restore_every_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env step_seconds",
+    "value": "4500s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env storm_seconds",
+    "value": "3600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: master[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: spec[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec cmd -m curl -fs -m 3 \"$M\" | grep -q '^SeaweedFS_filer_request' || { echo \"no filer metrics at $M\" >&2; exit 1; }",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: timeout",
+    "value": "180m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: verify[1] exec cmd unclassified python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))[\"checks\"]; [print(\"%-16s %s %s\" % (k, v[\"verdict\"], json.dumps(v[\"value\"])[:160])) for k, v in sorted(c.items())]' \"$WORK/storm-check.json\"",
+    "value": "3,1,16,160",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: verify[1] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm_guest.go: v3VsMount 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "stormguest/guest.go: MaxDuration 7 * 24 * time.Hour",
+    "value": "168h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "stormguest/guest.go: Run float64(time.Second) / rate",
+    "value": "derived",
+    "basis": "param: block_iops"
+  },
+  {
+    "id": "t5-upgrade.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: env chunk_maintenance_interval unclassified 1m",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/t5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/t5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t5-upgrade.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[6] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[7] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: build[9] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: env cut_failsafe_seconds",
+    "value": "420s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: env cut_max_seconds",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: env move_wait_seconds",
+    "value": "70s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: env regrant_seconds",
+    "value": "65s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: env return_wait_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: sequence[12] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: sequence[25] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: sequence[26] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: teardown[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss-tls.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: build[5] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: build[6] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: build[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: env cut_failsafe_seconds",
+    "value": "420s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: env cut_max_seconds",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: env move_wait_seconds",
+    "value": "70s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: env regrant_seconds",
+    "value": "65s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: env return_wait_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: sequence[11] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut-loss.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: build[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: build[6] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: env cut_failsafe_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: env cut_max_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: env heal_wait_seconds",
+    "value": "95s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: env past_fence_io_seconds",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: env past_fence_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: env regrant_seconds",
+    "value": "65s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: sequence[20] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: sequence[34] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: sequence[35] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "t8-netcut.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tcp-relay.py: timeout= up = socket.create_connection(target, timeout=5)",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "unit.go: (unitPolicy).restartSec p.RestartSec * float64(time.Second)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "units.go: unitReadSettle 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "units.go: unitReadSettle 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[6] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env cut_timeout",
+    "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env verify_timeout_minutes",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: profile-dir[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: build[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: build[6] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env cut_timeout",
+    "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env delete_extra_deadline_seconds",
+    "value": "0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env delete_sweep_timeout_seconds",
+    "value": "25s",
+    "basis": "param: sweep_timeout_seconds"
+  },
+  {
+    "id": "v0-scale.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env loaded_cut_delay unclassified 1s",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env verify_timeout_minutes",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: loaded-plan[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: env back_ready_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: env freshness_wait_seconds",
+    "value": "40s",
+    "basis": "param: freshness_window"
+  },
+  {
+    "id": "v11-upgrade.yaml: env move_wait_seconds",
+    "value": "70s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: gate-finalize[22] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: gate-rolling[24] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: timeout",
+    "value": "4h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v3ctl/main.go: main 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: (*vsSet).attach 20 * time.Second",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: (*vsSet).snapshotDelete string -m curl -s -m 60 -X POST -H 'Content-Type: application/json' --data %s -w '\\n%%{http_code}' %s",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: countFiles string timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(d+\"/?\"+q,headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: hostAbsenceSweep string deadline end=time.monotonic()+5",
+    "value": "5s",
+    "basis": "progress: wait for disconnected controller entries to leave sysfs"
+  },
+  {
+    "id": "volset.go: hostAbsenceSweep string unclassified time.sleep(0.1)",
+    "value": "0.1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: hostSampler string unclassified now=time.monotonic(); next_tick+=1",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: hostSampler string unclassified start=time.monotonic(); last=start; next_tick=start+1",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: hostSampler string unclassified time.sleep(max(0,next_tick-time.monotonic()))",
+    "value": "0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: setDeviceOf 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: setNvmeDisconnect 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: setReadStatus string -m curl -s -m 2 %s",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: setWaitGone 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsAttach time.Duration(actions.ParseInt(optionalParam(act, \"ready_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsHost string poll for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsHost string poll for i in $(seq 1 50); do [ -e %s ] && { cat %s; exit 0; }; sleep 0.1; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsMove 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsMove 40 * time.Second",
+    "value": "40s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsMove 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsMove string --timeout %s ops chunk detach --plain --volume %s --status-addr %s --timeout 120s",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsMove time.Duration(actions.ParseInt(optionalParam(act, \"ready_seconds\"), 90)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsObjects 2 * time.Second",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsObjects time.Duration(actions.ParseInt(optionalParam(act, \"bound_seconds\"), 300)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsRestart 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsRestart time.Duration(actions.ParseInt(optionalParam(act, \"ready_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsServing time.Duration(actions.ParseInt(optionalParam(act, \"bound_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsVerify 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsWrite 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: vsStopOne 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: vsStopOne time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: waitServing 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: build[4] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env cut_timeout_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env cut_pace_seconds",
+    "value": "68s",
+    "basis": "param: cut_pace_seconds"
+  },
+  {
+    "id": "x5-store-full.yaml: env holder_exit_wait_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env restart_ready_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env sample_cap_seconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env sample_interval_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: env supervise_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/x5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5-store-full.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "history_check.py: UNIT_LAUNCH_ALLOWANCE_S",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak_verdict.py: MASTER_EXIT_SLACK_S",
+    "value": "8s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak_verdict.py: MASTER_ANSWERING_SLACK_S",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "x5_judge.py: X5_FULL_WINDOW_S",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: always_timeout",
+    "value": "48m",
+    "basis": "progress: two joins, teardown, seal, log collection and four bounded judges"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: build[4] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env cut_timeout_seconds",
+    "value": "50s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env join_wait_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env series_cap_seconds",
+    "value": "16200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: env step_duration unclassified 75m",
+    "value": "75",
+    "basis": "progress: L-1 rated plateau"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[0] v3_history_end timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[1] collect_path timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[2] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l1-hot-volume.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "progress: filer multipart probe"
+  },
+  {
+    "id": "l1-hot-volume.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l1-hot-volume.yaml: timeout",
+    "value": "4h25m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env baseline_seconds",
+    "value": "600s",
+    "basis": "param: baseline_seconds"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "param: probe_lead"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "param: recovery_hold"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "param: sample_seconds"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "param: series_cap_seconds"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env step_seconds",
+    "value": "900s",
+    "basis": "param: step_seconds"
+  },
+  {
+    "id": "l3-renewal-load.yaml: env step_timeout",
+    "value": "20m",
+    "basis": "param: step_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[3] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: step-1x[2] exec cmd unclassified while [ ! -s \"$f\" ]; do [ \"$(date +%s)\" -lt \"$end\" ] || { echo \"renewer-$STEP did not exit within its step + 120 s\" >&2; exit 1; }; sleep 2; done",
+    "value": "120,2,1,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: step-1x[2] exec timeout",
+    "value": "{{ step_timeout }}",
+    "basis": "param: step_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: step-2x[2] exec cmd unclassified while [ ! -s \"$f\" ]; do [ \"$(date +%s)\" -lt \"$end\" ] || { echo \"renewer-$STEP did not exit within its step + 120 s\" >&2; exit 1; }; sleep 2; done",
+    "value": "120,2,1,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: step-2x[2] exec timeout",
+    "value": "{{ step_timeout }}",
+    "basis": "param: step_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: step-baseline[2] exec cmd unclassified while [ ! -s \"$f\" ]; do [ \"$(date +%s)\" -lt \"$end\" ] || { echo \"renewer-$STEP did not exit within its step + 120 s\" >&2; exit 1; }; sleep 2; done",
+    "value": "120,2,1,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: step-baseline[2] exec timeout",
+    "value": "{{ step_timeout }}",
+    "basis": "param: step_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l3-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l3-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: teardown[3] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v3renew/main.go: main 2 * time.Second",
+    "value": "2s",
+    "basis": "param: heartbeat"
+  },
+  {
+    "id": "v3renew/main.go: main string unclassified usage: v3renew --master ADDR --volumes FILE --out RECORDS.jsonl [--heartbeat 2s] [--duration D]",
+    "value": "3,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[6] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: teardown[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: teardown[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v3renew/main.go: firstAssignment time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v3renew/main.go: heartbeats 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[11] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[13] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[5] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[6] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[8] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[9] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: always_timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: build[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: build[3] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: collect[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: collect[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env attach_ready_seconds",
+    "value": "120s",
+    "basis": "param: attach_ready_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env baseline_duration unclassified 1050s",
+    "value": "1050",
+    "basis": "param: baseline_duration"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env hold_1x unclassified 15s",
+    "value": "15",
+    "basis": "param: hold_1x"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env hold_2x unclassified 30s",
+    "value": "30",
+    "basis": "param: hold_2x"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env observe_after unclassified 190s",
+    "value": "190",
+    "basis": "progress: 180s recovery deadline plus one 10s probe interval"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "param: probe_every_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env recovery_deadline_seconds",
+    "value": "180s",
+    "basis": "progress: re-grant barrier (30s lease TTL + 20s clock skew), 120s reattach budget, and one 10s probe interval"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env restart_ready_seconds",
+    "value": "180s",
+    "basis": "param: restart_ready_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env sample_seconds",
+    "value": "2s",
+    "basis": "param: sample_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env series_cap_seconds",
+    "value": "3600s",
+    "basis": "param: series_cap_seconds"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env workspace_max_clock_skew unclassified 20s",
+    "value": "20",
+    "basis": "param: workspace_max_clock_skew"
+  },
+  {
+    "id": "l5-restart-storm.yaml: env workspace_ttl unclassified 30s",
+    "value": "30",
+    "basis": "param: workspace_ttl"
+  },
+  {
+    "id": "l5-restart-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: master[3] exec timeout",
+    "value": "10s",
+    "basis": "progress: record filesystem device IDs before exercising restart faults"
+  },
+  {
+    "id": "l5-restart-storm.yaml: names[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: names[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: names[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-1x[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-2x[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: save-exits-baseline[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[2] v3_op_stop_master timeout",
+    "value": "45s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[3] v3_op_holder_liveness timeout",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-1x[5] v3_op_restart timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[2] v3_op_stop_master timeout",
+    "value": "45s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[3] v3_op_holder_liveness timeout",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: step-2x[5] v3_op_restart timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[0] v3_background timeout",
+    "value": "65s",
+    "basis": "progress: allow the 60s probe settlement wait to report its own result"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[1] v3_background timeout",
+    "value": "65s",
+    "basis": "progress: allow the 60s sampler settlement wait to report its own result"
+  },
+  {
+    "id": "l5-restart-storm.yaml: teardown[3] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l5-restart-storm.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attHas string -m curl -s -o /dev/null -I -m 5 -w '%%{http_code}' %s",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attNames string timeout= r=json.load(urllib.request.urlopen(urllib.request.Request(sys.argv[1]+\"/?limit=10000\",headers={\"Accept\":\"application/json\"}),timeout=10))",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attached 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attached 300 * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).await 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).cut string --timeout %s ops chunk cut --volume %s --status-addr %s --timeout 60s",
+    "value": "60s",
+    "basis": "progress: the cut's --timeout is its no-progress window (cmd/sw-block/chunk.go chunkCut); answered polls alone do not renew it"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).deleteSnapshot 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdDeleteBusyBound 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdCleanBound 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).checkE 500 * time.Millisecond",
+    "value": "500ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).device 20 * time.Second",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).headIdle 250 * time.Millisecond",
+    "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).headIdle string --timeout %s ops chunk show --volume %s --master %s --chunk-filer %s --chunk-path %s --timeout 10s",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).killHolder 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).p8 string unclassified dd if=/dev/urandom of=%s bs=1M seek=%d count=%d oflag=direct conv=notrunc status=none",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).pause 10 * time.Millisecond",
+    "value": "10ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).pause 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).releaseTarget 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).releaseTarget string --timeout %s ops chunk volume-delete --volume %s --master %s --chunk-filer %s --chunk-path %s --request-id %s --timeout 120s",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).restart 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).restoreOn 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).restoreOn 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).stopSpare 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).stopSpare 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial time.Duration(200 + rng.Intn(800)) * time.Millisecond",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).writerStart 300 * time.Millisecond",
+    "value": "300ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).writerStop 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (sdWindow).draw (w.Lo + rng.Float64() * (w.Hi - w.Lo)) * float64(time.Millisecond)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: parseCurlTail secs * float64(time.Second)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: build[0] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p10[0] v3_vs_snapattach timeout",
+    "value": "90m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[0] v3_vs_snapattach timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[1] v3_vs_snapattach timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[2] v3_vs_snapattach timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: p8[3] v3_vs_snapattach timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: attach-selftest[0] v3_vs_snapattach timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: attach-setup[0] v3_vs_snapattach timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/sd-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/sd-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: store[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[0] v3_vs_snapattach timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[2] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[3] exec cmd poll for i in $(seq 1 20); do kill -0 \"$PID\" 2>/dev/null || exit 0; sleep 0.5; done",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: timeout",
+    "value": "150m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdObserver).watchAtt 20 * time.Millisecond",
+    "value": "20ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).attached 50 * time.Millisecond",
+    "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).fetchAttachment string -m { curl -s -m 600 -D %[1]s -o - %[3]s; echo $? > %[2]s; } | sha256sum | cut -c1-64; cat %[2]s; awk 'NR==1{print $2} tolower($1)==\"x-attachment-sha256:\"{print $2}' %[1]s | tr -d '\\r'; rm -f %[1]s %[2]s",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).observe 20 * time.Millisecond",
+    "value": "20ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do ours \"$pid\" \"$st\" || break; sleep 0.5; done",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapshot-attachment.yaml: teardown[2] exec cmd unclassified ours \"$pid\" \"$st\" && { kill -9 \"$pid\"; sleep 1; }",
+    "value": "9,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "test_stamped_writer.py: timeout= env=env, capture_output=True, timeout=30)",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).trial 300 * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: (*sdRun).plainSnapshot string --timeout timeout %d %s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s --timeout 60s",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdLeaseMargin 1 * time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdLeaseWaitBound 150 * time.Second",
+    "value": "2m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdIdleBound 120 * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdPlainSnapshotBound 300 * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "snapattach.go: sdReleaseBound 360 * time.Second",
+    "value": "6m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: poll for _ in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: accounting[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[2] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: image[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-before[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-ready[0] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: -m if curl -fs -m 5 -F file=@\"$work/probe\" \"http://$ip:$fp/b6-probe/\" >/dev/null; then",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: poll for _ in $(seq 1 120); do",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6_account.py: timeout= def run(argv,inp=None,timeout=30):",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "test_b6_account.py: timeout= p = subprocess.run([sys.executable, SCRIPT] + args, capture_output=True, text=True, env=env, timeout=60)",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: poll for _ in $(seq 1 600); do [ -e \"/proc/$pid\" ] || break; sleep 0.1; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified [ -n \"${left// /}\" ] && sleep 0.2",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified deadline=$((t0 + 180000))",
+    "value": "0,180000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env guest_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env pause_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: restarts[1] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: timeout",
+    "value": "90m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: accounting[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: accounting[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[3] exec cmd unclassified ls \"$MNTP\" | xargs -r -P \"$P\" -I{} sh -c 'dd if=/dev/urandom of=\"$0/{}/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none' \"$MNTP\" \"$MIB\"",
+    "value": "0,6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec timeout",
+    "value": "16m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[9] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: timeout",
+    "value": "60m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -s INT -k 660 \"$cap\" \"$SWBLOCK\" run -results-dir \"$OUT/$name\" \"$@\" \"$S/$scen\" > \"$OUT/$name.log\" 2>&1 || rc=$?",
+    "value": "660,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-baseline.sh: unclassified dd if=/dev/urandom of=\"$mnt/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none",
+    "value": "6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -k 60 \"$cap\" bash \"$B\" \"$@\" > \"$OUT/baseline-$name.log\" 2>&1 || rc=$?",
+    "value": "60,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 2",
+    "value": "2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: volumes[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-density.yaml: always_timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-density.yaml: numbers[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-density.yaml: timeout",
+    "value": "1h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\" timeout: 180m\", \" timeout: 540m\"),",
+    "value": "180,540",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\" timeout: 28h\", \" timeout: 76h\"),",
+    "value": "28,76",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\" timeout: 30m\", \" timeout: 90m\"),",
+    "value": "30,90",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\"always_timeout: 240m\", \"always_timeout: 675m\"),",
+    "value": "240,675",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\"name: v3block-soak-24h\", \"name: v3block-soak-72h\"),",
+    "value": "3,24,3,72",
+    "basis": "param: scenario_name"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\"timeout: 29h\", \"timeout: 77h\"),",
+    "value": "29,77",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified python3 -I \"{{ runner_src }}/scenarios/v3block/release-b4-soak.py\" checkpoint \"{{ bundle_dir }}/history.jsonl\" \"{{ artifacts_dir }}/soak-24h-prefix.jsonl\"",
+    "value": "3,3,4,24",
+    "basis": "param: checkpoint_artifact"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified sample_duration_seconds=seconds+12000, gen_spares=spares,",
+    "value": "12000",
+    "basis": "param: sample_duration_seconds"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified soak_window_seconds=seconds, session_seconds=seconds+10800,",
+    "value": "10800",
+    "basis": "param: session_seconds"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified source = Path(__file__).with_name(\"soak-24h.yaml\")",
+    "value": "24",
+    "basis": "param: scenario_name"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified timeout: 26h",
+    "value": "26",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: always_timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: judge-blocks[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: judge-blocks[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: judge-blocks[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: rollback[6] v3_op_restart_holder timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: rollback[7] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: seed-old[2] v3_op_write timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: seed-old[4] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[10] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[6] v3_op_restart_holder timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[7] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[8] v3_op_write timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 3",
+    "value": "3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[4] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[5] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[6] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[7] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: warm-cleanup[1] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd poll for _ in $(seq 1 170); do",
+    "value": "850s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified now() { python3 -I -c 'import time; print(int(time.monotonic()*1000))'; }",
+    "value": "3,1000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified sleep 5; cur=$(rd)",
+    "value": "5",
+    "basis": "unmeasured"
+  }
+]

@@ -1,0 +1,344 @@
+# B6 scenario 12, churn (batched): `volumes` volumes, `inflight` at a time,
+# each through create -> attach -> mount -> write write_mib MiB -> snapshot ->
+# umount -> stop -> volume delete (repeated with the same request id through
+# the documented lease wait). Rows in WORK/b6-rows.jsonl: accounting before,
+# after the writes, after the deletes; each delete's ms from its first call to
+# "deleted"; the cleaning, LOGICAL: ms from the last delete until fs.du of
+# chunk_path (the files' logical size) stops falling (unchanged for 30 s; it
+# never returns to its start: each deleted volume keeps a small tombstone,
+# reported as residual_bytes); the same row carries the volume servers'
+# stored and deleted bytes (volume.list), which do not fall until a vacuum,
+# so the space not yet reclaimed is beside it; and the leak census:
+# this run's holder processes still running, kernel controllers of its NQN
+# prefix, and mounts left. Not a continuous loop (labelled "batched"): the
+# runner's set actions take every volume through each stage together.
+#
+# One host, run as root (kernel NVMe/TCP, mount, nft). SeaweedFS on its own host (b6-store.sh).
+#
+#   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
+#     -env runner_src=$PWD -env runner_head=<40hex> -env weed=/path/weed -env store_ip=H3 \
+#     -env work=/root/b6-churn scenarios/v3block/b6-churn.yaml
+name: v3block-b6-churn
+timeout: 60m
+always_timeout: 10m
+
+env:
+  product_src: ""
+  product_head: ""
+  runner_src: ""
+  runner_head: ""
+  weed: ""
+  work: "/root/b6-churn"
+  store_ip: ""
+  weed_master_port: "12000"
+  weed_filer_grpc_port: "22002"
+  master_port: "12030"
+  base_port: "12600"
+  chunk_path: "/b6churn"
+  nft_table: "b6churn"
+  volumes: "24"
+  inflight: "4"
+  write_mib: "256"
+  size_bytes: "1073741824"
+  lock_dirs_test_only: "false"
+  cgroup_dir: ""
+  nqn_prefix: "nqn.2026-12.io.seaweedfs:b6churn-"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  # No cgroup subtree here: the runner refuses the volume set's actions in a cgroup run (their holders,
+  # started with setsid &, outlive the call); the rows carry "cg": null.
+  - name: build
+    actions:
+      - action: exec
+        node: host
+        timeout: 30m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
+        env.IP: "{{ store_ip }}"
+        env.N: "{{ volumes }}"
+        cmd: |
+          set -eu
+          case "$IP" in ''|127.*) echo "store_ip must be the store host's LAN address: '$IP'" >&2; exit 2 ;; esac
+          case "$N" in ''|*[!0-9]*) echo "volumes is a whole number: $N" >&2; exit 2 ;; esac
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
+          # nothing is written here: WORK is created by the claim below, which refuses an existing one
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" claim "$WORK"
+      - action: exec
+        node: host
+        timeout: 30m
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/src" "$WORK/runner"
+          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
+          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
+          mkdir -p "$WORK/bin" "$WORK/log" "$WORK/mnt"
+          for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          mkdir "$WORK/src/.runner-v3ctl"
+          tail -n +2 "$WORK/runner/packs/v3block/v3ctl/main.go" > "$WORK/src/.runner-v3ctl/main.go"
+          (cd "$WORK/src" && go build -o "$WORK/bin/v3ctl" ./.runner-v3ctl)
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 1m
+        env.IP: "{{ store_ip }}"
+        env.FGP: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          rc=0; curl -s -m 3 -o /dev/null "http://$IP:$FGP/" || rc=$?
+          [ $rc -ne 7 ] && [ $rc -ne 28 ] || { echo "filer gRPC $IP:$FGP not listening" >&2; exit 1; }
+
+  - name: spec
+    actions:
+      - action: v3_vs_spec
+        node: host
+        bin_dir: "{{ work }}/bin"
+        master: "127.0.0.1:{{ master_port }}"
+        filer: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        chunk_path: "{{ chunk_path }}"
+        root: "{{ work }}/vol"
+        count: "{{ volumes }}"
+        spares: "0"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        size_bytes: "{{ size_bytes }}"
+        base_port: "{{ base_port }}"
+        parallel: "{{ inflight }}"
+        lock_dirs_test_only: "{{ lock_dirs_test_only }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+
+  - name: master
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FILER: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer "$FILER" --chunk-path "$CP"
+
+  - name: accounting
+    actions:
+      - action: exec
+        node: host
+        timeout: 30s
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.T: "{{ nft_table }}"
+        env.MP: "{{ weed_master_port }}"
+        env.IP: "{{ store_ip }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          ports="$MP,$((MP+1)),$((MP+2)),$((MP+10000)),$((MP+10001)),$((MP+10002))"
+          out=$(python3 -I "$ACC" net-setup "$T" "$ports" "$IP")
+          printf '%s\n' "$out" > "$WORK/nft-setup.json"
+          printf '%s' "$out" | python3 -I -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["ok"] else 1)'
+      - action: exec
+        node: host
+        timeout: 3m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ work }}/vol"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
+        cmd: |
+          set -eu
+          bash "$G" acct '{"scenario":"churn","at":"before","note":"batched"}'
+          bash "$G" mark '{"scenario":"churn","at":"request","note":"batched"}'
+
+  - name: churn
+    actions:
+      - {action: v3_vs_create, node: host, save_as: create}
+      - {action: v3_vs_attach, node: host, ready_seconds: "120", save_as: attach}
+      - {action: v3_vs_mount, node: host, mount_root: "{{ work }}/mnt", save_as: mount}
+      - action: exec
+        node: host
+        timeout: 20m
+        env.MNTP: "{{ work }}/mnt"
+        env.MIB: "{{ write_mib }}"
+        env.P: "{{ inflight }}"
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ work }}/vol"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
+        cmd: |
+          set -eu
+          ls "$MNTP" | xargs -r -P "$P" -I{} sh -c 'dd if=/dev/urandom of="$0/{}/b6-data.bin" bs=1M count="$1" conv=fsync status=none' "$MNTP" "$MIB"
+          bash "$G" acct '{"scenario":"churn","at":"written","note":"batched"}'
+      - {action: v3_vs_snapshot, node: host, name: s1}
+      - {action: v3_vs_umount, node: host, mount_root: "{{ work }}/mnt"}
+      - {action: v3_vs_stop, node: host}
+      - action: exec
+        node: host
+        timeout: 20m
+        env.CLI: "{{ work }}/bin/sw-block"
+        env.M: "127.0.0.1:{{ master_port }}"
+        env.FILER: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.N: "{{ volumes }}"
+        env.P: "{{ inflight }}"
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ work }}/vol"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
+        cmd: |
+          set -eu
+          d=$(mktemp -d)
+          # each volume: the same request id until "deleted", through the lease wait (b6-guest.sh delete), P at a time
+          for i in $(seq 1 "$N"); do printf 'v%03d\n' "$i"; done |
+            xargs -P "$P" -I{} sh -c 'bash "$1" delete "$2" "$3" "$4" "$5" {} 300 > "$6/{}" 2> "$6/{}.err" || echo null > "$6/{}"' \
+              _ "$G" "$CLI" "$M" "$FILER" "$CP" "$d"
+          all="{"; sep=""; fails=0
+          for i in $(seq 1 "$N"); do
+            v=$(printf 'v%03d' "$i"); r=$(cat "$d/$v")
+            [ "$r" = null ] && fails=$((fails + 1))
+            all="$all$sep\"$v\":$r"; sep=","
+          done
+          bash "$G" acct '{"scenario":"churn","at":"deleted","note":"batched"}' delete "$all}"
+          rm -rf "$d"
+          [ "$fails" -eq 0 ] || { echo "$fails volumes not deleted within 300 s" >&2; exit 1; }
+      # the cleaning: until fs.du of chunk_path stops falling (stable for 30 s; bounded ~15 min)
+      - action: exec
+        node: host
+        timeout: 16m
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ work }}/vol"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
+        cmd: |
+          set -eu
+          base=$(python3 -I -c 'import json,sys
+          for l in open(sys.argv[1]):
+              r=json.loads(l)
+              if r["label"].get("scenario")=="churn" and r["label"].get("at")=="before": print(r["store"]["seaweedfs_bytes"] or 0); break' "$B6_ROWS")
+          # the logical size never returns to its value before the run: a deleted volume keeps a small
+          # tombstone (HEAD, VOLUME, empty pages). Cleaned = it stopped falling: unchanged for 30 s (6 reads
+          # 5 s apart); cleaning_ms is when it last fell, residual_bytes what stays above the start.
+          rd() { python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP" | python3 -I -c 'import json,sys; v=json.load(sys.stdin)["seaweedfs_bytes"]; print(-1 if v is None else v)'; }
+          now() { python3 -I -c 'import time; print(int(time.monotonic()*1000))'; }
+          t0=$(now); last=$(rd); fell=0; same=0
+          for _ in $(seq 1 170); do
+            sleep 5; cur=$(rd)
+            if [ "$cur" -lt "$last" ]; then fell=$(( $(now) - t0 )); same=0; last=$cur; else same=$((same + 1)); fi
+            [ "$same" -ge 6 ] && break
+          done
+          if [ "$same" -ge 6 ]; then ms=$fell; else ms=-1; fi
+          printf '{"label":{"scenario":"churn","at":"cleaning","note":"logical size stable for 30 s"},"cleaning_ms":%s,"final_bytes":%s,"start_bytes":%s,"residual_bytes":%s}\n' \
+            "$ms" "$last" "$base" "$(( last - base ))" >> "$B6_ROWS"
+          bash "$G" acct '{"scenario":"churn","at":"cleaned_logical","note":"batched; fs.du logical size stable, stored and deleted bytes (until a vacuum) beside it"}' cleaning_ms "$ms"
+      # the leak census: this run's holders, controllers and mounts left
+      - action: exec
+        node: host
+        timeout: 1m
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          procs=$(ps -eo args= | awk -v b="$WORK/bin/blockvolume" 'index($1, b) == 1' | wc -l)
+          ctrls=0; for c in /sys/class/nvme/nvme*; do [ -e "$c/subsysnqn" ] && case "$(cat "$c/subsysnqn")" in "$NQN"*) ctrls=$((ctrls + 1)) ;; esac; done
+          mnts=$(awk -v p="$WORK/mnt/" 'index($2, p) == 1' /proc/mounts | wc -l)
+          printf '{"label":{"scenario":"churn","at":"census","note":"batched"},"holders_left":%s,"controllers_left":%s,"mounts_left":%s}\n' "$procs" "$ctrls" "$mnts" >> "$ROWS"
+          [ "$procs" -eq 0 ] && [ "$ctrls" -eq 0 ] && [ "$mnts" -eq 0 ]
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.MNTP: "{{ work }}/mnt"
+        cmd: |
+          for m in $(awk -v p="$MNTP/" 'index($2, p) == 1 { print $2 }' /proc/mounts); do umount "$m" || true; done
+      - action: v3_vs_stop
+        node: host
+        timeout: 5m
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+      - action: exec
+        node: host
+        timeout: 30s
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.T: "{{ nft_table }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          if [ -f "$WORK/nft-setup.json" ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["ok"] else 1)' "$WORK/nft-setup.json"; then
+            python3 -I "$ACC" net-teardown "$T"
+          fi
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/b6-rows.jsonl"
+        name: "b6-rows"
+      # the holders' logs only: the volume directory holds their durable roots (GBs)
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/volume-logs"
+          find "$WORK/vol" -maxdepth 1 -name '*.log' -exec cp -p {} "$WORK/volume-logs/" \;
+      - action: collect_path
+        node: host
+        path: "{{ work }}/volume-logs"
+        name: "volume-logs"

@@ -134,6 +134,9 @@ phases:
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
   - name: sequence
     actions:
+      # The cluster's format level as the master answers it, before any create:
+      # a fresh cluster at the pin is at level 1 (typed evidence for the lease rows).
+      - {action: v3_op_format_level, node: host}
       - {action: v3_op_create, node: host, volume: v1}
       - {action: v3_op_attach, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1}
@@ -203,4 +206,4 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers C0,C1,C2,C3,C7

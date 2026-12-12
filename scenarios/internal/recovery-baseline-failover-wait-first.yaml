@@ -103,7 +103,8 @@ phases:
       # This gives the shipper time to bootstrap and reach in_sync.
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: lookup_block_volume
         name: "{{ volume_name }}"
@@ -180,12 +181,14 @@ phases:
       - action: wait_block_primary
         name: "{{ volume_name }}"
         not: "{{ before_server }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
         save_as: after
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: discover_primary
         name: "{{ volume_name }}"

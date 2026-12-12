@@ -1,0 +1,568 @@
+# Master restart at scale: do live holders fence while the blockmaster
+# restarts with many volumes declared?
+#
+# The question: with `declared` volumes in the blockmaster's cluster spec and
+# `live` of them (the first ones, v001..) created, attached and served by
+# their own holder under continuous guest writes, the blockmaster gets
+# SIGTERM and is started again on the same stores. For each live holder: did
+# it fence (stop serving because its lease could not be renewed), and when,
+# in seconds after the stop; when the master answered again; when each holder
+# served again, or that it did not within a bound. The run observes each
+# holder's readiness and availability; it reports a fence only where the
+# holder's own answer proves one (see Reading the result).
+#
+# Background (measured before this scenario): at 999 declared volumes the
+# restarted blockmaster accepts TCP within about 0.12 s but answers gRPC only
+# after about 35 s (the cluster-spec import runs before the gRPC server
+# starts, about 34 ms per declared volume); at 33 declared it answers in
+# about 1.06 s.
+#
+# Prediction, stated before any run: at declared 999, all 8 holders fence
+# 20 to 30 s after the stop. At declared 33 (the control), none fences.
+#
+# Measured, beside the prediction: the first live run (one lab host, the
+# product at v1.1.1-rc.4, commit 4bf38200): at declared 999
+# all 8 stopped answering 12 to 20 s after the stop (their readiness lost:
+# the status request refused), the master answered 44.6 s after it, and
+# every volume read ready again (its holder relaunched by the unit) 54 to 57
+# s after it. The unit's exit record of each says status 75, a status
+# several of the product's exits share (the reason, lease_expired, is in the
+# holder's log only, not in a typed record): so that run shows lost
+# readiness and exits, not a proven fence. The spread follows the leases'
+# remaining time at the stop, earlier than the 20 to 30 s predicted. At
+# declared 33 none lost readiness (the master answered at 7.2 s). The second
+# product input, the product at commit 9bc36b68, at declared 999: none lost
+# readiness, the master answered at 5.9 s.
+#
+# Every step is a typed action; nothing is decided from a log:
+#   - the stop and the restart are one step, v3_op_stop_master restart true:
+#     the graceful stop (SIGTERM by the recorded identity, its exit status;
+#     recorded as verb kill) and then the start of the same command line on
+#     the same stores (verb restart: ready when a master call answers, every
+#     500 ms, within restart_ready_seconds);
+#   - each live holder's readiness is v3_op_ready, the holder's own GET
+#     /status (FrontendPrimaryReady, NotReadyReason, MasterWait), one per
+#     volume in the phase before the restart: the start value;
+#   - in the restart phase (parallel: the engine starts every step at once
+#     and waits for all), per live volume one long guest write (v3_op_write,
+#     write_blocks blocks, one dd each, oflag=direct and fsync) and one
+#     v3_op_await of v3_op_ready, field status.ready, start last (the
+#     observation before the phase is its start, so nothing races the first
+#     try), every every_seconds: it ends at the first observation reading
+#     ready false (readiness lost), then, with back, goes on to the first one
+#     reading ready true again within back_bound seconds.
+#     The stop starts stop_delay after the phase, so the writes are running
+#     when it lands;
+#   - after: v3_op_healthy (every held volume served by a live holder, the
+#     master answering), each volume's readiness, and a verify of each
+#     volume's acknowledged blocks.
+#
+# Reading the result (history.jsonl; mr-table.py prints it): the stop is the
+# kill record of the blockmaster (its invoke's mono_ns is the reference); the
+# master answered at the restart's complete. What was observed is reported
+# apart from what is proven. Each await record has change.first (the first
+# observation of the poll's own reading ready false: seq, from_mono_ns,
+# mono_ns) and change.last_before (the last one still reading true): the
+# readiness was lost between last_before.from_mono_ns and first.mono_ns, a
+# 1 s interval plus one observation; readable counts the tries that read the
+# field (0: no evidence, never "stayed"). The observation at change.first.seq
+# says what was seen: the holder answering not ready with its
+# not_ready_reason, or not answering (one failed request reads so too).
+# A fence is proven only by the holder's own answer naming its lease
+# (not_ready_reason lease_not_held, from the same holder: the status port's
+# owner, pid and start, as before the change). The unit's exit record
+# (verb unit_restart) is bound to a holder that stopped answering only by
+# that identity (old_pid, old_start) and episode (no ready read of it in
+# between); its exit status is shared by several exits, never a proven
+# cause. back.first is ready again, the same way, within back_bound seconds
+# of the move. A whole-window answer needs a covered window (the await's
+# coverage complete: it ran the whole window, every try readable, no gap
+# between readable readings above every_seconds + 1): only then is the
+# readiness kept for await_bound seconds, or a holder not ready again within
+# back_bound seconds; otherwise the table says sampled only, or unknown,
+# with what was covered.
+#
+# Parameters: declared (999; 33 is the control, the same file), live (1..8:
+# v001..), the bounds below. One host, run as root (kernel NVMe/TCP).
+# Inputs: product_src (a checkout of the product at the commit under test),
+# weed (the SeaweedFS binary), runner_src (this repository's checkout). Two
+# product inputs are documented: v1.1.1-rc.4 (commit 4bf38200) and the later
+# commit 9bc36b68; each is its own run, the same command with its own
+# product_src (and a fresh work directory: run_tag).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
+#     -env declared=999 scenarios/v3block/master-restart-scale.yaml
+#   swblock run -env product_src=/path/seaweed-block-at-9bc36b68 -env runner_src=$PWD -env weed=/path/weed \
+#     -env declared=999 scenarios/v3block/master-restart-scale.yaml
+#
+# X3 pause_holder runs v001's holder (every holder) as a transient systemd
+# unit with the product's own unit file at the commit built (holder_unit,
+# m0-own.sh spawn --unit; lock_dirs_test_only false: the product refuses its
+# test-only lock directory under systemd): a holder that finds its lease
+# expired at the continue exits 75 and the unit, never the runner, starts it
+# again after RestartSec. Its restore (m0-own.sh continue) is ok with the
+# exit recorded when the holder exited by itself after the pause helper's
+# continue. The run is judged only when its unit read (x3) completed and the
+# teardown certified itself (v3_judgeable); x3_judge.py then judges the exit,
+# the relaunch and the writer's error window (RestartSec + x3_reattach_seconds)
+# beside the fence latch, with the gating checkers deciding (C0, VF, DUR: a
+# healthy look before the pause and one after make the unit's restart a
+# holder restart DUR judges, and v001's writes go without the fsync
+# (x3_write_flush false) so DUR has something to judge). The row:
+#
+# X3 pause_master runs the same way: every
+# holder's fence is its exit 75 at lease expiry, typed by the unit's record,
+# at or before the pause + H + slack; the unit relaunches it once; nothing
+# reads ready while the master is stopped; after the continue it serves
+# again within back_bound (x3_judge.py --back-bound). The rows (fault
+# pause_holder or pause_master):
+#
+#   swblock run ... -env fault=pause_holder -env 'holder_unit={{ work }}/sw-blockvolume.service' \
+#     -env lock_dirs_test_only=false -env checkers=C0,VF,DUR -env x3_write_flush=false \
+#     scenarios/v3block/master-restart-scale.yaml
+#
+# port_base 21000 (the default) keeps every port below the kernel's default
+# ephemeral range (32768-60999) at declared 999: the holders up to
+# port_base + 10 x 999 + 7 = 30997, the gRPC ports port_base + 10000..10002 =
+# 31002. A port_base above 22765 reaches into that range at 999, and the
+# preflight refuses it (the host's own ip_local_port_range decides).
+
+name: v3block-master-restart-scale
+timeout: 2h
+always_timeout: 10m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  runner_src: ""
+  weed: ""
+  port_base: "21000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/mr-run-"
+  # The declared set (the cluster spec's volumes, v001..) and the live ones
+  # (the first `live` of them; each created, attached and written).
+  declared: "999"
+  live: "8"
+  # Each live volume: 16 MiB, its guest write of write_blocks distinct
+  # blocks from lba 0 (about 75 ms a block measured on one host: 1024 blocks
+  # are about 77 s of writes when nothing stalls; the stop lands stop_delay
+  # in).
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  write_blocks: "1024"
+  stop_delay: "10s"
+  # The awaits: a try every every_seconds; the readiness lost within
+  # await_bound seconds of the phase's start, ready again within back_bound
+  # seconds of the move.
+  every_seconds: "1"
+  await_bound: "150"
+  back_bound: "150"
+  # The master: its first start answers within master_first_wait seconds
+  # (the import of the declared set runs first); the restart's ready bound.
+  master_first_wait: "180"
+  restart_ready_seconds: "180"
+  attach_ready_seconds: "120"
+  healthy_wait: "180"
+  # The gating checkers: C0 (every answer typed and expected) and VF (every
+  # store verify clean). DUR is not gating here: no holder is killed and
+  # every write is flushed, so it answers a coverage FAIL (not exercised).
+  checkers: "C0,VF"
+  # The X7 cell's C1 bound on the not-serving window, seconds ("" for none;
+  # 10 at declared 999 on an isolated filesystem).
+  x7_c1: ""
+  # The injection: restart (X7, the default), pause_master or pause_holder
+  # (X3: the blockmaster or v001's holder SIGSTOPped for pause_seconds,
+  # k x TTL), or none (the X3 twin: no fault).
+  fault: "restart"
+  pause_seconds: "60"
+  restore_delay: "71s"
+  # X3 pause_holder and pause_master: the holders as units (the product's unit file,
+  # written to WORK at the build; "" for the runner's own launcher, refused
+  # with either pause), and the cell's reattach bound: after the
+  # continue the paused volume's writes answer ok again within the unit's
+  # RestartSec + this many seconds (the relaunched holder's start and the
+  # kernel's reconnect of its controller).
+  holder_unit: ""
+  x3_reattach_seconds: "30"
+  # v001's writes with the fsync (true) or without it (false: X3
+  # pause_holder, so DUR is exercised: the holder's exit at the continue may
+  # lose only acknowledged writes no flush made durable).
+  x3_write_flush: "true"
+  # The master's lease settings, in the run header for the X7 judge's
+  # validity floor: the clock-skew bound is passed to the master
+  # (--workspace-max-clock-skew; 20s is its default); the TTL is the
+  # product's fixed workspace lease TTL (no flag sets it), recorded only.
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
+  chunk_path: "/mr"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  live: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  fault: ["restart", "pause_master", "pause_holder", "none"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  # The names: v001..v<declared> declared, v001..v<live> live; the blocks
+  # each live volume's write covers. Checked before anything is claimed.
+  - name: names
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: declared_volumes
+        env.N: "{{ declared }}"
+        env.L: "{{ live }}"
+        cmd: |
+          set -eu
+          case "$N" in ''|*[!0-9]*) echo "declared is a whole number: '$N'" >&2; exit 2 ;; esac
+          case "$L" in [1-8]) ;; *) echo "live is 1..8: '$L'" >&2; exit 2 ;; esac
+          [ "$N" -ge "$L" ] && [ "$N" -le 999 ] || { echo "declared $N is not within live $L .. 999" >&2; exit 2; }
+          seq -f 'v%03g' 1 "$N" | tr '\n' ' ' | sed 's/ $//'
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: live_volumes
+        env.L: "{{ live }}"
+        cmd: seq -f 'v%03g' 1 "$L" | tr '\n' ' ' | sed 's/ $//'
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: write_lbas
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.W: "{{ write_blocks }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$W"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and write_blocks are whole numbers: $S $B $W" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096" >&2; exit 2; }
+          [ "$W" -ge 1 ] && [ "$W" -le "$B" ] || { echo "write_blocks $W is not within 1 .. durable_blocks $B" >&2; exit 2; }
+          seq -s ' ' 0 $((W - 1))
+
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
+
+  # The run's ports sized for the declared set (its block and slots); the
+  # preflight bind-tests the daemons and the live volumes' holders only (the
+  # declared-only volumes never start a holder, and their ports lie in the
+  # claimed slots).
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ declared_volumes }}"
+        listen_volumes: "{{ live_volumes }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
+        workspace_ttl: "{{ workspace_ttl }}"
+        workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+          # The product's unit file at the commit built (X3 pause_holder's
+          # holders run as units with it: holder_unit).
+          if [ -n "$SRC" ]; then git -C "$SRC" show "$(cat "$WORK/product.sha"):./deploy/systemd/sw-blockvolume.service" > "$WORK/sw-blockvolume.service"; fi
+      # X3 pause_holder and pause_master need the holders as units, on the
+      # shipped lock directory, and DUR among the checkers: refused
+      # otherwise, before anything starts.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.HU: "{{ holder_unit }}"
+        env.LD: "{{ lock_dirs_test_only }}"
+        env.WORK: "{{ work }}"
+        env.CK: "{{ checkers }}"
+        cmd: |
+          case ",$CK," in *,DUR,*) ;; *) echo "faults pause_holder and pause_master are judged with DUR: checkers $CK names none (x3_judge.py requires it too)" >&2; exit 2 ;; esac
+          [ -n "$HU" ] || { echo "faults pause_holder and pause_master need holder_unit (the holders as units: WORK/sw-blockvolume.service)" >&2; exit 2; }
+          [ "$LD" = false ] || { echo "faults pause_holder and pause_master run units: lock_dirs_test_only must be false" >&2; exit 2; }
+          [ -s "$WORK/sw-blockvolume.service" ] || { echo "no product unit file in WORK" >&2; exit 2; }
+        when: {var: fault, in: ["pause_holder", "pause_master"]}
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/mr-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  # Every declared name in the cluster spec before the master starts; the
+  # first start imports them all, then the master answers (healthy: it runs
+  # and answers, no volume held yet).
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ declared_volumes }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.SKEW: "{{ workspace_max_clock_skew }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --workspace-max-clock-skew "$SKEW" --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ master_first_wait }}"}
+
+  # The live volumes: each created, attached (its holder, its kernel NVMe/TCP
+  # connection), then its readiness observed: the awaits' start value.
+  - name: live
+    actions:
+      - {action: v3_op_create, node: host, volume: v001, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v001, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v002, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v002, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v003, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v003, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v004, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v004, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v005, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v005, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v006, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v006, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v007, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v007, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v008, size_bytes: "{{ size_bytes }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_attach, node: host, volume: v008, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+  - name: before
+    actions:
+      # X3 pauses: every holder's identity before the pause (DUR reads
+      # the unit's restart as a holder restart between two healthy looks).
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: fault, in: ["pause_holder", "pause_master"]}}
+      - {action: v3_op_ready, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v008, when: {var: live, in: ["8"]}}
+
+  # The stop and the restart under load, with every live holder watched.
+  - name: master-restart
+    parallel: true
+    actions:
+      - {action: v3_op_stop_master, node: host, restart: "true", restart_ready_seconds: "{{ restart_ready_seconds }}", delay: "{{ stop_delay }}", timeout: 8m, when: {var: fault, equals: restart}}
+      # X3: the blockmaster, or v001's holder, paused for pause_seconds by the
+      # typed pause action (one helper: SIGSTOP by pid and start time, sleep,
+      # SIGCONT), and the fault's restore once the helper has continued it
+      # (restore_delay = stop_delay + pause_seconds + 1 s: set them together).
+      - {action: v3_op_fault_apply_store, node: host, store: blockmaster, bound_seconds: "{{ pause_seconds }}", delay: "{{ stop_delay }}", when: {var: fault, equals: pause_master}}
+      - {action: v3_op_fault_restore_store, node: host, store: blockmaster, delay: "{{ restore_delay }}", when: {var: fault, equals: pause_master}}
+      - {action: v3_op_fault_apply_store, node: host, store: blockvolume-a-v001, bound_seconds: "{{ pause_seconds }}", delay: "{{ stop_delay }}", when: {var: fault, equals: pause_holder}}
+      - {action: v3_op_fault_restore_store, node: host, store: blockvolume-a-v001, delay: "{{ restore_delay }}", when: {var: fault, equals: pause_holder}}
+      - {action: v3_op_write, node: host, volume: v001, round: mr, flush: "{{ x3_write_flush }}", lbas: "{{ write_lbas }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v002, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v003, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v004, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v005, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v006, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v007, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_write, node: host, volume: v008, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["8"]}}
+      - {action: v3_op_await, node: host, volume: v001, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v002, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v003, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v004, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v005, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v006, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v007, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_await, node: host, volume: v008, observe: v3_op_ready, field: status.ready, start: last, back: "true", every_seconds: "{{ every_seconds }}", within_seconds: "{{ await_bound }}", back_within_seconds: "{{ back_bound }}", when: {var: live, in: ["8"]}}
+
+  # After: every held volume served by a live holder and the master
+  # answering; each volume's readiness; its acknowledged blocks read back.
+  - name: after
+    actions:
+      # X3 pauses: what the units did (unit_restart, holder_exit), read
+      # once, named x3 for the judge phase's gate.
+      - {action: v3_unit_restarts, node: host, read: x3, when: {var: fault, in: ["pause_holder", "pause_master"]}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      # X3 pauses: v001's written blocks read back through its relaunched
+      # holder, so DUR judges what its exit may have lost (the verifies
+      # below are the store's, not block reads).
+      - {action: v3_op_read, node: host, volume: v001, lbas: written, when: {var: fault, in: ["pause_holder", "pause_master"]}}
+      - {action: v3_op_ready, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v001, when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v002, when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v003, when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v004, when: {var: live, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v005, when: {var: live, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v006, when: {var: live, in: ["6", "7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v007, when: {var: live, in: ["7", "8"]}}
+      - {action: v3_op_ready, node: host, volume: v008, when: {var: live, in: ["8"]}}
+      - {action: v3_op_verify, node: host, volume: v008, when: {var: live, in: ["8"]}}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      # X3 pauses: judged only with the unit read x3 complete and the
+      # teardown certified (else one not_judgeable record, and no x3 verdict).
+      - {action: v3_judgeable, node: host, unit_reads: "x3", when: {var: fault, in: ["pause_holder", "pause_master"]}}
+      - action: v3_history_end
+        node: host
+      # The holders' logs only: the durable root holds each volume's store file.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.TABLE: "{{ runner_src }}/scenarios/v3block/mr-table.py"
+        env.OUT: "{{ artifacts_dir }}"
+        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/mr-table.json" --md "$OUT/mr-table.md"
+      # The X7 cell's verdict (checkers/x7_judge.py): PASS, FAIL or UNKNOWN in
+      # x7.json, from the history alone; x7_c1 is the cell's C1 bound in
+      # seconds ("" for none). The verdict is the file, not this step's exit.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.JUDGE: "{{ runner_src }}/checkers/x7_judge.py"
+        env.OUT: "{{ artifacts_dir }}"
+        env.C1: "{{ x7_c1 }}"
+        cmd: python3 -I "$JUDGE" "$HIST" ${C1:+--c1 "$C1"} --json "$OUT/x7.json"; echo "x7 judge exit $?"
+        when: {var: fault, equals: restart}
+      # The X3 cell's verdict (checkers/x3_judge.py) for a pause or the twin
+      # (fault none): PASS, FAIL or UNKNOWN in x3.json, from the history and
+      # the gating checkers' results.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.JUDGE: "{{ runner_src }}/checkers/x3_judge.py"
+        env.OUT: "{{ artifacts_dir }}"
+        env.FAULT: "{{ fault }}"
+        env.GATING: "{{ checkers }}"
+        env.EVERY: "{{ every_seconds }}"
+        env.WORK: "{{ work }}"
+        env.REATTACH: "{{ x3_reattach_seconds }}"
+        env.BACK: "{{ back_bound }}"
+        cmd: |
+          case "$FAULT" in pause_holder|pause_master) [ -e "$WORK/judgeable" ] || { echo "not judgeable (see v3_judgeable), no verdict written" >&2; exit 3; } ;; esac
+          python3 -I "$JUDGE" "$HIST" --fault "$FAULT" --every "$EVERY" --checks "$OUT/checks.json" --gating "$GATING" --reattach-seconds "$REATTACH" --back-bound "$BACK" --json "$OUT/x3.json"; echo "x3 judge exit $?"
+        when: {var: fault, in: ["pause_master", "pause_holder", "none"]}

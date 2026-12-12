@@ -17,9 +17,46 @@ jobs:
       - name: vet
         run: go vet ./...
       - name: test
-        run: go test ./... -count=1
+        run: go test ./... -count=1 -timeout=3900s  # 2x the measured packs/v3block run: scripts/gotest-timeouts.tsv
       - name: build
         run: go build ./cmd/sw-test-runner
+
+  citations:
+    # The block description's citations, checked at the product commit its
+    # read_at names (packs/v3block/citations_test.go). The product is public.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: seaweedfs/seaweed-block
+          path: product-src
+          fetch-depth: 0
+      - name: fetch the product's pull request heads (a pin may precede its merge)
+        run: git -C product-src fetch --quiet origin '+refs/pull/*/head:refs/remotes/origin/pr/*'
+      - uses: actions/checkout@v4
+        with:
+          repository: seaweedfs/seaweedfs
+          path: product-mono
+          fetch-depth: 0
+          filter: blob:none
+      - name: fetch every read point the description names, by id (a pull request head may be on no branch)
+        run: |
+          for sha in $(grep -rhoE 'read at product commit [0-9a-f]{40}' packs/v3block/product/ | awk '{print $5}' | sort -u); do
+            git -C product-mono fetch --quiet origin "$sha"
+          done
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+      - name: citations, the documented connect and the net_cut census causes at the pin
+        env:
+          PRODUCT_SRC: ${{ github.workspace }}/product-src
+          PRODUCT_MONO_SRC: ${{ github.workspace }}/product-mono
+        run: go test ./packs/v3block/ -run 'TestCitations|TestConnectMatchesThePageAtThePin|TestNetCutCausesMatchTheCensus' -count=1 -v
+      - name: the M1 filer driver's product side, built and tested inside the product checkout
+        env:
+          PRODUCT_SRC: ${{ github.workspace }}/product-src
+        run: go test ./cmd/m1-filer/ -run 'TestProductSide' -count=1 -v
 
   build-matrix:
     strategy:
@@ -72,6 +109,8 @@ jobs:
           python "$RUNNER_TEMP/guarded_unittest.py" "$GITHUB_WORKSPACE/scripts/tests"
           python "$RUNNER_TEMP/guarded_unittest.py" "$GITHUB_WORKSPACE/scripts/kz"
           python "$RUNNER_TEMP/guarded_unittest.py" "$GITHUB_WORKSPACE/checkers"
+          # The v3block scenarios' helpers (stamped-writer.py, the l1 judge); Linux-only cases run here.
+          python "$RUNNER_TEMP/guarded_unittest.py" "$GITHUB_WORKSPACE/scenarios/v3block"
           # The plc scenario's packet-free controls (stub cloud and az, no packet). parity_plc_judge.py needs an
           # external packet (PLC_PACKET) and is not named test*.py, so discovery leaves it out.
           python "$RUNNER_TEMP/guarded_unittest.py" "$GITHUB_WORKSPACE/scenarios/plc"

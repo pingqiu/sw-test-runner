@@ -83,7 +83,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: validate_replication
         volume_name: "{{ volume_name }}"

@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +14,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -255,6 +258,7 @@ func (c *Coordinator) RunScenario(ctx context.Context, s *Scenario, registry *Re
 	for k, v := range s.Env {
 		globalVars[k] = v
 	}
+	clearRunReceipts(globalVars)
 
 	// Build node→agent mapping.
 	nodeToAgent := c.buildNodeAgentMap(s)
@@ -288,10 +292,17 @@ func (c *Coordinator) RunScenario(ctx context.Context, s *Scenario, registry *Re
 		}
 	}
 
-	// Always-phases run on every agent regardless of failure.
+	// Always-phases run on every agent regardless of failure. As in the
+	// engine, an always phase's failure (a run stop that first arises in
+	// cleanup included) FAILs the run, and the later always phases still run.
 	for i, phase := range alwaysPhases {
 		pr := c.runPhase(ctx, s, len(normalPhases)+i, phase, globalVars, nodeToAgent)
 		result.Phases = append(result.Phases, pr)
+		if pr.Status == StatusFail {
+			failed = true
+			result.Status = StatusFail
+			result.Error = strings.TrimSpace(result.Error + " cleanup " + phase.Name + ": " + pr.Error)
+		}
 	}
 
 	result.Duration = time.Since(start)
@@ -361,6 +372,19 @@ func (c *Coordinator) runPhase(ctx context.Context, s *Scenario, phaseIdx int, p
 	start := time.Now()
 	c.log.Printf("[phase %d] %s (%d actions)", phaseIdx, phase.Name, len(phase.Actions))
 
+	// Cleanup is settle-all and, as in the engine, an ignored cleanup error
+	// cannot qualify a run: an always phase's steps are dispatched with
+	// ignore_error off, so neither the coordinator nor an agent turns their
+	// failure into PASS.
+	if phase.Always {
+		acts := make([]Action, len(phase.Actions))
+		copy(acts, phase.Actions)
+		for i := range acts {
+			acts[i].IgnoreError = false
+		}
+		phase.Actions = acts
+	}
+
 	var pr PhaseResult
 	if phase.Parallel {
 		pr = c.runPhaseParallel(ctx, s, phaseIdx, phase, globalVars, nodeToAgent)
@@ -389,10 +413,23 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 			hasLocal = true
 		}
 	}
-	if !hasRetry && !hasLocal {
+	// An always phase is settle-all: never batched (an agent's batch stops at
+	// its first failure), every step dispatched whatever an earlier one did.
+	if !hasRetry && !hasLocal && !phase.Always {
 		if agent := c.allSameAgent(s, phase.Actions, nodeToAgent); agent != "" {
 			return c.dispatchBatch(ctx, s, phaseIdx, phase, globalVars, agent)
 		}
+	}
+
+	// fail records a step's failure: a normal phase stops at it; an always
+	// phase records it and goes on with its next step.
+	fail := func(msg string) bool {
+		pr.Status = StatusFail
+		if pr.Error != "" {
+			pr.Error += "; "
+		}
+		pr.Error += msg
+		return !phase.Always
 	}
 
 	// Otherwise, dispatch one action at a time.
@@ -401,10 +438,10 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 		if c.isCoordinatorLocalAction(act) {
 			ar := c.runCoordinatorLocalAction(ctx, s, act, globalVars)
 			pr.Actions = append(pr.Actions, ar)
-			if ar.Status == StatusFail && !act.IgnoreError {
-				pr.Status = StatusFail
-				pr.Error = fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)
-				return pr
+			if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
+				if fail(fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)) {
+					return pr
+				}
 			}
 			continue
 		}
@@ -418,9 +455,9 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 			}
 			pr.Actions = append(pr.Actions, ar)
 			if !act.IgnoreError {
-				pr.Status = StatusFail
-				pr.Error = fmt.Sprintf("action %d (%s): no agent", i, act.Action)
-				return pr
+				if fail(fmt.Sprintf("action %d (%s): no agent", i, act.Action)) {
+					return pr
+				}
 			}
 			continue
 		}
@@ -428,15 +465,26 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 		ar := c.dispatchSingleAction(ctx, s, phaseIdx, phase.Name, act, globalVars, agentName)
 		pr.Actions = append(pr.Actions, ar)
 
-		if ar.Status == StatusFail && !act.IgnoreError {
-			pr.Status = StatusFail
-			pr.Error = fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)
-			return pr
+		if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
+			if fail(fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)) {
+				return pr
+			}
 		}
 	}
 
 	return pr
 }
+
+// parallelSendSeam and parallelMergeSeam, nil but in tests, run in a
+// parallel phase's worker before its request is built and in its collector
+// after a response is taken in (with that request's actions and the run's
+// published vars): a test orders them to witness what a request carries,
+// which response is taken in first, and that nothing is published before
+// the phase settles.
+var (
+	parallelSendSeam  func(actions []Action)
+	parallelMergeSeam func(actions []Action, published map[string]string)
+)
 
 // runPhaseParallel dispatches all actions to their agents in parallel.
 func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseIdx int, phase Phase, globalVars map[string]string, nodeToAgent map[string]string) PhaseResult {
@@ -447,22 +495,40 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		agent  string
 		actions []Action
 	}
+	// An always phase is settle-all on every agent: each of its actions is
+	// dispatched alone (still concurrently), since an agent's batch stops at
+	// its first failure. Dispatching alone needs no change to the agent's
+	// request, so an agent of an earlier build stays settle-all too.
 	groups := make(map[string]*agentWork)
-	for _, act := range phase.Actions {
+	for i, act := range phase.Actions {
 		agentName := c.resolveActionAgent(s, act, nodeToAgent)
 		if agentName == "" {
 			agentName = "__unresolved"
 		}
-		if _, ok := groups[agentName]; !ok {
-			groups[agentName] = &agentWork{agent: agentName}
+		key := agentName
+		if phase.Always {
+			key = fmt.Sprintf("%s#%d", agentName, i)
 		}
-		groups[agentName].actions = append(groups[agentName].actions, act)
+		if _, ok := groups[key]; !ok {
+			groups[key] = &agentWork{agent: agentName}
+		}
+		groups[key].actions = append(groups[key].actions, act)
 	}
 
 	type groupResult struct {
-		agent string
-		resp  *PhaseResponse
-		err   error
+		agent   string
+		actions []Action
+		resp    *PhaseResponse
+		err     error
+	}
+
+	// The phase's inputs, frozen before any worker starts: every request
+	// carries the vars as they stood when the phase began, and nothing
+	// writes them while requests are built (the collector publishes only
+	// after the phase settles).
+	inputs := make(map[string]string, len(globalVars))
+	for k, v := range globalVars {
+		inputs[k] = v
 	}
 
 	results := make(chan groupResult, len(groups))
@@ -472,17 +538,21 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 				results <- groupResult{agent: aw.agent, err: fmt.Errorf("no agent for actions")}
 				return
 			}
+			if parallelSendSeam != nil {
+				parallelSendSeam(aw.actions)
+			}
 			resp, err := c.sendPhaseRequest(ctx, aw.agent, &PhaseRequest{
 				PhaseIndex: phaseIdx,
 				PhaseName:  phase.Name,
 				Actions:    aw.actions,
-				GlobalVars: globalVars,
+				GlobalVars: inputs,
 				Scenario:   s,
 			})
-			results <- groupResult{agent: aw.agent, resp: resp, err: err}
+			results <- groupResult{agent: aw.agent, actions: aw.actions, resp: resp, err: err}
 		}(g)
 	}
 
+	outputs, conflicts := map[string]string{}, map[string]bool{}
 	for range groups {
 		gr := <-results
 		if gr.err != nil {
@@ -494,9 +564,21 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		}
 		if gr.resp != nil {
 			pr.Actions = append(pr.Actions, gr.resp.Results...)
-			// Merge new vars.
+			// Collect its exports; they are settled, and published, only
+			// after every response is in: an export equal to the phase's
+			// input is no change, identical exports agree, and two different
+			// values for one key conflict (as the engine's parallel phase).
 			for k, v := range gr.resp.NewVars {
-				globalVars[k] = v
+				if old, ok := inputs[k]; ok && old == v {
+					continue
+				}
+				if prev, ok := outputs[k]; ok && prev != v {
+					conflicts[k] = true
+				}
+				outputs[k] = v
+			}
+			if parallelMergeSeam != nil {
+				parallelMergeSeam(gr.actions, globalVars)
 			}
 			if gr.resp.Error != "" {
 				pr.Status = StatusFail
@@ -507,6 +589,25 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		}
 	}
 
+	// Publish after settlement: the non-conflicting exports; a conflicting
+	// key FAILs the phase, named, whatever order the responses came in.
+	var keys []string
+	for k := range conflicts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		pr.Status = StatusFail
+		if pr.Error != "" {
+			pr.Error += "; "
+		}
+		pr.Error += fmt.Sprintf("conflicting parallel output %q", k)
+	}
+	for k, v := range outputs {
+		if !conflicts[k] {
+			globalVars[k] = v
+		}
+	}
 	return pr
 }
 
@@ -617,9 +718,30 @@ func (c *Coordinator) dispatchSingleAction(ctx context.Context, s *Scenario, pha
 		if resp.Error != "" && lastResult.Error == "" {
 			lastResult.Error = resp.Error
 		}
+		// A run stop is never retried.
+		if lastResult.Stopped {
+			return lastResult
+		}
 	}
 
 	return lastResult
+}
+
+func phaseNeedsRunReceiptGate(req *PhaseRequest) bool {
+	usesReceipt := func(act Action) bool {
+		return isRunReceipt(act.SaveAs) || (act.When != nil && isRunReceipt(act.When.Var))
+	}
+	if slices.ContainsFunc(req.Actions, usesReceipt) {
+		return true
+	}
+	if req.Scenario != nil {
+		for _, phase := range req.Scenario.Phases {
+			if slices.ContainsFunc(phase.Actions, usesReceipt) {
+				return true // refuse startup too if teardown requires the receipt gate
+			}
+		}
+	}
+	return false
 }
 
 // sendPhaseRequest sends a POST /phase to an agent and returns the response.
@@ -630,8 +752,30 @@ func (c *Coordinator) sendPhaseRequest(ctx context.Context, agentName string, re
 	if !ok {
 		return nil, fmt.Errorf("agent %q not registered", agentName)
 	}
+	if !slices.Contains(agent.Capabilities, runReceiptGateCapability) && phaseNeedsRunReceiptGate(req) {
+		reason := fmt.Sprintf("agent %q missing %s capability for receipt-gated actions", agentName, runReceiptGateCapability)
+		refused := &PhaseResponse{PhaseIndex: req.PhaseIndex, Error: reason}
+		for _, act := range req.Actions {
+			refused.Results = append(refused.Results, ActionResult{
+				Action: act.Action, Status: StatusFail, Error: reason, Stopped: true,
+			})
+		}
+		return refused, nil
+	}
 
-	body, err := json.Marshal(req)
+	// Transfer established receipts separately from ordinary phase inputs.
+	// This is a copy: parallel dispatch shares the input map.
+	wire := *req
+	wire.GlobalVars = make(map[string]string, len(req.GlobalVars))
+	wire.RunReceipts = make(map[string]string)
+	for k, v := range req.GlobalVars {
+		if isRunReceipt(k) {
+			wire.RunReceipts[k] = v
+		} else {
+			wire.GlobalVars[k] = v
+		}
+	}
+	body, err := json.Marshal(&wire)
 	if err != nil {
 		return nil, fmt.Errorf("marshal phase request: %w", err)
 	}
@@ -964,6 +1108,9 @@ func (c *Coordinator) isCoordinatorLocalAction(act Action) bool {
 // runCoordinatorLocalAction executes an action locally on the coordinator,
 // using the action registry. Returns an ActionResult.
 func (c *Coordinator) runCoordinatorLocalAction(ctx context.Context, s *Scenario, act Action, globalVars map[string]string) ActionResult {
+	if skipForRunReceipt(act, globalVars) {
+		return ActionResult{Action: act.Action, Status: StatusSkip}
+	}
 	start := time.Now()
 	ar := ActionResult{
 		Action: act.Action,
@@ -1008,7 +1155,10 @@ func (c *Coordinator) runCoordinatorLocalAction(ctx context.Context, s *Scenario
 	if err != nil {
 		ar.Status = StatusFail
 		ar.Error = err.Error()
-		if act.IgnoreError {
+		// A run stop is never ignorable (as in the engine).
+		var stop *RunStopError
+		ar.Stopped = errors.As(err, &stop)
+		if act.IgnoreError && !ar.Stopped {
 			ar.Status = StatusPass
 			c.log.Printf("  [coordinator-local] %s failed (ignored): %v", resolved.Action, err)
 		}
@@ -1016,7 +1166,14 @@ func (c *Coordinator) runCoordinatorLocalAction(ctx context.Context, s *Scenario
 
 	// Merge produced vars back to global.
 	for k, v := range vars {
-		globalVars[k] = v
+		if !isRunReceipt(k) {
+			globalVars[k] = v
+		}
+	}
+	if isRunReceipt(resolved.SaveAs) && err == nil {
+		if value, ok := vars["value"]; ok {
+			globalVars[resolved.SaveAs] = value
+		}
 	}
 
 	ar.Duration = time.Since(start)

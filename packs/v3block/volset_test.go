@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,8 +32,13 @@ func TestVolumeSetParseV3ctl(t *testing.T) {
 		{"another volume", `{"outcome":"ok","volume":"v002","layout_id":"` + id + `"}`, 0, "unknown"},
 		{"no answer", ``, 0, "unknown"},
 		{"no outcome", `{"volume":"v001"}`, 0, "unknown"},
+		// Red controls: an outcome outside the three is unknown, whatever exit
+		// it comes with.
+		{"an outcome outside the three, exit 0", `{"outcome":"maybe","volume":"v001","layout_id":"` + id + `"}`, 0, "unknown"},
+		{"an outcome outside the three, exit 1", `{"outcome":"maybe","volume":"v001"}`, 1, "unknown"},
+		{"refused answer, unknown's exit", `{"outcome":"refused","volume":"v001"}`, 3, "unknown"},
 	} {
-		if _, got := setParseV3ctl(c.out, c.code, "v001"); got != c.want {
+		if _, got := parseV3ctl(c.out, c.code, "v001"); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}
@@ -46,8 +52,8 @@ func TestVolumeSetChunkOutcome(t *testing.T) {
 	}{
 		{"ok", `{"name":"s1"}`, 0, "ok"},
 		// Refused only where the product states nothing was applied.
-		{"detach aborted, retryable, applied nothing", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "refused"},
-		{"usage, before the request", `{"code":"bad_request","message":"x","retryable":false}`, 2, "refused"},
+		{"detach aborted after execution started", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "unknown"},
+		{"bad request can follow a remote write", `{"code":"bad_request","message":"x","retryable":false}`, 2, "unknown"},
 		// The product's own unknown stays unknown whatever its flag says.
 		{"outcome unknown, retryable", `{"code":"outcome_unknown","message":"x","retryable":true}`, 1, "unknown"},
 		{"outcome unknown, not retryable", `{"code":"outcome_unknown","message":"x","retryable":false}`, 1, "unknown"},
@@ -66,9 +72,36 @@ func TestVolumeSetChunkOutcome(t *testing.T) {
 func TestVolumeSetWsOutcome(t *testing.T) {
 	// Red control: 1, 2 and 5 stay unknown; the move sealed HEAD before them.
 	want := map[int]string{0: "ok", 1: "unknown", 2: "unknown", 3: "unknown", 4: "unknown", 5: "unknown", 9: "unknown", -1: "unknown"}
-	for code, w := range want {
-		if got := setWsOutcome(code); got != w {
-			t.Errorf("exit %d: %s, want %s", code, got, w)
+	for _, path := range []string{wsRevoke, wsMoveClean} {
+		for code, w := range want {
+			if got := wsOutcomeOr(nil, path, code); got != w {
+				t.Errorf("%s exit %d: %s, want %s", path, code, got, w)
+			}
+		}
+	}
+}
+
+// Red control: a revoke that exits 0 without the CLI's answer is unknown, not
+// ok; the runner cannot say what the product did.
+func TestVolumeSetRevokeOutcome(t *testing.T) {
+	const answer = "revocation requested: volume v001 holder r1@2 expiry_ns 123\n"
+	for _, c := range []struct {
+		name   string
+		err    error
+		code   int
+		stdout string
+		want   string
+	}{
+		{"exit 0 with the answer", nil, 0, answer, "ok"},
+		{"exit 0 without the answer", nil, 0, "", "unknown"},
+		{"exit 0 with another answer", nil, 0, "revocation refused: volume v001\n", "unknown"},
+		{"exit 0, a warning line first", nil, 0, "warning\n" + answer, "unknown"},
+		{"exit 1 with the answer", nil, 1, answer, "unknown"},
+		{"exit 5", nil, 5, "", "unknown"},
+		{"no exit", errors.New("ssh: lost"), 0, answer, "unknown"},
+	} {
+		if got := revokeOutcome(c.err, c.code, c.stdout); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}
 }
@@ -362,5 +395,38 @@ builtins.open=fakeopen
 				t.Fatalf("clean=%v result=%v %s", c.clean, e, b)
 			}
 		})
+	}
+}
+
+// holder_extra_args: appended to every holder's command line; a token that
+// is not --flag[=value], a flag the set passes itself, or a repeated flag is
+// refused.
+func TestHolderExtraArgs(t *testing.T) {
+	s := &vsSet{Root: "/w/vs", Master: "m", Filer: "f", ChunkPath: "/c", Blocks: 4}
+	got, err := holderExtraArgs(s, "  --chunk-snapshot-attachments --chunk-snapshot-attachment-dir=/w/att ")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("valid: %v %v", got, err)
+	}
+	s.HolderExtraArgs = got
+	v := vsVolume{Name: "v001", NQN: "nqn.x:v001", Hosts: vsSpecHosts(20000, 1, "v001")}
+	args := s.volumeArgs(&v, v.Hosts[0])
+	if n := len(args); n < 2 || args[n-2] != "--chunk-snapshot-attachments" || args[n-1] != "--chunk-snapshot-attachment-dir=/w/att" {
+		t.Fatalf("holder args end %v; want the extra flags last", args[max(0, len(args)-3):])
+	}
+	if none, err := holderExtraArgs(s, ""); err != nil || none != nil {
+		t.Fatalf("empty: %v %v", none, err)
+	}
+	for _, bad := range []string{
+		"chunk-snapshot-attachments",     // not a flag
+		"--chunk-path=/other",            // the set's own flag
+		"--chunk-control-endpoint",       // the set's own flag
+		"--volume-lock-dir-test-only=/x", // the set's own (lock dirs)
+		"--a --a",                        // twice
+		"--Upper",                        // not lower-case
+		"--x=",                           // empty value
+	} {
+		if _, err := holderExtraArgs(s, bad); err == nil {
+			t.Errorf("%q: accepted; want refused", bad)
+		}
 	}
 }

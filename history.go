@@ -20,7 +20,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,21 +39,34 @@ const (
 	OutcomeOK      = "ok"
 	OutcomeRefused = "refused"
 	OutcomeUnknown = "unknown"
+	// OutcomeRefusedEffect is a refusal with a documented effect: the
+	// product refused, and its page states what the refused call changed
+	// anyway (the completion's result.effect names it).
+	OutcomeRefusedEffect = "refused_effect"
 )
 
 // HistoryRecord is one line of the history file.
 type HistoryRecord struct {
-	Seq     uint64         `json:"seq"`
-	Kind    string         `json:"kind"`
-	Of      uint64         `json:"of,omitempty"` // a completion: the seq of its invocation
-	Client  string         `json:"client,omitempty"`
-	Op      string         `json:"op,omitempty"`   // Module.Action of the model-to-code trace
-	Verb    string         `json:"verb,omitempty"` // the operator verb (create, write, ...)
-	Volume  string         `json:"volume,omitempty"`
-	Args    map[string]any `json:"args,omitempty"`
-	MonoNs  int64          `json:"mono_ns"` // this process's monotonic clock since the file opened
-	Outcome string         `json:"outcome,omitempty"`
-	Result  map[string]any `json:"result,omitempty"`
+	Seq    uint64         `json:"seq"`
+	Kind   string         `json:"kind"`
+	Of     uint64         `json:"of,omitempty"` // a completion: the seq of its invocation
+	Client string         `json:"client,omitempty"`
+	Op     string         `json:"op,omitempty"`   // Module.Action of the model-to-code trace
+	Verb   string         `json:"verb,omitempty"` // the operator verb (create, write, ...)
+	Volume string         `json:"volume,omitempty"`
+	Args   map[string]any `json:"args,omitempty"`
+	MonoNs int64          `json:"mono_ns"` // this process's monotonic clock since the file opened
+	// FromNs, on an observation: the clock (as MonoNs) when its reading
+	// began. MonoNs stamps the record after the reading, so the reading lies
+	// between FromNs and MonoNs. Absent: the record does not say.
+	FromNs int64 `json:"from_mono_ns,omitempty"`
+	// FromWallNs, on an observation: this runner's wall clock (Unix ns) when
+	// its reading began, taken with FromNs. The reading's end in wall time is
+	// FromWallNs + (MonoNs - FromNs): a product fact printed in wall time (a
+	// lease expiry) is compared with it. Absent: the record does not say.
+	FromWallNs int64          `json:"from_wall_ns,omitempty"`
+	Outcome    string         `json:"outcome,omitempty"`
+	Result     map[string]any `json:"result,omitempty"`
 }
 
 // History appends records to the run's history file.
@@ -66,6 +81,92 @@ type History struct {
 	// line, so every later record is refused and the run fails to record.
 	// A history with a hole never reaches a checker as if it were whole.
 	broken error
+	// onInvoke, when set (OnInvoke), is told of each invocation recorded.
+	onInvoke func(HistoryRecord)
+	// guards are the named flags a driver keeps on this history (Guard):
+	// owned by it, they end with it.
+	guards map[string]*atomic.Int32
+	// tokens are the named one-holder tokens a driver keeps on this
+	// history (Token): owned by it, they end with it.
+	tokens map[string]chan struct{}
+	// Index recorded evidence by (volume, verb) so a driver need not reread
+	// the whole history before an operation.
+	completed    map[string]map[string]int64
+	observations map[[2]string]HistoryRecord
+}
+
+// BaselineObservation returns the latest observation, if no operation on
+// the volume may have changed it since the read began. The caller declares
+// which verbs do not change what this observation measures.
+func (h *History) BaselineObservation(volume, observer string, unchanged []string) (HistoryRecord, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	read, ok := h.observations[[2]string{volume, observer}]
+	if !ok {
+		return HistoryRecord{}, false
+	}
+	started := read.FromNs
+	if started == 0 {
+		started = read.MonoNs
+	}
+	for verb, completedAt := range h.completed[volume] {
+		if completedAt >= started && !slices.Contains(unchanged, verb) {
+			return HistoryRecord{}, false
+		}
+	}
+	for _, inv := range h.open {
+		if inv.Volume == volume && !slices.Contains(unchanged, inv.Verb) {
+			return HistoryRecord{}, false
+		}
+	}
+	return read, true
+}
+
+// Guard is the history's own flag of that name, created on first use: a
+// driver's "one operation at a time" guard lives in the History it guards,
+// so nothing outside it keeps a History alive after it is closed and
+// dropped.
+func (h *History) Guard(name string) *atomic.Int32 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.guards == nil {
+		h.guards = map[string]*atomic.Int32{}
+	}
+	g := h.guards[name]
+	if g == nil {
+		g = new(atomic.Int32)
+		h.guards[name] = g
+	}
+	return g
+}
+
+// Token is the history's own one-holder token of that name, created on
+// first use: a buffered channel of one slot. Sending takes it (a select
+// with ctx.Done() makes the wait cancellable), receiving gives it back.
+// Like Guard it lives in the History, so nothing outside keeps a History
+// alive after it is closed and dropped.
+func (h *History) Token(name string) chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tokens == nil {
+		h.tokens = map[string]chan struct{}{}
+	}
+	t := h.tokens[name]
+	if t == nil {
+		t = make(chan struct{}, 1)
+		h.tokens[name] = t
+	}
+	return t
+}
+
+// OnInvoke sets f to be called with each invocation the history records,
+// right after it is appended and outside the history's lock (nil: none). A
+// driver uses it to time a fault from an operation's own invocation record,
+// with no polling of the file.
+func (h *History) OnInvoke(f func(HistoryRecord)) {
+	h.mu.Lock()
+	h.onInvoke = f
+	h.mu.Unlock()
 }
 
 // OpenHistory creates the history file; an existing file is refused, so a
@@ -89,6 +190,18 @@ func (b *RunBundle) OpenHistory() (*History, error) {
 // Path is the history file's path.
 func (h *History) Path() string { return h.path }
 
+// Now reads the history's clock, as a record's MonoNs would be stamped now.
+func (h *History) Now() int64 { return time.Since(h.start).Nanoseconds() }
+
+// NextSeq is the seq the next record will take: the records appended
+// between two reads of it are exactly those whose seq lies from the first
+// up to (not including) the second, whatever the clock's resolution.
+func (h *History) NextSeq() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.next
+}
+
 // Invoke records the start of an operation and returns its seq.
 //
 // The callers' rule: record the invocation BEFORE the command is issued, and
@@ -101,18 +214,31 @@ func (h *History) Invoke(r HistoryRecord) (uint64, error) {
 		return 0, errors.New("history: an invocation names its op and verb")
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	r.Kind, r.Of, r.Outcome, r.Result = HistoryInvoke, 0, "", nil
 	if err := h.appendLocked(&r); err != nil {
+		h.mu.Unlock()
 		return 0, err
 	}
 	h.open[r.Seq] = r
+	f := h.onInvoke
+	h.mu.Unlock()
+	if f != nil {
+		f(r)
+	}
 	return r.Seq, nil
+}
+
+// InvocationStamp returns the history clock stamp of a still-open invocation.
+func (h *History) InvocationStamp(seq uint64) (int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, ok := h.open[seq]
+	return r.MonoNs, ok
 }
 
 // Complete records the end of invocation of with its outcome and result.
 func (h *History) Complete(of uint64, outcome string, result map[string]any) error {
-	if outcome != OutcomeOK && outcome != OutcomeRefused && outcome != OutcomeUnknown {
+	if outcome != OutcomeOK && outcome != OutcomeRefused && outcome != OutcomeRefusedEffect && outcome != OutcomeUnknown {
 		return fmt.Errorf("history: outcome %q", outcome)
 	}
 	h.mu.Lock()
@@ -193,5 +319,23 @@ func (h *History) appendLocked(r *HistoryRecord) error {
 		return fmt.Errorf("history: %w", h.broken)
 	}
 	h.next++
+	if r.Volume != "" {
+		key := [2]string{r.Volume, r.Verb}
+		switch {
+		case r.Kind == HistoryComplete && r.Outcome != OutcomeRefused:
+			if h.completed == nil {
+				h.completed = make(map[string]map[string]int64)
+			}
+			if h.completed[r.Volume] == nil {
+				h.completed[r.Volume] = make(map[string]int64)
+			}
+			h.completed[r.Volume][r.Verb] = r.MonoNs
+		case r.Kind == HistoryObserve:
+			if h.observations == nil {
+				h.observations = make(map[[2]string]HistoryRecord)
+			}
+			h.observations[key] = *r
+		}
+	}
 	return nil
 }

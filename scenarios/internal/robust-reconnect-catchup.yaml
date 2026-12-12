@@ -87,7 +87,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: validate_replication
         volume_name: "{{ volume_name }}"
@@ -179,7 +180,8 @@ phases:
       # Measure recovery — does the system catch up or stay degraded?
       - action: measure_recovery
         name: "{{ volume_name }}"
-        timeout: 90s
+        within: 90s
+        timeout: 135s
         poll_interval: 2s
         fault_type: reconnect
         save_as: rp

@@ -1,0 +1,823 @@
+# The 24 h seeded soak: M2's fault run, a coding session and a resource
+# sampler at once, on one host.
+#
+# Setup: M2's (SeaweedFS, blockmaster, the name pool and its spares declared
+# up front) plus one session volume sv, outside the pool and the fault
+# targets: created, attached with the holder's periodic cut and scheduled
+# snapshots off and its maintenance pass on (1 h: its cleaning removes what
+# retired checkpoints alone referenced, and consumes its fallback deletes'
+# intents; with the pass off the objects grew for the whole run and the live
+# checkpoints reached the cap), ext4 (inode tables and journal written at
+# mkfs), mounted, cut once.
+#
+# Capacity: every bounded resource the run consumes has a declared budget
+# (its projection x 1.5, in env below), and phase capacity refuses the run
+# before anything consumes them when a capacity read on the host is below
+# its budget (v3_capacity_preflight), each budget derived again from the
+# run's own params. gen_ops bounds the store: the filesystem of the work
+# directory (work_prefix: the store, the holders' files, the logs) needs
+# 460.4 GiB free, and the results' 18 GiB.
+#
+# Phase soak runs three actions in parallel (the engine starts them together
+# and waits for all; it never stops one for another):
+#   - v3_gen_run: the M2 seeded random run on the pool with every M2 fault
+#     (holder kills between operations and timed into a write and into a
+#     snapshot, a bounded filer pause around a snapshot, short master
+#     outages), with the soak's operation mix (gen_weights) and fresh names
+#     (gen_spares). gen_seconds (the session's planned 24 h) or gen_ops,
+#     whichever comes first, ends it (see gen_weights for the predicted
+#     rates); the scenario's timeout is the hard cap. It ends with
+#     gen_coverage;
+#   - v3_op_session: the coding session on sv (the repository at its pinned
+#     commit from a local mirror, npm ci from a staged cache, every step in a
+#     network namespace of its own, HUSKY=0), a checkpoint every
+#     interval_seconds through the checkpoint driver, retention keeping
+#     keep_last; rounds until plan_seconds (24 h): no new round after it,
+#     the round in progress finishes, and the session ends ok, stopped_by
+#     "planned duration"; session_seconds, a little above, stays the hard
+#     bound (a session it ends is unknown). It ends with session_end;
+#   - v3_sample_resources: every sample_interval_seconds, one sample per
+#     volume (each pool slot's current occupant, and sv) and one per holder
+#     of those volumes in the run's ownership ledger; it ends when
+#     gen_coverage and session_end are both recorded, else at
+#     sample_duration_seconds.
+#
+# Two things a first run shows, triaged model-first:
+#   - the engine gives each parallel action its own copy of the run's vars
+#     and, after all three end, fails the phase on a var two of them set to
+#     different values ("conflicting parallel output"); the generator and
+#     the session keep different volumes' records, so none is expected, and
+#     one would surface after the 24 h, not stop the run;
+#   - a short master outage is the run's, not the pool's: a checkpoint of
+#     the session during one may answer refused or unknown, and MO, C0 and
+#     C6 judge the session volume's operations beside the pool's.
+#
+# Judged on the history alone: the deciding checkers of M2 plus RG
+# (resource growth over the samples: a slope above its bound with no
+# plateau, a WAL span that stops draining, a store file allocated beyond its
+# size). No step here decides a result. The run's class, PASS, FAIL,
+# UNKNOWN or INVALID, is the soak verdict's (checkers/soak_verdict.py, the
+# judge's last step, soak-verdict.json in the artifacts): the checkers'
+# verdicts with the soak's validity conditions, V1 the window and its
+# observation gaps (soak_window_seconds, soak_gap_limit_seconds) and the
+# declared sampler streams (soak_sampler_streams), V2 the expectation rows, V3 the budgets (the capacity preflight's record and the
+# typed budget stops), V4 the owned start and teardown (the exit status
+# each owned step writes under the artifacts' owned/, and the guest
+# leaves' cgroup_end record), V5 the typed
+# terminal states (soak_untyped_share).
+#
+# Inputs staged on the host before the run (never fetched by it): mirror (a
+# bare git mirror of the repository), npm_cache (every package its lockfile
+# names at commit). One host, run as root (kernel NVMe/TCP).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
+#     -env mirror=/srv/bench/prism.git -env npm_cache=/srv/bench/npm-cache -env gen_seed=7 \
+#     scenarios/v3block/soak-24h.yaml
+
+name: v3block-soak-24h
+timeout: 29h
+# The always phases share one bound (the engine's cleanup context, from
+# the first always step): the guest leaves (v3_cgroup_end, reads only), the
+# teardown (2m + 3m, then the daemon leaf's end: 10 s to see it empty and
+# 10 s for its cgroup.kill), the history's end, the logs (2m) and their
+# collection, the checkers (180m) and the soak verdict (30m): 217m of
+# declared step bounds and the unbounded reads, so 240m leaves the verdict
+# its whole 30m even when every earlier step runs to its bound
+# (TestSoak24hAlwaysPathLeavesTheVerdictItsBound). The checkers' bound is
+# measured: soak 4f's checkers ran 77 min on its 24 h history (878 MB, one
+# core), so 180m is over twice that, with room for the steady load's
+# records.
+always_timeout: 240m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  prebuilt_bin: ""
+  port_base: "21000"
+  run_tag: ""
+  # Timing checkers (C6, MO) judge this run: the host is the run's alone.
+  exclusive: "true"
+  work_prefix: "/root/soak24-run-"
+  # The generator: M2's, sized for 24 h.
+  gen_seed: "1"
+  checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"
+  # The generator: gen_seconds (its planned duration, the session's
+  # plan_seconds) or gen_ops (its hard cap on drawn operations), whichever
+  # comes first, ends it; a planned stop lets the operation in progress
+  # finish and ends the run ok, "planned duration" in gen_coverage. gen_ops
+  # is the envelope every speed-tied budget is bound by (the capacity
+  # budgets below): 72000, the most whose store budget x 1.5 and the work
+  # directory's fit the work disk (work_disk_free_gib), rounded down.
+  #   - At the speed soak 2 measured on this mix (ops_per_hour, 1940 an
+  #     hour) 24 h makes 46560 operations: gen_seconds ends the generator
+  #     (72000 is 1.5 times that, TestSoak24hPredictedSpareUse holds 1.25).
+  #   - At the faster speed of the rc4c run (4470 an hour) gen_ops ends it
+  #     first, after about 16 h: the last 8 h of the session run without the
+  #     generator's load, and by the load-matched rule RG judges the pool's
+  #     holders UNKNOWN in that late window, not PASS.
+  gen_seconds: "86400"
+  gen_ops: "72000"
+  # The soak's operation mix (shares of run time): the operations that use
+  # names up rare (stop 1, create 1, restore 1, delete 2: a stopped volume
+  # is never attached again, so a stop ends its name), moves kept near the
+  # default mix's rate an hour (32: a name takes one move it can attach
+  # after, and a second move ends it), snapshots under their deletes (40
+  # and 80, so no volume reaches the eleventh snapshot, whose answer takes
+  # it out), and the rest reads, writes and attaches (320, 400, 160).
+  # Per modeled hour (the operations' costs) in seeded dry runs of this
+  # generator against the generator tests' fake product: about 1700 drawn
+  # operations (default mix 814) and 1.80 moves (default 1.98: 0.91 of it).
+  # The fake loses names faster than the product did (32 names in about
+  # 1000 to 1400 proposals against 1679 operations in the rc4c run), so the
+  # names budget below is a bound from above; the faults' own unknown
+  # outcomes are not in the dry run.
+  gen_weights: "v3_op_attach=160 v3_op_create=1 v3_op_delete=2 v3_op_move=32 v3_op_read=320 v3_op_restore=1 v3_op_snapshot=40 v3_op_snapshot_delete=80 v3_op_stop=1 v3_op_write=400"
+  gen_blocks: "16"
+  nightly_seed: ""
+  # The fault load per hour stays the rc4c run's (the default mix, faults
+  # 0.05, fault_master_outage 0.02). The rates are per operation, the soak's
+  # mix draws about twice the operations an hour, and the schedule is not
+  # linear in its rate (a kill's whole interval to its restart holds no
+  # other kill, an outage falls outside every kill's interval, and a fault
+  # fires after a proposal, forced ones included), so the rates are tuned
+  # on the real schedule: TestSoak24hKeepsTheFaultLoadPerHour plays the
+  # schedule the generator draws over a dry run's proposals and modeled
+  # time, three seeds, over the 46560 operations 24 h makes at the measured
+  # speed (a kill counts when a holder serves, an outage when a volume
+  # serves). Measured, per modeled hour: holder kills 30.3 against the
+  # default's 31.1 (0.98), master outages 11.3 against 11.8 (0.95). In real
+  # hours these follow each run's own speed: at soak 2's measured speed (34
+  # modeled hours in 24 h) about 44 kills and 16 outages an hour. The
+  # schedule runs to about 72000 proposals, past the 46560 of 24 h at that
+  # speed, with 52 to 67 faults in the last 24th of that window.
+  faults: "0.030"
+  fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
+  fault_restart_within: "20"
+  fault_healthy_wait: "95"
+  fault_master_outage: "0.0112"
+  fault_during: "v3_op_write v3_op_snapshot"
+  fault_store: "weed-filer"
+  fault_store_action: "v3_op_snapshot"
+  fault_store_bound: "75"
+  gen_pool: "v01 v02 v03 v04 v05 v06 v07 v08 v09 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31 v32"
+  # Fresh names: a committed delete is a permanent tombstone (the id is
+  # never created again), so 32 fixed names ran dry after about 1700
+  # operations. The run plan names this many spares (spare_volumes f001..),
+  # the cluster spec declares them after the pool, and the generator takes
+  # the next one whenever a name leaves the run for good (deleted, reserved,
+  # bound or unknown), so 32 names stay in play. The declared set stays at
+  # 151 (the pool, 117 spares, sv, ld). With #13458, a blockmaster restart
+  # reads unchanged catalog records without rewriting them. The sampler's
+  # list is the pool, the session's volume and the steady load's, and it
+  # follows each pool slot's current occupant by the generator's gen_slot
+  # records: a sweep samples 34 volumes and their holders.
+  gen_spares: "117"
+  # Capacity budgets. Every bounded resource the run consumes has a budget:
+  # its projection (rate an hour x gen_seconds, plus a fixed part) times 1.5
+  # (TestSoak24hDeclaresItsCapacityBudgets). v3_capacity_preflight reads
+  # the real capacities before the generator starts and refuses the run
+  # when any is below its budget; the sampler records the store's capacity
+  # each sweep, and v3_gen_run ends "store capacity" when the store is out
+  # of writable volumes or its filesystem below store_floor_disk_gib.
+  #
+  # The speed-tied budgets are per drawn operation, bound by gen_ops (the
+  # run's hard cap, whatever its speed); the time-tied ones by gen_seconds.
+  # v3_capacity_preflight derives every budget again from these params and
+  # refuses a declared one below it (a heavier, longer or byte-hungrier run
+  # is never admitted under an unchanged budget).
+  #   - store bytes: 4.1 MiB a drawn operation: soak 2's 7.4 GiB an hour of
+  #     live chunk objects (16 GiB in about 2.2 h: 4 KiB guest writes stored
+  #     as chunk objects, snapshots and restores keeping theirs) at its 1940
+  #     operations an hour is 3.906 MiB an operation, x 1.05 for the forced
+  #     operations a drawn one brings (the dry runs: 1.01; a fault run's
+  #     resolutions and outage writes more); x 72000 = 288.3 GiB, x 1.5 =
+  #     432.4, so 432.5 GiB. The weed store holds weed_max_volumes volumes
+  #     of weed_size_limit_mb: 440 x 1024 MB;
+  ops_per_hour: "1940"
+  store_mib_per_op: "4.1"
+  budget_store_gib: "432.5"
+  weed_size_limit_mb: "1024"
+  weed_max_volumes: "440"
+  #   - weed volumes: the store budget in 1024 MB volumes, 433 of the 440
+  #     slots;
+  budget_weed_volumes: "433"
+  #   - names: 0.0009 a drawn operation: five seeded dry runs lose at most
+  #     58 by gen_ops (the budget test re-runs them; a moved volume's delete
+  #     waits for its lease lapse, which keeps a few more names out); x 72000
+  #     = 64.8, x 1.5 = 97.2, so 98, within the 117 spares (at the measured
+  #     speed 24 h loses at most 40);
+  names_per_op: "0.0009"
+  budget_names: "98"
+  #   - the work directory (with the store, on the filesystem that holds
+  #     work_prefix): the logs, assumed 0.4 GiB an hour (not measured: the
+  #     capacity sampler's free bytes measure it in the run), and the
+  #     holders' local stores, a fixed 9 GiB at most (every name's two hosts
+  #     at 16 MiB, durable_blocks 4096 x 4 KiB, 149 names: 4.7 GiB, and the
+  #     session volume's 4 GiB); (0.4 x 24 + 9) x 1.5 = 27.9 GiB;
+  rate_local_gib_per_hour: "0.4"
+  fixed_local_gib: "9"
+  budget_local_gib: "27.9"
+  #   - the results (the bundle: the history, and the logs the judge
+  #     collects), on their own filesystem: the history assumed 0.1 GiB an
+  #     hour and the collected logs 0.4; 0.5 x 24 x 1.5 = 18 GiB;
+  rate_results_gib_per_hour: "0.5"
+  budget_results_gib: "18"
+  #   - the disks: each filesystem (by its st_dev) against the budgets on it
+  #     together: the store and the work directory 460.4 GiB on
+  #     work_prefix's filesystem, which gen_ops is sized for
+  #     (work_disk_free_gib: the data disk's 478 GiB); the results 18 GiB on
+  #     theirs;
+  work_disk_free_gib: "478"
+  #   - open files: a holder's peak, assumed 128 (not measured; the RG
+  #     samples measure it), x 1.5 = 192 against the open-file limit the
+  #     runner's processes inherit; the weed volume server's, two files a
+  #     volume slot and 256 connections, 2 x 440 + 256 = 1136, x 1.5 = 1704
+  #     against its own limit (the store step raises its soft limit to the
+  #     hard one).
+  peak_fds_holder: "128"
+  budget_fds_holder: "192"
+  peak_fds_weed: "1136"
+  budget_fds_weed: "1704"
+  # The store's floor: the generator stops when its filesystem has less free.
+  store_floor_disk_gib: "10"
+  # A store the sampler cannot read is not a store with room: that many
+  # store samples in a row not read stop the generator, "store capacity
+  # unknown" (three sweeps: three minutes).
+  store_unread_stop: "3"
+  # The soak verdict's declared window (the planned 24 h: gen_seconds and
+  # plan_seconds), its gap limit (no observation gap above 5 min: the
+  # sampler sweeps every minute) and the largest share of untyped terminal
+  # states (holder exits with no last-exit reason, operations completed not
+  # ok with no code). The target share is 0 once the product's last-exit
+  # record lands; until then it is this parameter.
+  soak_window_seconds: "86400"
+  # The 1 h smoke row only (gen_seconds, plan_seconds and soak_window_seconds
+  # 3600): "true" passes --rg-short to the verdict. RG still runs (checkers
+  # below is unchanged) and must answer UNKNOWN only because each series'
+  # span after its warm-up is below RG_MIN_SPAN_H; it leaves that row's
+  # deciding set and is reported "RG: not judgeable at 1 h (by design;
+  # judged in soak 4)", never PASS. The verdict refuses it on a window RG
+  # can judge (3 h or more), so it cannot shrink the 24 h soak.
+  rg_short: ""
+  soak_gap_limit_seconds: "300"
+  soak_untyped_share: "0.05"
+  # The sampler streams the verdict requires (V1): the volume of each of
+  # the generator's 32 pool slots (a sample of a slot's occupant names its
+  # slot, 0..31: volume@32 is the pool's size), each holder the sampler
+  # names (holder:holder, owed while it is sampled), and the host, master
+  # and store series. A declared stream that never wrote is a gap.
+  soak_sampler_streams: "volume@32 holder:holder host master store"
+  # The session's volume: its own name, after the pool's in the cluster
+  # spec (no fault target names it).
+  session_volume: "sv"
+  # The steady load: one volume of its own, written at a fixed rate for the
+  # planned duration (v3_capacity_load, open loop), so RG has a holder
+  # lifetime and a volume under load comparable from its early hours to
+  # its late window. The generator's volumes move, stop and die by its
+  # faults, and the session volume's setup calls count as a load that
+  # ended, so in soak 4f RG judged no series. It is outside the pool, the
+  # spares and the fault targets (declared after the session's volume: a
+  # holder fault names a spec index the generator holds), and the soak
+  # verdict exempts its calls from expectation rows (--load-volume), as the
+  # session's. Its writes overwrite load_lbas (below load_blocks) and a cut
+  # follows every load_cut_every of them, so with the hourly maintenance
+  # pass its objects stay bounded and its WAL drains: about 3600 writes and
+  # 14 cuts an hour, well above its 4 one-off setup calls. Its local store is
+  # a pool name's (16 MiB, durable_blocks 4096), within fixed_local_gib; its
+  # store objects (a cut uploads its dirty chunks, the pass removes the
+  # superseded) stay within the store budget's 1.5 margin.
+  load_volume: "ld"
+  load_size_bytes: "16777216"
+  load_durable_blocks: "4096"
+  load_rate: "1"
+  load_max_inflight: "8"
+  load_lbas: "0 1 2 3 4 5 6 7"
+  load_blocks: "64"
+  load_cut_every: "256"
+  load_cut_timeout_seconds: "60"
+  session_size_bytes: "4294967296"
+  session_durable_blocks: "1048576"
+  attach_ready_seconds: "600"
+  # The session: the benchmark's repository and settings.
+  mirror: ""
+  commit: "97657445e888403b358df98025b940e16b27cfe9"
+  npm_cache: ""
+  edit_file: "src/shared/util.js"
+  setup_steps: "clone npm-ci"
+  round_steps: "edit build test"
+  rounds: "100000"
+  checkpoint: "every"
+  interval_seconds: "30"
+  checkpoint_prefix: "cp"
+  keep_last: "8"
+  # The run facts the run header records for the expectation rows: the
+  # master's lease settings (--workspace-max-clock-skew; 20s is its
+  # default; the TTL is the product's fixed workspace lease TTL, no flag
+  # sets it, recorded only), and retention: the session volume's
+  # checkpoints are pruned by its retention while keep_last > 0, the
+  # generator's pool and spare names have no retention policy.
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
+  tree_exclude: "node_modules/.cache"
+  step_timeout_seconds: "1800"
+  sync_timeout_seconds: "120"
+  # The planned duration (no new round after it) and the hard bound above it.
+  # sessionPlanSlack in packs/v3block/session.go allows 10362 s for a round
+  # crossing the plan: three 1840 s steps with kill and wait, and a 4842 s
+  # checkpoint cycle in flight. The cycle includes the 300 s snapshot replay
+  # window declared in packs/v3block/product/actions.json, and an observation
+  # (900 s) before each of its up to two fallback deletes.
+  # 86400 + 10362 = 96762, rounded up to the next 600 s: 97200.
+  # The session bound plus the step's 600 s is 97800 s, within the 28h step
+  # timeout and the 98400 s sampler cap. The scenario allows 29h.
+  plan_seconds: "86400"
+  session_seconds: "97200"
+  # The sampler.
+  sample_interval_seconds: "60"
+  sample_duration_seconds: "98400"
+  chunk_path: "/soak"
+  # A cgroup run is launched under systemd (INVOCATION_ID), where blockvolume
+  # refuses the test-only lock directory: the holders take the host's.
+  lock_dirs_test_only: "false"
+  workspace: "repo"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  checkpoint: ["per_step", "every", "none"]
+  keep_last: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  # The run's cgroup v2 subtree first, before any daemon starts: the typed
+  # start check (v3_cgroup_start) refuses the run without cgroup v2,
+  # cgroup.kill, a delegated subtree (the runner launched inside
+  # systemd-run --scope -p Delegate=yes as root) or a readable holder census, and
+  # moves the runner into D/supervisor, alone: every later child of the
+  # runner is born in the run's tools leaf, and the session's guest
+  # commands in leaves of their own, each ended by its cgroup.kill.
+  - name: cgroup
+    actions:
+      - action: v3_cgroup_start
+        node: host
+  - name: checker-preflight
+    actions:
+      # Prove the deciding checkers have an exercised witness before launching
+      # daemons or spending the soak window.
+      - action: exec
+        node: host
+        timeout: 120s
+        env.CHECKERS_DIR: "{{ runner_src }}/checkers"
+        env.SOAK_CHECKERS: "{{ checkers }}"
+        env.SOAK_LOAD_VOLUME: "{{ load_volume }}"
+        cmd: python3 -B "$CHECKERS_DIR/test_soak_judgeability.py"
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"
+        spares: "{{ gen_spares }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The session's inputs are staged and its tools are here.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.MIRROR: "{{ mirror }}"
+        env.COMMIT: "{{ commit }}"
+        env.NPM_CACHE: "{{ npm_cache }}"
+        env.EDIT_FILE: "{{ edit_file }}"
+        env.ROUND_STEPS: "{{ round_steps }}"
+        cmd: |
+          set -eu
+          for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
+          printf x | sha256sum -z >/dev/null 2>&1 || { echo "this host's sha256sum does not support -z (the session's tree hash needs it)" >&2; exit 2; }
+          [ -n "$MIRROR" ] && [ -n "$COMMIT" ] && [ -n "$NPM_CACHE" ] && [ -n "$EDIT_FILE" ] || { echo "mirror, commit, npm_cache and edit_file are required" >&2; exit 2; }
+          git -C "$MIRROR" cat-file -e "$COMMIT^{commit}" || { echo "commit $COMMIT is not in the mirror $MIRROR" >&2; exit 2; }
+          [ -d "$NPM_CACHE" ] || { echo "npm_cache $NPM_CACHE is not a directory" >&2; exit 2; }
+          git -C "$MIRROR" cat-file -e "$COMMIT:$EDIT_FILE" || { echo "edit_file $EDIT_FILE is not a file at $COMMIT" >&2; exit 2; }
+          git -C "$MIRROR" show "$COMMIT:package.json" > /dev/null || { echo "no package.json at $COMMIT" >&2; exit 2; }
+          has_script() { git -C "$MIRROR" show "$COMMIT:package.json" | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(p.scripts && p.scripts[process.argv[1]] ? 0 : 1)' "$1"; }
+          for st in $ROUND_STEPS; do
+            case "$st" in
+              build) has_script build || { echo "round_steps names build and package.json at $COMMIT has no scripts.build: drop build from round_steps (not applicable)" >&2; exit 2; } ;;
+              test) has_script test || { echo "round_steps names test and package.json at $COMMIT has no scripts.test: drop test from round_steps (not applicable)" >&2; exit 2; } ;;
+            esac
+          done
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # One bind test per listener: with the spares, about 1200.
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        env.RC: "{{ artifacts_dir }}/owned/start-preflight.rc"
+        cmd: |
+          rc=0; bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS || rc=$?
+          mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
+          exit $rc
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.PINNED_PRODUCT_BUILD: "{{ runner_src }}/scenarios/v3block/build-product-clean.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.WMAX: "{{ weed_max_volumes }}"
+        env.WLIMIT: "{{ weed_size_limit_mb }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          # The store's open files: the soft limit up to the hard one (the preflight checks it).
+          ulimit -n "$(ulimit -Hn)"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$WLIMIT -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$WMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/soak-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      # Every name of the pool, then the spares, then the session's and the
+      # steady load's, declared before the master starts (a holder fault
+      # names the k-th spec volume: the generator's order is the pool, then
+      # the spares it takes).
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }} {{ load_volume }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.SKEW: "{{ workspace_max_clock_skew }}"
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --workspace-max-clock-skew "$SKEW" --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+      # Listening is not serving: blockmaster accepts connections before it
+      # answers (its startup census, the spec's load). Wait, bounded, until
+      # it answers: v3ctl resolve of a volume not created yet answers refused
+      # (NotFound, exit 1) once it serves; a transport failure is unknown
+      # (exit 3) and is retried.
+      - action: exec
+        node: host
+        timeout: 4m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        # The wait's bound, seconds: checked before each call, each call
+        # clamped to the time left (at most 10 s), an answer after it refused.
+        env.BOUND: "180"
+        cmd: |
+          set -u
+          end=$(( $(date +%s) + BOUND ))
+          while :; do
+            left=$(( end - $(date +%s) ))
+            [ "$left" -gt 0 ] || { echo "blockmaster did not answer within $BOUND s: $(tail -c 300 "$WORK/log/serve-wait.json" 2>/dev/null)" >&2; exit 1; }
+            call=$left; [ "$call" -gt 10 ] && call=10
+            "$WORK/bin/v3ctl" resolve --master 127.0.0.1:$MP --volume v001 --timeout "${call}s" > "$WORK/log/serve-wait.json" 2>&1; rc=$?
+            [ "$(date +%s)" -lt "$end" ] || { echo "blockmaster answered (exit $rc) after the $BOUND s bound: refused" >&2; exit 1; }
+            case $rc in 0|1) echo "blockmaster serves (v3ctl resolve exit $rc)"; exit 0 ;; esac
+            left=$(( end - $(date +%s) )); pause=2; [ "$left" -lt "$pause" ] && pause=$left
+            [ "$pause" -gt 0 ] && sleep "$pause"
+          done
+      # The run's settings the checkers read from the history alone.
+      - action: v3_run_header
+        node: host
+        product_build_dir: "{{ work }}/bin"
+        product_loop_interval: ""
+        workspace_ttl: "{{ workspace_ttl }}"
+        workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
+        retention_keep_last: "{{ session_volume }}={{ keep_last }}"
+        retention_checkpoint: "{{ session_volume }}={{ checkpoint }}"
+        retention_off: "{{ gen_pool }} {{ spare_volumes }} {{ load_volume }}"
+
+  # The session's volume, its filesystem, and the first cut (what mkfs wrote).
+  # The capacities against the budgets, before anything consumes them:
+  # refused (the run stops here) when any is below its budget.
+  - name: capacity
+    actions:
+      - action: v3_capacity_preflight
+        node: host
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        weed_size_limit_mb: "{{ weed_size_limit_mb }}"
+        store_dir: "{{ work }}/weed/v"
+        work: "{{ work }}"
+        results_dir: "{{ bundle_dir }}"
+        spares: "{{ spare_volumes }}"
+        gen_ops: "{{ gen_ops }}"
+        gen_seconds: "{{ gen_seconds }}"
+        store_mib_per_op: "{{ store_mib_per_op }}"
+        names_per_op: "{{ names_per_op }}"
+        rate_local_gib_per_hour: "{{ rate_local_gib_per_hour }}"
+        fixed_local_gib: "{{ fixed_local_gib }}"
+        rate_results_gib_per_hour: "{{ rate_results_gib_per_hour }}"
+        peak_fds_holder: "{{ peak_fds_holder }}"
+        budget_store_gib: "{{ budget_store_gib }}"
+        budget_weed_volumes: "{{ budget_weed_volumes }}"
+        budget_local_gib: "{{ budget_local_gib }}"
+        budget_results_gib: "{{ budget_results_gib }}"
+        budget_fds_holder: "{{ budget_fds_holder }}"
+        budget_fds_weed: "{{ budget_fds_weed }}"
+        budget_names: "{{ budget_names }}"
+
+  - name: session-volume
+    actions:
+      - {action: v3_op_create, node: host, volume: "{{ session_volume }}", size_bytes: "{{ session_size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ session_volume }}", durable_blocks: "{{ session_durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "1h"}
+      - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
+      - action: exec
+        node: host
+        timeout: 1m
+        save_as: dev
+        env.NQN: "{{ nqn_prefix }}{{ session_volume }}"
+        cmd: |
+          set -eu
+          for i in $(seq 1 60); do
+            ns=$(for d in /sys/class/nvme/nvme*; do
+                   [ -e "$d/subsysnqn" ] && [ "$(cat "$d/subsysnqn")" = "$NQN" ] || continue
+                   for n in "$d"/nvme*n*; do [ -e "$n" ] && basename "$n"; done
+                 done | sed -E 's/^(nvme[0-9]+)c[0-9]+(n[0-9]+)$/\1\2/' | sort -u)
+            if [ "$(printf '%s\n' "$ns" | grep -c .)" = 1 ] && [ -b "/dev/$ns" ]; then echo "/dev/$ns"; exit 0; fi
+            sleep 0.5
+          done
+          echo "no single block device of $NQN: '$ns'" >&2; exit 1
+      - action: exec
+        node: host
+        timeout: 10m
+        env.DEV: "{{ dev }}"
+        env.MNT: "{{ work }}/mnt"
+        env.REC: "{{ work }}/session-mount.record"
+        env.UMOUNT: "{{ runner_src }}/scenarios/v3block/soak-umount.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        cmd: |
+          set -eu
+          mkfs.ext4 -F -q -E lazy_itable_init=0,lazy_journal_init=0 "$DEV"
+          mkdir -p "$MNT"
+          mount "$DEV" "$MNT"
+          # The run's own mount record: the device the teardown may unmount
+          # (raw: no column padding).
+          findmnt -rn -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"
+          # The teardown's identity checks and compare, check-only, now: a
+          # teardown that would refuse at the end fails at the start.
+          bash "$UMOUNT" --check "$WORK" "$TOK" "$MNT" "$REC"
+          sync -f "$MNT"
+      - {action: v3_op_cut, node: host, volume: "{{ session_volume }}"}
+      - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
+
+  # The steady load's volume: a pool name's size, the maintenance pass on.
+  - name: load-volume
+    actions:
+      - {action: v3_op_create, node: host, volume: "{{ load_volume }}", size_bytes: "{{ load_size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: "{{ load_volume }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ load_volume }}", durable_blocks: "{{ load_durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "1h"}
+      - {action: v3_op_observe, node: host, volume: "{{ load_volume }}"}
+
+  - name: soak
+    parallel: true
+    actions:
+      - action: v3_gen_run
+        node: host
+        seed: "{{ gen_seed }}"
+        ops: "{{ gen_ops }}"
+        gen_seconds: "{{ gen_seconds }}"
+        weights: "{{ gen_weights }}"
+        blocks: "{{ gen_blocks }}"
+        pool: "{{ gen_pool }}"
+        spares: "{{ spare_volumes }}"
+        nightly_seed: "{{ nightly_seed }}"
+        checkers: "{{ checkers }}"
+        faults: "{{ faults }}"
+        fault_processes: "{{ fault_processes }}"
+        fault_restart_within: "{{ fault_restart_within }}"
+        fault_healthy_wait: "{{ fault_healthy_wait }}"
+        fault_master_outage: "{{ fault_master_outage }}"
+        fault_during: "{{ fault_during }}"
+        fault_store: "{{ fault_store }}"
+        fault_store_action: "{{ fault_store_action }}"
+        fault_store_bound: "{{ fault_store_bound }}"
+        store_floor_disk_gib: "{{ store_floor_disk_gib }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        store_unread_stop: "{{ store_unread_stop }}"
+      - action: v3_op_session
+        node: host
+        timeout: 28h
+        volume: "{{ session_volume }}"
+        mount: "{{ work }}/mnt"
+        workspace: "{{ workspace }}"
+        script: "{{ runner_src }}/scenarios/v3block/bench-coding-session.sh"
+        log_dir: "{{ work }}/log/session"
+        setup_steps: "{{ setup_steps }}"
+        round_steps: "{{ round_steps }}"
+        rounds: "{{ rounds }}"
+        checkpoint: "{{ checkpoint }}"
+        interval_seconds: "{{ interval_seconds }}"
+        checkpoint_prefix: "{{ checkpoint_prefix }}"
+        keep_last: "{{ keep_last }}"
+        tree_exclude: "{{ tree_exclude }}"
+        step_timeout_seconds: "{{ step_timeout_seconds }}"
+        sync_timeout_seconds: "{{ sync_timeout_seconds }}"
+        session_seconds: "{{ session_seconds }}"
+        plan_seconds: "{{ plan_seconds }}"
+        commit: "{{ commit }}"
+        isolation_probe: "127.0.0.1:{{ master_port }}"
+        npm_cache: "{{ npm_cache }}"
+        env.MIRROR: "{{ mirror }}"
+        env.EDIT_FILE: "{{ edit_file }}"
+        env.HUSKY: "0"
+      - action: v3_capacity_load
+        node: host
+        step: "1x"
+        volumes: "{{ load_volume }}"
+        duration: "{{ plan_seconds }}s"
+        rate: "{{ load_rate }}"
+        max_inflight: "{{ load_max_inflight }}"
+        lbas: "{{ load_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        cut_every: "{{ load_cut_every }}"
+        cut_timeout_seconds: "{{ load_cut_timeout_seconds }}"
+      - action: v3_sample_resources
+        node: host
+        volumes: "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"
+        master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        # The layout the product's chunk assign asks for: it passes no
+        # --chunk-collection or --chunk-replication, so the filer's default
+        # (the weed master's -defaultReplication=000, the default collection).
+        store_collection: ""
+        store_replication: "000"
+        store_dir: "{{ work }}/weed/v"
+        interval_seconds: "{{ sample_interval_seconds }}"
+        duration_seconds: "{{ sample_duration_seconds }}"
+        until: "gen_coverage session_end"
+
+  # The session's guest leaves, before the teardown and while the session's
+  # filesystem is still mounted (v3_cgroup_end): it opens nothing for
+  # effects. A receipt not marked ended and a guest leaf still live are a
+  # run stop naming them, for a human; then the escape census over the
+  # run's subtree and the session's mount, anything outside the run's
+  # leaves a run stop naming it, never signalled (the run FAILs; the
+  # teardown after it runs whatever this answers).
+  # C1 owes a read after the last write of every written block: the steady
+  # load's blocks, read once after the soak (its calls V2-exempt, tallied).
+  - name: load-read
+    actions:
+      - {action: v3_op_read, node: host, volume: "{{ load_volume }}", lbas: "{{ load_lbas }}"}
+
+  - name: guest-leaves
+    always: true
+    actions:
+      - action: v3_cgroup_end
+        node: host
+        ignore_error: true
+        log_dir: "{{ work }}/log/session"
+        mount: "{{ work }}/mnt"
+
+  - name: teardown
+    always: true
+    actions:
+      # The session's filesystem first, if this run left it mounted
+      # (soak-umount.sh): only inside WORK and only the device of the run's
+      # mount record, bounded (30 s); still busy at the bound, its holders
+      # listed (never signalled: the session step ends its own guest
+      # commands) and a lazy unmount while the device is still the
+      # recorded one, and a failure. The ownership teardown below runs
+      # whatever this step answers (the phase is settle-all; ignore_error
+      # says so, and a failed cleanup step still FAILs the run).
+      - action: exec
+        node: host
+        timeout: 2m
+        ignore_error: true
+        env.UMOUNT: "{{ runner_src }}/scenarios/v3block/soak-umount.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.MNT: "{{ work }}/mnt"
+        env.REC: "{{ work }}/session-mount.record"
+        env.RC: "{{ artifacts_dir }}/owned/teardown-umount.rc"
+        cmd: |
+          rc=0; bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC" 30 || rc=$?
+          mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
+          exit $rc
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.RC: "{{ artifacts_dir }}/owned/teardown-own.rc"
+        cmd: |
+          rc=0; bash "$OWN" teardown "$WORK" "$TOK" "$NQN" || rc=$?
+          mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
+          exit $rc
+      # The run's daemon leaf, after the ownership teardown above stopped
+      # its processes (v3_cgroup_daemons_end): seen empty within the
+      # bound, else what is left is named (a run stop) and ended by the
+      # leaf's cgroup.kill; then the leaf is removed.
+      - action: v3_cgroup_daemons_end
+        node: host
+        ignore_error: true
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      # The daemons' and the session's logs; the holders' logs only (the durable root holds the store files).
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 180m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --holder-logs "{{ work }}/log/holders" --checkers "{{ checkers }}"
+      # The soak verdict: the run's class from the history, the checkers'
+      # output above, the owned steps' exit statuses (a status file
+      # missing is V4 not shown: INVALID) and the expectation table each
+      # product op's expect_row names (V2). It exits 0 only on PASS.
+      - action: exec
+        node: host
+        timeout: 30m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.CHECKS: "{{ artifacts_dir }}/checks.json"
+        env.OUT: "{{ artifacts_dir }}/soak-verdict.json"
+        env.OWNED: "{{ artifacts_dir }}/owned"
+        env.VERDICT: "{{ runner_src }}/checkers/soak_verdict.py"
+        env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
+        env.RG_SHORT: "{{ rg_short }}"
+        cmd: |
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --load-volume "{{ load_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc" --require-daemon-leaf             --json "$OUT"

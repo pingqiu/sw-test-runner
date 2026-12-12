@@ -7,7 +7,7 @@ How the runner and dashboard are built and run on the shared lab.
 ```bash
 make build               # every cmd/ binary into ./bin
 make build-swblock       # just one
-go test ./... -count=1   # unit tests
+go test ./... -count=1 -timeout=3900s   # unit tests (2x the measured packs/v3block run: scripts/gotest-timeouts.tsv)
 ```
 
 Each binary is `core + chosen packs` ([Packs & Binaries](packs-and-binaries.md)).

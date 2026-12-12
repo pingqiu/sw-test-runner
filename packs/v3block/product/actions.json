@@ -1,0 +1,1472 @@
+{
+  "product": "block",
+  "read_at": "seaweed-block e974f9660cd3ef1956a1af7f793424f07f9a1d7f",
+  "about": "The block product's declared actions, run by the generic executor (package declared). Each action names where it runs, its parameters, what its invocation records, one or more variants (the first whose condition holds runs), each with its command as a template, a timeout, a decoding of the answer and the citation of the product's command and flags, read at read_at. Every substituted value is one shell-quoted word. Outcomes of error bodies come from outcomes.json, by (decode.action or the verb, decode.path, code). Templates name config.<key> (the shared configuration below; a computed key is the pack's, from the others), a parameter, <subject param>.<field> (a volume: name, nqn, layout_id, layout8 (its first 8 characters), epoch, pid, pid_start, written; the current host's server, data_addr, ctrl_addr, status_addr, nvme_addr, netns (its network namespace, empty in the root one: a step whose netns template names one runs its commands inside it, declared/netns.go); the move target's next_cur, next_server, next_data_addr, next_ctrl_addr; holder_alive: the recorded holder runs. A process: pid, pid_start, killed_pid, killed_argv, volume, and its volume's fields), variant, and in a decoding answer.<field>, stderr or exit. Every action has a runner deadline: the RUNNER's bound on one operation, never a product bound and never a checker's. A declared command runs detached on its node (its output and exit code in files under runner_io_dir, polled), so nothing can hold the runner past the deadline; at it the command's session is killed, the operation completes unknown with the detail 'timeout after <n>s', and any process that survives the kill is recorded under 'abandoned' by pid and start time. A declared deadline is set above the command's own bound, so it ends only a call that does not answer, with one qualification: where the command's default bound is longer than the deadline the action passes a shorter one (the delete: --timeout sweep_timeout_seconds, 25 s by default, against the product's 120 s and the action's 90 s deadline), and a bound per sweep window is no bound on the call: a delete that keeps making progress keeps sweeping and can still reach its deadline (extra_deadline_seconds raises it). An exception's deadline grows by its plus_param's seconds (a wait the step may set). The step kinds (package declared) run one operation under the action's own runner_deadline_seconds: device (I/O through the subject's block device), process (a long-lived process by its recorded identity: start, kill, restart) and sequence (product steps that feed each other; any failure after the first state change is unknown). The exceptions are the actions that stay Go handlers, each with its reason. A written scenario step may declare what it expects, as its expect param, in the plan before the run (recorded as args.expect): refused (a negative step: the refusal is its expected outcome), or not_ok (a device step expected not to answer ok: an I/O to a host cut off past its fence). not_ok is never generated (randomrun refuses it at its execution boundary), is refused at run time unless the action's not_ok_when holds (the step's volume on the cut host, host0), and C0 accepts it only inside a proven net_cut window of that host; anywhere else it is C0's finding.",
+  "config": {
+    "keys": [
+      {"name": "bin_dir", "required": true},
+      {"name": "master", "required": true},
+      {"name": "filer", "required": true},
+      {"name": "chunk_path", "required": true},
+      {"name": "root", "required": true},
+      {"name": "client", "default": "c1"},
+      {"name": "own_script"},
+      {"name": "holder_unit"},
+      {"name": "work"},
+      {"name": "owner"},
+      {"name": "lock_dirs_test_only"},
+      {"name": "tls_dir"},
+      {"name": "netns_name"},
+      {"name": "nft_table"},
+      {"name": "cut_root_addr"},
+      {"name": "cut_server_ports"},
+      {"name": "cut_host_ports"},
+      {"name": "cut_probe_port"},
+      {"name": "cut_volumes"},
+      {"name": "cut_servers"},
+    {"name": "builds"},
+      {"name": "filer_metrics"},
+      {"name": "chunk_listing", "computed": "the chunk path in the filer's HTTP listing: http://<filer host>:<filer port - 10000><chunk path without its trailing slashes> (the filer's HTTP port is its gRPC port minus 10000, SeaweedFS's convention); a filer with no such port cannot have one (packs/v3block/declared.go chunkListing)"}
+    ],
+    "client": "client"
+  },
+  "runner_io_dir": "{{config.root}}/.runner-io",
+  "device_resolvers": {
+    "nvme_namespace": {
+      "cite": "core/csi/linux_util.go:318 (the product's connect: nvme connect -t -a -s -n), :554 (a subsystem's NQN in sysfs); run by declared/resolver.go:206-436",
+      "scan": {
+        "command": [
+          {
+            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
+          },
+          "{{subsystem}}",
+          {
+            "raw": "] || continue; echo \"ctrl $(basename \"$d\")\"; for n in \"$d\"/nvme*n*; do [ -e \"$n\" ] && echo \"ns $(basename \"$n\")\"; done; done; echo end"
+          }
+        ],
+        "end": "end",
+        "lines": {
+          "ctrl": "^ctrl (.*)$",
+          "ns": "^ns (\\S+?)(?:c[0-9]+)?(n[0-9]+)$"
+        },
+        "absent": {
+          "ctrl": 0
+        },
+        "one": {
+          "ctrl": 1,
+          "ns": 1
+        },
+        "device_line": "ns",
+        "device": "/dev/{{ns.1}}{{ns.2}}",
+        "unreadable": "sysfs scan exit {{exit}}: {{stderr_first_line}}",
+        "bad_line": "sysfs scan printed {{line}}",
+        "incomplete": "subsystem {{subsystem}}: {{count.ctrl}} controllers, {{count.ns}} namespaces",
+        "no_device": "no controller of {{subsystem}}",
+        "no_device_by_deadline": "no single device of {{subsystem}} by the runner deadline",
+        "every_ms": 250
+      },
+      "connect": {
+        "command": [
+          "printf",
+          "%s",
+          "transport=tcp,traddr={{host}},trsvcid={{port}},nqn={{subsystem}}{{options}}",
+          {
+            "raw": ">"
+          },
+          "/dev/nvme-fabrics"
+        ],
+        "as_root": true,
+        "require": [
+          {
+            "value": "{{host}}",
+            "pattern": "^[0-9.]+$",
+            "failure": "nvme connect: malformed address or nqn"
+          },
+          {
+            "value": "{{port}}",
+            "pattern": "^[0-9]+$",
+            "failure": "nvme connect: malformed address or nqn"
+          },
+          {
+            "value": "{{subsystem}}",
+            "pattern": "^[A-Za-z0-9.:_-]+$",
+            "failure": "nvme connect: malformed address or nqn"
+          },
+          {
+            "value": "{{options}}",
+            "pattern": "^(,[a-z_]+=-?[0-9]+)*$",
+            "failure": "nvme connect: malformed options {{options}}"
+          }
+        ],
+        "failure": "nvme connect: {{stderr_first_line}}"
+      },
+      "disconnect": {
+        "command": [
+          {
+            "raw": "n=0; for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
+          },
+          "{{subsystem}}",
+          {
+            "raw": "] || continue; echo 1 > \"$d/delete_controller\" || exit 4; n=$((n+1)); done; echo \"deleted $n\""
+          }
+        ],
+        "as_root": true,
+        "count_pattern": "^deleted ([0-9]+)$",
+        "failure": "nvme disconnect: exit {{exit}}: {{stderr_first_line}}",
+        "confirm_within_seconds": 5,
+        "confirm_every_ms": 250,
+        "not_confirmed": "nvme disconnect: cannot confirm: {{why}}",
+        "remains": "nvme disconnect: a controller of {{subsystem}} remains",
+        "remains_by_deadline": "nvme disconnect: a controller of {{subsystem}} remains at the runner deadline"
+      },
+      "readback": {
+        "command": [
+          {
+            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
+          },
+          "{{subsystem}}",
+          {
+            "raw": "] || continue; echo \"ctrl $(basename \"$d\")\"; for f in $(echo"
+          },
+          "{{files}}",
+          {
+            "raw": "); do if [ -e \"$d/$f\" ]; then echo \"$f $(cat \"$d/$f\")\"; else echo \"$f -\"; fi; done; done; echo end"
+          }
+        ],
+        "unit_line": "^ctrl (\\S+)$",
+        "value_line": "^(\\S+) (\\S+)$",
+        "not_shown": "-",
+        "text_values": {
+          "off": -1
+        },
+        "unreadable": "readback exit {{exit}}: {{stderr_first_line}}",
+        "not_one": "{{count}} controllers of {{subsystem}}",
+        "unit_key": "ctrl",
+        "mismatch": "guest connect: {{mismatches}}",
+        "mismatch_item": "{{option}} declared {{declared}}, the kernel shows {{shown|q}}"
+      }
+    }
+  },
+  "run_values": [
+    {"name": "guest_connect", "why": "the label of the guest connect the run selected (guest.connect), recorded in every attach"},
+    {"name": "guest_connect_options", "why": "that connect's kernel fabrics options (\",key=value...\"; empty for a plain connect): what the read-back compares the kernel's values with"},
+    {"name": "guest_connect_name", "why": "that connect's name (documented, or a variant's)"},
+    {"name": "guest_connect_evidence", "why": "whether that connect's results are release evidence (true only for the documented connect)"}
+  ],
+  "actions": [
+    {
+      "action": "v3_op_create", "verb": "create", "op": "VolumeCreate.MarkReady", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "size_bytes", "kind": "int", "default": "16777216", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"size_bytes": {"template": "{{size_bytes}}", "type": "int"}}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/v3ctl", "create", "--master", "{{config.master}}", "--volume", "{{volume.name}}", "--size", "{{size_bytes}}"],
+        "runner_deadline_seconds": 90,
+        "cite": "the runner's client of the master's CreateVolume (core/host/master/services.go:58): packs/v3block/v3ctl/main.go:120-124 (flags), :139-152 (the call), :166-181 (the answer and its exit: ok 0, refused 1, unknown 3); its --timeout is 60s (:124)",
+        "decode": {
+          "kind": "self_reported",
+          "fields": {"outcome": "string", "volume": "string", "layout_id": "string", "store_ready": "bool", "call_ns": "int", "error": "string", "code": "string"},
+          "outcome_field": "outcome",
+          "exits": {"ok": 0, "refused": 1, "unknown": 3},
+          "match": {"volume": "{{volume.name}}"},
+          "ok_length": {"layout_id": 32},
+          "result": {"call_ns": "call_ns", "code": "code"},
+          "result_ok": {"layout_id": "layout_id"},
+          "detail": "{{answer.error}} {{stderr}}"
+        }
+      }],
+      "on_ok_set": {"volume.layout_id": "{{answer.layout_id}}"}
+    },
+    {
+      "action": "v3_op_snapshot", "verb": "snapshot", "op": "SnapshotRemoval.Commit", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "name", "vars": true, "required": true}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"name": "{{name}}", "request": "{{volume.name}}-{{name}}"}},
+      "variants": [{
+        "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
+        "runner_deadline_seconds": 90,
+        "cite": "cmd/sw-block/chunk.go:81-82 (dispatch), :217-218, :226-229 (--volume, --status-addr, --name, --request-id), :236 (--timeout 60s)",
+        "decode": {"kind": "error_body", "path": "ops chunk snapshot"}
+      }],
+      "retry": {"answers": [{"code": "head_conflict"}, {"code": "internal", "message_contains": "is not in HEAD after its commit"}],
+        "max_attempts": 3, "every_seconds": 1, "request_arg": "request",
+        "page_cite": "docs/operator-guide.md:411-416 (a snapshot can answer head_conflict: retry it with the same name; if that retry answers internal ... is not in HEAD after its commit, retry once more; the name exists only after a request for it succeeds)",
+        "replay": {"code": "no_progress", "within_seconds": 300, "every_seconds": 10,
+          "page_cite": "docs/operations-manual.md:1125 (same request ID can take several minutes to settle; :948 describes about a minute for one case, product 8ac17a92). Allow five minutes and poll every ten seconds."},
+        "note": "Refusals and placed attempts retain their three-attempt rule. A typed no_progress authorizes replay of the admitted request with the same ID for up to five minutes from the first such answer. This budget also caps any replay in flight. Each attempt remains its own history operation and answer_counts entry."}
+    },
+    {
+      "action": "v3_op_snapshot_delete", "verb": "snapshot_delete", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "name", "vars": true, "required": true}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"name": "{{name}}", "via": "{{variant}}"}},
+      "variants": [
+        {
+          "name": "holder", "when": {"field": "volume.holder_alive", "equals": "true"}, "netns": "{{volume.netns}}", 
+          "command": ["curl", "-s", "-m", "60", "-X", "POST", "-H", "Content-Type: application/json", "--data", {"json": {"volumeID": "{{volume.name}}", "name": "{{name}}"}}, "-w", "\\n%{http_code}", "http://{{volume.status_addr}}/chunk/snapshot/delete"],
+          "runner_deadline_seconds": 90,
+          "cite": "core/host/volume/chunk_control.go:262 (route), :574-594 (POST, body volumeID and name, 200 on success, the error body otherwise)",
+          "decode": {"kind": "error_body", "path": "POST /chunk/snapshot/delete", "answer": "http_status_last_line", "transport_failure": "holder not answering (curl exit {{exit}})"}
+        },
+        {
+          "name": "store",
+          "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot-delete", "--volume", "{{volume.name}}", "--name", "{{name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
+          "runner_deadline_seconds": 60,
+          "cite": "cmd/sw-block/chunk.go:87-88 (dispatch); cmd/sw-block/chunk_b.go:205-210 (--volume through bindVolume :87-89, --name), :119-124 (--chunk-filer, --chunk-path, --master; --timeout 30s from :206)",
+          "decode": {"kind": "error_body", "path": "ops chunk snapshot-delete"}
+        }
+      ],
+      "note": "through the holder while the recorded holder runs (the product cleans right after such a delete), store direct otherwise"
+    },
+    {
+      "action": "v3_op_restore", "verb": "restore", "op": "RestoreTarget.CreateHead", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "snapshot", "vars": true, "required": true},
+        {"name": "target_volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{target_volume}}", "args": {"source": "{{volume.name}}", "snapshot": "{{snapshot}}"}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "restore", "--source", "{{volume.name}}", "--snapshot", "{{snapshot}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--request-id", "restore-{{target_volume}}"],
+        "runner_deadline_seconds": 420,
+        "cite": "cmd/sw-block/chunk.go:101-102 (dispatch); cmd/sw-block/chunk_b.go:276-282 (--source, --target, --snapshot, --request-id; --timeout 6m), :124 (--master)",
+        "decode": {"kind": "error_body", "path": "ops chunk restore"}
+      }]
+    },
+    {
+      "action": "v3_op_release", "verb": "release", "op": "RestoreTarget.OpRelease", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "target_volume", "vars": true, "required": true}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"target": "{{target_volume}}"}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "release", "--source", "{{volume.name}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
+        "runner_deadline_seconds": 60,
+        "cite": "cmd/sw-block/chunk.go:93-94 (dispatch); cmd/sw-block/chunk_b.go:331-335 (--source, --target through bindVolume; --timeout 30s), :119-124 (--chunk-filer, --chunk-path, --master)",
+        "decode": {"kind": "error_body", "path": "ops chunk release"}
+      }]
+    },
+    {
+      "action": "v3_op_delete", "verb": "delete", "op": "MoveAdmission.DelMark", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "admit_seconds", "kind": "int", "default": "3813"},
+        {"name": "retry_horizon", "kind": "bool", "default": "false"},
+        {"name": "extra_deadline_seconds", "kind": "int", "default": "0", "min": 0, "max": 86400},
+        {"name": "sweep_timeout_seconds", "kind": "int", "default": "25", "min": 1, "max": 86400}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"layout_id": "{{volume.layout_id}}", "request": "delete-{{volume.name}}"}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "volume-delete", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--request-id", "delete-{{volume.name}}", "--timeout", "{{sweep_timeout_seconds}}s"],
+        "runner_deadline_seconds": 90, "plus_param": {"name": "extra_deadline_seconds", "default": 0},
+        "cite": "cmd/sw-block/chunk.go:99-100 (dispatch); cmd/sw-block/chunk_volume_delete.go:19-41 (--volume, --request-id; rerun with the same id once the cause is cleared; --timeout 120s by default: the bound of one delete sweep and of the no-progress window, progress permits further sweeps), cmd/sw-block/chunk_b.go:119-124 (--chunk-filer, --chunk-path, --master); --timeout also bounds the master resolve of the name (cmd/sw-block/chunk_b.go:99) and the single-filer check (cmd/sw-block/chunk_b.go:53), and each sweep ends at the last progress + --timeout (cmd/sw-block/chunk_volume_delete.go:150) with no further sweep once a window passes without progress (:195-197)",
+        "decode": {"kind": "error_body", "path": "ops chunk volume-delete"}
+      }],
+      "retry": {"while_code": "not_admitted", "while_message_contains": "workspace: deletion refused before persistence",
+        "max_attempts": 41, "every_seconds": 3, "within_param": "admit_seconds", "request_arg": "request",
+        "note": "The legacy pre-reservation refusal is count-bounded: 41 attempts at 3-second spacing cover twice the default approximate 60-second lease horizon including clock skew. Its admit_seconds guard is 41 x (3 + 90) = 3813 seconds. The committed reservation has a separate replay budget: from the first exit 75 with retryable true, poll the original request every 3 seconds for up to 120 seconds (twice the same approximate horizon). The clock caps attempts in flight and does not reset. Attempts keep their own typed result and history records.",
+        "page_cite": "docs/volume-lifecycle.md:580 (volume-delete answers not_admitted ... workspace: deletion refused before persistence: workspace delete: live until <time>: run it again after the horizon), docs/volume-lifecycle.md:532-535 (run the same command, the same --request-id, after <time>)",
+        "replay": {"code": "not_admitted", "exit": 75, "retryable": true, "within_seconds": 120, "every_seconds": 3,
+          "page_cite": "docs/operations-manual.md:721-734 (approximate lease horizon; retryable exit 75 replays the admitted delete with its original request id), docs/volume-lifecycle.md:478 (expiry plus clock skew)"},
+        "expected_refusal": {"param": "retry_horizon",
+          "why": "a negative that probes another refusal (a source whose snapshot has a restore target) first waits out the lease-horizon refusal before persistence, so the refusal judged is the one it probes"}},
+      "note": "sweep_timeout_seconds (1..86400, default 25) is the command's --timeout, passed explicitly so the budgets are kept: the product's default (120 s) is above the 90 s runner deadline, and a delete making no progress answers within about 3 x --timeout (the resolve, the single-filer check and one sweep window, each bounded by it), so the default keeps 3 x 25 + 15 s within 90 s; a caller that raises extra_deadline_seconds for a large volume may raise it with it while 3 x it + 15 s stays within the deadline (packs/v3block/v0_actions_test.go TestDeleteSweepTimeoutBelowDeadline). extra_deadline_seconds (0..86400, default 0) adds to the runner deadline of each attempt, never to the command: --timeout bounds one delete sweep and the no-progress window, and progress permits further sweeps (cmd/sw-block/chunk_volume_delete.go:31 at product main c4b7c0c4), so a large volume's delete (V0 at 1 TiB, about 262k objects) runs past 90 s while it progresses; the default deadline is unchanged (90 s). A step that declares expect=refused is one attempt, unless it sets retry_horizon."
+    },
+    {
+      "action": "v3_op_attach", "verb": "attach", "op": "HolderInterface.Start", "kind": "process", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "host"},
+        {"name": "durable_blocks", "kind": "int", "default": "4096", "vars": true},
+        {"name": "chunk_capture_interval", "kind": "enum", "values": ["0", "5m", "15m", "30m", "1h"], "default": "0", "vars": true},
+        {"name": "chunk_snapshot_schedule", "kind": "enum", "values": ["off"], "default": "off", "vars": true},
+        {"name": "chunk_maintenance_interval", "kind": "enum", "values": ["1h", "1m", "30s", "0"], "default": "1h", "vars": true},
+        {"name": "holder_memory_limit_mib", "pattern": "^([0-9]{1,7})?$", "vars": true},
+        {"name": "holder_cpu_profile_dir", "pattern": "^(/[A-Za-z0-9._/-]*)?$", "vars": true},
+        {"name": "ready_seconds", "kind": "int", "default": "60"},
+        {"name": "swap_bin_dir"},
+        {"name": "check_bin_dir"}
+      ],
+      "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60},
+      "on_invoke_set": {"volume.cur": "{{host}}"},
+      "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "chunk_snapshot_schedule": "{{chunk_snapshot_schedule}}", "chunk_maintenance_interval": "{{chunk_maintenance_interval}}", "holder_memory_limit_mib": {"template": "{{holder_memory_limit_mib}}", "type": "int", "optional": true}, "holder_cpu_profile_dir": {"template": "{{holder_cpu_profile_dir}}", "optional": true}, "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
+      "process": {
+        "op": "start", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "volume", "name": "blockvolume",
+        "cite": "cmd/blockvolume/main.go:198-210, :213, :226-227, :235-236, :241-244, :249 (the holder's flags as the command line uses them; :244 --chunk-maintenance-interval, 0 disabling the whole maintenance pass (retention, then the cleaning); with holder_memory_limit_mib, :197 --memory-limit-mib, the Go soft memory limit in MiB, 0 preserving GOMEMLIMIT; with holder_cpu_profile_dir, :214 --cpu-profile-dir; with tls_dir, :200-202 --master-tls-cert, --master-tls-key, --master-ca: its own certificate, CN = --server-id, docs/operator-guide.md:221-222); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
+        "before": [
+          {"name": "layout", "kind": "command", "when": {"field": "volume.layout_id", "equals": ""},
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/v3ctl", "resolve", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "decode": {"kind": "self_reported", "fields": {"outcome": "string", "volume": "string", "layout_id": "string", "store_ready": "bool", "call_ns": "int", "error": "string"},
+             "outcome_field": "outcome", "exits": {"ok": 0, "refused": 1, "unknown": 3}, "match": {"volume": "{{volume.name}}"}, "ok_length": {"layout_id": 32}, "detail": "resolve: {{answer.error}}"},
+           "on_ok_set": {"volume.layout_id": "{{answer.layout_id}}"},
+           "cite": "packs/v3block/v3ctl/main.go:12 (resolve --master --volume), :153-160 (the answer; the exits as create's): the layout id from the master when the runner does not know it"},
+          {"name": "endpoints", "kind": "ports_free", "netns": "{{volume.netns}}", "addresses": ["{{volume.data_addr}}", "{{volume.ctrl_addr}}", "{{volume.status_addr}}", "{{volume.nvme_addr}}"],
+           "cite": "declared/process.go:252-281 (the listener read): readiness is credited only to the launched process, so a listener already on one of the host's endpoints refuses the start"},
+          {"name": "dirs", "kind": "command", "command": ["mkdir", "-p", "{{config.root}}/{{volume.server}}", {"when": {"field": "config.lock_dirs_test_only", "equals": "true"}, "words": ["{{config.root}}/{{volume.server}}.locks"]}, {"when": {"field": "holder_cpu_profile_dir", "not_equals": ""}, "words": ["{{holder_cpu_profile_dir}}"]}],
+           "failure": "mkdir", "cite": "cmd/blockvolume/main.go:235 (--durable-root); cmd/blockvolume/main.go:314-319 (a --cpu-profile-dir that is not an existing directory refuses the start), cmd/blockvolume/cpuprofile.go:66-75"}
+        ],
+        "argv": ["{{config.bin_dir}}/blockvolume",
+          {"when": {"field": "config.lock_dirs_test_only", "equals": "true"}, "words": ["--volume-lock-dir-test-only", "{{config.root}}/{{volume.server}}.locks"]},
+          {"when": {"field": "volume.master", "equals": ""}, "words": ["--master", "{{config.master}}"]},
+          {"when": {"field": "volume.master", "not_equals": ""}, "words": ["--master", "{{volume.master}}"]},
+          "--server-id", "{{volume.server}}", "--volume-id", "{{volume.name}}", "--replica-id", "r1",
+          "--layout-id", "{{volume.layout_id}}", "--data-addr", "{{volume.data_addr}}", "--ctrl-addr", "{{volume.ctrl_addr}}", "--status-addr", "{{volume.status_addr}}",
+          "--durable-root", "{{config.root}}/{{volume.server}}", "--durable-impl", "walstore-chunk",
+          "--durable-blocks", "{{durable_blocks}}", "--durable-blocksize", "4096",
+          "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
+          "--nvme-listen", "{{volume.nvme_addr}}", {"when": {"field": "volume.netns", "not_equals": ""}, "words": ["--allow-external-nvme-bind"]},
+          {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["--master-tls-cert", "{{config.tls_dir}}/{{volume.server}}.crt", "--master-tls-key", "{{config.tls_dir}}/{{volume.server}}.key", "--master-ca", "{{config.tls_dir}}/ca.crt"]},
+          "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}",
+          {"when": {"field": "holder_memory_limit_mib", "not_equals": ""}, "words": ["--memory-limit-mib", "{{holder_memory_limit_mib}}"]},
+          {"when": {"field": "holder_cpu_profile_dir", "not_equals": ""}, "words": ["--cpu-profile-dir", "{{holder_cpu_profile_dir}}"]}],
+        "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
+        "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{volume.netns}}", 
+          "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "--log", "{{launched.log}}", {"when": {"field": "config.holder_unit", "not_equals": ""}, "words": ["--unit", "{{config.holder_unit}}"]}, "--"],
+          "exit_file": "{{config.work}}/log/blockvolume-{{volume.server}}.{{launched.pid}}.exit",
+          "cite": "scenarios/v3block/m0-own.sh:154-208 (spawn: the waiter, the child's parent, records the child in the run's ledger before it prints its pid, or kills and reaps it; --log its output; the exit status in WORK/log/NAME.PID.exit): the child is owned before the runner sees it"},
+        "result_launched": {"layout_id": "{{volume.layout_id}}", "guest_connect": "{{run.guest_connect}}"},
+        "owned": [
+          {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
+           "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "{{launched.pid}}"],
+           "failure": "recording ownership: {{stderr_first_line}}",
+           "cite": "scenarios/v3block/m0-own.sh:209-214 (record): the run's ledger, so the teardown stops the process by its identity"}
+        ],
+        "ready": {
+          "within_param": "ready_seconds", "every_ms": 250,
+          "probes": [
+            {"name": "status", "kind": "json", "netns": "{{volume.netns}}", "command": ["curl", "-s", "-m", "2", "http://{{volume.status_addr}}/status?volume={{volume.name}}"],
+             "schema": {"VolumeID": "string", "Epoch": "uint", "Healthy": "bool", "AuthorityRole": "string", "FrontendPrimaryReady": "bool"},
+             "holds": [{"path": "VolumeID", "equals": "{{volume.name}}"}, {"path": "Healthy", "equals": "true"}, {"path": "AuthorityRole", "equals": "primary"},
+               {"path": "FrontendPrimaryReady", "equals": "true"}, {"path": "Epoch", "above": "0"}, {"path": "Epoch", "above": "{{volume.epoch}}"}],
+             "capture": {"epoch": "Epoch"},
+             "cite": "core/host/volume/status_server.go:115, 121 (volumeID, epoch), :198-201 (FrontendPrimaryReady), :209-210 (AuthorityRole), :176 (primary), :398 (the /status route)"},
+            {"name": "listeners", "kind": "listeners_held", "netns": "{{volume.netns}}", "addresses": ["{{volume.status_addr}}", "{{volume.nvme_addr}}"],
+             "cite": "declared/process.go:252-281 (the listener read): the status and NVMe listeners are held by the launched pid; cmd/blockvolume/main.go:213, :226 (--status-addr, --nvme-listen)"}
+          ],
+          "not_ready": "not serving above epoch {{volume.epoch}} from its own listeners within {{ready.within}}",
+          "not_ready_by_deadline": "not serving above epoch {{volume.epoch}} from its own listeners by the runner deadline"
+        },
+        "on_ready_set": {"volume.epoch": "{{ready.epoch}}"},
+        "result_ready": {"epoch": {"template": "{{ready.epoch}}", "type": "int"}},
+        "after": [
+          {"name": "connect", "kind": "device_connect", "resolver": "nvme_namespace", "address": "{{volume.nvme_addr}}", "subsystem": "{{volume.nqn}}", "options": "{{run.guest_connect_options}}",
+           "cite": "the run's guest connect (guest.connect: the documented connect by default, docs/standalone-deployment.md:613-614), as the product's connect does it (core/csi/linux_util.go:318: nvme connect -t -a -s -n), through the kernel's fabrics interface"},
+          {"name": "device", "kind": "device", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 20, "into": "device",
+           "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
+          {"name": "readback", "kind": "device_readback", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "expect": "{{run.guest_connect_options}}",
+           "files": {"ctrl_loss_tmo": "ctrl_loss_tmo", "reconnect_delay": "reconnect_delay", "fast_io_fail_tmo": "fast_io_fail_tmo", "keep_alive_tmo": "kato"},
+           "into": "guest_connect_effective", "fail_run": true, "record_verb": "guest_connect",
+           "record_fields": {"name": "{{run.guest_connect_name}}", "label": "{{run.guest_connect}}", "evidence": "{{run.guest_connect_evidence}}"},
+           "cite": "declared/readback.go:51-130 and the resolver's readback (declared/resolver.go:394-436: the controller's sysfs files read after the connect): the effective values, compared with the connect's options; a mismatch fails the run before any other operation"}
+        ]
+      },
+      "on_outcome_set": {"ok": {"volume.intent": "held"}, "unknown": {"volume.intent": "unsettled"}},
+      "note": "the answer sets the volume's intended state: ok held, unknown unsettled (placed by observation at a healthy look), a refusal nothing"
+    },
+    {
+      "action": "v3_op_kill", "verb": "kill", "op": "Env.Kill", "kind": "process", "runs_on": "step_node",
+      "params": [
+        {"name": "process", "kind": "process"},
+        {"name": "kill_seconds", "kind": "int", "default": "20"}
+      ],
+      "runner_deadline_seconds": 60, "plus_param": {"name": "kill_seconds", "default": 20},
+      "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "signal": "KILL", "pid": {"template": "{{process.pid}}", "type": "int", "optional": true}}},
+      "process": {"op": "kill", "subject": "process", "name": "process", "within_param": "kill_seconds",
+        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:154-208 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
+      "note": "a fault touches every volume: the record's volume is empty and its args name the process and, for a holder, its volume"
+    },
+    {
+      "action": "v3_op_fault_apply_store", "verb": "fault_apply", "op": "Env.StorePause", "runs_on": "step_node",
+      "params": [
+        {"name": "store", "default": "weed-filer", "pattern": "^[a-z][a-z0-9-]*$"},
+        {"name": "bound_seconds", "kind": "int", "default": "75"}
+      ],
+      "record": {"volume": "", "args": {"fault_key": "store_pause:{{store}}", "process": "{{store}}", "bound_seconds": {"template": "{{bound_seconds}}", "type": "int"}}},
+      "variants": [{
+        "command": ["bash", "{{config.own_script}}", "pause", "{{config.work}}", "{{config.owner}}", "{{store}}", "{{bound_seconds}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:100-136 (pause: the store process by its pid and start time from the run's ownership ledger only; ONE detached helper re-checks the start time, sends SIGSTOP, acknowledges, sleeps bound_seconds, re-checks and sends SIGCONT; ok only with its acknowledgement, refused when nothing was stopped, unknown when none came), randomrun/inop.go:467-496 (the driver pauses it right before the operation's first attempt)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "process": "string", "pid": "int", "pid_start": "int", "paused_ns": "int", "bound_seconds": "int", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"process": "{{store}}"},
+          "result": {"pid": "pid", "pid_start": "pid_start", "paused_ns": "paused_ns", "bound_seconds": "bound_seconds"}, "detail": "store pause: {{answer.error}}"}
+      }],
+      "note": "a store fault (fault_apply), restored by v3_op_fault_restore_store (fault_restore, the same fault_key): the driver pauses the store around one operation (randomrun inop.go store_pause); its bound and the time it paused are in the record; a fault touches every volume: the record's volume is empty"
+    },
+    {
+      "action": "v3_op_fault_restore_store", "verb": "fault_restore", "op": "Env.StoreContinue", "runs_on": "step_node",
+      "params": [
+        {"name": "store", "default": "weed-filer", "pattern": "^[a-z][a-z0-9-]*$"}
+      ],
+      "record": {"volume": "", "args": {"fault_key": "store_pause:{{store}}", "process": "{{store}}"}},
+      "variants": [{
+        "command": ["bash", "{{config.own_script}}", "continue", "{{config.work}}", "{{config.owner}}", "{{store}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:98-118, 430-467 (continue: the process the last pause stopped, by its pause record, SIGCONT; gone, ok only as an exit by itself after the pause helper's continue: one ledger line of that pid and start time, its exit record, and the helper's continue record saying it ran after the continue, else unknown; one the helper already resumed is continued again, harmlessly, and a later SIGCONT from the helper checks the start time first), randomrun/inop.go:467-496 (the driver continues it right after the operation's last attempt)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "process": "string", "pid": "int", "pid_start": "int", "continued_ns": "int", "exited": "bool", "exit_status": "int", "exit_ns": "int", "reason": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1}, "match": {"process": "{{store}}"},
+          "result": {"pid": "pid", "pid_start": "pid_start", "continued_ns": "continued_ns", "exited": "exited", "exit_status": "exit_status", "exit_ns": "exit_ns", "reason": "reason"}, "detail": "store continue: {{answer.error}}"}
+      }],
+      "note": "the fault_restore of v3_op_fault_apply_store: the time it continued is in the record. A paused process that exited by itself after the pause's continue (exited true) is restored: ok with its exit status as read (exit_status, never judged here) and its exit record's wall time (exit_ns, after continued_ns: the pause helper read it running after its continue); exit_status and exit_ns are 0 when exited is false"
+    },
+    {
+      "action": "v3_op_fault_apply_net", "verb": "fault_apply", "op": "Env.NetCut", "runs_on": "step_node",
+      "params": [
+        {"name": "failsafe_seconds", "kind": "int", "required": true},
+        {"name": "max_cut_seconds", "kind": "int", "required": true},
+        {"name": "barrier_seconds", "kind": "int", "required": true},
+        {"name": "grouped", "kind": "bool", "default": "false"},
+        {"name": "group_volumes", "pattern": "^([a-z][a-z0-9-]{0,30}( [a-z][a-z0-9-]{0,30})*)?$"},
+        {"name": "group_server_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"},
+        {"name": "group_host_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"},
+        {"name": "group_probe_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"}
+      ],
+      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}", "volumes": "{{config.cut_volumes}}", "servers": "{{config.cut_servers}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"},
+        "cut_set": {"template": "{{group_volumes}}", "optional": true}, "probe_ports": {"template": "{{group_probe_ports}}", "optional": true}}},
+      "variants": [{
+        "when": {"field": "grouped", "equals": "true"},
+        "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
+          "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{group_probe_ports}}", "{{group_server_ports}}", "{{group_host_ports}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:37-59 (cut, as the variant below, given one or two groups' ports: each group's relay port as its only server port, its holders' data and ctrl as the host ports, and the relay ports its probes prove, comma separated, each answering timeout, the probe field PORT:answer for each when more than one); the groups: packs/v3block/runplan.go:314-377 groupPlan (cut_group_a/_b, cut_server_ports_a/_b, cut_host_ports_a/_b, cut_probe_port_a/_b); what it cuts: the group's holders' link to blockmaster, cmd/blockvolume/main.go:198-210 (--master)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
+      }, {
+        "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
+          "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{config.cut_probe_port}}", "{{config.cut_server_ports}}", "{{config.cut_host_ports}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:37-59 (cut: the fail-safe first, recorded in the ledger, its bound above the longest cut plus the barrier; then nft table inet TABLE inside host 0's namespace dropping TCP by port (any address) on the servers' ports (the relay to blockmaster, weed) and host 0's data and ctrl, never its NVMe or status port; ok only when the table is listed AND a probe from the namespace to the relay answers timeout; refused when nothing was added; unknown otherwise); what it cuts: the holder's links to blockmaster and the filer, cmd/blockvolume/main.go:198-210 (--master, --chunk-filer as the holder's command line uses them)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
+      }],
+      "note": "T8's network cut of host 0 (DAG F4, plan r1): a fault (fault_apply) of the namespace's link to the root's servers, restored by v3_op_fault_restore_net (fault_restore, the same fault_key); its proof (the table listed, the probe's timeout) and the time it was proven are in the record; a fault touches every volume: the record's volume is empty. grouped true (the failover cell, L-6): the cut of one or two groups of host 0's holders given their ports (group_*), the record naming the cut set (cut_set) and the relay ports proven (probe_ports); grouped false: the whole host, as before, the record unchanged"
+    },
+    {
+      "action": "v3_op_fault_restore_net", "verb": "fault_restore", "op": "Env.NetUncut", "runs_on": "step_node",
+      "params": [
+        {"name": "grouped", "kind": "bool", "default": "false"},
+        {"name": "group_probe_ports", "pattern": "^([0-9]+(,[0-9]+)*)?$"}
+      ],
+      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}", "probe_ports": {"template": "{{group_probe_ports}}", "optional": true}}},
+      "variants": [{
+        "when": {"field": "grouped", "equals": "true"},
+        "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{group_probe_ports}}"],
+        "runner_deadline_seconds": 10,
+        "cite": "scenarios/v3block/m0-own.sh:60-68 (uncut, as the variant below, its proof each of the groups' relay ports, comma separated, answering open or refused); the groups: packs/v3block/runplan.go:314-377 groupPlan",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
+      }, {
+        "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{config.cut_probe_port}}"],
+        "runner_deadline_seconds": 10,
+        "cite": "scenarios/v3block/m0-own.sh:60-68 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:198-210",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
+      }],
+      "note": "the fault_restore of v3_op_fault_apply_net: the time the uncut was proven is in the record"
+    },
+    {
+      "action": "v3_op_kill_term", "verb": "kill", "op": "Env.Kill", "kind": "process", "runs_on": "step_node",
+      "params": [
+        {"name": "process", "kind": "process"},
+        {"name": "stop_seconds", "kind": "int", "default": "30"}
+      ],
+      "runner_deadline_seconds": 60, "plus_param": {"name": "stop_seconds", "default": 30},
+      "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "signal": "TERM", "pid": {"template": "{{process.pid}}", "type": "int", "optional": true}}},
+      "process": {"op": "stop", "subject": "process", "name": "blockvolume", "within_param": "stop_seconds", "signal": "TERM",
+        "cite": "declared/process.go:789-864 (stop: SIGTERM by pid and start time, its command line kept for the restart, its exit status from the launch wrapper's exit file the answer: ok on 0); cmd/blockvolume/process_exit.go:87 (SIGINT and SIGTERM end the holder's context), :106-113 (a signal is an exit with code 0 once the work has finished), docs/volume-lifecycle.md:325-328 (a restart within the lease keeps the holder and epoch and serves from the local WAL)"},
+      "note": "the holder's graceful stop of the in-place upgrade (T5 variant in_place): SIGTERM, wait, the exit status; no final cut (a stop publishes nothing: docs/operator-guide.md:345-346); recorded as the kill it is (verb kill, Env.Kill, args signal TERM), so the holder's restart (v3_op_restart_holder) relaunches it"
+    },
+    {
+      "action": "v3_op_restart_holder", "verb": "restart", "op": "Env.Restart", "kind": "process", "runs_on": "step_node",
+      "params": [
+        {"name": "process", "kind": "process"},
+        {"name": "ready_seconds", "kind": "int", "default": "60"},
+        {"name": "swap_bin_dir"},
+        {"name": "check_bin_dir"}
+      ],
+      "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60},
+      "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
+      "process": {
+        "op": "restart", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "process", "name": "blockvolume",
+        "cite": "declared/process.go:212-228 (the command line read from /proc before the kill), :234-245 (relaunched under the same wrapper)",
+        "before": [
+          {"name": "endpoints", "kind": "ports_free", "netns": "{{process.netns}}", "addresses": ["{{process.data_addr}}", "{{process.ctrl_addr}}", "{{process.status_addr}}", "{{process.nvme_addr}}"],
+           "cite": "declared/process.go:252-281 (the listener read): a listener already on one of the host's endpoints refuses the start"},
+          {"name": "dirs", "kind": "command", "command": ["mkdir", "-p", "{{config.root}}/{{process.server}}", {"when": {"field": "config.lock_dirs_test_only", "equals": "true"}, "words": ["{{config.root}}/{{process.server}}.locks"]}],
+           "failure": "mkdir", "cite": "cmd/blockvolume/main.go:235 (--durable-root)"}
+        ],
+        "log": "{{config.root}}/{{process.server}}.{{now_ns}}.log",
+        "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{process.netns}}", 
+          "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "--log", "{{launched.log}}", {"when": {"field": "config.holder_unit", "not_equals": ""}, "words": ["--unit", "{{config.holder_unit}}"]}, "--"],
+          "exit_file": "{{config.work}}/log/blockvolume-{{process.server}}.{{launched.pid}}.exit",
+          "cite": "scenarios/v3block/m0-own.sh:154-208 (spawn: the waiter, the child's parent, records the child in the run's ledger before it prints its pid, or kills and reaps it; --log its output; the exit status in WORK/log/NAME.PID.exit): the child is owned before the runner sees it"},
+        "result_launched": {"layout_id": "{{process.layout_id}}", "guest_connect": "{{run.guest_connect}}"},
+        "owned": [
+          {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
+           "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "{{launched.pid}}"],
+           "failure": "recording ownership: {{stderr_first_line}}",
+           "cite": "scenarios/v3block/m0-own.sh:209-214 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
+        ],
+        "ready": {
+          "within_param": "ready_seconds", "every_ms": 250,
+          "probes": [
+            {"name": "status", "kind": "json", "netns": "{{process.netns}}", "command": ["curl", "-s", "-m", "2", "http://{{process.status_addr}}/status?volume={{process.volume}}"],
+             "schema": {"VolumeID": "string", "Epoch": "uint", "Healthy": "bool", "AuthorityRole": "string", "FrontendPrimaryReady": "bool"},
+             "holds": [{"path": "VolumeID", "equals": "{{process.volume}}"}, {"path": "Healthy", "equals": "true"}, {"path": "AuthorityRole", "equals": "primary"},
+               {"path": "FrontendPrimaryReady", "equals": "true"}, {"path": "Epoch", "above": "0"}, {"path": "Epoch", "at_least": "{{process.epoch}}"}],
+             "capture": {"epoch": "Epoch"},
+             "cite": "core/host/volume/status_server.go:115, 121 (volumeID, epoch), :198-201 (FrontendPrimaryReady), :209-210 (AuthorityRole), :176 (primary), :398 (the /status route)"},
+            {"name": "listeners", "kind": "listeners_held", "netns": "{{process.netns}}", "addresses": ["{{process.status_addr}}", "{{process.nvme_addr}}"],
+             "cite": "declared/process.go:252-281 (the listener read): the status and NVMe listeners are held by the relaunched pid"}
+          ],
+          "not_ready": "not serving above epoch {{process.epoch}} from its own listeners within {{ready.within}}",
+          "not_ready_by_deadline": "not serving above epoch {{process.epoch}} from its own listeners by the runner deadline"
+        },
+        "on_ready_set": {"process.epoch": "{{ready.epoch}}"},
+        "result_ready": {"epoch": {"template": "{{ready.epoch}}", "type": "int"}},
+        "after": [
+          {"name": "connect", "kind": "device_connect", "resolver": "nvme_namespace", "address": "{{process.nvme_addr}}", "subsystem": "{{process.nqn}}", "options": "{{run.guest_connect_options}}", "unless_present": true,
+           "cite": "declared/resolver.go:206-274 (the scan: no controller of the subsystem left), :309-342 (the connect); the run's guest connect (guest.connect), as the product's connect does it (core/csi/linux_util.go:318)"},
+          {"name": "device", "kind": "device", "resolver": "nvme_namespace", "subsystem": "{{process.nqn}}", "within_seconds": 20, "into": "device",
+           "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
+          {"name": "readback", "kind": "device_readback", "resolver": "nvme_namespace", "subsystem": "{{process.nqn}}", "expect": "{{run.guest_connect_options}}",
+           "files": {"ctrl_loss_tmo": "ctrl_loss_tmo", "reconnect_delay": "reconnect_delay", "fast_io_fail_tmo": "fast_io_fail_tmo", "keep_alive_tmo": "kato"},
+           "into": "guest_connect_effective", "fail_run": true, "record_verb": "guest_connect",
+           "record_fields": {"name": "{{run.guest_connect_name}}", "label": "{{run.guest_connect}}", "evidence": "{{run.guest_connect_evidence}}"},
+           "cite": "declared/readback.go:51-130 and the resolver's readback (declared/resolver.go:394-436: the controller's sysfs files read after the connect): the effective values, compared with the connect's options; a mismatch fails the run before any other operation"}
+        ]
+      },
+      "note": "a restart, by the schedule or the unit, is not a lifecycle operation: it leaves the volume's intended state as it is"
+    },
+    {
+      "action": "v3_op_stop", "verb": "stop", "op": "HolderInterface.StopCommit", "kind": "sequence", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "runner_deadline_seconds": 300,
+      "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "epoch": {"template": "{{volume.epoch}}", "type": "int"}}},
+      "sequence": {
+        "changes_from": "disconnect",
+        "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
+        "steps": [
+          {"name": "disconnect", "kind": "device_disconnect", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}",
+           "observe": {"verb": "disconnect", "subsystem": "nqn", "removed": "controllers"}, "failure": "{{why}}",
+           "cite": "declared/resolver.go:346-388 (delete through sysfs, certified by a scan); cmd/sw-block/workspace.go:47-49 (the planned hand-over order)"},
+          {"name": "detach", "kind": "command", "netns": "{{volume.netns}}", 
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "detach", "--plain", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "120s"],
+           "judge": {"kind": "error_body", "action": "detach", "path": "ops chunk detach"},
+           "failure": "detach: {{detail}}", "not_run": "{{error}}", "result_failure": {"detach": "{{outcome}}"},
+           "answer": {
+             "kind": "json", "schema": {"volumeID": "string", "headGen": "uint", "headEpoch": "uint"},
+             "unreadable": "detach answer is not JSON: {{stdout_first_line|q}}",
+             "checks": [
+               {"holds": [{"path": "volumeID", "equals": "{{volume.name}}"}, {"path": "headGen", "above": "0"}, {"path": "headEpoch", "equals": "{{volume.epoch}}"}],
+                "failure": "detach answer {VolumeID:{{answer.volumeID}} HeadGen:{{answer.headGen}} HeadEpoch:{{answer.headEpoch}}}; want {{volume.name}} at epoch {{volume.epoch}} with a generation"},
+               {"stderr_equals": "sealed HEAD generation: {{answer.headGen}}", "failure": "detach stderr {{stderr_first_line|q}} does not state generation {{answer.headGen}}"}
+             ],
+             "capture": {"gen": "headGen"}
+           },
+           "result": {"sealed_gen": {"template": "{{step.detach.gen}}", "type": "int"}},
+           "cite": "cmd/sw-block/chunk.go:83 (dispatch), :278 (--plain); cmd/sw-block/chunk_plain.go:29-35 (the JSON answer and 'sealed HEAD generation: G' on stderr)"},
+          {"name": "revoke", "kind": "command",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "revoke", "--replica", "r1", "--epoch", "{{volume.epoch}}", "--sealed-gen", "{{step.detach.gen}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "judge": {"kind": "exit_code", "path": "ops workspace revoke"},
+           "failure": "revoke: {{output_first_line}}",
+           "result_failure": {"revoke_exit": {"template": "{{exit}}", "type": "int"}}, "result_not_run": {"revoke_exit": {"template": "{{exit}}", "type": "int"}},
+           "cite": "cmd/sw-block/workspace.go:31, :92 (revoke), cmd/sw-block/workspace_revoke.go:28 (--sealed-gen from detach --plain); packs/v3block/product/outcomes.json:69-84 (the stop's and the move's revoke rows)"},
+          {"name": "exit", "kind": "wait_gone", "pid": "{{volume.pid}}", "start": "{{volume.pid_start}}", "within_seconds": 40,
+           "failure": "the holder did not exit by itself after the revoke: {{why}}",
+           "on_ok_set": {"volume.pid": "", "volume.pid_start": ""},
+           "cite": "declared/process.go:175-206 (gone by its recorded pid and start time); cmd/sw-block/workspace.go:47-49 (the holder exits after the revoke)"},
+          {"name": "ack", "kind": "poll",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "show", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "pattern": "(?m)^recorded ACK: r1@{{volume.epoch}} HEAD generation (\\d+)\\r?$", "every_ms": 500, "within_seconds": 30,
+           "capture": {"gen": "1"},
+           "result": {"ack_gen": "{{step.ack.gen}}"},
+           "failure": "no recorded ACK of r1@{{volume.epoch}}",
+           "cite": "cmd/sw-block/workspace.go:88 (show), cmd/sw-block/workspace_show.go:64-67 ('recorded ACK: R@E HEAD generation G')"}
+        ]
+      },
+      "on_outcome_set": {"ok": {"volume.intent": "not_held"}, "unknown": {"volume.intent": "unsettled"}},
+      "note": "the planned stop with no move: the volume is then held by no one, as a volume delete requires. Any failure after the disconnect is unknown, whatever the step's own answer, since the earlier steps already changed state (product/outcomes.json, the stop's revoke rows)"
+    },
+    {
+      "action": "v3_op_move", "verb": "move", "op": "MoveAdmission.IssueClean", "kind": "sequence", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "runner_deadline_seconds": 360,
+      "record": {"volume": "{{volume.name}}", "args": {"from": "{{volume.server}}", "to": "{{volume.next_server}}", "epoch": {"template": "{{volume.epoch}}", "type": "int"}, "request": "{{volume.name}}-move-{{volume.epoch}}"}},
+      "sequence": {
+        "steps_of": {"action": "v3_op_stop", "detail_prefix": "stop: "},
+        "changes_from": "disconnect",
+        "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
+        "steps": [
+          {"name": "move", "kind": "command",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+             "--target-host", "{{volume.next_server}}", "--target-data", "{{volume.next_data_addr}}", "--target-ctrl", "{{volume.next_ctrl_addr}}",
+             "--request-id", "{{volume.name}}-move-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
+           "not_run": "{{error}}", "not_run_drops_result": true,
+           "result_answered": {"exit": {"template": "{{exit}}", "type": "int"}},
+           "failure": "{{output_first_line}}",
+           "answer": {
+             "kind": "first_line",
+             "pattern": "^clean move issued: volume (\\S+) request (\\S+): r1@(\\d+) -> r1@(\\d+) on (\\S+) \\(sealed HEAD gen (\\d+), remote LSN (\\d+)\\)\\r?$",
+             "match": {"1": "{{volume.name}}", "2": "{{volume.name}}-move-{{volume.epoch}}", "3": "{{volume.epoch}}", "5": "{{volume.next_server}}"},
+             "failure": "the move answer does not name this move: {{stdout_first_line}}",
+             "capture": {"new_epoch": "4", "head_gen": "6", "remote_lsn": "7"}
+           },
+           "result": {"new_epoch": "{{step.move.new_epoch}}", "head_gen": "{{step.move.head_gen}}", "remote_lsn": "{{step.move.remote_lsn}}"},
+           "on_ok_set": {"volume.cur": "{{volume.next_cur}}"},
+           "cite": "cmd/sw-block/workspace.go:90 (move), cmd/sw-block/workspace_clean.go:40, :53 (--clean), :77 (the answer line); packs/v3block/product/outcomes.json:87-93 (the move's rows)"}
+        ]
+      },
+      "on_outcome_set": {"ok": {"volume.intent": "not_held"}, "unknown": {"volume.intent": "unsettled"}},
+      "note": "the planned move: the stop's hand-over, then move --clean; a move that answered ok leaves the volume held by no one until the attach on its target (v3_op_attach host=1)"
+    },
+    {
+      "action": "v3_op_verify", "verb": "verify", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_minutes", "kind": "int", "default": "30", "min": 1, "max": 600},
+        {"name": "depth", "kind": "enum", "values": ["data", "bindings", "meta"], "default": "data"}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {"name": "verify",
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "{{depth}}", "--timeout", "{{timeout_minutes}}m"],
+         "runner_deadline_seconds": 100, "plus_param": {"name": "timeout_minutes", "default": 30, "unit_seconds": 60},
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; --depth meta or bindings: every named object exists, no chunk read (cmd/sw-block/chunk_verify.go:40 the flag, :64 meta and bindings are names only, at the pin); no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_depth": "{{depth}}", "verify_timeout_minutes": "{{timeout_minutes}}"},
+           "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
+      ],
+      "note": "depth is the pass's --depth: data (the default, every chunk read and hashed) or bindings / meta (every named object exists, no chunk read: a scale run's verify of a store too large to read whole, V0); recorded as verify_depth. The read-only verify of the volume's store, without --orphans, right after the upgrade, before the new build's first cleaning pass (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709, merged in product main 77bc0fd2: core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's name and id must match the store directory), so the explicit store directory <name>-<layout8> given here is the canonical one. An observation: a checker judges the recorded exit and text"
+    },
+    {
+      "action": "v3_op_verify_orphans", "verb": "verify_orphans", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_minutes", "kind": "int", "default": "30", "min": 1, "max": 600}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {"name": "verify",
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "data", "--orphans", "--timeout", "{{timeout_minutes}}m"],
+         "runner_deadline_seconds": 100, "plus_param": {"name": "timeout_minutes", "default": 30, "unit_seconds": 60},
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_timeout_minutes": "{{timeout_minutes}}"},
+           "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
+      ],
+      "note": "the read-only verify of the volume's store, and the names no reachable root names (--orphans, report only), only after the first cleaning pass of the new build has finished (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709, merged in product main 77bc0fd2: core/frontend/chunkstore/layout/verify.go:219 (the VOLUME's name and id must match the store directory), so the explicit store directory <name>-<layout8> given here is the canonical one. An observation: a checker judges the recorded exit and text"
+    },
+    {
+      "action": "v3_op_move_same", "verb": "move", "op": "MoveAdmission.IssueClean", "kind": "sequence", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "runner_deadline_seconds": 360,
+      "record": {"volume": "{{volume.name}}", "args": {"from": "{{volume.server}}", "to": "{{volume.server}}", "epoch": {"template": "{{volume.epoch}}", "type": "int"}, "request": "{{volume.name}}-return-{{volume.epoch}}"}},
+      "sequence": {
+        "steps_of": {"action": "v3_op_stop", "detail_prefix": "stop: "},
+        "changes_from": "disconnect",
+        "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
+        "steps": [
+          {"name": "move", "kind": "command",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+             "--target-host", "{{volume.server}}", "--target-data", "{{volume.data_addr}}", "--target-ctrl", "{{volume.ctrl_addr}}",
+             "--request-id", "{{volume.name}}-return-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
+           "not_run": "{{error}}", "not_run_drops_result": true,
+           "result_answered": {"exit": {"template": "{{exit}}", "type": "int"}},
+           "failure": "{{output_first_line}}",
+           "answer": {
+             "kind": "first_line",
+             "pattern": "^clean move issued: volume (\\S+) request (\\S+): r1@(\\d+) -> r1@(\\d+) on (\\S+) \\(sealed HEAD gen (\\d+), remote LSN (\\d+)\\)\\r?$",
+             "match": {"1": "{{volume.name}}", "2": "{{volume.name}}-return-{{volume.epoch}}", "3": "{{volume.epoch}}", "5": "{{volume.server}}"},
+             "failure": "the move answer does not name this move: {{stdout_first_line}}",
+             "capture": {"new_epoch": "4", "head_gen": "6", "remote_lsn": "7"}
+           },
+           "result": {"new_epoch": "{{step.move.new_epoch}}", "head_gen": "{{step.move.head_gen}}", "remote_lsn": "{{step.move.remote_lsn}}"},
+           "cite": "cmd/sw-block/workspace.go:90 (move), cmd/sw-block/workspace_clean.go:40, :53 (--clean), :77 (the answer line); packs/v3block/product/outcomes.json:87-93 (the move's rows)"}
+        ]
+      },
+      "on_outcome_set": {"ok": {"volume.intent": "not_held"}, "unknown": {"volume.intent": "unsettled"}},
+      "note": "the planned return to the SAME host (an upgrade's volume host, docs/volume-lifecycle.md:330-338): the stop's hand-over, then move --clean with the volume's own host as target; the holder then starts there again at the new epoch (v3_op_attach on the same host, with the new binaries for an upgrade); the current host is unchanged"
+    },
+    {
+      "action": "v3_op_write", "verb": "write", "op": "HolderInterface.Write", "kind": "device", "runs_on": "step_node",
+      "not_ok_when": {"field": "volume.host", "equals": "host0"},
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "round", "vars": true, "pattern": "^[A-Za-z0-9_-]{1,16}$"},
+        {"name": "flush", "kind": "enum", "values": ["true", "false"], "default": "true"},
+        {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}},
+        {"name": "io_seconds", "kind": "int", "default": "120"},
+        {"name": "probe", "kind": "enum", "values": ["true", "false"], "default": "false"},
+        {"name": "planned_mono_ns", "pattern": "^(0|[1-9][0-9]{0,18})?$"}
+      ],
+      "derived": {
+        "conv": {"kind": "map", "from": "{{flush}}", "map": {"true": "fsync,notrunc", "false": "notrunc"}, "error": "flush is true or false"},
+        "flush_arg": {"kind": "map", "from": "{{flush}}", "map": {"true": "", "false": "false"}, "error": "flush is true or false"},
+        "probe_arg": {"kind": "map", "from": "{{probe}}", "map": {"true": "true", "false": ""}, "error": "probe is true or false"}
+      },
+      "runner_deadline_seconds": 150,
+      "each": "lbas",
+      "input": {
+        "kind": "repeat", "text": "{{volume.name}}|{{round}}|{{item}}|", "bytes": 4096, "path": "{{config.root}}/.block-{{volume.name}}-{{item}}",
+        "command": ["mkdir", "-p", "{{config.root}}", {"raw": "&&"}, "python3", "-c", {"script": "packs/v3block/scripts/block_fill.py"}, "{{input.text}}", "{{input.path}}", {"raw": "&&"}, "sha256sum", {"raw": "<"}, "{{input.path}}", {"raw": "| cut -c1-64"}],
+        "cite": "declared/device.go:272-282 (RepeatSHA: the runner's sha256 of the repeated tag), :483-505 (makeInput: the input made and its hash checked before the invoke)"
+      },
+      "on_invoke_set": {"volume.written": "{{item}}"},
+      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "sha256": "{{input.sha256}}", "round": "{{round}}", "host": {"template": "{{volume.host}}", "optional": true}, "flush": {"template": "{{derived.flush_arg}}", "type": "bool", "optional": true}, "probe": {"template": "{{derived.probe_arg}}", "type": "bool", "optional": true}, "planned_mono_ns": {"template": "{{planned_mono_ns}}", "type": "int", "optional": true}}},
+      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
+      "io": {
+        "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
+        "runner_deadline_seconds": 120, "within_param": "io_seconds",
+        "cite": "declared/detached.go:152 (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s. For fault.inop_write, packs/v3block/declared.go:353 derives the I/O and unsettled operation-leaf cleanup minimum from the selected guest connect's ctrl_loss_tmo; the whole operation retains its non-I/O allowance",
+        "failure": "dd exit {{exit}}: {{stderr_first_line}}",
+        "after_ok": {
+          "netns": "{{volume.netns}}",
+          "command": ["curl", "-sS", "--max-time", "5", "http://{{volume.status_addr}}/status/durable?volume={{volume.name}}"],
+          "pick": "durable_head_lsn",
+          "volume": "{{volume.name}}",
+          "result": "lsn_after",
+          "before": "lsn_before",
+          "netns": "{{volume.netns}}",
+          "runner_deadline_seconds": 10,
+          "cite": "core/host/volume/status_server.go:400 (the holder's GET /status/durable), docs/status-schema.md:92, :95 (Volumes[].FrontierKnown, HeadLSN: the newest LSN written); read right after the acknowledged write: FM's net_cut.write_lsn (T8 G3b), recorded as lsn_after (an upper bound of the write's own LSN: a guest flush's barrier records, trims and batched writes count too) with the same read right before the write as lsn_before, so the write's LSN lies in (lsn_before, lsn_after] (FM's net_cut.write_lsn_before, write_lsn_after); each unreadable one recorded as <name>_unread with why, never changing the write's outcome"
+        },
+        "parts": {"resolve": "resolve_ns", "before": "status_before_ns", "io": "write_ns", "io_wait": "write_wait_ns", "after": "status_after_ns"}
+      },
+      "note": "one operation per lba (lbas: a list, or written: every lba a write was attempted on); ok on dd's exit 0, unknown otherwise. The operation's wall (invoke to complete) is a composite, so an ok write also records each part's time in ns, measured by the runner around it (declared/device.go IOParts), never read from a log: resolve_ns the device lookup, status_before_ns the status read before (lsn_before), write_ns the dd's own run time on the node (the detached waiter's clock around the command, declared/detached.go RunTime; write_ns_unread with why when the node does not report it), write_wait_ns the runner's wait for the dd from its launch to the poll that saw it end (the poll interval included), status_after_ns the status read after (lsn_after); a read's time is recorded whether or not it read a value. A write that is not ok records no parts. Clock domains: write_ns is the node's wall clock (the waiter's date +%s%N before the command's session starts and after it is reaped); resolve_ns, status_before_ns, write_wait_ns and status_after_ns are the runner's monotonic clock. A step of the node's clock during a write is not detected and shows in write_ns, and write_ns <= write_wait_ns is not guaranteed on a real node (two clocks, two hosts). flush=false issues the write without the fsync and records flush: false, so it is durable only after a later acknowledged flush. The I/O runner deadline lies above fast_io_fail_tmo of every guest connect variant and below the kernel's default ctrl_loss_tmo (600 s), under which I/O to a dead controller stays blocked"
+    },
+    {
+      "action": "v3_op_fill", "verb": "fill", "op": "HolderInterface.Write", "kind": "device", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "round", "vars": true, "pattern": "^[A-Za-z0-9_-]{1,16}$"},
+        {"name": "chunks", "kind": "int", "default": "0", "vars": true},
+        {"name": "io_seconds", "kind": "int", "default": "7200"}
+      ],
+      "runner_deadline_seconds": 7260,
+      "record": {"volume": "{{volume.name}}", "args": {"round": "{{round}}", "chunks": {"template": "{{chunks}}", "type": "int"}, "lba_stride": {"template": "1024", "type": "int"}, "block_bytes": {"template": "4096", "type": "int"},
+        "content": "the tag {{volume.name}}|{{round}}|<lba>| repeated to 4096 bytes at lba = k*lba_stride for k in 0..chunks-1, nothing else written; digest: sha256 of each block's sha256 hex and a newline, in lba order",
+        "host": {"template": "{{volume.host}}", "optional": true}}},
+      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
+      "io": {
+        "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/chunk_fill.py"}, "{{device}}", "{{chunks}}", "1024", "{{volume.name}}", "{{round}}"], "as_root": true,
+        "runner_deadline_seconds": 7200, "within_param": "io_seconds",
+        "cite": "declared/detached.go:103-198 (the I/O runs detached under its runner deadline); the chunk is 1024 blocks of 4096 bytes: core/frontend/durable/provider.go:64-65 (DefaultChunkBlocks), cmd/blockvolume/main.go:743 (the holder's), at the pin; packs/v3block/scripts/chunk_fill.py (one process: the device's size checked first, one write per chunk, one fsync(2) last)",
+        "ok_stdout": "^[0-9a-f]{64}$",
+        "failure": "fill exit {{exit}}: {{stderr_first_line}}",
+        "result": {"digest": "{{io.stdout}}"}
+      },
+      "note": "V0 pattern 2: ONE operation writes one distinct 4 KiB block in each 4 MiB chunk of the volume (chunks of them; the device must be exactly chunks x 4 MiB, else nothing is written), in one guest process, not one dd per lba; ok on its exit 0 after the fsync, unknown otherwise (a device I/O has no refusal). The record names the volume, the chunk count and the content scheme, so a checker computes the block any lba k*lba_stride must read back (the content v3_op_write writes at that lba in that round) and samples it with v3_op_read"
+    },
+    {
+      "action": "v3_op_read", "verb": "read", "op": "Guest.Read", "kind": "device", "runs_on": "step_node",
+      "not_ok_when": {"field": "volume.host", "equals": "host0"},
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}, "non_empty": true},
+        {"name": "io_seconds", "kind": "int", "default": "120"},
+        {"name": "probe", "kind": "enum", "values": ["true", "false"], "default": "false"},
+        {"name": "planned_mono_ns", "pattern": "^(0|[1-9][0-9]{0,18})?$"}
+      ],
+      "derived": {
+        "probe_arg": {"kind": "map", "from": "{{probe}}", "map": {"true": "true", "false": ""}, "error": "probe is true or false"}
+      },
+      "runner_deadline_seconds": 150,
+      "each": "lbas",
+      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "host": {"template": "{{volume.host}}", "optional": true}, "probe": {"template": "{{derived.probe_arg}}", "type": "bool", "optional": true}, "planned_mono_ns": {"template": "{{planned_mono_ns}}", "type": "int", "optional": true}}},
+      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
+      "io": {
+        "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
+        "runner_deadline_seconds": 120, "within_param": "io_seconds",
+        "cite": "declared/detached.go:103-198 (the I/O runs detached under its runner deadline); iflag=direct is dd(1)'s",
+        "ok_stdout": "^[0-9a-f]{64}$",
+        "failure": "read exit {{exit}}: {{stderr_first_line}}",
+        "result": {"sha256": "{{io.stdout}}"},
+        "parts": {"resolve": "resolve_ns", "resolve_scans": "resolve_scans", "resolve_slowest": "resolve_slowest_ns", "io": "read_ns", "io_wait": "read_wait_ns"}
+      },
+      "note": "one operation per lba; records the sha256 it read and compares nothing. Nothing to read (written, before any write) is the runner's error, never a silent empty answer"
+    },
+    {
+      "action": "v3_op_flush", "verb": "flush", "op": "Guest.Flush", "kind": "device", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "runner_deadline_seconds": 150,
+      "record": {"volume": "{{volume.name}}", "args": {}},
+      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
+      "io": {
+        "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/device_fsync.py"}, "{{device}}"], "as_root": true,
+        "runner_deadline_seconds": 120,
+        "cite": "declared/detached.go:103-198 (the I/O runs detached under its runner deadline); fsync(2) of the block device",
+        "failure": "fsync exit {{exit}}: {{stderr_first_line}}",
+        "result": {"device": "{{device}}"},
+        "result_unanswered": {"device": "{{device}}"}
+      },
+      "note": "an acknowledged flush makes every earlier write of the volume durable; a failed or unanswered fsync may or may not have flushed, and the product has no refusal for it: unknown"
+    },
+    {
+      "action": "v3_op_observe",
+      "verb": "observe",
+      "kind": "observe",
+      "runs_on": "step_node",
+      "params": [
+        {
+          "name": "volume",
+          "kind": "subject",
+          "vars": true
+        },
+        {"name": "files", "kind": "enum", "values": ["listed", "skipped"], "default": "listed"},
+        {"name": "peaks", "kind": "enum", "values": ["off", "read", "reset"], "default": "off"}
+      ],
+      "record": {
+        "volume": "{{volume.name}}"
+      },
+      "stable_read": {
+        "before": "holder_pre",
+        "read": ["head"],
+        "after": "holder_check",
+        "before_field": "holder_pre",
+        "after_field": "holder_check",
+        "compare": ["process_id", "head_writes", "unknown_outcome"],
+        "max_attempts": 3,
+        "into": "head_read",
+        "cite": "core/frontend/durable/provider.go:400-401 (HeadWrites and UnknownOutcome: acknowledged and unknown-outcome HEAD writes by cause, counted after each write), core/host/volume/status_server.go:824 (ProcessID); the same reads as holder_pre and holder",
+        "why": "a HEAD read with no HEAD write counted across it: the holder's counters read right before HEAD (holder_pre) and right after it (holder_check) agree, so the count read before it is the count at the HEAD read, the exact start or end of a baseline pair's inner bracket (C5); a background write during the read (a maintenance pass) re-runs the three reads, up to 3 times; head_read records the attempts, unstable true when none agreed"
+      },
+      "steps": [
+        {
+          "name": "filer_requests_start",
+          "when": {"field": "config.filer_metrics", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_metrics.py"}, "http://{{config.filer_metrics}}/metrics"],
+          "runner_deadline_seconds": 30,
+          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:243-248, Put: the filer assigns, then the upload; at the pin), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
+          "read": {
+            "kind": "json_object",
+            "schema": {"counters": "object"},
+            "require": "counters",
+            "fields": {"filer_counters_start": {"value": "counters"}},
+            "on_unreadable": {"filer_counters_start_error": "filer metrics: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"filer_counters_start_error": "filer metrics: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"filer_counters_start_error": "filer metrics: {{error}}"}
+          }
+        },
+        {
+          "name": "holder_pre",
+          "netns": "{{volume.netns}}",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/holder_counters.py"},
+            "{{volume.status_addr}}",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 30,
+          "cite": "the holder's counters read BEFORE the HEAD read (holder_pre), the holder step reading them again after it, so the two bracket it: a background HEAD write between the reads shows as a counter move across them; core/host/volume/status_server.go:400, 787-838 (the holder's GET /status/durable at the pin, with the counters: :824 ProcessID), core/frontend/durable/provider.go:400-401 (HeadWrites and UnknownOutcome by census cause), core/frontend/durable/maintenance_status.go:13 (MaintenanceStatus); product #732 and #713 (first read at main 77bc0fd2: the holder's GET /status/durable, status_server handleStatusDurable lines 781-831, top-level ProcessID the host incarnation; durable VolumeStatus HeadWrites and UnknownOutcome by census cause, provider lines 362-364 and 801-808; ChunkStatus.Maintenance.lastPass, maintenance_status MaintenanceStatus; docs/status-schema lines 73-79, 221-237)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "ProcessID": "string",
+              "HeadWrites": "object",
+              "UnknownOutcome": "object",
+              "LastPass": "object",
+              "PassesOk": "int",
+              "Running": "object"
+            },
+            "fields": {
+              "holder_pre": {
+                "object": {
+                  "process_id": {"value": "ProcessID"},
+                  "head_writes": {"value": "HeadWrites"},
+                  "unknown_outcome": {"value": "UnknownOutcome"},
+                  "last_pass": {"value": "LastPass"},
+                  "passes_ok": {"value": "PassesOk"},
+                  "running": {"value": "Running"}
+                }
+              }
+            },
+            "on_unreadable": {"holder_pre_error": "holder status before HEAD: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_pre_error": "holder status before HEAD: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_pre_error": "holder status before HEAD: {{error}}"},
+            "error_into": "holder_pre_error"
+          }
+        },
+        {
+          "name": "head",
+          "command": [
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",
+            "ops",
+            "chunk",
+            "show",
+            "--volume",
+            "{{volume.name}}",
+            "--master",
+            "{{config.master}}",
+            "--chunk-filer",
+            "{{config.filer}}",
+            "--chunk-path",
+            "{{config.chunk_path}}"
+          ],
+          "runner_deadline_seconds": 60,
+          "cite": "cmd/sw-block/chunk.go:89-90 (dispatch); cmd/sw-block/chunk_b.go:227-235 (--volume; --timeout 30s), :119-124 (--chunk-filer, --chunk-path, --master); it prints the decoded HEAD, whose snapshots map is the volume's snapshot list: cmd/sw-block/chunk_b.go:242-256 (the body: head is a layout.Head), cmd/sw-block/chunk.go:327 (encoding/json, so the keys are the Go field names); core/frontend/chunkstore/layout/head.go:152-185 (Head: Gen, Epoch, Holder, State, Version (head_version: absent on a v1.0 HEAD, read as 0; 1 on a v1.1 HEAD: core/frontend/chunkstore/layout/head.go:242 on product main, MaxHeadVersion :232), and the fields head_diag records: ClaimID, Activity, Current, Position, Snapshots), :29-32 (Activity's keys kind and session, session omitted when empty), :47-61 (a snapshot: Root, Position, Meta, Dependents), :38-42 (a dependent: Target, TargetID, Root), :91-96 (Meta); core/frontend/chunkstore/layout/layout.go:364 (Current and every Root are a RootName {Hash}), :43 (a Hash is a byte array, printed as a list of numbers); a null Current: no image committed yet (core/frontend/chunkstore/layout/head.go:166)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "head": {
+                "Gen": "uint",
+                "Version": "uint",
+                "Epoch": "uint",
+                "Holder": "string",
+                "State": "string",
+                "Snapshots": "object",
+                "ClaimID": "string",
+                "Activity": {
+                  "kind": "string",
+                  "session": "string"
+                },
+                "Current": "object",
+                "Position": "uint"
+              }
+            },
+            "require": "head",
+            "fields": {
+              "head": {
+                "object": {
+                  "gen": {
+                    "value": "head.Gen"
+                  },
+                  "epoch": {
+                    "value": "head.Epoch"
+                  },
+                  "holder": {
+                    "value": "head.Holder"
+                  },
+                  "state": {
+                    "value": "head.State"
+                  }
+                }
+              },
+              "snapshots": {
+                "sorted_keys": "head.Snapshots"
+              },
+              "head_version": {
+                "value": "head.Version"
+              },
+              "head_diag": {
+                "object": {
+                  "claim_id": {
+                    "value": "head.ClaimID"
+                  },
+                  "activity": {
+                    "value": "head.Activity"
+                  },
+                  "position": {
+                    "value": "head.Position"
+                  },
+                  "current": {
+                    "value": "head.Current"
+                  },
+                  "snapshots": {
+                    "value": "head.Snapshots"
+                  }
+                }
+              }
+            },
+            "on_unreadable": {
+              "head": "unreadable",
+              "snapshots_error": "chunk show: HEAD unreadable"
+            },
+            "failure_body": {
+              "code": "string",
+              "message": "string"
+            },
+            "on_failure": {
+              "show_error": {
+                "object": {
+                  "exit": {
+                    "int": "{{exit}}"
+                  },
+                  "code": "{{body.code}}",
+                  "message": "{{body.message}}"
+                }
+              },
+              "snapshots_error": "chunk show: exit {{exit}} code {{body.code|q}}"
+            },
+            "on_not_run": {
+              "show_error": {
+                "object": {
+                  "exit": {
+                    "int": "{{exit}}"
+                  },
+                  "code": "{{body.code}}"
+                }
+              },
+              "snapshots_error": "chunk show: {{error}}"
+            }
+          }
+        },
+        {
+          "name": "holder_check",
+          "netns": "{{volume.netns}}",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/holder_counters.py"},
+            "{{volume.status_addr}}",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 30,
+          "cite": "the holder's counters read again RIGHT AFTER the HEAD read (holder_check), the stable read's check (stable_read): equal to holder_pre on process_id, head_writes and unknown_outcome, no HEAD write was counted across the HEAD read; the same reads as holder_pre: core/host/volume/status_server.go:400, 787-838 (the holder's GET /status/durable at the pin, with the counters: :824 ProcessID), core/frontend/durable/provider.go:400-401 (HeadWrites and UnknownOutcome by census cause)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "ProcessID": "string",
+              "HeadWrites": "object",
+              "UnknownOutcome": "object",
+              "LastPass": "object",
+              "PassesOk": "int",
+              "Running": "object"
+            },
+            "fields": {
+              "holder_check": {
+                "object": {
+                  "process_id": {"value": "ProcessID"},
+                  "head_writes": {"value": "HeadWrites"},
+                  "unknown_outcome": {"value": "UnknownOutcome"},
+                  "last_pass": {"value": "LastPass"},
+                  "passes_ok": {"value": "PassesOk"},
+                  "running": {"value": "Running"}
+                }
+              }
+            },
+            "on_unreadable": {"holder_check_error": "holder status right after HEAD: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_check_error": "holder status right after HEAD: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_check_error": "holder status right after HEAD: {{error}}"},
+            "error_into": "holder_check_error"
+          }
+        },
+        {
+          "name": "workspace",
+          "command": [
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",
+            "ops",
+            "workspace",
+            "show",
+            "--master",
+            "{{config.master}}",
+            "--volume",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 60,
+          "cite": "cmd/sw-block/workspace.go:88-89 (dispatch), :24 (--timeout 30s); cmd/sw-block/workspace_show.go:21-23 (--master, --volume)",
+          "read": {
+          "kind": "lines",
+          "into": "workspace",
+          "lines": 12,
+          "stderr_lines": 4,
+          "stderr_why": "a failed show answers exit 1 with nothing on stdout; only stderr says why (the master refused a reserved volume, or did not answer), which the checkers need to tell apart. Comparisons ignore it (checkers/product_block.py)"
+        }
+        },
+        {
+          "name": "dirs",
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/filer_dirs.py"},
+            "{{config.chunk_listing}}",
+            "{{volume.name}}-"
+          ],
+          "runner_deadline_seconds": 120,
+          "cite": "the volume's directories are <name>-<first 8 hex of its id> under the chunk path: core/frontend/chunkstore/layout/volume.go:55-61; listed through the SeaweedFS filer's HTTP listing, whose port is the gRPC port minus 10000 (SeaweedFS's convention); a name that never existed has none",
+          "read": {
+            "kind": "json_strings",
+            "into": "dirs",
+            "error_into": "dirs_error",
+            "error": "listing: {{stderr_first_line}}"
+          }
+        },
+        {
+          "name": "files",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "when_all": [{"field": "files", "equals": "listed"}],
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/filer_files.py"},
+            "{{config.chunk_listing}}/{{volume.name}}-{{volume.layout8}}"
+          ],
+          "runner_deadline_seconds": 120,
+          "cite": "every file below the volume's directory (core/frontend/chunkstore/layout/volume.go:55-61), through the SeaweedFS filer's HTTP listing; a missing directory is an empty list",
+          "read": {
+            "kind": "json_strings",
+            "into": "files",
+            "error_into": "listing_error",
+            "error": "listing: {{stderr_first_line}}"
+          }
+        },
+        {
+          "name": "serving",
+          "netns": "{{volume.netns}}",
+          "when": {"field": "volume.host", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_serving.py"}, "{{volume.status_addr}}", "{{volume.name}}", "{{volume.host}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:115, :198-201, :398 (GET /status: volumeID and FrontendPrimaryReady); the status port's listener read with ss and the start time from /proc (the identity, as declared/process.go:252-281 reads a holder's): the T8 rules' serving observation {host, serving, pid, start, look}, in a run with the T8 topology only (volume.host set); the listener's owner read before AND after the status read; look is typed, never the error text: named (one process, the same pid and start before and after, and the status read answered), nothing_listening (both owner reads succeeded and found no process on the status port: pid and start null, serving false), could_not_look (an owner read failed, more than one or an unnamed owner, the owner changed across the read, or the status read failed under an owner: pid and start null, serving false; it says nothing either way), with its cause typed in look_reason, set only beside could_not_look (the declared reader gives it empty otherwise): owner_changed (the owner changed across the read: another process, one appearing or vanishing, or the listed owner gone before its start time was read), status_failed (the status read failed under a named owner), owner_read_failed (a listener read, or the owner's /proc entry, unreadable), owner_unnamed (a listener ss lists with no pid: an owner it cannot name), owner_multiple (two or more named processes on the status port: the runner saw them); the healthy look's and the cut look's serving records carry the same fields",
+          "read": {
+            "kind": "json_object",
+            "schema": {"host": "string", "serving": "bool", "pid": "int", "start": "string", "look": "string", "look_reason": "string"},
+            "require": "host",
+            "fields": {"host": {"value": "host"}, "serving": {"value": "serving"}, "pid": {"value": "pid"}, "start": {"value": "start"}, "look": {"value": "look"}, "look_reason": {"value": "look_reason"}},
+            "on_unreadable": {"serving_error": "serving: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"serving_error": "serving: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"serving_error": "serving: {{error}}"}
+          }
+        },
+        {
+          "name": "holder",
+          "netns": "{{volume.netns}}",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/holder_counters.py"},
+            "{{volume.status_addr}}",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:400, 787-838 (the holder's GET /status/durable at the pin, with the counters: :824 ProcessID), core/frontend/durable/provider.go:400-401 (HeadWrites and UnknownOutcome by census cause), core/frontend/durable/maintenance_status.go:13 (MaintenanceStatus); product #732 and #713 (first read at main 77bc0fd2: the holder's GET /status/durable, status_server handleStatusDurable lines 781-831, top-level ProcessID the host incarnation; durable VolumeStatus HeadWrites and UnknownOutcome by census cause, provider lines 362-364 and 801-808; ChunkStatus.Maintenance.lastPass, maintenance_status MaintenanceStatus; docs/status-schema lines 73-79, 221-237)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "ProcessID": "string",
+              "HeadWrites": "object",
+              "UnknownOutcome": "object",
+              "LastPass": "object",
+              "PassesOk": "int",
+              "Running": "object"
+            },
+            "fields": {
+              "holder": {
+                "object": {
+                  "process_id": {"value": "ProcessID"},
+                  "head_writes": {"value": "HeadWrites"},
+                  "unknown_outcome": {"value": "UnknownOutcome"},
+                  "last_pass": {"value": "LastPass"},
+                  "passes_ok": {"value": "PassesOk"},
+                  "running": {"value": "Running"}
+                }
+              }
+            },
+            "on_unreadable": {"holder_error": "holder status: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_error": "holder status: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_error": "holder status: {{error}}"},
+            "error_into": "holder_error"
+          }
+        },
+        {
+          "name": "metrics",
+          "netns": "{{volume.netns}}",
+          "when": {"field": "volume.layout_id", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_metrics.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:196-197 (GET /status, :398: Memory, the process's memory at the time of the request), core/host/volume/memory_status.go:13-22 (ProcessMemoryStatus: HeapAllocBytes, HeapInuseBytes, HeapSysBytes, HeapReleasedBytes, SoftLimitBytes, RSSBytes, AnonymousRSSBytes); core/frontend/durable/provider.go:422 (GET /status/durable: Volumes[].Chunk), :433-441 (ChunkStatus.Stats), core/storage/chunk_seam.go:527-561 (the layer's counters: DirtyChunks, StagedChunks, KnownZeroChunks, ReconcileDone, ReconcileTotal, LastCut, CutSeq, AbsentChunks); all at the pin; and the same /status answer's FormatLevel, the format level of the holder's latest assignment (product #933: the frontend Projection's FormatLevel, the status schema's row FormatLevel), recorded as format_level, null when the holder does not send it (every build before #933)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"Memory": "object", "ChunkStats": "object", "FormatLevel": "int", "Unread": "object"},
+            "fields": {"memory": {"value": "Memory"}, "chunk_stats": {"value": "ChunkStats"}, "format_level": {"value": "FormatLevel"}, "metrics_unread": {"value": "Unread"}},
+            "on_unreadable": {"metrics_error": "holder metrics: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"metrics_error": "holder metrics: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"metrics_error": "holder metrics: {{error}}"},
+            "error_into": "metrics_error"
+          }
+        },
+        {
+          "name": "head_bytes",
+          "when": {"field": "volume.layout_id", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_head_size.py"}, "{{config.chunk_listing}}/{{volume.name}}-{{volume.layout8}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/frontend/chunkstore/layout/volume.go:55-61 (the store directory <name>-<first 8 hex of its id>), core/frontend/chunkstore/layout/head.go:82 (HEAD, inline, at most MaxHeadBytes, 64 KiB), core/frontend/chunkstore/layout_store.go:414 (the entry is written with FileSize = len(raw)), all at the pin; read through the SeaweedFS filer's HTTP listing of that directory, its entry HEAD only",
+          "read": {
+            "kind": "json_object",
+            "schema": {"entry": "object"},
+            "fields": {"head_bytes": {"value": "entry.bytes"}},
+            "on_unreadable": {"head_bytes_error": "head bytes: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"head_bytes_error": "head bytes: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"head_bytes_error": "head bytes: {{error}}"},
+            "error_into": "head_bytes_error"
+          }
+        },
+        {
+          "name": "holder_proc",
+          "netns": "{{volume.netns}}",
+          "when": {"field": "volume.layout_id", "not_equals": ""},
+          "when_all": [{"field": "peaks", "not_equals": "off"}],
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{config.work}}/owned", "blockvolume-{{volume.server}}", "{{volume.status_addr}}", "{{peaks}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is this run's OWNED one (its last record in the ownership ledger WORK/owned, scenarios/v3block/m0-own.sh:284-288, ledger_proc), refused unless it is the one listening on the holder's status address (cmd/blockvolume/main.go:213, --status-addr), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proc": "object"},
+            "require": "proc",
+            "fields": {"holder_proc": {"value": "proc"}},
+            "on_unreadable": {"holder_proc_error": "holder peak: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_proc_error": "holder peak: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_proc_error": "holder peak: {{error}}"}
+          }
+        },
+        {
+          "name": "master_proc",
+          "when": {"field": "peaks", "not_equals": "off"},
+          "when_all": [{"field": "peaks", "not_equals": "off"}],
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{config.work}}/owned", "blockmaster", "{{config.master}}", "{{peaks}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is this run's OWNED one (its last record in the ownership ledger WORK/owned, scenarios/v3block/m0-own.sh:284-288, ledger_proc), refused unless it is the one listening on the master's address (config master, blockmaster --listen), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proc": "object"},
+            "require": "proc",
+            "fields": {"master_proc": {"value": "proc"}},
+            "on_unreadable": {"master_proc_error": "master peak: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"master_proc_error": "master peak: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"master_proc_error": "master peak: {{error}}"}
+          }
+        },
+        {
+          "name": "filer_requests_end",
+          "when": {"field": "config.filer_metrics", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_metrics.py"}, "http://{{config.filer_metrics}}/metrics"],
+          "runner_deadline_seconds": 30,
+          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:243-248, Put: the filer assigns, then the upload; at the pin), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
+          "read": {
+            "kind": "json_object",
+            "schema": {"counters": "object"},
+            "require": "counters",
+            "fields": {"filer_counters_end": {"value": "counters"}},
+            "on_unreadable": {"filer_counters_end_error": "filer metrics: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"filer_counters_end_error": "filer metrics: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"filer_counters_end_error": "filer metrics: {{error}}"}
+          }
+        }
+      ],
+      "note": "an observation, not an operation: one observe record of the fields below, no outcome; checkers/product_block.py reads this shape. files skipped leaves out the recursive listing of the volume's store (no files key: the step did not run, it is not an empty store): a scale run's store holds one object per written chunk. memory is the holder's /status Memory, format_level its /status FormatLevel (the format level of its latest assignment; the level its layer attached at shows in chunk_stats FormatV11 and FormatLevelBehindVolume) and chunk_stats its /status/durable Chunk.Stats, each null (with why in metrics_unread) when the holder did not send it; head_bytes is HEAD's FileSize in the filer listing, null when there is no HEAD or no size: absent, never zero. With config filer_metrics, the filer's request counters are read first (filer_counters_start) and last (filer_counters_end): an operation between two observations made filer_counters_start of the one after minus filer_counters_end of the one before. peaks read (or reset: read, then reset) the peak resident memory of the holder and of the master (holder_proc, master_proc: VmHWM, VmRSS, pid, start), last but the filer's counters: after a reset, the next observation's VmHWM is the peak since it"
+    },
+    {
+      "action": "v3_op_format_level", "verb": "format_level", "kind": "observe", "runs_on": "step_node",
+      "params": [],
+      "record": {},
+      "steps": [
+        {
+          "name": "format_level",
+          "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "cluster", "format-level", "--master", "{{config.master}}", "--timeout", "20s"],
+          "runner_deadline_seconds": 30,
+          "cite": "cmd/sw-block/cluster_format.go:32-48 (sw-block cluster format-level), :64-84 (its whole answer: the line format level N and exit 0; a master that does not answer exit 1 and usage exit 2, nothing on stdout; --timeout bounds the call, 30 s by default), :22-29 (the dial, with the TLS environment the other commands use), :50-62 (the master's FormatLevel call), core/host/master/format_gate.go:462-467 (the cluster's format level, read-only), core/host/master/host.go:308-333 (a new cluster starts at level 1; a store holding v1.0 data stays at level 0 until the finalize)",
+          "read": {"kind": "lines", "into": "cluster_format_level", "lines": 2, "stderr_lines": 2, "stderr_why": "a failed read says why only on stderr; the checkers never read it"}
+        }
+      ],
+      "note": "an observation, not an operation: the cluster's format level as the master answers it, one observe record format_level {cluster_format_level: {exit, text, stderr}}. A fresh-cluster scenario reads it after the master starts and before any create (scenarios/v3block/m0-sequence.yaml, t8-netcut.yaml), so the lease rows keyed on the level (checks.json format_level) judge by the master's own answer, never by an assumed level; checkers/product_block.py master_format_level reads only an exit 0 whose whole answer is the line format level N"
+    },
+    {
+      "action": "v3_op_cut", "verb": "cut", "op": "HolderInterface.Commit", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_seconds", "kind": "int", "default": "60"}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"host": {"template": "{{volume.host}}", "optional": true}, "timeout_seconds": {"template": "{{timeout_seconds}}", "type": "int"}}},
+      "variants": [
+        {
+          "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "{{timeout_seconds}}s"],
+          "runner_deadline_seconds": 30, "plus_param": {"name": "timeout_seconds", "default": 60},
+          "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :197-214 (--volume, --status-addr, --min-lsn 0, --timeout (default 60s): POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:479-503 (the route: one quiesced cut, its result as JSON), :45-58 (the ok body ChunkCutResponse: headGen, cutLSN, noop, fullHash and stats), :63-113 (ChunkCutStatsBody: candidateChunks, uploadedChunks, uploadedBytes, barrierPauseNs, totalNs and the rest); cmd/sw-block/chunk.go:178-183 (chunkPost relays the holder's ok body to stdout); all at the pin (read_at)",
+          "decode": {"kind": "error_body", "path": "ops chunk cut",
+            "result_ok": {"stats": "stats", "noop": "noop", "full_hash": "fullHash", "head_gen": "headGen", "cut_lsn": "cutLSN"}}
+        }
+      ],
+      "note": "one cut of the volume's local image to the store (T5 in_place, r2.496: the cut before the holder's SIGTERM stop, so the stop leaves a recent recovery point); exit 0 is ok; a failed answer is decided by the outcome table, and every answer without a row is unknown (the cut may have committed). An upgrade step does not stop on a retryable or unknown cut: the stop and the restart follow anyway. timeout_seconds is the CLI's --timeout (60 s, the product's default, unless a step sets it: a large first cut, V0) and the runner deadline lies 30 s above it. An ok answer records the body's typed fields (stats, noop, full_hash, head_gen, cut_lsn) as the product sent them; a field the body lacks is left out, never zero"
+    },
+    {
+      "action": "v3_op_maintenance", "verb": "maintenance", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {
+          "name": "maintenance", "netns": "{{volume.netns}}", 
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_maintenance.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:400 (the holder's status route /status/durable), core/frontend/durable/provider.go:422 (each volume's Chunk status, where the maintenance loop's object goes)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"maintenance": "object"},
+            "require": "maintenance",
+            "fields": {"maintenance": {"value": "maintenance"}},
+            "on_unreadable": {"maintenance_error": "holder status unreadable"},
+            "on_failure": {"maintenance_error": "holder status: {{stderr_first_line}}"},
+            "on_not_run": {"maintenance_error": "holder status not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "the holder's maintenance loop, observed (T5 C1): Volumes[].Chunk.Maintenance of GET /status/durable?volume=V, passesOk (completed passes since this holder process started) and lastPass (atNs, planned and removed by kind, error), as product PR #737 (branch feat/maintenance-status, not merged: docs/status-schema.md, core/frontend/durable/maintenance_status.go there) states them; until it merges the field is absent and the observation records present false. Read by v3_op_await (observe v3_op_maintenance, field maintenance.passesOk) to wait for a completed pass, and by the backlog checker (BL) to judge the first new-build cleaning. No log read"
+    },
+    {
+      "action": "v3_op_ready", "verb": "ready", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {
+          "name": "status", "netns": "{{volume.netns}}",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_ready.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
+          "runner_deadline_seconds": 10,
+          "cite": "core/host/volume/status_server.go:402 (GET /status), :477-493 (handleStatus: 404 for another volume, else the projection), :205 (FrontendPrimaryReady: the replica may serve guest I/O), :212 (NotReadyReason), :242 (MasterWait), :620 (NotReadyLeaseNotHeld, lease_not_held: a workspace primary without a granted lease), :655-660 (no lease held: not ready); the status port's owner read with ss and its start time from /proc before and after the request (the identity, as declared/process.go:252-281 reads a holder's)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"status": "object"},
+            "require": "status",
+            "fields": {"status": {"value": "status"}},
+            "on_unreadable": {"status_error": "holder status: unreadable answer"},
+            "on_failure": {"status_error": "holder status: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"status_error": "holder status not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "the holder's readiness, observed from the holder alone (the master restart at scale: a fence while the master does not answer): one GET /status?volume=V at its status address, status {answered, ready (FrontendPrimaryReady of an answer naming V), volume_id, not_ready_reason (NotReadyReason: lease_not_held is a primary without a granted lease), master_wait, authority_role, epoch, error, owner_pid, owner_start, owner_look}; answered only for an answer naming V: no answer, or an answer naming another volume (volume_id says which), is answered false and ready false with error, nothing of it taken as V's; owner_pid and owner_start the process on the status port, the same before and after the request (owner_look named), else null (nothing_listening or could_not_look). No master call and no store read, so a try takes one request while the master is down or busy (v3_op_observe's workspace show and HEAD read wait for the master). Read by v3_op_await (observe v3_op_ready, field status.ready). No log read"
+    },
+    {
+      "action": "v3_op_retain", "verb": "retain", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_seconds", "kind": "int", "default": "300", "min": 1, "max": 300}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"timeout_seconds": {"template": "{{timeout_seconds}}", "type": "int"}}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "retain", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--timeout", "{{timeout_seconds}}s"],
+        "runner_deadline_seconds": 330,
+        "cite": "cmd/sw-block/chunk.go:95-96 (dispatch); cmd/sw-block/chunk_b.go:379-385 (what it does: applies the volume's retention policy, deleting each expired snapshot by the automatic snapshot delete, which refuses a pinned one or one a restore target depends on), :386-424 (chunkRetain: --volume through bindVolume, no --dry-run and no --set-policy, so a pass that writes and passes the single-filer start check; --timeout 5 min by default, here at most 300 s, under the 330 s runner deadline), :119-124 (--chunk-filer, --chunk-path, --master: the master resolves the layout id), :138-170 (run: a volume the master does not know is volume_not_found at :144-146, before the catalog opens), core/frontend/chunkstore/retain_b.go:100-108 (the ok answer RetainResult: policy, decisions, deleted, refused, dryRun), :114-151 (Retain: plans over HEAD's snapshots, each expired one through layout.RunRetireSnapshot; a pinned or depended-on one goes to refused, any other failure ends the pass with what it deleted so far), cmd/sw-block/chunk.go:311-342 (chunkResult: the answer as JSON and exit 0, a failure as the error body and exit 1); all at the pin (read_at)",
+        "decode": {"kind": "error_body", "path": "ops chunk retain", "result_ok": {"policy": "policy", "decisions": "decisions", "deleted": "deleted", "refused": "refused", "dry_run": "dryRun"}}
+      }],
+      "note": "a retention pass of one volume by the operator surface (filer and master, no holder): V0's measure at the snapshot cap (scenarios/v3block/v0-scale.yaml). Its op is the snapshot transition it commits: the automatic snapshot delete is Head.RetireSnapshot in core/frontend/chunkstore/layout/snapshots.go, the file the model-to-code trace maps to SnapshotRemoval.DeleteSnap"
+    },
+    {
+      "action": "v3_op_retain_policy", "verb": "retain_policy", "op": "Retention.SetPolicy", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "keep_newest", "kind": "int", "default": "10", "min": 0},
+        {"name": "keep_younger_seconds", "kind": "int", "default": "3600", "min": 0},
+        {"name": "keep_hourly", "kind": "int", "default": "0", "min": 0},
+        {"name": "keep_daily", "kind": "int", "default": "0", "min": 0},
+        {"name": "keep_weekly", "kind": "int", "default": "0", "min": 0},
+        {"name": "timeout_seconds", "kind": "int", "default": "30", "min": 1, "max": 50}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"keep_newest": {"template": "{{keep_newest}}", "type": "int"}, "keep_younger_seconds": {"template": "{{keep_younger_seconds}}", "type": "int"},
+        "keep_hourly": {"template": "{{keep_hourly}}", "type": "int"}, "keep_daily": {"template": "{{keep_daily}}", "type": "int"}, "keep_weekly": {"template": "{{keep_weekly}}", "type": "int"}}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "retain", "--volume", "{{volume.name}}", "--set-policy", "--keep-newest", "{{keep_newest}}", "--keep-younger", "{{keep_younger_seconds}}s", "--keep-hourly", "{{keep_hourly}}", "--keep-daily", "{{keep_daily}}", "--keep-weekly", "{{keep_weekly}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--timeout", "{{timeout_seconds}}s"],
+        "runner_deadline_seconds": 60,
+        "cite": "cmd/sw-block/chunk.go:95-96 (dispatch); cmd/sw-block/chunk_b.go:386-424 (chunkRetain --set-policy: the --keep-newest, --keep-younger, --keep-hourly, --keep-daily and --keep-weekly flags, each passed here; it stores the policy in the volume's RETENTION entry instead of applying it, the change applying from the next pass), core/frontend/chunkstore/retain_b.go:70-85 (SetRetention: no HEAD is volume_not_found before any write), core/frontend/chunkstore/retain/retain.go:24-29 (the product's default policy: newest 10, younger than 1 h); all at the pin (read_at)",
+        "decode": {"kind": "error_body", "path": "ops chunk retain", "result_ok": {"policy": "policy", "policy_set": "policySet"}}
+      }],
+      "note": "the volume's retention policy, stored by the operator surface: no model has an action for it (the RETENTION entry); v0-scale sets the policy its one retain pass applies, then the product's default back"
+    }
+  ],
+  "runner_setup": [
+    {"action": "v3_op_spec", "why": "writes the cluster spec file the blockmaster reads and the runner's own record of each volume (hosts, ports, NQN); it calls no product command or API and records nothing in the history"},
+    {"action": "v3_run_plan", "why": "computes one run's ports, work directory and NQN prefix from port_base and the run's tag and sets them as vars; no command runs and nothing is recorded"},
+    {"action": "v3_run_header", "why": "one observe record run_header with the run's settings a checker reads and no step records: product_loop_interval, the master's --lifecycle-product-loop-interval (empty: the loop off, the v1.0.0 standalone default), and deviation when a step declares one (the scenario's departure from the product's normal setup, such as T8's single-host relay); it calls no product command"},
+    {"action": "v3_weed_version", "why": "one observe record weed_version: the version the run's weed binary reports (WEED version: the first number after the word version, the size tag optional) beside the scenario's declared version, so a stated store version is a checked one; an answer with no version number, or a command that does not run, is recorded with version \"\" and its exit code and error line; it decides nothing: the overload judge's VERSION line reads another version, or none, as UNKNOWN (environment: version)"},
+    {"action": "v3_history_end", "why": "closes the run's history file (its end record) so a later phase judges a whole history; a runner bookkeeping step with no product call"},
+    {"action": "v3_cgroup_start", "why": "the runner's typed start check for its guest commands' cgroup v2 leaves (cgroup.go): cgroup v2 at /sys/fs/cgroup by its statfs magic, a delegated write in the runner's cgroup, a probe child born in a probe leaf (CLONE_INTO_CGROUP) and ended by the leaf's cgroup.kill within the bound (ended on every refusal after its start), the tools leaf every later child of the runner is born in, the runner moved alone into the run's D/supervisor, D holding no other process, and a readable holder census; it refuses the run (a run stop with its reason) otherwise; one observe record cgroup_start; no product call"},
+    {"action": "v3_cgroup_end", "why": "the always-run end of the run's guest leaves (cgroup.go): it opens nothing for effects (a leaf is ended only by the step that created it and holds it by fd); every receipt not marked ended, unreadable or malformed, and every guest leaf still live in the runner, is a run stop naming it for a human; then the escape census over the run's subtree and the session's mount (anything that is neither the runner nor in a live run leaf is a run stop naming it, never signalled); one observe record cgroup_end; no product call"},
+    {"action": "v3_cgroup_daemons_end", "why": "the always-run end of the run's daemon leaf (cgroup.go), after the ownership teardown: the leaf the start check made and holds by fd, in which the ownership script (m0-own.sh spawn, and its claim holder) starts the processes that outlive their step; it is seen empty within the bound, else its members are named (a run stop) and ended by the leaf's cgroup.kill through the held fd; the leaf is removed and no longer named to the runner's children; no daemon leaf is a run stop; one observe record cgroup_daemons_end; no product call"}
+  ],
+  "exceptions": [
+    {"action":"v3_op_kill_cut","why":"T5 K2/S1: an identity-checked holder SIGKILL timed by CurrentCut or adjacent StagedChunks rise with unchanged CutSeq. Coverage requires the last pre-kill status plus equal HEAD Gen/Position before kill and before the first subsequent Start. Missing evidence or publication means unknown/not_exercised, never pass. A concurrent ordinary typed cut is joined before return. sample_ms (1..1000, default 20) is the pause after a sample that shows no in-flight cut; it times the observer only.","declarable_with":"an observed in-operation process fault with ordered pre/post reads and typed child operation","runner_deadline_seconds":120},
+    {"action": "v3_op_restart", "why": "a fault's repair whose blockmaster case is not declared: the blockmaster relaunches through the ownership script's spawn, which records the new identity in the ledger and watches for a stall (--stall stall_seconds, 5: its own log holds the store reload and no listen= line that long; spawn records the stall's facts and SIGQUITs the owned pid, identity-checked, for its goroutine stacks; the restart then answers unknown, the stall recorded as an observation), the identity is read back from the ledger whatever spawn's exit, it is ready when a master call (a resolve of the first volume) answers ok or refused, and after it the unit's supervision relaunches holders that fenced while the master was down. A holder's restart is declared (v3_op_restart_holder): this handler hands every other process to it, unchanged", "declarable_with": "a process restart whose launcher is a declared command that records the identity itself (read back from a ledger subject), a readiness probe that is a self-reported answer of ok or refused, and a step after the operation that runs the unit's supervision", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
+    {"action": "v3_op_cpu_profile", "why": "a CPU profile of a volume's holder (diagnostics): the holder started with --cpu-profile-dir DIR (the attach's holder_cpu_profile_dir; cmd/blockvolume/main.go:214) toggles a CPU profile on SIGUSR1, the first starting one into DIR/blockvolume-<pid>-<n>.pprof and the next writing it out (cmd/blockvolume/cpuprofile_unix.go:19-50, cmd/blockvolume/cpuprofile.go:28-51); the signal goes to the holder's recorded pid only, checked against its recorded start time in the same shell (declared/process.go:291-294 SignalCmd); phase start is ok when a profile file of that pid appears that was not in DIR before the signal (its path recorded), phase stop when that file is a complete gzip stream (gzip -t; its path and size recorded); refused when nothing was sent: no --cpu-profile-dir on the holder's recorded command line (an unhandled SIGUSR1 ends a Go process), no identity recorded or not running, a start while a profile runs, a stop with none started on this holder, or any start or stop while an earlier signal's effect is not settled; unknown otherwise. The holder toggles, so once a signal may have been delivered (sent, or its answer lost) its state is kept, bound to the holder's pid and start, as starting or stopping until the directory settles it (the start's new file seen; the stop's file a complete gzip stream), never a blind second signal; a record of another identity (a restarted holder) is ignored; recorded as an operation of the environment (verb cpu_profile, Env.CpuProfile) on the volume", "declarable_with": "a process op that sends a declared signal to the recorded identity and answers by a file the process writes (a new name in a directory, then its integrity), with per-volume state across steps", "runner_deadline_seconds": 30, "plus_param": {"name": "wait_seconds", "default": 10}},
+    {"action": "v3_op_heap_profile", "why": "a heap profile of a volume's holder (diagnostics, lab builds only). Cited at product commit a7f16540 (the merge of product PR #849), which is AFTER this file's read_at pin: these lines are not at the pin and the citation check does not read them. A holder built with -tags swblock_lab_bigvol (core/host/volume/status_heap_lab.go:1 at a7f16540) serves GET /debug/pprof/heap on its existing status listener (status_heap_lab.go:12-21, registered at core/host/volume/status_server.go:393 at a7f16540; the listener is the --status-addr the attach passes), the standard Go heap handler (status_heap_lab.go:13; docs/lab-heap-profiles.md at a7f16540: ?gc=1 runs a full GC first and the answer is a binary pprof profile); a non-loopback client is refused 403 (status_heap_lab.go:15-17); a build without the tag registers nothing (core/host/volume/status_heap_release.go:7 at a7f16540), so the route answers 404 (status_heap_release_test.go at a7f16540). The runner GETs it by curl, inside the holder's network namespace when its current host has one (ip netns exec, declared/netns.go:29-31; the listener is on that namespace's loopback), else in the root namespace; a namespace name ip netns would not take is refused, nothing asked; curl goes straight to the listener (--noproxy '*'). The status listener's named owner (listenerOwner, packs/v3block/faults.go, as servingLook brackets a status read) is read in that namespace before and after the GET and must be the holder's recorded pid and start both times, besides the holder's own process checks: a foreign, changed, absent, unnamed, multiple or unreadable owner answers unknown with a typed look_reason (owner_foreign, owner_changed, owner_none, owner_unnamed, owner_multiple, owner_read_failed), never ok and never a refusal attributed to the holder (before the GET: nothing asked). With the owner proven, it maps: 200 with a body that is a complete gzip stream (gzip -t) ok, saved as WORK/log/heap-profile/heap-<volume>-<pid>-<ns>.pprof (written under a temporary name, renamed when complete), its path, size and the holder's identity (pid and start, read before and after the GET) recorded; 404 (no route) and 403 (the loopback refusal) refused, as nothing asked (no identity recorded, or not running); anything else unknown (a curl failure, another status, a short or non-gzip body, another process at the pid after the GET); recorded as an operation of the environment (verb heap_profile, Env.HeapProfile) on the volume", "declarable_with": "an HTTP GET kind that saves the body to a file, maps the status by a declared table and checks the file's integrity, with the subject's identity read around it", "runner_deadline_seconds": 30, "plus_param": {"name": "timeout_seconds", "default": 60}},
+    {"action": "v3_op_weed_volume_add", "why": "a second SeaweedFS volume server, how an operator adds capacity (L-7's capacity return): weed volume -ip -port -port.grpc -dir -master -max, started through the run's ownership launcher (scenarios/v3block/m0-own.sh spawn with both ports: it refuses when a port already listens, records pid, start time and name in the run's ledger before it answers, and answers the pid only once that process holds both ports), so the teardown stops it by its recorded name like every weed process of the run. Its store directory is made first (mkdir -p). The outcome is read from the launcher's answer and the ledger, never from a log: ok when the launcher answers a pid holding both ports (pid, and start from the ledger's line of that pid and name, in the result); refused when the ledger holds no more lines of the name after the call than before it (nothing was started: a port in use, a directory that could not be made); unknown otherwise (a process was recorded but did not answer ok, or the ledger could not be read again; the teardown stops what was recorded). A ledger that cannot be read before the call starts nothing (a runner error). Recorded as an operation of the environment (verb store_add, Env.StoreAdd), no volume; its ok completion is the overload judge's recovery anchor (--recovery-from store_add)", "declarable_with": "a process start through the ownership launcher whose refusal is read from the ledger (no new record of the name) rather than from an exit code, with the launcher's own listener check as readiness", "runner_deadline_seconds": 150},
+    {"action": "v3_op_stop_master", "why": "a graceful blockmaster stop (T5 upgrade step 1): SIGTERM to the ledger's blockmaster by its pid and start time (its command line read first, so v3_op_restart or v3_op_swap relaunches it), a wait until it is gone, and its exit status from the spawn's waiter (scenarios/v3block/m0-own.sh spawn: WORK/log/NAME.PID.exit, one per launch) as the answer: ok on status 0 (cmd/blockmaster/main.go:376-386: on SIGTERM it closes and returns 0, 1 on a failed close; :232 os.Exit), unknown on another status, on no exit within stop_seconds or with no status recorded, refused when nothing was sent; recorded as the kill it is (verb kill, Env.Kill, args signal TERM); with restart true, the same step then starts the stopped master again as v3_op_restart does (its own operation, verb restart, ready_seconds restart_ready_seconds), so a parallel phase can hold the stop and its restart in one step (each parallel step has its own copy of the run's vars); a refused stop starts nothing", "declarable_with": "a process op that sends a declared signal and answers by the exit status the launcher's waiter recorded, and a declared sequence of two operations in one step", "runner_deadline_seconds": 60, "plus_param": {"name": "stop_seconds", "default": 20}},
+    {"action": "v3_op_install", "why": "an environment step of the in-place upgrade (T5, r2.489): one binary of the new build copied beside the path the processes run it from and renamed over it (an atomic rename), each side checked by its sha256 against the new build's SHA256SUMS (scenarios/v3block/build-bins.sh), and one observe record binary_install naming the binary, the directories and the new build's product.sha; no product call, so no operation record", "declarable_with": "an observation whose step is a declared command that writes a file, with the step's answer as its record", "runner_deadline_seconds": 60},
+    {"action": "v3_op_guest_disconnect", "why": "T8 G3b: after a forced move the guest drops its kernel controller of the volume's subsystem to host 0 before host 1's attach connects the same NQN (the kernel refuses a second connect to a subsystem it holds a controller of; the documented connect keeps a lost controller for ctrl_loss_tmo); every controller of the volume's NQN deleted through sysfs and certified by a scan that finds none; one observe guest_disconnect {volume, nqn, deleted, detail}; ok only when certified (core/csi/linux_util.go:318, :554 at the pin: the product's connect and a subsystem's NQN in sysfs; declared/resolver.go: the declared resolver's disconnect)", "declarable_with": "a device op that runs the declared resolver's disconnect of one volume and records its count", "runner_deadline_seconds": 60},
+    {"action": "v3_op_identity_probe", "why": "T8 G3b on one machine without the relay: shows the holder-host identity check live. Host 0's recorded command line (its server id, node certificate and master) started in the ROOT namespace, its listeners on four spare loopback ports and its durable root and lock directory in a scratch directory, no external NVMe bind; the master must refuse it wrong_host, seen as its master wait (reason identity refused: wrong_host) or in its log; one observe identity_probe {volume, server, from, pid, start, reason, detail, source}; ok only on wrong_host. The probe is stopped by its identity and the scratch removed before the action returns (core/host/master/server_host_identity.go:79-97; core/host/volume/status_server.go:231-237)", "declarable_with": "a process op that starts a recorded command line with flags replaced, polls a JSON status field until a value or a bound, and stops the process by identity", "runner_deadline_seconds": 120},
+    {"action": "v3_op_host_return", "why": "T8 G3b (F4): host 0 after the forced move of its volume, FM's record of its exit: the holder the move left on host 0 when it still runs (the no-kill draw: fenced, exited 75, restarted by the runner as its unit, waiting), else that holder started again with its recorded command line (its old binary and state) through the unit wrapper inside host 0's namespace; it waits until the process is gone and records one observe holder_exit {volume, host, pid, start, launched, exit_status (the wrapper's file), reason (the final blockvolume: exiting status=N reason=R line)}; still running at the bound: recorded without an exit (docs/volume-lifecycle.md:157, :185-187, :221; cmd/blockvolume/process_exit.go:131-133)", "declarable_with": "a process op that starts a recorded command line in a namespace without waiting for readiness, waits for its exit, and records its exit status and its final log line's fields", "runner_deadline_seconds": 300},
+    {"action": "v3_op_holder_liveness", "why": "one observation of each named holder after the master stops: reads the recorded PID and start tick from procfs on the action host, advances the exit lower bound only for the same live process on the expected boot, and records holder_liveness with the PID, start tick, and observation state", "declarable_with": "a bounded local process observation over the named volumes that feeds the restart evidence without contacting the master", "runner_deadline_seconds": 5},
+    {"action": "v3_op_holder_exit", "why": "the store-full cell's start half: the exit of a volume's current holder after a start, as the product reports it. It waits up to wait_seconds (default 30, at most 600) for the recorded holder (pid and start time) to be gone and records one observe holder_exit {volume, host, pid, start, exit_status (the launch wrapper's exit file), reason (the final blockvolume: exiting status=N reason=R line, cmd/blockvolume/process_exit.go:131-133 at the pin, read from the log the history recorded for that launch: the result log of the attach or restart that started this pid), log}; still running at the bound: recorded with still_running and its /status, an observation; it starts, stops and signals nothing", "declarable_with": "an observation whose steps wait for a recorded process to be gone and read its exit record and the final line of a log the history names", "runner_deadline_seconds": 660},
+    {"action": "v3_unit_restarts", "why": "the restarts of holders that run as transient systemd units (config holder_unit: the product unit file, passed to the launcher as m0-own.sh spawn --unit): systemd starts an exited holder again with the unit's own Restart, RestartSec, RestartPreventExitStatus and start limit, and this handler only reads what it did. Per held volume one command reads the unit (systemctl show NRestarts, ActiveState, MainPID), the run ledger's starts of the holder (unit-exec appends each), each start's and exit's wall time and the exit's wait status (unit-exit, the unit's ExecStopPost) and the host clock; it records each start after the recorded holder as one observe unit_restart {volume, unit, exit_status, exit_ts, exit_ts_u (the read's duration on the history's clock: exit_ts is mapped by one clock sample inside the read, within u), due_ts, launch_ts, old_pid, new_pid, n_restarts, starts_in_ledger} and a final exit the unit did not restart as one observe holder_exit, then moves the recorded holder to the latest start. The read is named (param read); a read whose whole result is recorded leaves its completion record in the run, which v3_judgeable requires. It starts, stops and signals nothing; a run whose holders are not units, or a read with no name, is refused", "declarable_with": "an observation whose steps read a systemd unit's properties and a ledger's lines of a name, write one record per line after a recorded one, and update the subject's recorded identity", "runner_deadline_seconds": 120},
+    {"action": "v3_judgeable", "why": "the judge phase's gate of a run whose holders may run as units: the run is judged only when every read it requires (param unit_reads, required in a run whose holders are units) left its completion record, no unit read failed (v3_unit_restarts and supervise mark a failed read in the run), and the teardown certified its cleanup with this run's token (m0-own.sh teardown writes it to WORK/teardown.certified only on exit 0; the claim step clears a stale one). It removes a stale WORK/judgeable, checks both, and writes WORK/judgeable only when both hold; otherwise it records one observe not_judgeable {reasons} and fails. The judge phase's checkers and judges exit 3 (UNKNOWN) without WORK/judgeable, while the history end and the collection still run. It starts, stops and signals nothing", "declarable_with": "an observation whose steps check a run variable and a file, and write a file and one record from them", "runner_deadline_seconds": 60},
+    {"action": "v3_op_force_move", "why": "T8 G3b (F4): one sw-block ops workspace force-move of a volume to the other host, or its --dry-run preview, recorded in the FM checker's contract (checks.json net_cut): verb force_move, args target_host, dry_run (a JSON boolean), request, confirm; an issued move (exit 0, or 4 with its lost range not proven) ok with kept_gen and kept_lsn parsed from the issued line, which must name this volume and request; the text answer records no lost range (its readout is never parsed) and its identity with identity_source text; typed_answer all also sends --json on the dry run (product #939): the preview is judged by its typed answer (a present boolean admitted: true ok, false refused, the barrier from the typed until; else unknown), its reason text never read; with all, the move's barrier comes from the typed until alone, never the printed admissible-at sentence; every typed answer records the master's typed reason as typed_reason (e.g. BINARY_TOO_OLD); typed_answer true sends --json on the move and records kept_gen, kept_lsn, the lost range (lost_range_typed) and, when the answer carries all three, new_epoch, new_host and new_replica (identity_source typed) from the typed answer (cmd/sw-block/workspace.go workspaceForceMoveAnswer, product #768); exit 1 refused, with reason barrier and admissible_at_ns when the admissible-at text is printed; 2 and 5 refused (nothing sent or done); 3 and any other unknown; a preview is judged by its verdict line, not its exit (it exits 0 whatever it says): not admitted is refused (the master would refuse the move now), admitted is ok (cmd/sw-block/workspace.go:16-23, :161-330)", "declarable_with": "a command op whose outcome is judged by its answer lines as well as its exit code, with per-answer captures into the result", "runner_deadline_seconds": 60},
+    {"action": "v3_op_finalize_format", "why": "the format gate (products #933, #939; typed answers read at the pin, which holds both: cmd/sw-block/cluster_format.go unchanged since #939's merge fc08b24d but for the added format-level subcommand): one sw-block cluster finalize-format --master <master> --json, recorded as verb finalize_format (FormatGate.Finalize), no args. Only the exit code and the --json fields decide, never the message text (recorded as detail): exit 0 is ok when result is finalized or already and the answer carries format_level, recorded with format_level and already, else unknown; exit 2 is the master's refusal, given before any write, refused, with reason hosts_too_old, hosts_too_old (each hosts[].server) and hosts_reported (data only) when the typed reason is FORMAT_HOSTS_TOO_OLD, else reason refused; exit 1 with result failed and reason usage is refused locally (nothing sent); exit 75 (unavailable), every other exit 1 (a failed durable write, Internal) and any other exit are unknown; result and typed_reason record the answer's own fields (cmd/sw-block/cluster_format.go finalizeExit*, finalizeAnswer; packs/v3block/formatgate.go)", "declarable_with": "an exit_code judge and a JSON result decode of the --json answer (result, reason, hosts), refused_before_change for exit 2 (the pin holds #939)", "runner_deadline_seconds": 60},
+    {"action": "v3_op_retire_host", "why": "the format gate (product #933; typed answers of cmd/sw-block/cluster_format.go runClusterRetireHost at seaweed-block main 00916176, after the pin): one sw-block cluster retire-host --master <master> --server S --confirm S --json (param server, a server id), recorded as verb retire_host (FormatGate.Retire), args server. Only the exit code and the --json fields decide, never the message text (recorded as detail): exit 0 is ok when result is retired for server S, else unknown; exit 2 is the master's refusal, before anything is removed: refused, reason holds_work with volumes (the held ones) when the typed reason is HOST_HOLDS_WORK, else reason refused; exit 1 with result failed and reason usage is refused locally (nothing sent); exit 75 (unavailable), every other exit 1 and any other exit are unknown; result and typed_reason record the answer's own fields (packs/v3block/formatgate.go)", "declarable_with": "an exit_code judge and a JSON result decode of the --json answer (result, reason, volumes), refused_before_change for exit 2, once the pin holds the typed retire-host", "runner_deadline_seconds": 60},
+    {"action": "v3_op_kill_starting", "why": "a crash cell of the upgrade (T5 K1, K3: the page's If a step is interrupted): the process the runner stopped is started again with its recorded command line through the ownership script's spawn as a shell that stops itself before its exec (only the way to catch the exec moment), let go and stopped at an observed point (the blockmaster at the first observation of its binary as /proc/PID/exe; a holder when its status answers FrontendPrimaryReady false while its NVMe/TCP port is not held), observed again (state, exe, the port, store files open and changed since the launch), then SIGKILLed; the cell counts only with the binary running, its start begun and the port free; any other attempt is a miss (stopped_before_exec, touched nothing, the port held, not shown starting), and every attempt a miss is unknown with not_exercised (coverage); recorded as the kill it is (verb kill, Env.Kill, args signal KILL, during start); refused when nothing started; the process stays the runner's killed one, so v3_op_swap or v3_op_restart_holder starts it again", "declarable_with": "a process op that starts a recorded command line stopped, lets it go and stops it at a declared observation, reads its state, and signals it, with a bounded number of attempts", "runner_deadline_seconds": 300, "plus_param": {"name": "catch_seconds", "default": 30}},
+    {"action": "v3_op_await", "why": "an observation that waits (T5 M1): v3_op_observe repeated until a named field of its result changes (packs/v3block/await.go; a map key, or a key: value line of the recorded text, as the workspace show prints its lease expiry: cmd/sw-block/workspace_show.go:60), bounded by within_seconds; one observe record await {volume, field, from, to, tries, outcome}: ok when it changed, unknown at the bound; change names the first observation that read the new value and the last that read the start (seq and clocks); back true goes on until the field reads its start value again, within back_within_seconds of the move (part back: ok with first and last_before, or unknown at its bound); observe v3_op_ready repeats the holder's readiness alone (verb ready); the record says how it ended and its coverage (readable, unreadable and ambiguous tries, the largest gap between readable readings against max_gap_seconds), and gives a whole-window answer (stayed; did not come back within) only over a covered window, else sampled only or no try read", "declarable_with": "an observation step repeated until a declared field of the observation differs from its first value, within a bound", "runner_deadline_seconds": 600, "plus_param": {"name": "within_seconds", "default": 60}},
+    {"action": "v3_op_await_maintenance", "why": "the runner's timing of ONE holder maintenance pass (V0, F12: the product records no pass duration and has no on-demand pass): after a snapshot delete through the holder, which kicks one (core/host/volume/chunk_control.go:799, inside the delete, before its answer), the holder's GET /status/durable?volume=V Chunk.Maintenance is polled every every_ms (100) until passesOk rises above the baseline (the holder part of the volume's last observation before the delete) or lastPass.atNs moves (core/frontend/durable/maintenance_status.go:13-35: atNs the unix ns the pass ENDED, :23, set in end() :64; currentStartNs the running pass's start, :16, set in begin() :58), bounded by within_seconds, each read by the time left to it, an answer at or after the bound not accepted (packs/v3block/await_maintenance.go); one observe record await_maintenance claiming no single pass and no cause: {trigger_mono_ns (the delete's invoke) and trigger_runner_wall_ns (the runner's wall clock, never compared with the holder's), observed_mono_ns, invoke_to_end_observed_ns (the delete's invoke to the poll that saw a pass end), observed_start_ns (a start a poll saw running), observed_end_ns (lastPass.atNs) and observed_start_to_end_ns (from a start seen running to an end seen; may span more than one attempt, since the status records no pass start), pass_ns null and paired false always (with pairing_why), started_after_invoke (order, not cause, on runner order only: true when a poll after the invoke saw the holder idle before the end was seen, else null with why; the holder's times are in its own clock, not proven common with the runner's), polls_without_state (polls with no valid inProgress/currentStartNs: no witness), process_id (required non-empty), passes_ok before/after, the planned and removed counts, error as data, pass_error_names_deadline (the pass error names a deadline: the pass bound or a per-call one, no claim that the pass bound was hit), those values of the pass and its spans null with pass_values_why unless started_after_invoke is true (a pass that ended between the baseline and the delete is not the delete's), outcome}: ok when a new pass is seen, unknown at the bound, on an unreadable status or another holder process", "declarable_with": "an observation step polled at a declared interval until a declared field differs from the value an earlier observation recorded, within a bound, recording the runner's clock at the poll that saw it", "runner_deadline_seconds": 30, "plus_param": {"name": "within_seconds", "default": 180}},
+    {"action": "v3_op_swap", "why": "a binary swap (T5 upgrade): v3_op_restart with swap_bin_dir required, recorded as the restart it is (verb restart, Env.Restart); the blockmaster relaunched by v3_op_restart's spawn with argv[0] from the new directory, a holder by the declared v3_op_restart_holder's swap; the running executable is checked by its sha256 against the new directory's SHA256SUMS (declared.ExeHash)", "declarable_with": "v3_op_restart declared, with its swap", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
+    {"action": "v3_op_healthy", "why": "an observation of health after faults: polls the master and every live holder within a bound", "declarable_with": "an observation over every subject of a kind (the master and each live holder) polled until a declared health condition holds within a bound", "runner_deadline_seconds": 60, "plus_param": {"name": "wait_seconds", "default": 0}},
+    {"action": "v3_op_cut_look", "why": "an observation inside a network cut's fence hold: reads only the status answer and the listener owner (bracketed) of each held volume whose current host the cut leaves, and asks each host the cut leaves the same of each held volume whose holder is cut off (at its status address there, recorded with host the asked host and the typed look of the observe part's serving read: named, nothing_listening or could_not_look; no address there: a cut_look_note, nothing asked; an unsettled volume on the cut host: a cut_look_note only), with no supervision, no restart and nothing on the cut host", "declarable_with": "an observation over the held volumes of the hosts a cut leaves, and over the cut-off held volumes on those hosts, each read once through the bracketed serving look", "runner_deadline_seconds": 10},
+    {"action": "v3_op_session", "why": "a scripted guest session on the mounted filesystem of an attached volume with a checkpoint driver beside it (benchmark 1): each session step is a guest command (unshare --net bash SCRIPT STEP under timeout(1), born in a cgroup v2 leaf of its own and ended by its cgroup.kill, the only kill, then the escape census, a failed teardown or census a run stop: a network namespace of its own, no interface but its loopback, proven before the first step by a probe that connects from the host and not from inside, observe session_isolation; from the mount, its output to a log), one observe record session_step typed by its exit status alone (0 ok, any other status refused, the bound or no exit status unknown), never an invoke/complete (a guest command is the workload, not a product operation); a checkpoint is a guest sync -f of the mount (its own session_step, timed apart; a sync not ok invokes no snapshot: the cycle is recorded incomplete, never a checkpoint, and is in the step's value) then the declared v3_op_snapshot through its driven handler (a normal operation: ok only after its commit is in HEAD), then, after an ok one that leaves more than keep_last live, the product's retention first (the declared v3_op_retain under the policy keep_newest = keep_last, keep_younger 0, stored once before the session by the declared v3_op_retain_policy; the live count read from its typed answer) and the declared v3_op_snapshot_delete of the oldest own checkpoint only as the fallback (retention refused or unknown, its answer unreadable, the policy not stored, or more than keep_last left), each recorded as observe checkpoint_retire with its retirement_path, a fallback that is not ok never retried silently; no checkpoint starts that could pass the product's 10 snapshots per volume (core/frontend/chunkstore/layout/head.go:25 MaxSnapshots; the count from the volume's last observation and each typed answer since, an unknown snapshot holding its slot until a typed reading names it and keeps it, one a retention pass named and deleted reserved for the rest of the session, an unknown delete freeing nothing), recorded as observe checkpoint_skipped, reason snapshot cap; observe checkpoint_cycle per checkpoint with the live count after it; mode per_step runs one checkpoint after each step, mode every one per tick of interval_seconds beside the session, a tick while one is in flight starting nothing and recorded as observe checkpoint_skipped; the workspace pinned at commit, a full 40-hex id (refused at load otherwise) recorded in session_end; the staged npm cache (npm_cache, exported as NPM_CACHE) hashed by content before the first step and after the session (observe session_inputs: each content file's sha256 by its path and each index key with its integrity, times and logs not read), recorded in session_end, a change during the session refusing it; right after the before-hash the node's page cache dropped (sync && echo 3 > /proc/sys/vm/drop_caches) so the first step reads the cache cold, recorded as cache_state cold, or warm with the reason when the drop fails; then the workspace's tree hash over a find listing (type, mode bits, symlink target, path, each file's sha256; the declared tree_exclude pruned and recorded), observe session_tree, and observe session_end. session_seconds bounds the session and its checkpoints; this deadline covers the join of the last checkpoint, the tree hash and the records", "declarable_with": "a composite of guest commands timed by the runner, a declared child operation on a schedule (every N s with skip while in flight, or after each guest step), a declared retention pass with a declared delete as its fallback read from their typed answers, a count guard against a product cap, and a guest listing hashed by the runner", "runner_deadline_seconds": 600, "plus_param": {"name": "session_seconds", "default": 14400}}
+  ],
+  "guest": {
+    "about": "Runner settings for the guest, the kernel NVMe/TCP host the runner connects to a volume. They are not product facts and never checker bounds. A run names its connect with the run var connect.select_var; absent, it is the default. The runner's own bound on one read, write or flush through the kernel block device is each device action's io.runner_deadline_seconds: under the product's plain connect the kernel keeps I/O to a dead controller blocked for ctrl_loss_tmo (600 s by default), so the runner runs the I/O detached, ends the operation as unknown at that deadline and records the abandoned child by pid and start time.",
+    "connect": {
+      "about": "A variant is DECLARED here, named, with its source and evidence false; a run selects one by name with the run var select_var (a scenario env value), and empty selects the default. Its options go into the kernel's fabrics connect string under the kernel's option names, in the order of options (the runner connects through /dev/nvme-fabrics, not nvme-cli, whose flags are --ctrl-loss-tmo, --reconnect-delay, --fast_io_fail_tmo, --keep-alive-tmo). A variant's option names may be written with _ or -; an unknown name, a value that is not an integer, or a name given twice refuses the description at load. A variant is named 'guest connect variant: <values>' in the run header and in every attach, is never release evidence, and no checker changes with it.",
+      "options": ["fast_io_fail_tmo", "ctrl_loss_tmo", "reconnect_delay", "keep_alive_tmo"],
+      "select_var": "guest_connect_variant",
+      "default": {"name": "documented", "evidence": true, "deployment": "standalone",
+        "options": {"ctrl_loss_tmo": 180, "reconnect_delay": 2},
+        "cite": "docs/standalone-deployment.md:613-614 (the documented connect: sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n \"$NQN\" --ctrl-loss-tmo=180 --reconnect-delay=2), docs/operator-guide.md:537-550 (Host connect settings: --ctrl-loss-tmo 180, --reconnect-delay 2, --fast_io_fail_tmo left off)",
+        "why": "test what ships: the connect the standalone deployment's own documented procedure performs. A test (the page comparison) keeps these options equal to the page's command at the pin"},
+      "variants": [
+        {"name": "csi_plain", "options": {}, "evidence": false,
+         "source": "core/csi/linux_util.go:318 (the CSI node's nvme connect -t -a -s -n: no timeout option, the kernel's defaults)",
+         "why": "the Kubernetes deployment's connect: the evidence configuration of the CSI row (M4) until the product changes it; in a standalone scenario a declared variant, never evidence"},
+        {"name": "fast_faults", "options": {"fast_io_fail_tmo": 5, "ctrl_loss_tmo": 60}, "evidence": false,
+         "source": "scenarios/v3block/r4.sh:376 (the earlier harness's fault-window connect)",
+         "why": "more fault cycles per hour: I/O to a dead controller fails after 5 s and the controller is dropped after 60 s. Its results never stand in for the documented connect's, and no checker changes between the two; the run header and every attach name it as 'guest connect variant: <values>'."}
+      ]
+    }
+  }
+}
