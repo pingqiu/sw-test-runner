@@ -92,11 +92,13 @@ while [ -n "${left// /}" ] && [ "$(now)" -lt "$deadline" ]; do
 done
 
 c1=$(expiry "$control")
+# the line counts BEFORE the control's holder is continued: once it runs again it logs its own failed
+# renewals and fence (its lease lapsed while frozen), which are not the restart's
+f1=$(count 'workspace lease: fenced')
+r1=$(count 'workspace lease: renewal failed')
 thaw
 valid=null
 if [ -n "$c0" ] && [ -n "$c1" ]; then valid=false; [ "$c1" -le "$c0" ] && valid=true; fi
-f1=$(count 'workspace lease: fenced')
-r1=$(count 'workspace lease: renewal failed')
 renew="{"; sep=""
 for v in $vols; do renew="$renew$sep\"$v\":${got[$v]:-null}"; sep=","; done
 renew="$renew}"
