@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,6 +126,136 @@ func TestSoak24hRunsCheckerPreflightBeforeBuilding(t *testing.T) {
 	if !preflight {
 		t.Fatal("checker preflight must finish before the build phase")
 	}
+}
+
+func TestSoak24hCheckerEvidenceMatchesScenario(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*tr.Scenario)
+		want   string
+	}{
+		{name: "release scenario"},
+		{name: "missing final read", change: func(s *tr.Scenario) {
+			s.Phases = slices.DeleteFunc(s.Phases, func(p tr.Phase) bool { return p.Name == "load-read" })
+		}, want: "C1"},
+		{name: "missing steady load volume", change: func(s *tr.Scenario) {
+			delete(s.Env, "load_volume")
+		}, want: "RG"},
+		{name: "master outage disabled", change: func(s *tr.Scenario) {
+			s.Env["fault_master_outage"] = "0"
+		}, want: "MO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := tr.ParseFile(soak24hScenario)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(s)
+			}
+			got := soakCheckerEvidence(s)
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("release checker evidence: %v", got)
+				}
+			} else if got[tc.want] == "" {
+				t.Fatalf("checker %s accepted missing evidence: %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Check the configured evidence producers separately from the synthetic
+// histories, which exercise the judges and do not prove this wiring.
+func soakCheckerEvidence(s *tr.Scenario) map[string]string {
+	action := func(phase, verb string) (tr.Action, int) {
+		for i, p := range s.Phases {
+			if p.Name != phase || p.Always {
+				continue
+			}
+			for _, a := range p.Actions {
+				if a.Action == verb && a.When == nil && !a.IgnoreError {
+					return a, i
+				}
+			}
+		}
+		return tr.Action{}, -1
+	}
+	resolve := func(value string) string {
+		if key, ok := strings.CutPrefix(value, "{{ "); ok {
+			if key, ok = strings.CutSuffix(key, " }}"); ok {
+				return s.Env[key]
+			}
+		}
+		return value
+	}
+	positive := func(value string) bool {
+		n, err := strconv.ParseFloat(resolve(value), 64)
+		return err == nil && n > 0
+	}
+	gen, soakAt := action("soak", "v3_gen_run")
+	weights := map[string]bool{}
+	for _, entry := range strings.Fields(resolve(gen.Params["weights"])) {
+		if op, weight, ok := strings.Cut(entry, "="); ok {
+			weights[op] = positive(weight)
+		}
+	}
+	hasOps := func(names ...string) bool {
+		for _, name := range names {
+			if !weights["v3_op_"+name] {
+				return false
+			}
+		}
+		return true
+	}
+
+	load, _ := action("soak", "v3_capacity_load")
+	loadVolume := resolve(load.Params["volumes"])
+	loadLbas := resolve(load.Params["lbas"])
+	lastRead, readAt := action("load-read", "v3_op_read")
+	loadRead := loadVolume != "" && loadLbas != "" && soakAt >= 0 && readAt > soakAt &&
+		resolve(lastRead.Params["volume"]) == loadVolume && resolve(lastRead.Params["lbas"]) == loadLbas
+	faults := positive(gen.Params["faults"]) && resolve(gen.Params["fault_processes"]) != ""
+	faultReadback := faults && hasOps("write", "read")
+	negative := gen.Params["negative"]
+	refusalBrackets := hasOps("delete", "snapshot_delete") && (negative == "" || positive(negative))
+	create, createAt := action("load-volume", "v3_op_create")
+	attach, attachAt := action("load-volume", "v3_op_attach")
+	sampler, _ := action("soak", "v3_sample_resources")
+	// The sampler's list combines several templates. Match the full token
+	// for the independently attached steady-load volume.
+	sampled := sampler.Action != "" && strings.Contains(" "+sampler.Params["volumes"]+" ", " {{ load_volume }} ")
+	steadyLoad := loadVolume != "" && positive(load.Params["rate"]) &&
+		load.Params["duration"] == "{{ plan_seconds }}s" && positive(s.Env["plan_seconds"]) &&
+		createAt >= 0 && attachAt >= 0 && attachAt < soakAt &&
+		resolve(create.Params["volume"]) == loadVolume && resolve(attach.Params["volume"]) == loadVolume &&
+		sampled && positive(sampler.Params["interval_seconds"]) && positive(sampler.Params["duration_seconds"])
+
+	checks := map[string]struct {
+		present  bool
+		evidence string
+	}{
+		"C0":  {positive(gen.Params["ops"]) && hasOps("create", "write"), "generated volume operations and completions"},
+		"C1":  {hasOps("write", "read") && loadRead, "generated I/O and a final read of every steady-load LBA"},
+		"C2":  {hasOps("snapshot", "restore", "read"), "snapshot/restore followed by readback"},
+		"C3":  {hasOps("snapshot", "restore", "write", "read"), "snapshot/restore with branch writes and reads"},
+		"C5":  {refusalBrackets, "generator negatives with before/after observations of refusals"},
+		"C6":  {faultReadback, "holder kill/restart and recovery readback"},
+		"C7":  {hasOps("delete", "create"), "volume deletion, the generator's coverage tail and subsequent observations"},
+		"DUR": {faultReadback, "acknowledged writes, holder reset and readback"},
+		"MO":  {positive(gen.Params["fault_master_outage"]) && hasOps("write"), "master outage with writes during the fault"},
+		"RG":  {steadyLoad, "setup of the steady-load volume, full-window writes and resource sampling"},
+	}
+	missing := map[string]string{}
+	for _, name := range strings.Split(s.Env["checkers"], ",") {
+		check, ok := checks[name]
+		if !ok {
+			missing[name] = "no scenario evidence contract"
+		} else if !check.present {
+			missing[name] = check.evidence
+		}
+	}
+	return missing
 }
 
 // RG judges a series only under load comparable to its early hours, and a

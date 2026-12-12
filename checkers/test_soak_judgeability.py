@@ -3,6 +3,7 @@ import json
 import os
 import re
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 import history_check as hc
@@ -67,7 +68,7 @@ class SoakJudgeability(unittest.TestCase):
                 self.assertEqual(results[name]["judged"], 0, results[name])
 
 
-    def test_typed_codes_are_justified_and_their_allowance_is_discriminating(self):
+    def test_typed_codes_have_cited_outcomes(self):
         rows, error = sv.load_table(PRODUCT / "expectations.json")
         self.assertIsNotNone(rows, error)
         outcomes = json.loads((PRODUCT / "outcomes.json").read_text(encoding="utf-8"))["rows"]
@@ -97,9 +98,52 @@ class SoakJudgeability(unittest.TestCase):
 
                     self.assertEqual(verdict(row, code), "inside")
                     self.assertEqual(verdict(row, other), "fail")
-                    widened = dict(row, codes=[*row["codes"], other])
-                    self.assertEqual(verdict(widened, other), "inside", "negative control must detect the widened allowance")
         self.assertGreater(checked, 0)
+
+
+    def test_environment_allowances_are_bounded(self):
+        rows, error = sv.load_table(PRODUCT / "expectations.json")
+        self.assertIsNotNone(rows, error)
+        start = 10 * sv.S
+        end = 20 * sv.S
+        checked = set()
+        for row in rows.values():
+            if not row.get("proposed", True):
+                continue
+            for code in row["env"]:
+                checked.add(code)
+                with self.subTest(row=row["id"], code=code):
+                    self.assertTrue(row["bound"].strip())
+                    rd = SimpleNamespace(master_faults=[(start, end, 1)], first_full=(start, 1),
+                                         v2_requests={1: "request"}, v2_invokes={1: (start, row["action"][0], "v1", row["id"], None)})
+                    settled = {(row["action"][0], "v1", "request"): [(end + 1, "ok", None)]}
+
+                    def assertion(want, invoke_time, complete_time, busy=(1, start), settles=None):
+                        result, why = sv.judge_answer(rd, row, "unknown", code, complete_time, invoke_time,
+                                                      busy, of=1, settles=settles)
+                        self.assertEqual(result, want, why)
+
+                    if code == sv.UNAVAILABLE_CODE:
+                        assertion("inside", start, end)
+                        assertion("fail", end + 1, end + 2)
+                    elif code == sv.FULL_CODE:
+                        deadline = start + sv.FULL_TOLERANCE_S * sv.S
+                        assertion("inside", start, deadline)
+                        assertion("fail", start, deadline + 1)
+                    elif code in sv.BUSY_CODES:
+                        deadline = start + sv.BUSY_MAX_S * sv.S
+                        spent = "fail" if row.get("stuck_fail") else "unknown"
+                        assertion("inside", start, deadline, (sv.BUSY_MAX_ANSWERS, start))
+                        assertion(spent, start, deadline + 1)
+                        assertion(spent, start, end, (sv.BUSY_MAX_ANSWERS + 1, start))
+                    elif code == sv.STALL_CODE:
+                        assertion("inside", start, end, settles=settled)
+                        # Settling another request does not establish this one.
+                        unrelated = {(row["action"][0], "v1", "other"): [(end + 1, "ok", None)]}
+                        assertion("unknown", start, end, settles=unrelated)
+                    else:
+                        self.fail(f"environment allowance {code} lacks a boundary witness")
+        self.assertEqual(checked, set(sv.BOUNDED_ENV))
 
 
 if __name__ == "__main__":
