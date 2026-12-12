@@ -325,6 +325,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_delete/retry/replay/every_seconds",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_delete/retry/replay/within_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_snapshot/retry/replay/every_seconds",
     "value": "10s",
     "basis": "unmeasured"

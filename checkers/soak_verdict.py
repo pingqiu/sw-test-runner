@@ -419,6 +419,7 @@ BOUNDED_ENV = BUSY_CODES + CREATE_OUTAGE_CODES + ('remote_full', UNAVAILABLE_COD
 # after the invoke (the harness sent it early: a harness gap, counted); one
 # refused past its own T is a product finding (FAIL).
 LIVE_UNTIL = re.compile(r'live until (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z')
+DELETE_REPLAY_AFTER = re.compile(r'not_admitted: retry the same --request-id after (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z')
 # A busy snapshot delete answered by a holder in its startup wait stays
 # exempt across a runner kill and restart of that holder when the new holder
 # is in its own startup wait, at most this many times per snapshot delete
@@ -708,7 +709,13 @@ class Reading:
                 kills[-1][1] = r['seq']
         if kind == 'complete' and r.get('op') and module not in RUNNER_MODULES:
             code = res.get('code')
-            m = LIVE_UNTIL.search(str(res.get('detail', ''))) if r.get('outcome') != 'ok' else None
+            detail = str(res.get('detail', ''))
+            m = None
+            if r.get('outcome') == 'refused':
+                m = LIVE_UNTIL.search(detail)
+            elif (r.get('outcome') == 'unknown' and verb == 'delete' and code == 'not_admitted'
+                  and res.get('exit') == 75 and res.get('retryable') is True):
+                m = DELETE_REPLAY_AFTER.fullmatch(detail)
             if m:
                 base = datetime.datetime.strptime(m.group(1), '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
                 self.v2_live_until[r.get('of')] = int(base.timestamp()) * S + int((m.group(2) or '0').ljust(9, '0'))
