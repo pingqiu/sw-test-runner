@@ -21,10 +21,17 @@
 # SIGTERM to the master (the holders' outage starts when it stops
 # answering), wait for it to exit (bounded 60 s): shutdown_ms; spawn
 # MASTER_CMD through m0-own.sh (recorded in the ledger; returns once it holds
-# MASTER_ADDR's port): listen_ms; then poll every volume's show every 200 ms
-# (bounded 180 s) until its expiry_ns is later than before the stop: its first
-# renewal answered after the restart. Then CONTROL's expiry is read once more
-# and its holder continued. Every ms is from the SIGTERM. Prints one JSON line.
+# MASTER_ADDR's port): listen_ms. A restarted master sets each lease's expiry
+# itself when it comes back (the frozen control's expiry rises with no holder),
+# so a rise past the pre-stop value is NOT a renewal. Per volume, its first
+# expiry past the pre-stop value is the master's own (master_set_ms: when it
+# moved); its first renewal answered after the restart is the first poll
+# (every 200 ms, bounded 180 s) whose expiry_ns exceeds that first value by
+# more than 200 ms. The control, polled the same way through the window, must
+# never do so (no holder can renew it): detector_valid is true only then, which
+# shows the rule separates the master's own expiries from renewals (it would
+# not if the master recomputed an expiry at each query). Then its holder is
+# continued. Every ms is from the SIGTERM. Prints one JSON line.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OWN="$HERE/m0-own.sh"
@@ -78,31 +85,36 @@ td=$(now)
 bash "$OWN" spawn "$work" "$tok" blockmaster "$port" -- "$@" > /dev/null
 tl=$(now)
 
-declare -A got
+margin=200000000
+declare -A got moved first
+R=""; cmax=0
 left=$vols
 deadline=$((t0 + 180000))
 while [ -n "${left// /}" ] && [ "$(now)" -lt "$deadline" ]; do
   next=""
   for v in $left; do
     e=$(expiry "$v")
-    if [ -n "$e" ] && [ "$e" -gt "${before[$v]}" ]; then got[$v]=$(( $(now) - t0 )); else next="$next $v"; fi
+    if [ -n "$e" ] && [ "$e" -gt "${before[$v]}" ] && [ -z "${first[$v]:-}" ]; then first[$v]=$e; moved[$v]=$(( $(now) - t0 )); fi
+    if [ -n "${first[$v]:-}" ] && [ -n "$e" ] && [ "$e" -gt $(( ${first[$v]} + margin )) ]; then got[$v]=$(( $(now) - t0 )); else next="$next $v"; fi
   done
+  c=$(expiry "$control")
+  if [ -n "$c" ] && [ -n "$c0" ] && [ "$c" -gt "$c0" ]; then [ -n "$R" ] || R=$c; [ "$c" -gt "$cmax" ] && cmax=$c; fi
   left=$next
   [ -n "${left// /}" ] && sleep 0.2
 done
 
-c1=$(expiry "$control")
+c1=$(expiry "$control"); [ -n "$c1" ] && [ "$c1" -gt "$cmax" ] && cmax=$c1
 # the line counts BEFORE the control's holder is continued: once it runs again it logs its own failed
 # renewals and fence (its lease lapsed while frozen), which are not the restart's
 f1=$(count 'workspace lease: fenced')
 r1=$(count 'workspace lease: renewal failed')
 thaw
 valid=null
-if [ -n "$c0" ] && [ -n "$c1" ]; then valid=false; [ "$c1" -le "$c0" ] && valid=true; fi
-renew="{"; sep=""
-for v in $vols; do renew="$renew$sep\"$v\":${got[$v]:-null}"; sep=","; done
-renew="$renew}"
+if [ -n "$R" ]; then valid=false; [ "$cmax" -le $(( R + margin )) ] && valid=true; fi
+renew="{"; mset="{"; sep=""
+for v in $vols; do renew="$renew$sep\"$v\":${got[$v]:-null}"; mset="$mset$sep\"$v\":${moved[$v]:-null}"; sep=","; done
+renew="$renew}"; mset="$mset}"
 never=$(printf '%s\n' $left | grep -c . || true)
-printf '{"from":"SIGTERM","shutdown_ms":%s,"listen_ms":%s,"renewal_ms":%s,"never_renewed":%s,"fences_added":%s,"failed_renewals_added":%s,"control":{"volume":"%s","frozen":%s,"expiry_before":%s,"expiry_after":%s,"detector_valid":%s}}\n' \
-  "$((td - t0))" "$((tl - t0))" "$renew" "$never" "$((f1 - f0))" "$((r1 - r0))" "$control" \
-  "$([ -n "$cpid" ] && echo true || echo false)" "${c0:-null}" "${c1:-null}" "$valid"
+printf '{"from":"SIGTERM","shutdown_ms":%s,"listen_ms":%s,"master_set_ms":%s,"renewal_ms":%s,"never_renewed":%s,"fences_added":%s,"failed_renewals_added":%s,"control":{"volume":"%s","frozen":%s,"expiry_before":%s,"master_set":%s,"max_seen":%s,"detector_valid":%s}}\n' \
+  "$((td - t0))" "$((tl - t0))" "$mset" "$renew" "$never" "$((f1 - f0))" "$((r1 - r0))" "$control" \
+  "$([ -n "$cpid" ] && echo true || echo false)" "${c0:-null}" "${R:-null}" "${cmax:-null}" "$valid"
