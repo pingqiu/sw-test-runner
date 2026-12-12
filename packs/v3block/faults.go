@@ -538,7 +538,7 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			return nil, nil, false, err
 		}
 		if v.Extra["intent"] == intentUnsettled {
-			state, ev, why := e.settle(ctx, node, v)
+			state, ev, why := e.settle(ctx, actx, node, v)
 			if state == "" {
 				// Neither consistent state: pending until the recovery
 				// deadline, the third state after it.
@@ -571,18 +571,18 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			if label := hostLabel(actx, v); label != "" {
 				// The status read bracketed by its listener's owner (servingLook).
 				from := actx.History.Now()
-				st, ok, after, res := servingLook(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
+				st, ok, after, res := servingLook(ctx, hostNode(actx, node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
 				if !ok || !st.serving(n) {
 					notServing = append(notServing, n)
 				}
 				live = after
 				looks = append(looks, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from, Result: res})
-			} else if st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
+			} else if st, ok := readStatus(ctx, hostNode(actx, node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
 				notServing = append(notServing, n)
 			}
 		case intentNotHeld:
 			for _, h := range v.Hosts {
-				if st, ok := readStatus(ctx, hostNode(node, h), h.Status, n); ok && st.serving(n) {
+				if st, ok := readStatus(ctx, hostNode(actx, node, h), h.Status, n); ok && st.serving(n) {
 					servedNotHeld = append(servedNotHeld, n)
 					break
 				}
@@ -590,7 +590,7 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 		}
 		if v.PID != "" {
 			if live == nil {
-				live = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
+				live = liveHolder(ctx, hostNode(actx, node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
 			}
 			holders[n] = live
 		}
@@ -775,7 +775,7 @@ func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut strin
 	}
 	look := func(v *opVolume, h vsHost, label string) error {
 		from := actx.History.Now()
-		_, _, _, res := servingLook(ctx, hostNode(node, h), h.Status, v.Name, label)
+		_, _, _, res := servingLook(ctx, hostNode(actx, node, h), h.Status, v.Name, label)
 		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: v.Name, FromNs: from, Result: res})
 	}
 	for _, v := range vols {
@@ -1102,13 +1102,13 @@ func wsLeaseState(out string) (lease, ack string) {
 // not take effect): HELD; the holder is gone and the master's workspace
 // shows the lease revoked, acknowledged or lapsed: NOT HELD. Anything else
 // is the third state, and why says which.
-func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state string, evidence map[string]any, why string) {
+func (e opEnv) settle(ctx context.Context, actx *tr.ActionContext, node runner, v *opVolume) (state string, evidence map[string]any, why string) {
 	h := v.Hosts[v.Cur]
 	if v.PID != "" {
 		switch procState(ctx, node, v.PID, v.PIDStart) {
 		case procRunning:
-			st, ok := readStatus(ctx, hostNode(node, h), h.Status, v.Name)
-			live := liveHolder(ctx, hostNode(node, h), h.Status)
+			st, ok := readStatus(ctx, hostNode(actx, node, h), h.Status, v.Name)
+			live := liveHolder(ctx, hostNode(actx, node, h), h.Status)
 			if ok && st.serving(v.Name) && fmt.Sprint(live["pid"]) == v.PID && live["start"] == v.PIDStart {
 				return intentHeld, map[string]any{"pid": v.PID, "start": v.PIDStart, "epoch": st.Epoch, "serving": true}, ""
 			}
@@ -1156,6 +1156,17 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 // status is not written yet is looked at again at the next step.
 func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runner) error {
 	if opParamVars(actx, "holder_unit") != "" {
+		// The units are read on the step's node; with holders on slot
+		// nodes they would be another host's.
+		for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
+			if v, err := loadVolume(actx, n); err == nil {
+				for _, h := range v.Hosts {
+					if h.Node != "" {
+						return fmt.Errorf("holder units are not read with slot_nodes (volume %s host %s is on node %s)", v.Name, h.Server, h.Node)
+					}
+				}
+			}
+		}
 		// The holders are units: systemd starts them again; the runner reads it (units.go).
 		_, err := e.readUnits(ctx, actx, node)
 		return err
@@ -1165,6 +1176,21 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		return err
 	}
 	lim := newSessionLimit(node, superviseSessions)
+	// A holder's exit, its identity and its relaunch are read and run on the
+	// node it is on: its slot's node (each with its own session limit),
+	// else the step's.
+	slotLims := map[string]runner{}
+	limOf := func(h vsHost) runner {
+		if h.Node == "" {
+			return lim
+		}
+		if l, ok := slotLims[h.Node]; ok {
+			return l
+		}
+		l := newSessionLimit(slotRunner(actx, node, h), superviseSessions)
+		slotLims[h.Node] = l
+		return l
+	}
 	var build recordedProductBuild
 	var holderSHA string
 	// The unit commit identifies the old holder only for a single-build run.
@@ -1210,7 +1236,8 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		if json.Unmarshal([]byte(v.Extra["launch_argv"]), &argv) != nil || len(argv) == 0 {
 			continue
 		}
-		state, goneBoot := observeHolderExitIdentity(ctx, lim, v, argv, actx.History.Now)
+		vlim := limOf(v.Hosts[v.Cur])
+		state, goneBoot := observeHolderExitIdentity(ctx, vlim, v, argv, actx.History.Now)
 		goneBy := actx.History.Now()
 		if state == procRunning {
 			saveVolume(actx, v)
@@ -1218,7 +1245,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		if state != procGone {
 			continue
 		}
-		status, ago, exitWall, why := readExitStatus(ctx, lim, v.Extra["exit_file"])
+		status, ago, exitWall, why := readExitStatus(ctx, vlim, v.Extra["exit_file"])
 		// This estimate comes from the wrapper's post-wait clock sample.
 		// It schedules the relaunch but cannot prove when the holder died.
 		now := actx.History.Now()
@@ -1232,7 +1259,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.lastExit = readIncarnationLastExit(ctx, lim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, holderSHA, registry)
+			r.lastExit = readIncarnationLastExit(ctx, vlim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, holderSHA, registry)
 			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
 				select {
 				case <-ctx.Done():
@@ -1241,7 +1268,7 @@ func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runne
 				}
 			}
 			stamp := func() { r.launchTS = actx.History.Now() }
-			r.out, r.res = e.launchHolder(ctx, lim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
+			r.out, r.res = e.launchHolder(ctx, vlim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
 			r.launched = true
 		}()
 	}

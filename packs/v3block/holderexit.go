@@ -61,7 +61,7 @@ func v3OpHolderExit(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		return nil, fmt.Errorf("v3_op_holder_exit: %w", err)
 	}
 	h := v.Hosts[v.Cur]
-	hnode := hostNode(node, h)
+	hnode := hostNode(actx, node, h)
 	pid, start, exitFile := v.PID, v.PIDStart, v.Extra["exit_file"]
 	res := map[string]any{"volume": name, "host": hostLabel(actx, v), "pid": pid, "start": start}
 	record := func(outcome string) (map[string]string, error) {

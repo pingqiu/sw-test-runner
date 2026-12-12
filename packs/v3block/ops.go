@@ -146,15 +146,49 @@ type vsHost struct {
 	Node string `json:"node,omitempty"`
 }
 
-// hostNode is node inside h's network namespace, when h lives in one: the
+// hostNode is the node host h is on (its slot's node with slot_nodes,
+// else node), inside h's network namespace when h lives in one: the
 // commands that address h's own endpoints (its status and NVMe listeners,
-// its listener table, its launch) must not cross the namespace's link.
-func hostNode(node runner, h vsHost) runner {
+// its listener table, its launch) run on h's host and must not cross the
+// namespace's link.
+func hostNode(actx *tr.ActionContext, node runner, h vsHost) runner {
+	return inHostNetns(slotRunner(actx, node, h), h)
+}
+
+// inHostNetns is node inside h's namespace, if h has one: node is already
+// h's node.
+func inHostNetns(node runner, h vsHost) runner {
 	n, err := declared.InNetns(node, h.Netns)
 	if err != nil {
 		return node // a name v3_op_spec refused; never reached
 	}
 	return n
+}
+
+// slotRunner is the node host h is on: its slot's node (vsHost.Node, a
+// two-node spec), else node. A slot node the scenario cannot give answers
+// every command with that error, so a read never falls back to another
+// host's processes.
+func slotRunner(actx *tr.ActionContext, node runner, h vsHost) runner {
+	if h.Node == "" {
+		return node
+	}
+	n, err := opNode(actx, h.Node)
+	if err != nil {
+		return refusingRunner{fmt.Errorf("slot node %q: %w", h.Node, err)}
+	}
+	return n
+}
+
+// refusingRunner answers every command with err.
+type refusingRunner struct{ err error }
+
+func (r refusingRunner) Run(context.Context, string) (string, string, int, error) {
+	return "", "", 0, r.err
+}
+
+func (r refusingRunner) RunRoot(context.Context, string) (string, string, int, error) {
+	return "", "", 0, r.err
 }
 
 // cutSpecVar is set by v3_op_spec when it placed host 0 in a namespace:
@@ -746,8 +780,10 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 	// A host in a namespace: its listeners, its launch and its status inside
 	// it; the guest (the scan, the connect, the device) stays in the root
 	// namespace and dials the host's NVMe address through the veth.
+	// node is h's node already (supervise passes the holder's own, under its
+	// session limit).
 	guest := node
-	node = hostNode(node, h)
+	node = inHostNetns(node, h)
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {
