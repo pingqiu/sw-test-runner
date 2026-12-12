@@ -27,7 +27,7 @@ phases:
           bash "$G" acct '{"scenario":"cold_boot","rep":{{ rep }},"at":"before"}'
           bash "$G" mark '{"scenario":"cold_boot","rep":{{ rep }},"at":"request"}'
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: "{{ vol }}"}
-      - {action: v3_op_attach, node: host, volume: "{{ vol , durable_blocks: "{{ durable_blocks }}"}}"}
+      - {action: v3_op_attach, node: host, volume: "{{ vol }}", durable_blocks: "{{ durable_blocks }}"}
       - action: exec
         node: host
         timeout: 5m

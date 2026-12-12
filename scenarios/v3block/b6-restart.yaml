@@ -15,8 +15,7 @@
 # The spec declares ten ports per volume from base_port for every name; only
 # the serving volumes' ports are bound (12210.. for 5 serving from 12200).
 #
-# One host, run as root (kernel NVMe/TCP, mount), launched inside
-# systemd-run --scope -p Delegate=yes (v3_cgroup_start).
+# One host, run as root (kernel NVMe/TCP, mount).
 #
 #   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
 #     -env runner_src=$PWD -env runner_head=<40hex> -env store_ip=H3 -env names=300 \
@@ -57,11 +56,8 @@ topology:
       is_local: true
 
 phases:
-  - name: cgroup
-    actions:
-      - action: v3_cgroup_start
-        node: host
-        save_as: cgroup_dir
+  # No cgroup subtree here: the runner refuses the volume set's actions in a cgroup run (their holders,
+  # started with setsid &, outlive the call); the rows carry "cg": null.
   - name: build
     actions:
       - action: exec

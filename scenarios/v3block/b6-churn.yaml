@@ -12,8 +12,7 @@
 # prefix, and mounts left. Not a continuous loop (labelled "batched"): the
 # runner's set actions take every volume through each stage together.
 #
-# One host, run as root (kernel NVMe/TCP, mount, nft), launched inside
-# systemd-run --scope -p Delegate=yes. SeaweedFS on its own host (b6-store.sh).
+# One host, run as root (kernel NVMe/TCP, mount, nft). SeaweedFS on its own host (b6-store.sh).
 #
 #   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
 #     -env runner_src=$PWD -env runner_head=<40hex> -env weed=/path/weed -env store_ip=H3 \
@@ -50,11 +49,8 @@ topology:
       is_local: true
 
 phases:
-  - name: cgroup
-    actions:
-      - action: v3_cgroup_start
-        node: host
-        save_as: cgroup_dir
+  # No cgroup subtree here: the runner refuses the volume set's actions in a cgroup run (their holders,
+  # started with setsid &, outlive the call); the rows carry "cg": null.
   - name: build
     actions:
       - action: exec
