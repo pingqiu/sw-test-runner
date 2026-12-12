@@ -17,7 +17,7 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
@@ -27,7 +27,7 @@ phases:
           bash "$G" acct '{"scenario":"cold_boot","rep":{{ rep }},"at":"before"}'
           bash "$G" mark '{"scenario":"cold_boot","rep":{{ rep }},"at":"request"}'
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: "{{ vol }}"}
-      - {action: v3_op_attach, node: host, volume: "{{ vol }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ vol }}", durable_blocks: "{{ durable_blocks }}"}
       - action: exec
         node: host
         timeout: 5m
@@ -39,7 +39,7 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
@@ -54,7 +54,15 @@ phases:
           bash "$G" umount "$MNT"
           [ "$rc" -eq 0 ]
       - {action: v3_op_stop, node: host, volume: "{{ vol }}"}
-      - {action: v3_op_delete, node: host, volume: "{{ vol }}"}
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "{{ vol }}" 200)
+          printf '{"label":{"scenario":"delete","volume":"{{ vol }}"},"delete":%s}\n' "$d" >> "$ROWS"
       - {action: v3_op_release, node: host, volume: src, target_volume: "{{ vol }}"}
       - action: exec
         node: host
@@ -63,7 +71,7 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"

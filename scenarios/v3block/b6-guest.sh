@@ -27,6 +27,12 @@
 #                                       reports, every 2 s until the master accepts it (bounded
 #                                       BOUND s): the barrier the product imposes, not a sleep.
 #                                       JSON: accepted_ms (since this call), attempts, epoch
+#   b6-guest.sh delete CLI MASTER FILER CP VOL BOUND
+#                                       `ops chunk volume-delete` of VOL with ONE request id, rerun
+#                                       every 3 s until it answers "deleted" (bounded BOUND s): right
+#                                       after a stop the delete waits out the lease horizon, answering
+#                                       not_admitted (exit 1 before its reservation, exit 75 after);
+#                                       JSON: deleted_ms (since this call), attempts, last exit
 #   b6-guest.sh mark LABEL              append {"label":LABEL,"start_ms":now} to B6_ROWS: the
 #                                       request time, taken right before the operation
 #   b6-guest.sh acct LABEL [KEY JSON]   append {"label":LABEL,"mono_ms":now,"net":...,
@@ -154,12 +160,30 @@ PY
   t0=$(now); n=0
   while :; do
     n=$((n + 1))
-    if "$cli" ops workspace force-move --master "$master" --volume "$vol" --target-host "$host" --target-data "$data" \
-         --target-ctrl "$ctrl" --request-id "b6-fm-$vol" --confirm-forced "$vol@$epoch" --dry-run > /dev/null 2>&1; then
+    # the dry run exits 0 for either answer; its verdict is the printed line "forced move admitted"
+    # (or "forced move not admitted[: reason]")
+    out=$("$cli" ops workspace force-move --master "$master" --volume "$vol" --target-host "$host" --target-data "$data" \
+         --target-ctrl "$ctrl" --request-id "b6-fm-$vol" --confirm-forced "$vol@$epoch" --dry-run 2>/dev/null) || out=
+    if printf '%s\n' "$out" | grep -qE '^forced move admitted(:|$)'; then
       printf '{"accepted_ms":%s,"attempts":%s,"epoch":%s}\n' "$(( $(now) - t0 ))" "$n" "$epoch"; exit 0
     fi
     [ $(( $(now) - t0 )) -lt $(( bound * 1000 )) ] || die "the forced move's dry run was not accepted within ${bound}s ($n attempts)"
     sleep 2
+  done
+  ;;
+delete)
+  [ $# -eq 7 ] || die "usage: delete CLI MASTER FILER CP VOL BOUND"
+  cli=$2 master=$3 filer=$4 cp=$5 vol=$6 bound=$7
+  t0=$(now); n=0; rc=0
+  while :; do
+    n=$((n + 1)); rc=0
+    out=$("$cli" ops chunk volume-delete --volume "$vol" --chunk-filer "$filer" --master "$master" --chunk-path "$cp" \
+           --request-id "b6-del-$vol" 2>/dev/null) || rc=$?
+    case "$out" in *'"state":"deleted"'*)
+      printf '{"deleted_ms":%s,"attempts":%s,"exit":%s}\n' "$(( $(now) - t0 ))" "$n" "$rc"; exit 0 ;;
+    esac
+    [ $(( $(now) - t0 )) -lt $(( bound * 1000 )) ] || die "$vol not deleted within ${bound}s ($n attempts, last exit $rc): ${out:0:300}"
+    sleep 3
   done
   ;;
 mark)

@@ -15,8 +15,7 @@
 # The spec declares ten ports per volume from base_port for every name; only
 # the serving volumes' ports are bound (12210.. for 5 serving from 12200).
 #
-# One host, run as root (kernel NVMe/TCP, mount), launched inside
-# systemd-run --scope -p Delegate=yes (v3_cgroup_start).
+# One host, run as root (kernel NVMe/TCP, mount).
 #
 #   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
 #     -env runner_src=$PWD -env runner_head=<40hex> -env store_ip=H3 -env names=300 \
@@ -57,11 +56,8 @@ topology:
       is_local: true
 
 phases:
-  - name: cgroup
-    actions:
-      - action: v3_cgroup_start
-        node: host
-        save_as: cgroup_dir
+  # No cgroup subtree here: the runner refuses the volume set's actions in a cgroup run (their holders,
+  # started with setsid &, outlive the call); the rows carry "cg": null.
   - name: build
     actions:
       - action: exec
@@ -82,9 +78,7 @@ phases:
           [ "$S" -ge 1 ] && [ "$S" -lt "$N" ] || { echo "serving $S must be 1..names-1 (one more is the control): names $N" >&2; exit 2; }
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
           printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
-          mkdir -p "$WORK/src" "$WORK/runner"
-          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
-          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
+          # nothing is written here: WORK is created by the claim below, which refuses an existing one
       - action: exec
         node: host
         timeout: 30s
@@ -96,8 +90,15 @@ phases:
         node: host
         timeout: 30m
         env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
         cmd: |
           set -eu
+          mkdir -p "$WORK/src" "$WORK/runner"
+          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
+          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
           mkdir -p "$WORK/bin" "$WORK/log" "$WORK/ledgers" "$WORK/mnt"
           for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
           mkdir "$WORK/src/.runner-v3ctl"
@@ -253,7 +254,15 @@ phases:
         node: host
         path: "{{ work }}/b6-rows.jsonl"
         name: "b6-rows"
+      # the holders' logs only: the volume directory holds their durable roots (GBs)
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/volume-logs"
+          find "$WORK/vol" -maxdepth 1 -name '*.log' -exec cp -p {} "$WORK/volume-logs/" \;
       - action: collect_path
         node: host
-        path: "{{ work }}/vol"
+        path: "{{ work }}/volume-logs"
         name: "volume-logs"

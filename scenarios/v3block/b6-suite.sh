@@ -16,6 +16,8 @@
 #   STORE_IP       H3's LAN address; STORE_PORT_BASE (12000: master, +1 volume, +2 filer, +4 metrics, gRPC +10000)
 #   MIRROR COMMIT MODTAR   the workspace image's inputs on H1 (b6-lifecycle.yaml)
 #   RESTART_NAMES  "50 150 300 600 817";  STORM_COUNTS  "50 100 200 400 600 800 1000"
+#   STORM_MASTER_PORT  the storm's own blockmaster's port (inside the granted ports; storm.yaml's
+#                  default lies outside them)
 #   STORM_PORT_BASE STORM_PORT_MAX   the holders' port range for the storm (10 ports per volume); before
 #                  the first step the driver refuses to start the storm if any port of the range listens
 #                  or an Actions runner job (Runner.Worker) is active; a step whose holder could not bind
@@ -36,11 +38,14 @@ die() { echo "b6-suite: $*" >&2; exit 2; }
 # shellcheck disable=SC1090
 . "$1"
 for v in SWBLOCK RUNNER_SRC RUNNER_HEAD PRODUCT_SRC PRODUCT_HEAD WEED OUT WORK_ROOT H3_SSH H3_RUNNER H3_WEED H3_WORK \
-         STORE_IP STORE_PORT_BASE MIRROR COMMIT MODTAR RESTART_NAMES STORM_COUNTS STORM_PORT_BASE STORM_PORT_MAX; do
+         STORE_IP STORE_PORT_BASE MIRROR COMMIT MODTAR RESTART_NAMES STORM_COUNTS STORM_MASTER_PORT STORM_PORT_BASE STORM_PORT_MAX; do
   [ -n "${!v:-}" ] || die "$v is not set in $1"
 done
 [ -z "${B6_POWER_OFF_CMD:-}" ] || die "B6_POWER_OFF_CMD is for the RC run on separate hosts; v0 has no power-off step"
 mkdir -p "$OUT" || die "cannot create $OUT"
+# every run's work directory is created by its own claim (m0-own.sh: a plain mkdir, refused when the
+# parent is missing too), so the parent must exist first
+mkdir -p "$WORK_ROOT" || die "cannot create $WORK_ROOT"
 SUITE="$OUT/suite.jsonl"
 S="$RUNNER_SRC/scenarios/v3block"
 now() { date +%s; }
@@ -80,7 +85,9 @@ run churn 1200 b6-churn.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/
 end=$(( $(now) + 1680 ))
 for n in $RESTART_NAMES; do
   left=$(( end - $(now) )); [ "$left" -gt 60 ] || { printf '{"run":"restart-%s","skipped":"cap"}\n' "$n" >> "$SUITE"; continue; }
-  run "restart-$n" "$left" b6-restart.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/b6-restart-$n" -env "names=$n" || true
+  # three restarts need ~2.5 min of guest writes; a shorter window fits every name count into the cap
+  run "restart-$n" "$left" b6-restart.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/b6-restart-$n" -env "names=$n" \
+    -env guest_seconds=240 -env pause_seconds=15 || true
 done
 # 11: the boot storm, last, on its own blockmaster per step; stops at the first failing step or the cap
 listening_in() { # LO HI: the listening TCP ports in [LO, HI]
@@ -104,8 +111,15 @@ $storm_ok && for c in $STORM_COUNTS; do
   run "storm-$c" "$left" storm.yaml -env "product_src=$PRODUCT_SRC" -env "runner_src=$RUNNER_SRC" "${heads[@]}" \
     -env "weed=$WEED" -env store=remote -env "store_ip=$STORE_IP" -env "store_metrics=$METRICS" \
     -env "weed_filer_grpc_port=$FG" -env "work=$WORK_ROOT/b6-storm-$c" -env "count=$c" -env spares=2 \
+    -env "master_port=$STORM_MASTER_PORT" -env lock_dirs_test_only=false \
     -env base_port="$STORM_PORT_BASE" -env idle_seconds=60 -env storm_seconds=120 -env step_seconds=180 \
     -env restore_every_seconds=60 -env master_restart_seconds=900 && continue
+  # The step ran end to end when its own judge wrote storm-check.json: a budget verdict there is v0 data
+  # (no pass bar), recorded, and the stepping goes on. Anything short of that ends the storm.
+  if [ -s "$WORK_ROOT/b6-storm-$c/storm-check.json" ]; then
+    printf '{"run":"storm-%s","note":"judged: storm_check budget verdict recorded as data (v0 has no pass bar)"}\n' "$c" >> "$SUITE"
+    continue
+  fi
   if grep -q 'already listens' "$OUT/storm-$c.log" 2>/dev/null; then
     printf '{"run":"storm-%s","stopped":"port taken (another process bound a port of the range): not a product result"}\n' "$c" >> "$SUITE"
   fi

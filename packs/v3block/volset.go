@@ -187,10 +187,13 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		name := fmt.Sprintf("%sr%03d", prefix, i)
 		s.Spares = append(s.Spares, vsVolume{Name: name, NQN: nqn + name, Hosts: vsSpecHosts(base, count+i, name)})
 	}
-	cmd := fmt.Sprintf("mkdir -p %s %s && cat > %s <<'V3VS_SPEC_EOF'\n%sV3VS_SPEC_EOF\n",
-		shellQuote(s.Root), shellQuote(setDirOf(specPath)), shellQuote(specPath), vsClusterSpec(s))
-	if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
-		return nil, fmt.Errorf("v3_vs_spec: write %s: code=%d %s %v", specPath, code, stderr, err)
+	// The spec of several hundred volumes is larger than one shell argument:
+	// written in pieces (specWriteCmds, as v3_op_spec does), whole or not at all.
+	cmds := append([]string{fmt.Sprintf("mkdir -p %s", shellQuote(s.Root))}, specWriteCmds(specPath, vsClusterSpec(s))...)
+	for _, cmd := range cmds {
+		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
+			return nil, fmt.Errorf("v3_vs_spec: write %s: code=%d %s %v", specPath, code, stderr, err)
+		}
 	}
 	s.save(actx)
 	actx.Log("  v3_vs_spec: %d volumes, spec %s", count, specPath)

@@ -4,8 +4,8 @@
 #         pinned commit, a Go module cache and a SQLite database, snapshot ws0
 #   1     cold boot x5: restore ws0 -> attach -> mount -> git status
 #   2     warm boot x5: stop -> start on the same slot -> mount -> git status
-#   8     N = 10 restores of ws0 in parallel, all ready (labelled: N restores,
-#         not a fork)
+#   8     N = 4 restores of ws0 in parallel (the product's limit per snapshot),
+#         all ready (labelled: N restores, not a fork)
 #   9     suspend/resume x5: planned move slot 0 -> slot 1 -> git status
 #         (labelled: same-host slots)
 #   10    host failure x3: 20 saved + 5 unsaved rounds, holder SIGKILL, forced
@@ -47,8 +47,10 @@ env:
   lock_dirs_test_only: "false"
   nft_table: "b6acct"
   cgroup_dir: ""
-  # the image: 16 GiB
+  # the image: 16 GiB; every attach passes its geometry (size_bytes / 4096 blocks: a restore target has
+  # its source's size)
   size_bytes: "17179869184"
+  durable_blocks: "4194304"
   mirror: ""
   commit: ""
   modtar: ""
@@ -131,8 +133,8 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        # order matters: blockvolume:<i> names the holder of the i-th (f1 22, f2 23, f3 24)
-        volumes: "src wb c1 c2 c3 c4 c5 p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 mv1 mv2 mv3 mv4 mv5 f1 f2 f3"
+        # order matters: blockvolume:<i> names the holder of the i-th (f1 16, f2 17, f3 18)
+        volumes: "src wb c1 c2 c3 c4 c5 p01 p02 p03 p04 mv1 mv2 mv3 mv4 mv5 f1 f2 f3"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -175,7 +177,7 @@ phases:
   - name: image
     actions:
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_attach, node: host, volume: src}
+      - {action: v3_op_attach, node: host, volume: src, durable_blocks: "{{ durable_blocks }}"}
       - action: exec
         node: host
         timeout: 30m
@@ -211,7 +213,7 @@ phases:
   - name: warm-setup
     actions:
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: wb}
-      - {action: v3_op_attach, node: host, volume: wb}
+      - {action: v3_op_attach, node: host, volume: wb, durable_blocks: "{{ durable_blocks }}"}
   - {include: b6/rep-warm.yaml, include_params: {rep: "1"}}
   - {include: b6/rep-warm.yaml, include_params: {rep: "2"}}
   - {include: b6/rep-warm.yaml, include_params: {rep: "3"}}
@@ -220,10 +222,19 @@ phases:
   - name: warm-cleanup
     actions:
       - {action: v3_op_stop, node: host, volume: wb}
-      - {action: v3_op_delete, node: host, volume: wb}
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "wb" 200)
+          printf '{"label":{"scenario":"delete","volume":"wb"},"delete":%s}\n' "$d" >> "$ROWS"
       - {action: v3_op_release, node: host, volume: src, target_volume: wb}
 
-  # 8: N = 10 restores of ws0, in parallel (N restores, not a fork)
+  # 8: N = 4 restores of ws0, in parallel (N restores, not a fork). Four is the product's limit of restore
+  # targets per snapshot (layout MaxDependents = 4; 16 per HEAD), so a fifth is refused until one is released.
   - name: restores-before
     actions:
       - action: exec
@@ -233,15 +244,15 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
         env.B6_CGROUP: "{{ cgroup_dir }}"
         cmd: |
           set -eu
-          bash "$G" acct '{"scenario":"parallel_restores","n":10,"at":"before","note":"N restores, not a fork"}'
-          bash "$G" mark '{"scenario":"parallel_restores","n":10,"at":"request","note":"N restores, not a fork"}'
+          bash "$G" acct '{"scenario":"parallel_restores","n":4,"at":"before","note":"N restores, not a fork"}'
+          bash "$G" mark '{"scenario":"parallel_restores","n":4,"at":"request","note":"N restores, not a fork"}'
   - name: restores
     parallel: true
     actions:
@@ -249,25 +260,13 @@ phases:
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p02}
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p03}
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p04}
-      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p05}
-      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p06}
-      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p07}
-      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p08}
-      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p09}
-      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: p10}
   - name: restores-attach
     parallel: true
     actions:
-      - {action: v3_op_attach, node: host, volume: p01}
-      - {action: v3_op_attach, node: host, volume: p02}
-      - {action: v3_op_attach, node: host, volume: p03}
-      - {action: v3_op_attach, node: host, volume: p04}
-      - {action: v3_op_attach, node: host, volume: p05}
-      - {action: v3_op_attach, node: host, volume: p06}
-      - {action: v3_op_attach, node: host, volume: p07}
-      - {action: v3_op_attach, node: host, volume: p08}
-      - {action: v3_op_attach, node: host, volume: p09}
-      - {action: v3_op_attach, node: host, volume: p10}
+      - {action: v3_op_attach, node: host, volume: p01, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p02, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p03, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p04, durable_blocks: "{{ durable_blocks }}"}
   - name: restores-ready
     actions:
       - action: exec
@@ -281,7 +280,7 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
@@ -289,57 +288,71 @@ phases:
         cmd: |
           set -eu
           d=$(mktemp -d)
-          for v in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10; do
+          for v in p01 p02 p03 p04; do
             ( dev=$(bash "$G" dev "$NQNP$v") && bash "$G" ready "$dev" "$MNTP/$v" "$REPO" > "$d/$v.ready" ) &
           done
           wait
           # every volume's ready times, then the cost of N ready sandboxes, before any verify reads the images
           all="{"; sep=""
-          for v in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10; do
+          for v in p01 p02 p03 p04; do
             r=$(cat "$d/$v.ready" 2>/dev/null || true); all="$all$sep\"$v\":${r:-null}"; sep=","
           done
-          bash "$G" acct '{"scenario":"parallel_restores","n":10,"at":"all_ready","note":"N restores, not a fork"}' ready "$all}"
+          bash "$G" acct '{"scenario":"parallel_restores","n":4,"at":"all_ready","note":"N restores, not a fork"}' ready "$all}"
           fails=0; vall="{"; sep=""
-          for v in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10; do
+          for v in p01 p02 p03 p04; do
             ver=$(bash "$G" verify "$MNTP/$v" "$REPO" "$TREE") || fails=$((fails + 1))
             vall="$vall$sep\"$v\":${ver:-null}"; sep=","
             bash "$G" umount "$MNTP/$v" || fails=$((fails + 1))
           done
-          bash "$G" acct '{"scenario":"parallel_restores","n":10,"at":"full_read","note":"N restores, not a fork"}' verify "$vall}"
+          bash "$G" acct '{"scenario":"parallel_restores","n":4,"at":"full_read","note":"N restores, not a fork"}' verify "$vall}"
           rm -rf "$d"
-          [ "$fails" -eq 0 ] || { echo "$fails of the 10 restores did not verify or unmount" >&2; exit 1; }
+          [ "$fails" -eq 0 ] || { echo "$fails of the 4 restores did not verify or unmount" >&2; exit 1; }
   - name: restores-cleanup
     actions:
       - {action: v3_op_stop, node: host, volume: p01}
       - {action: v3_op_stop, node: host, volume: p02}
       - {action: v3_op_stop, node: host, volume: p03}
       - {action: v3_op_stop, node: host, volume: p04}
-      - {action: v3_op_stop, node: host, volume: p05}
-      - {action: v3_op_stop, node: host, volume: p06}
-      - {action: v3_op_stop, node: host, volume: p07}
-      - {action: v3_op_stop, node: host, volume: p08}
-      - {action: v3_op_stop, node: host, volume: p09}
-      - {action: v3_op_stop, node: host, volume: p10}
-      - {action: v3_op_delete, node: host, volume: p01}
-      - {action: v3_op_delete, node: host, volume: p02}
-      - {action: v3_op_delete, node: host, volume: p03}
-      - {action: v3_op_delete, node: host, volume: p04}
-      - {action: v3_op_delete, node: host, volume: p05}
-      - {action: v3_op_delete, node: host, volume: p06}
-      - {action: v3_op_delete, node: host, volume: p07}
-      - {action: v3_op_delete, node: host, volume: p08}
-      - {action: v3_op_delete, node: host, volume: p09}
-      - {action: v3_op_delete, node: host, volume: p10}
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p01" 200)
+          printf '{"label":{"scenario":"delete","volume":"p01"},"delete":%s}\n' "$d" >> "$ROWS"
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p02" 200)
+          printf '{"label":{"scenario":"delete","volume":"p02"},"delete":%s}\n' "$d" >> "$ROWS"
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p03" 200)
+          printf '{"label":{"scenario":"delete","volume":"p03"},"delete":%s}\n' "$d" >> "$ROWS"
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p04" 200)
+          printf '{"label":{"scenario":"delete","volume":"p04"},"delete":%s}\n' "$d" >> "$ROWS"
       - {action: v3_op_release, node: host, volume: src, target_volume: p01}
       - {action: v3_op_release, node: host, volume: src, target_volume: p02}
       - {action: v3_op_release, node: host, volume: src, target_volume: p03}
       - {action: v3_op_release, node: host, volume: src, target_volume: p04}
-      - {action: v3_op_release, node: host, volume: src, target_volume: p05}
-      - {action: v3_op_release, node: host, volume: src, target_volume: p06}
-      - {action: v3_op_release, node: host, volume: src, target_volume: p07}
-      - {action: v3_op_release, node: host, volume: src, target_volume: p08}
-      - {action: v3_op_release, node: host, volume: src, target_volume: p09}
-      - {action: v3_op_release, node: host, volume: src, target_volume: p10}
 
   # 9: suspend/resume by planned move, five repetitions (same-host slots)
   - {include: b6/rep-move.yaml, include_params: {rep: "1", vol: mv1}}
@@ -349,9 +362,9 @@ phases:
   - {include: b6/rep-move.yaml, include_params: {rep: "5", vol: mv5}}
 
   # 10: host failure, three repetitions (holder kill, no network cut, not a power-off; same-host slots)
-  - {include: b6/rep-fail.yaml, include_params: {rep: "1", vol: f1, idx: "22"}}
-  - {include: b6/rep-fail.yaml, include_params: {rep: "2", vol: f2, idx: "23"}}
-  - {include: b6/rep-fail.yaml, include_params: {rep: "3", vol: f3, idx: "24"}}
+  - {include: b6/rep-fail.yaml, include_params: {rep: "1", vol: f1, idx: "16"}}
+  - {include: b6/rep-fail.yaml, include_params: {rep: "2", vol: f2, idx: "17"}}
+  - {include: b6/rep-fail.yaml, include_params: {rep: "3", vol: f3, idx: "18"}}
 
   # Only what this run acquired.
   - name: teardown
@@ -397,7 +410,15 @@ phases:
         node: host
         path: "{{ work }}/log"
         name: "daemon-logs"
+      # the holders' logs only: the volume directory holds their durable roots (GBs)
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/volume-logs"
+          find "$WORK/vol" -maxdepth 1 -name '*.log' -exec cp -p {} "$WORK/volume-logs/" \;
       - action: collect_path
         node: host
-        path: "{{ work }}/vol"
+        path: "{{ work }}/volume-logs"
         name: "volume-logs"

@@ -125,7 +125,8 @@ def net_teardown(table):
     out["ok"]=True
     return out
 
-FSDU=re.compile(r"block:\s*(\d+)\s+byte:\s*(\d+)\s+(\S+)")
+# weed 4.53 prints "block:   0\tlogical size:  20136\t/path"; older builds "byte:" in its place
+FSDU=re.compile(r"block:\s*(\d+)\s+(?:logical size|byte):\s*(\d+)\s+(\S+)")
 
 def fsdu_total(text,path):
     """The block and byte counts fs.du prints for PATH (its total line)."""
@@ -137,23 +138,28 @@ def fsdu_total(text,path):
             hit=(int(m.group(1)),int(m.group(2)))
     return hit
 
-VOL=re.compile(r"\bid:(\d+)\b.*?\bsize:(\d+)\b")
+# weed 4.53: "volume Id:1, Size:1052807000, ..., DeletedByteCount:1052790945, ..." (older: "id:1 size:...")
+VOL=re.compile(r"\bid:(\d+)\b.*?\bsize:(\d+)\b",re.I)
+VOLDEL=re.compile(r"\bDeletedByteCount:(\d+)\b")
 
 def volume_sizes(text):
-    """volume id -> size from `volume.list` (each volume's line once; a
-    replicated volume is listed per server, so the largest replica counts)."""
+    """volume id -> (size, deleted bytes) from `volume.list` (each volume's
+    line once; a replicated volume is listed per server, so the largest
+    replica counts). Deleted bytes are 0 when the line has none."""
     out={}
     for line in text.splitlines():
         m=VOL.search(line)
         if m:
             i,n=int(m.group(1)),int(m.group(2))
-            out[i]=max(out.get(i,0),n)
+            dm=VOLDEL.search(line); dl=int(dm.group(1)) if dm else 0
+            if i not in out or n>out[i][0]:
+                out[i]=(n,dl)
     return out
 
 def store(root,weed=None,master=None,path=None):
     out={"root":root,"local_apparent_bytes":None,"local_allocated_bytes":None,"local_files":None,
          "seaweedfs_path":path,"seaweedfs_bytes":None,"seaweedfs_blocks":None,"seaweedfs_volume_bytes":None,
-         "seaweedfs_volumes":None,"why":{}}
+         "seaweedfs_volumes":None,"seaweedfs_deleted_bytes":None,"why":{}}
     try:
         if not os.path.isdir(root):
             raise OSError("not a directory")
@@ -191,7 +197,9 @@ def store(root,weed=None,master=None,path=None):
         if not vols:
             out["why"]["seaweedfs_volumes"]="volume.list gave no volume (exit %s): %s"%(code,(err or text or "").strip()[:300])
         else:
-            out["seaweedfs_volumes"]=len(vols); out["seaweedfs_volume_bytes"]=sum(vols.values())
+            out["seaweedfs_volumes"]=len(vols)
+            out["seaweedfs_volume_bytes"]=sum(v[0] for v in vols.values())
+            out["seaweedfs_deleted_bytes"]=sum(v[1] for v in vols.values())
     return out
 
 def cg_read(d):
