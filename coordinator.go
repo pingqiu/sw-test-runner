@@ -257,7 +257,7 @@ func (c *Coordinator) RunScenario(ctx context.Context, s *Scenario, registry *Re
 	for k, v := range s.Env {
 		globalVars[k] = v
 	}
-	clearRunReceipts(s, globalVars)
+	clearRunReceipts(globalVars)
 
 	// Build node→agent mapping.
 	nodeToAgent := c.buildNodeAgentMap(s)
@@ -735,7 +735,19 @@ func (c *Coordinator) sendPhaseRequest(ctx context.Context, agentName string, re
 		return nil, fmt.Errorf("agent %q not registered", agentName)
 	}
 
-	body, err := json.Marshal(req)
+	// Transfer established receipts separately from ordinary phase inputs.
+	// This is a copy: parallel dispatch shares the input map.
+	wire := *req
+	wire.GlobalVars = make(map[string]string, len(req.GlobalVars))
+	wire.RunReceipts = make(map[string]string)
+	for k, v := range req.GlobalVars {
+		if isRunReceipt(k) {
+			wire.RunReceipts[k] = v
+		} else {
+			wire.GlobalVars[k] = v
+		}
+	}
+	body, err := json.Marshal(&wire)
 	if err != nil {
 		return nil, fmt.Errorf("marshal phase request: %w", err)
 	}

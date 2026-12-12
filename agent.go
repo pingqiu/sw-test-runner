@@ -372,6 +372,12 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 	for k, v := range req.GlobalVars {
 		actx.Vars[k] = v
 	}
+	clearRunReceipts(actx.Vars)
+	for k, v := range req.RunReceipts {
+		if isRunReceipt(k) {
+			actx.Vars[k] = v
+		}
+	}
 
 	// Create infra.Node in native mode for local command execution.
 	nativeNode := &infra.Node{IsNative: true}

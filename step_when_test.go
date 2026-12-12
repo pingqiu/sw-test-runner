@@ -2,10 +2,73 @@ package testrunner
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRunReceiptConsumerCannotUseStartupValue(t *testing.T) {
+	const key = "__run_claim"
+	registry := NewRegistry()
+	registry.RegisterFunc("claim", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		return map[string]string{"value": "claimed"}, nil
+	})
+	registry.RegisterFunc("cleanup", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		return nil, nil
+	})
+	agent := NewAgent(AgentConfig{Registry: registry})
+	server := httptest.NewServer(http.HandlerFunc(agent.handlePhase))
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "http://")
+	for _, tc := range []struct {
+		name     string
+		producer bool
+		expected string
+		want     ResultStatus
+	}{
+		{"consumer-only", false, "claimed", StatusSkip},
+		{"missing-receipt-is-not-an-empty-receipt", false, "", StatusSkip},
+		{"successful-claim-in-earlier-phase", true, "claimed", StatusPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Scenario{
+				Name: "receipt",
+				Env:  map[string]string{key: "claimed"},
+				Topology: Topology{
+					Agents: map[string]string{"agent": addr},
+					Nodes:  map[string]NodeSpec{"node": {Host: "127.0.0.1", Agent: "agent"}},
+				},
+			}
+			if tc.producer {
+				s.Phases = append(s.Phases, Phase{Name: "claim", Actions: []Action{{Action: "claim", Node: "node", SaveAs: key}}})
+			}
+			s.Phases = append(s.Phases, Phase{Name: "cleanup", Always: true, Actions: []Action{{
+				Action: "cleanup", Node: "node", When: &StepWhen{Var: key, Equals: tc.expected},
+			}}})
+			local := NewEngine(registry, nil).Run(t.Context(), s, &ActionContext{
+				Vars: map[string]string{key: "claimed"}, Log: func(string, ...interface{}) {},
+			})
+			coord := NewCoordinator(CoordinatorConfig{})
+			coord.RegisterAgent("agent", addr)
+			dispatched := coord.RunScenario(t.Context(), s, registry)
+			for kind, got := range map[string]*ScenarioResult{"local": local, "dispatched": dispatched} {
+				if got.Status != StatusPass || got.Phases[len(got.Phases)-1].Actions[0].Status != tc.want {
+					t.Errorf("%s: want cleanup %s: %+v", kind, tc.want, got)
+				}
+			}
+			if !tc.producer {
+				phase := agent.executePhase(t.Context(), &PhaseRequest{
+					Actions: s.Phases[0].Actions, GlobalVars: map[string]string{key: "claimed"},
+				})
+				if len(phase.Results) != 1 || phase.Results[0].Status != StatusSkip {
+					t.Errorf("agent ordinary inputs supplied a receipt: %+v", phase)
+				}
+			}
+		})
+	}
+}
 
 const whenScenario = `name: when
 env:

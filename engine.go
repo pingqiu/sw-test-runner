@@ -17,14 +17,12 @@ import (
 
 var varPattern = regexp.MustCompile(`\{\{\s*(\w+)\s*\}\}`)
 
-// A save_as starting with __run_ is a receipt from this run's action, not an
-// input. Clear caller and previous-run values before any action or cleanup.
-func clearRunReceipts(s *Scenario, vars map[string]string) {
-	for _, phase := range s.Phases {
-		for _, action := range phase.Actions {
-			if isRunReceipt(action.SaveAs) {
-				delete(vars, action.SaveAs)
-			}
+// The entire __run_ namespace is reserved for successful current-run
+// save_as receipts, including names a scenario consumes but never produces.
+func clearRunReceipts(vars map[string]string) {
+	for name := range vars {
+		if isRunReceipt(name) {
+			delete(vars, name)
 		}
 	}
 }
@@ -32,7 +30,11 @@ func clearRunReceipts(s *Scenario, vars map[string]string) {
 func isRunReceipt(name string) bool { return strings.HasPrefix(name, "__run_") }
 
 func skipForRunReceipt(act Action, vars map[string]string) bool {
-	return act.When != nil && isRunReceipt(act.When.Var) && !act.When.Holds(vars[act.When.Var])
+	if act.When == nil || !isRunReceipt(act.When.Var) {
+		return false
+	}
+	value, present := vars[act.When.Var]
+	return !present || !act.When.Holds(value)
 }
 
 // Engine executes a Scenario using the given Registry.
@@ -105,7 +107,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			actx.Vars[k] = v
 		}
 	}
-	clearRunReceipts(s, actx.Vars)
+	clearRunReceipts(actx.Vars)
 
 	// Allocate a unique per-run temp directory (T6).
 	if actx.TempRoot == "" {
@@ -160,7 +162,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			// Collect numeric save_as values for aggregation.
 			if iterValues != nil {
 				for _, act := range phase.Actions {
-					if act.SaveAs != "" {
+					if act.SaveAs != "" && !isRunReceipt(act.SaveAs) {
 						if v, ok := actx.Vars[act.SaveAs]; ok {
 							if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
 								iterValues[act.SaveAs] = append(iterValues[act.SaveAs], f)
@@ -474,7 +476,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// A step whose condition does not hold is skipped, and recorded so.
 	if w := act.When; w != nil {
 		got := resolveAction(Action{Params: map[string]string{"v": "{{ " + w.Var + " }}"}}, actx.Vars).Params["v"]
-		if !w.Holds(got) {
+		if skipForRunReceipt(act, actx.Vars) || !w.Holds(got) {
 			if actx.History != nil {
 				res := map[string]any{"action": act.Action, "when_var": w.Var, "when_equals": w.Equals, "value": got}
 				if w.In != nil {
