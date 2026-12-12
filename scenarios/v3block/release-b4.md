@@ -64,8 +64,8 @@ the actual records and open operations at the cutoff. A failed checkpoint
 is visible in the action result while the workload continues. Only the
 terminal judge, after the run ends, produces a verdict.
 
-The 72-hour card treats short-outage MO coverage as not applicable to its
-817-name profile. The 10-second bound and the fault settings stay intact.
-The terminal judge currently still requires MO. The B2 fail-closed and
-recovery checker and its preflight witness need to be named and wired in
-before the evidence card can use that treatment.
+Both runs use the same terminal judging policy, including MO's 10-second
+bound. The 72-hour profile keeps all 817 declared names and the existing
+fault settings. Before starting it, review the B6 scenario 13 restart
+measurements from SIGTERM at 50 through 817 names. Raise a restart over
+10 seconds at 817 names as a possible #13458 regression before launch.

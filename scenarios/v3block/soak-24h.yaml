@@ -167,9 +167,8 @@ env:
   # the cluster spec declares them after the pool, and the generator takes
   # the next one whenever a name leaves the run for good (deleted, reserved,
   # bound or unknown), so 32 names stay in play. The declared set stays at
-  # 151 (the pool, 117 spares, sv, ld): a blockmaster restart reads every
-  # declared volume before it serves, about 34 ms each (999: about 35 s),
-  # so 151 take about 5 s, within the CLI's 10 s default. The sampler's
+  # 151 (the pool, 117 spares, sv, ld). With #13458, a blockmaster restart
+  # reads unchanged catalog records without rewriting them. The sampler's
   # list is the pool, the session's volume and the steady load's, and it
   # follows each pool slot's current occupant by the generator's gen_slot
   # records: a sweep samples 34 volumes and their holders.

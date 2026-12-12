@@ -92,6 +92,7 @@ class B4(unittest.TestCase):
         self.assertGreaterEqual(plan["gen_ops"], 4470*72)
         self.assertEqual(plan["gen_spares"], 783)
         self.assertIn('gen_seed: "2"', rendered)
+        self.assertIn('checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"', rendered)
         self.assertIn("timeout: 76h", rendered)
         self.assertIn("timeout: 26h\n        ignore_error: true", rendered)
         self.assertIn("soak-24h-prefix.jsonl", rendered)
