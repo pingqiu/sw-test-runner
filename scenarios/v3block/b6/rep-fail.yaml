@@ -63,12 +63,15 @@ phases:
           bash "$G" acct '{"scenario":"host_failure","rep":{{ rep }},"at":"before","placement":"same-host slots","fault":"holder kill, no network cut, not a power-off"}'
           bash "$G" mark '{"scenario":"host_failure","rep":{{ rep }},"at":"request","placement":"same-host slots","fault":"holder kill, no network cut, not a power-off"}'
       - {action: v3_op_kill, node: host, process: "blockvolume:{{ idx }}"}
+      # the guest drops the dead path first: with the controller deleted its pending I/O fails at once,
+      # where a lazy umount of the still-connected device hung in its stat of the mount (dry run, 2 min);
+      # then the lazy umount, without canonicalizing the path (-c: no stat of the dead mount)
+      - {action: v3_op_guest_disconnect, node: host, volume: "{{ vol }}"}
       - action: exec
         node: host
         timeout: 2m
         env.MNT: "{{ work }}/mnt/{{ vol }}"
-        cmd: umount -l "$MNT"
-      - {action: v3_op_guest_disconnect, node: host, volume: "{{ vol }}"}
+        cmd: umount -l -c "$MNT"
       # right after the kill the dry run is refused (the barrier); then it is polled until the master
       # accepts it (recorded: the barrier the product imposes), then the move (slot 1)
       - {action: v3_op_force_move, node: host, volume: "{{ vol }}", dry_run: "true", expect: refused}
