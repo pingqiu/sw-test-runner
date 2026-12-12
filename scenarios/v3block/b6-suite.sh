@@ -43,6 +43,9 @@ for v in SWBLOCK RUNNER_SRC RUNNER_HEAD PRODUCT_SRC PRODUCT_HEAD WEED OUT WORK_R
 done
 [ -z "${B6_POWER_OFF_CMD:-}" ] || die "B6_POWER_OFF_CMD is for the RC run on separate hosts; v0 has no power-off step"
 mkdir -p "$OUT" || die "cannot create $OUT"
+# every run's work directory is created by its own claim (m0-own.sh: a plain mkdir, refused when the
+# parent is missing too), so the parent must exist first
+mkdir -p "$WORK_ROOT" || die "cannot create $WORK_ROOT"
 SUITE="$OUT/suite.jsonl"
 S="$RUNNER_SRC/scenarios/v3block"
 now() { date +%s; }
@@ -106,7 +109,7 @@ $storm_ok && for c in $STORM_COUNTS; do
   run "storm-$c" "$left" storm.yaml -env "product_src=$PRODUCT_SRC" -env "runner_src=$RUNNER_SRC" "${heads[@]}" \
     -env "weed=$WEED" -env store=remote -env "store_ip=$STORE_IP" -env "store_metrics=$METRICS" \
     -env "weed_filer_grpc_port=$FG" -env "work=$WORK_ROOT/b6-storm-$c" -env "count=$c" -env spares=2 \
-    -env "master_port=$STORM_MASTER_PORT" \
+    -env "master_port=$STORM_MASTER_PORT" -env lock_dirs_test_only=false \
     -env base_port="$STORM_PORT_BASE" -env idle_seconds=60 -env storm_seconds=120 -env step_seconds=180 \
     -env restore_every_seconds=60 -env master_restart_seconds=900 && continue
   if grep -q 'already listens' "$OUT/storm-$c.log" 2>/dev/null; then
