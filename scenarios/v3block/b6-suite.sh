@@ -112,6 +112,12 @@ $storm_ok && for c in $STORM_COUNTS; do
     -env "master_port=$STORM_MASTER_PORT" -env lock_dirs_test_only=false \
     -env base_port="$STORM_PORT_BASE" -env idle_seconds=60 -env storm_seconds=120 -env step_seconds=180 \
     -env restore_every_seconds=60 -env master_restart_seconds=900 && continue
+  # The step ran end to end when its own judge wrote storm-check.json: a budget verdict there is v0 data
+  # (no pass bar), recorded, and the stepping goes on. Anything short of that ends the storm.
+  if [ -s "$WORK_ROOT/b6-storm-$c/storm-check.json" ]; then
+    printf '{"run":"storm-%s","note":"judged: storm_check budget verdict recorded as data (v0 has no pass bar)"}\n' "$c" >> "$SUITE"
+    continue
+  fi
   if grep -q 'already listens' "$OUT/storm-$c.log" 2>/dev/null; then
     printf '{"run":"storm-%s","stopped":"port taken (another process bound a port of the range): not a product result"}\n' "$c" >> "$SUITE"
   fi
