@@ -37,77 +37,77 @@ phases:
   - include: ../templates/release-b4-fixture.yaml
   - name: create
     actions:
-      - {action: v3_op_create, node: host, volume: v01, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v02, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v03, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v04, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v05, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v06, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v07, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v08, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v09, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v10, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v11, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v12, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v13, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v14, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v15, expect: ok, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_create, node: host, volume: v16, expect: ok, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v01, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v02, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v03, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v04, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v05, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v06, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v07, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v08, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v09, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v10, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v11, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v12, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v13, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v14, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v15, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_create, node: host, volume: v16, size_bytes: "{{ size_bytes }}"}
   - name: attach
     actions:
-      - {action: v3_op_attach, node: host, volume: v01, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v02, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v03, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v04, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v05, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v06, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v07, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v08, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v09, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v10, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v11, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v12, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v13, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v14, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v15, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_attach, node: host, volume: v16, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v01, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v02, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v03, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v04, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v05, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v06, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v07, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v08, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v09, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v10, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v11, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v12, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v13, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v14, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v15, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v16, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
   - name: concurrent-holders
     actions:
       - {action: v3_op_healthy, node: host, look: single}
   - name: snapshot
     actions:
-      - {action: v3_op_write, node: host, volume: v01, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v01, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v02, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v02, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v03, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v03, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v04, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v04, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v05, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v05, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v06, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v06, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v07, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v07, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v08, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v08, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v09, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v09, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v10, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v10, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v11, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v11, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v12, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v12, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v13, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v13, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v14, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v14, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v15, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v15, expect: ok, name: s0}
-      - {action: v3_op_write, node: host, volume: v16, lbas: "0", round: density, expect: ok}
-      - {action: v3_op_snapshot, node: host, volume: v16, expect: ok, name: s0}
+      - {action: v3_op_write, node: host, volume: v01, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v01, name: s0}
+      - {action: v3_op_write, node: host, volume: v02, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v02, name: s0}
+      - {action: v3_op_write, node: host, volume: v03, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v03, name: s0}
+      - {action: v3_op_write, node: host, volume: v04, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v04, name: s0}
+      - {action: v3_op_write, node: host, volume: v05, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v05, name: s0}
+      - {action: v3_op_write, node: host, volume: v06, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v06, name: s0}
+      - {action: v3_op_write, node: host, volume: v07, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v07, name: s0}
+      - {action: v3_op_write, node: host, volume: v08, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v08, name: s0}
+      - {action: v3_op_write, node: host, volume: v09, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v09, name: s0}
+      - {action: v3_op_write, node: host, volume: v10, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v10, name: s0}
+      - {action: v3_op_write, node: host, volume: v11, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v11, name: s0}
+      - {action: v3_op_write, node: host, volume: v12, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v12, name: s0}
+      - {action: v3_op_write, node: host, volume: v13, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v13, name: s0}
+      - {action: v3_op_write, node: host, volume: v14, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v14, name: s0}
+      - {action: v3_op_write, node: host, volume: v15, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v15, name: s0}
+      - {action: v3_op_write, node: host, volume: v16, lbas: "0", round: density}
+      - {action: v3_op_snapshot, node: host, volume: v16, name: s0}
   - include: ../templates/release-b4-teardown.yaml
   - name: numbers
     always: true
