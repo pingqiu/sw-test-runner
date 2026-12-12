@@ -26,6 +26,7 @@ phases:
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
         cmd: |
           set -eu
           dev=$(bash "$G" dev "$NQN")
@@ -51,6 +52,7 @@ phases:
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
         cmd: |
           set -eu
           dev=$(bash "$G" dev "$NQN")

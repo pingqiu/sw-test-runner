@@ -20,12 +20,21 @@
 #                                       under MNT (sorted; lost+found and every .git/index
 #                                       excluded: git status may rewrite the index, and its
 #                                       exit plus fsck --full cover the repository)
+#   b6-guest.sh barrier CLI MASTER SPEC VOL BOUND
+#                                       poll `ops workspace force-move --dry-run` of VOL to its
+#                                       second host (the node entry after its placement in the
+#                                       cluster spec SPEC), at the epoch `ops workspace show`
+#                                       reports, every 2 s until the master accepts it (bounded
+#                                       BOUND s): the barrier the product imposes, not a sleep.
+#                                       JSON: accepted_ms (since this call), attempts, epoch
 #   b6-guest.sh mark LABEL              append {"label":LABEL,"start_ms":now} to B6_ROWS: the
 #                                       request time, taken right before the operation
 #   b6-guest.sh acct LABEL [KEY JSON]   append {"label":LABEL,"mono_ms":now,"net":...,
 #                                       "store":...} to B6_ROWS (and KEY: JSON when given), from
 #                                       b6_account.py (B6_ACC) net-read B6_TABLE and store
-#                                       B6_ROOT B6_WEED B6_WMASTER B6_CP (local and SeaweedFS)
+#                                       B6_ROOT B6_WEED B6_WMASTER B6_CP (local and SeaweedFS),
+#                                       and "cg": cgroup B6_CGROUP (CPU and memory of the run's
+#                                       cgroup subtree and its leaves) when B6_CGROUP is set
 #   b6-guest.sh verify MNT REPO TREE    git fsck --full of MNT/REPO and the tree hash of MNT
 #                                       compared with TREE; JSON: fsck exit, tree, match
 set -euo pipefail
@@ -123,6 +132,36 @@ verify)
   printf '{"fsck_exit":%s,"tree":"%s","match":%s}\n' "$rc" "$got" "$m"
   [ "$rc" -eq 0 ] && [ "$m" = true ]
   ;;
+barrier)
+  [ $# -eq 6 ] || die "usage: barrier CLI MASTER SPEC VOL BOUND"
+  cli=$2 master=$3 spec=$4 vol=$5 bound=$6
+  read -r host data ctrl < <(python3 -I - "$spec" "$vol" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read(); vol = sys.argv[2]
+nodes = re.findall(r"- server_id: (\S+)\n\s+data_addr: (\S+)\n\s+ctrl_addr: (\S+)", text)
+m = re.search(r"- id: %s\n(?:.*\n)*?\s+- server_id: (\S+)" % re.escape(vol), text)
+if not m:
+    sys.exit("no placement for %s in %s" % (vol, sys.argv[1]))
+ids = [n[0] for n in nodes]
+i = ids.index(m.group(1))
+if i + 1 >= len(nodes):
+    sys.exit("no second host after %s" % m.group(1))
+print(*nodes[i + 1])
+PY
+  ) || die "no second host of $vol in $spec"
+  epoch=$("$cli" ops workspace show --master "$master" --volume "$vol" 2>/dev/null | sed -nE 's/^epoch: *([0-9]+).*/\1/p' | head -1)
+  [ -n "$epoch" ] || die "no epoch for $vol"
+  t0=$(now); n=0
+  while :; do
+    n=$((n + 1))
+    if "$cli" ops workspace force-move --master "$master" --volume "$vol" --target-host "$host" --target-data "$data" \
+         --target-ctrl "$ctrl" --request-id "b6-fm-$vol" --confirm-forced "$vol@$epoch" --dry-run > /dev/null 2>&1; then
+      printf '{"accepted_ms":%s,"attempts":%s,"epoch":%s}\n' "$(( $(now) - t0 ))" "$n" "$epoch"; exit 0
+    fi
+    [ $(( $(now) - t0 )) -lt $(( bound * 1000 )) ] || die "the forced move's dry run was not accepted within ${bound}s ($n attempts)"
+    sleep 2
+  done
+  ;;
 mark)
   [ $# -eq 2 ] || die "usage: mark LABEL"
   need_env B6_ROWS
@@ -137,10 +176,12 @@ acct)
   case "$t" in ''|*[!0-9]*) die "no monotonic time: '$t'" ;; esac
   net=$(python3 -I "$B6_ACC" net-read "$B6_TABLE")
   st=$(python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP")
+  cg=null
+  if [ -n "${B6_CGROUP:-}" ]; then cg=$(python3 -I "$B6_ACC" cgroup "$B6_CGROUP"); fi
   if [ $# -eq 4 ]; then
-    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"%s":%s}\n' "$2" "$t" "$net" "$st" "$3" "$4" >> "$B6_ROWS"
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"cg":%s,"%s":%s}\n' "$2" "$t" "$net" "$st" "$cg" "$3" "$4" >> "$B6_ROWS"
   else
-    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s}\n' "$2" "$t" "$net" "$st" >> "$B6_ROWS"
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"cg":%s}\n' "$2" "$t" "$net" "$st" "$cg" >> "$B6_ROWS"
   fi
   ;;
 *)

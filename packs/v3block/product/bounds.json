@@ -5653,5 +5653,250 @@
     "id": "test_b6_account.py: timeout= p = subprocess.run([sys.executable, SCRIPT] + args, capture_output=True, text=True, env=env, timeout=60)",
     "value": "60s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: poll for _ in $(seq 1 600); do [ -e \"/proc/$pid\" ] || break; sleep 0.1; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified [ -n \"${left// /}\" ] && sleep 0.2",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified deadline=$((t0 + 180000))",
+    "value": "0,180000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env guest_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env pause_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: restarts[1] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: timeout",
+    "value": "90m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: accounting[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: accounting[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[3] exec cmd unclassified ls \"$MNTP\" | xargs -r -P \"$P\" -I{} sh -c 'dd if=/dev/urandom of=\"$0/{}/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none' \"$MNTP\" \"$MIB\"",
+    "value": "0,6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd poll for _ in $(seq 1 100); do",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd unclassified case \"$out\" in *'\"state\":\"deleted\"'*) echo $(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); return ;; esac",
+    "value": "3,1000,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd unclassified sleep 3",
+    "value": "3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd unclassified t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')",
+    "value": "0,3,1000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd poll for _ in $(seq 1 180); do",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified if [ \"$cur\" -le \"$base\" ]; then ms=$(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); break; fi",
+    "value": "3,1000,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified sleep 5",
+    "value": "5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')",
+    "value": "0,3,1000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec timeout",
+    "value": "16m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[9] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: timeout",
+    "value": "60m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -s INT -k 660 \"$cap\" \"$SWBLOCK\" run -results-dir \"$OUT/$name\" \"$@\" \"$S/$scen\" > \"$OUT/$name.log\" 2>&1 || rc=$?",
+    "value": "660,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-baseline.sh: unclassified dd if=/dev/urandom of=\"$mnt/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none",
+    "value": "6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -k 60 \"$cap\" bash \"$B\" \"$@\" > \"$OUT/baseline-$name.log\" 2>&1 || rc=$?",
+    "value": "60,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 2",
+    "value": "2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: volumes[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
   }
 ]

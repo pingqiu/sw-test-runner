@@ -23,6 +23,12 @@ import json,os,re,shlex,subprocess,sys
 #                           sizes `volume.list` reports (what the store holds,
 #                           overwritten and deleted needles included until a
 #                           vacuum), beside fs.du's logical size.
+#   cgroup DIR              the run's cgroup v2 subtree (v3_cgroup_start's value):
+#                           cpu.stat usage/user/system usec, memory.current and
+#                           memory.peak of DIR and of each cgroup below it (two
+#                           levels): cumulative over every process that ran in it,
+#                           so a row's delta is the step's CPU even across holder
+#                           restarts. memory.peak is since the cgroup's creation.
 #
 # Test seams: B6_NFT (the nft command), B6_WEED_TIMEOUT.
 NFT=os.environ.get("B6_NFT","nft").split()
@@ -188,6 +194,42 @@ def store(root,weed=None,master=None,path=None):
             out["seaweedfs_volumes"]=len(vols); out["seaweedfs_volume_bytes"]=sum(vols.values())
     return out
 
+def cg_read(d):
+    one={"usage_usec":None,"user_usec":None,"system_usec":None,"memory_current":None,"memory_peak":None}
+    why=[]
+    try:
+        for line in open(os.path.join(d,"cpu.stat")):
+            k,_,v=line.partition(" ")
+            if k in ("usage_usec","user_usec","system_usec"):
+                one[k]=int(v)
+    except (OSError,ValueError) as e:
+        why.append("cpu.stat: %s"%e)
+    for f,k in (("memory.current","memory_current"),("memory.peak","memory_peak")):
+        try:
+            one[k]=int(open(os.path.join(d,f)).read().strip())
+        except (OSError,ValueError) as e:
+            why.append("%s: %s"%(f,e))
+    if why:
+        one["why"]="; ".join(why)
+    return one
+
+def cgroup(d):
+    out={"dir":d,"total":None,"children":{},"why":"",
+         "memory_peak_scope":"since the cgroup's creation: the run's peak so far, not one scenario's"}
+    if not os.path.isdir(d):
+        out["why"]="not a directory: %s"%d; return out
+    out["total"]=cg_read(d)
+    for depth1 in sorted(os.listdir(d)):
+        p1=os.path.join(d,depth1)
+        if not os.path.isdir(p1):
+            continue
+        out["children"][depth1]=cg_read(p1)
+        for depth2 in sorted(os.listdir(p1)):
+            p2=os.path.join(p1,depth2)
+            if os.path.isdir(p2):
+                out["children"][depth1+"/"+depth2]=cg_read(p2)
+    return out
+
 def main(a):
     if not a:
         return {"why":"usage: net-setup|net-read|net-teardown|store"}
@@ -196,6 +238,7 @@ def main(a):
     if cmd=="net-read" and len(a)==2: return net_read(a[1])
     if cmd=="net-teardown" and len(a)==2: return net_teardown(a[1])
     if cmd=="store" and len(a) in (2,5): return store(*a[1:])
+    if cmd=="cgroup" and len(a)==2: return cgroup(a[1])
     return {"why":"bad arguments: %r"%a}
 
 if __name__=="__main__":
