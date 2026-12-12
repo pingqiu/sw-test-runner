@@ -177,8 +177,7 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	s.HolderExtraArgs = extra
 	nqn := optionalParam(act, "nqn_prefix")
 	if nqn == "" {
-		sum := sha256.Sum256([]byte(s.Root))
-		nqn = "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
+		nqn = vsControllerPrefix(s.Root)
 	}
 	for i := 1; i <= count; i++ {
 		name := fmt.Sprintf("%s%03d", prefix, i)
@@ -1283,30 +1282,102 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	// Independently enumerate the whole run, including daemons whose launch
 	// reply was lost before their PID reached the state. Residue is never PASS.
-	sum := sha256.Sum256([]byte(s.Root))
-	prefix := "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
-	stdout, stderr, code, sweepErr := node.RunRoot(ctx, fmt.Sprintf("python3 -I -c %s %s %s", shellQuote(hostAbsenceSweep), shellQuote(s.Bin+"/blockvolume"), shellQuote(prefix)))
+	prefix := vsControllerPrefix(s.Root)
+	cmd := fmt.Sprintf("python3 -I -c %s %s %s", shellQuote(hostAbsenceSweep), shellQuote(s.Bin+"/blockvolume"), shellQuote(prefix))
+	disconnect := optionalParam(act, "disconnect_run_controllers") == "true"
+	if disconnect {
+		cmd += " disconnect"
+	}
+	stdout, stderr, code, sweepErr := node.RunRoot(ctx, cmd)
+	if disconnect {
+		actx.Log("  v3_vs_stop: run controller census %s", strings.TrimSpace(stdout))
+	}
 	if sweepErr != nil || code != 0 {
 		outs = append(outs, outcome{Volume: "run-sweep", Result: "unknown", Detail: fmt.Sprintf("residue or absence unreadable: %s %s %v", setFirstLine(stdout), setFirstLine(stderr), sweepErr)})
 	}
 	return report(actx, act, "v3_vs_stop", outs)
 }
 
+func vsControllerPrefix(root string) string {
+	sum := sha256.Sum256([]byte(root))
+	return "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
+}
+
 // This sweep is independent of recorded PIDs and per-volume connection state.
-const hostAbsenceSweep = `import os,sys,glob,json
-binary,prefix=sys.argv[1:];pids=[];nqns=[]
+const hostAbsenceSweep = `import os,sys,glob,json,time
+binary,prefix,*options=sys.argv[1:];pids=[];nqns=[]
+disconnected=[];errors=[]
+
+def scan(root, disconnect):
+    found=[]
+    for name in sorted(os.listdir(root)):
+        if not name.startswith("nvme") or not name[4:].isdigit(): continue
+        try:
+            ctrl=os.open(name,os.O_RDONLY|os.O_DIRECTORY,dir_fd=root)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            errors.append(str(e))
+            continue
+        try:
+            with os.fdopen(os.open("subsysnqn",os.O_RDONLY,dir_fd=ctrl)) as f:
+                nqn=f.read().strip()
+            if not nqn:
+                errors.append(name+": empty subsystem NQN")
+                continue
+            if not nqn.startswith(prefix): continue
+            found.append(nqn)
+            if disconnect:
+                # Resolve both attributes through the same open controller
+                # directory. A reused nvme index cannot retarget the write.
+                fd=os.open("delete_controller",os.O_WRONLY,dir_fd=ctrl)
+                try:
+                    if os.write(fd,b"1\n") != 2:
+                        raise OSError(name+": incomplete delete_controller write")
+                finally:
+                    os.close(fd)
+                disconnected.append(dict(controller=name,nqn=nqn))
+        except FileNotFoundError as e:
+            try:
+                os.stat(name,dir_fd=root)
+            except FileNotFoundError:
+                pass # this controller disappeared
+            else:
+                errors.append(str(e))
+        except OSError as e:
+            errors.append(str(e))
+        finally:
+            os.close(ctrl)
+    return found
+
+if options == ["disconnect"]:
+    try:
+        root=os.open("/sys/class/nvme",os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            scan(root,True)
+            end=time.monotonic()+5
+            while True:
+                nqns=scan(root,False)
+                if not nqns or time.monotonic()>=end: break
+                time.sleep(0.1)
+        finally:
+            os.close(root)
+    except OSError as e:
+        errors.append(str(e))
+else:
+    for path in glob.glob("/sys/class/nvme/nvme*/subsysnqn"):
+        try:
+            nqn=open(path).read().strip()
+            if nqn.startswith(prefix): nqns.append(nqn)
+        except FileNotFoundError: pass
 for p in os.listdir("/proc"):
     if not p.isdigit(): continue
     try:
         if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()==binary: pids.append(p)
     except FileNotFoundError: pass
-for path in glob.glob("/sys/class/nvme/nvme*/subsysnqn"):
-    try:
-        nqn=open(path).read().strip()
-        if nqn.startswith(prefix): nqns.append(nqn)
-    except FileNotFoundError: pass
-print(json.dumps(dict(pids=pids,nqns=nqns)))
-sys.exit(1 if pids or nqns else 0)
+    except (OSError,UnicodeError) as e: errors.append(str(e))
+print(json.dumps(dict(pids=pids,nqns=nqns,disconnected=disconnected,errors=errors)))
+sys.exit(1 if pids or nqns or errors else 0)
 `
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each

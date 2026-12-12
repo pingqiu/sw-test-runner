@@ -4335,6 +4335,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "volset.go: hostAbsenceSweep string deadline end=time.monotonic()+5",
+    "value": "5s",
+    "basis": "progress: wait for disconnected controller entries to leave sysfs"
+  },
+  {
+    "id": "volset.go: hostAbsenceSweep string unclassified time.sleep(0.1)",
+    "value": "0.1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "volset.go: hostSampler string unclassified now=time.monotonic(); next_tick+=1",
     "value": "1",
     "basis": "unmeasured"

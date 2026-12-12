@@ -20,13 +20,15 @@ import (
 // gets the final check's count, and teardown runs when a phase fails. It
 // proves the wiring, not the product.
 func TestStormScenarioWiring(t *testing.T) {
-	for _, fail := range []string{"", "v3_vs_attach", "v3_vs_guest"} {
+	for _, fail := range []string{"", "v3_vs_attach", "v3_vs_guest", "v3_vs_storm"} {
 		t.Run("fail="+fail, func(t *testing.T) {
 			s, err := tr.ParseFile("../../scenarios/v3block/storm.yaml")
 			if err != nil {
 				t.Fatal(err)
 			}
 			s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			var mu sync.Mutex
 			var calls []tr.Action
 			handler := func(_ context.Context, actx *tr.ActionContext, a tr.Action) (map[string]string, error) {
@@ -35,9 +37,16 @@ func TestStormScenarioWiring(t *testing.T) {
 				n := len(calls)
 				mu.Unlock()
 				if a.Action == fail && a.Params["mode"] != "verify" {
+					if fail == "v3_vs_storm" {
+						cancel() // interrupt the active storm, as Ctrl-C does
+					}
 					return nil, fmt.Errorf("injected")
 				}
 				switch {
+				case a.Action == "v3_vs_stop":
+					if a.Params["disconnect_run_controllers"] != "true" {
+						t.Error("always teardown does not sweep run-owned connecting controllers")
+					}
 				case a.Action == "v3_start_blockmaster" && a.SaveAs != "":
 					actx.Vars[a.SaveAs+"_pid"] = fmt.Sprint(100 + n)
 				case a.Action == "v3_vs_mount":
@@ -55,7 +64,7 @@ func TestStormScenarioWiring(t *testing.T) {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
-			res := tr.NewEngine(r, nil).Run(context.Background(), s, actx)
+			res := tr.NewEngine(r, nil).Run(ctx, s, actx)
 			if (res.Status == tr.StatusPass) != (fail == "") {
 				t.Fatalf("status %s error %q", res.Status, res.Error)
 			}
@@ -85,6 +94,8 @@ func TestStormScenarioWiring(t *testing.T) {
 				t.Errorf("teardown: stop %d", seen["v3_vs_stop"])
 			}
 			switch fail {
+			case "v3_vs_storm":
+				return // the cut-short run goes straight to always teardown
 			case "v3_vs_attach": // nothing was mounted: no coverage is claimed
 				if check.Action != "" || verify.Action != "" {
 					t.Errorf("verify %v, checker %v ran although no volume was mounted", verify.Action != "", check.Action != "")

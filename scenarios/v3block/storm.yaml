@@ -401,6 +401,8 @@ phases:
       - action: v3_vs_stop
         node: host
         timeout: 3m
+        # Include connecting controllers of this run whose launch never entered the ledger.
+        disconnect_run_controllers: "true"
       - action: exec
         node: host
         timeout: 3m
