@@ -21,6 +21,9 @@
 #                  or an Actions runner job (Runner.Worker) is active; a step whose holder could not bind
 #                  is recorded "stopped: port taken" (not a product result) and ends the storm; at the end
 #                  nothing of this suite may listen in the range
+#   BASELINE_DIR   a fresh directory on local NVMe of this host for the baseline rows (b6-baseline.sh:
+#                  the local references of 1, 2, 8 and 12), run after the product rows (dry run: this
+#                  host is the product's holder host, idle by then); empty skips them
 #   B6_POWER_OFF_CMD  reserved for the RC run on separate hosts (H1 powered off at the platform
 #                  instead of scenario 10's holder kill); v0 refuses it rather than ignore it
 #
@@ -110,6 +113,26 @@ $storm_ok && for c in $STORM_COUNTS; do
 done
 left_over=$(listening_in "$STORM_PORT_BASE" "$STORM_PORT_MAX" | tr '\n' ' ')
 [ -z "$left_over" ] || printf '{"storm_ports_left_listening":"%s"}\n' "$left_over" >> "$SUITE"
+
+# the local-NVMe references (dry run: here, after the product rows; no SeaweedFS involved)
+if [ -n "${BASELINE_DIR:-}" ]; then
+  [ ! -e "$BASELINE_DIR" ] || die "BASELINE_DIR exists: $BASELINE_DIR (a fresh directory is required)"
+  B="$S/b6-baseline.sh"; export B6_ROWS="$OUT/baseline-rows.jsonl"
+  base() { # NAME CAP ARGS...: one baseline step under its cap (no runner: SIGTERM, then KILL)
+    local name=$1 cap=$2; shift 2; local t0 rc=0; t0=$(now)
+    timeout -k 60 "$cap" bash "$B" "$@" > "$OUT/baseline-$name.log" 2>&1 || rc=$?
+    printf '{"run":"baseline-%s","exit":%s,"wall_s":%s,"cap_s":%s}\n' "$name" "$rc" "$(( $(now) - t0 ))" "$cap" >> "$SUITE"
+    return "$rc"
+  }
+  if base image 1200 image "$BASELINE_DIR" "$MIRROR" "$COMMIT" "$MODTAR" 200 17179869184; then
+    tree=$(tail -1 "$OUT/baseline-image.log")
+    for r in 1 2 3 4 5; do base "cold-$r" 300 cold "$BASELINE_DIR" "$r" "$tree" || true; done
+    for r in 1 2 3 4 5; do base "warm-$r" 300 warm "$BASELINE_DIR" "$r" "$tree" || true; done
+    base copies-10 900 copies "$BASELINE_DIR" 10 "$tree" || true
+  fi
+  base churn 1200 churn "$BASELINE_DIR" 24 4 256 || true
+  rm -f "$BASELINE_DIR/ws0.img"
+fi
 
 # the store's teardown, then the rows of every run in one place
 $H3_SSH "bash '$H3_RUNNER/scenarios/v3block/b6-store.sh' stop '$H3_WORK'" < /dev/null > "$OUT/store-stop.log" 2>&1 ||

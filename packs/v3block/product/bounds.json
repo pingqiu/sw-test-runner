@@ -5883,5 +5883,15 @@
     "id": "b6-suite.sh: unclassified timeout -s INT -k 660 \"$cap\" \"$SWBLOCK\" run -results-dir \"$OUT/$name\" \"$@\" \"$S/$scen\" > \"$OUT/$name.log\" 2>&1 || rc=$?",
     "value": "660,2,1",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-baseline.sh: unclassified dd if=/dev/urandom of=\"$mnt/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none",
+    "value": "6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -k 60 \"$cap\" bash \"$B\" \"$@\" > \"$OUT/baseline-$name.log\" 2>&1 || rc=$?",
+    "value": "60,2,1",
+    "basis": "unmeasured"
   }
 ]
