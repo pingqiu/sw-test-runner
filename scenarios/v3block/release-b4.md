@@ -40,8 +40,11 @@ load, session and sampler run against the same stores for the full 72 hours.
 The generated plan adjusts duration and end bounds together, raises the
 operation and name budgets and retains the existing preflight and teardown
 conditions. The default envelope is 482,760 draws, 783 spare names, 2,900 GiB
-for Weed, and 54 GiB for results. This is a sizing plan; actual startup and
-capacity coverage must be qualified on the RC.
+for Weed, and 54 GiB for results. Qualify startup and capacity on the RC.
+In particular, measure a master restart with all 817 names declared. The
+canonical scenario records about 34 ms per name, which would put this larger
+plan beyond the 10-second MO short-outage bound. Keep the rule unchanged
+and demonstrate its coverage on the selected host before the rated soak.
 
 During that run a parallel read-only job freezes the first 24 hours on the
 same history clock, writes the prefix and its SHA-256 receipt, then exits
