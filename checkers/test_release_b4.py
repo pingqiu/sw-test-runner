@@ -1,8 +1,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import release_b4
 
@@ -48,6 +50,42 @@ class B4(unittest.TestCase):
         steps[-1][3]["sha256"] = "c"*64
         self.history_for(steps)
         self.assertIn("rollback_reads_v114: hash mismatch at block 1023", release_b4.upgrade(self.history)["failures"])
+
+    def upgrade_steps(self):
+        steps = []
+        for verb, byte in [("write", "a"), ("read", "a"), ("read", "a"),
+                           ("write", "b"), ("read", "b"), ("read", "b")]:
+            for lba in range(1024):
+                if verb == "write":
+                    steps.append((verb, "v1", {"lba": lba, "sha256": byte*64}, {}))
+                else:
+                    steps.append((verb, "v1", {"lba": lba}, {"sha256": byte*64}))
+        return steps
+
+    def test_upgrade_control_is_rejected_on_the_runs_own_history(self):
+        self.history_for(self.upgrade_steps())
+        before = self.history.read_text(encoding="utf-8")
+        report = release_b4.upgrade_control(self.history, self.root / "control.jsonl")
+        self.assertTrue(report["rejected"], report)
+        self.assertEqual(report["block"], 1023)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["control_failures"], ["rollback_reads_v114: hash mismatch at block 1023"])
+        self.assertEqual(self.history.read_text(encoding="utf-8"), before, "the control changed the run's history")
+        self.assertEqual(release_b4.upgrade(self.history)["verdict"], "PASS")
+
+    def test_upgrade_control_without_a_read_digest_is_an_error(self):
+        self.history_for([("write", "v1", {"lba": 0, "sha256": "a"*64}, {})])
+        with self.assertRaises(ValueError):
+            release_b4.upgrade_control(self.history, self.root / "control.jsonl")
+
+    def test_upgrade_control_cli_fails_when_not_rejected(self):
+        self.history_for(self.upgrade_steps())
+        out = self.root / "mismatch-control.json"
+        argv = ["release_b4.py", "upgrade-control", str(self.history), str(out)]
+        blind = {"verdict": "PASS", "failures": []}
+        with mock.patch.object(release_b4, "upgrade", return_value=blind), mock.patch.object(sys, "argv", argv):
+            self.assertTrue(release_b4.main())
+        self.assertFalse(json.loads(out.read_text(encoding="utf-8"))["rejected"])
 
     def test_density_only_reports_complete_timings(self):
         steps = [(verb, f"v{n:02}", {}, {}) for verb in ("create", "attach", "snapshot") for n in range(1,17)]

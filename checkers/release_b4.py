@@ -69,6 +69,27 @@ def upgrade(path):
             "blocks_per_stage": blocks, "coverage": coverage, "failures": failures}
 
 
+def upgrade_control(path, scratch):
+    """The mismatch control: this run's own history with the last
+    rollback read's digest changed must fail, naming that block."""
+    rows = [json.loads(raw) for raw in path.read_text(encoding="utf-8").splitlines()]
+    reads = {rec["seq"]: rec for rec in rows if rec.get("kind") == "invoke" and rec.get("verb") == "read"}
+    done = [rec for rec in rows if rec.get("kind") == "complete" and rec.get("of") in reads]
+    if not done or not isinstance(done[-1].get("result", {}).get("sha256"), str):
+        raise ValueError("the history has no read digest to change")
+    last = done[-1]
+    lba = reads[last["of"]]["args"].get("lba")
+    digest = last["result"]["sha256"]
+    last["result"]["sha256"] = ("1" if digest[0] == "0" else "0") + digest[1:]
+    scratch.write_text("".join(json.dumps(rec) + "\n" for rec in rows), encoding="utf-8")
+    want = f"rollback_reads_v114: hash mismatch at block {lba}"
+    report = upgrade(scratch)
+    rejected = report["verdict"] == "FAIL" and want in report["failures"]
+    return {"control": "rollback read digest changed", "block": lba, "rejected": rejected,
+            "control_failures": report["failures"],
+            "failures": [] if rejected else [f"the control was not rejected: want {want!r}"]}
+
+
 def density(path):
     intended = {f"v{i:02}" for i in range(1, 17)}
     by_verb = collections.defaultdict(dict)
@@ -96,12 +117,15 @@ def density(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("upgrade", "density"))
+    parser.add_argument("mode", choices=("upgrade", "upgrade-control", "density"))
     parser.add_argument("history", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
-        receipt = {"upgrade": upgrade, "density": density}[args.mode](args.history)
+        if args.mode == "upgrade-control":
+            receipt = upgrade_control(args.history, args.output.with_suffix(".history.jsonl"))
+        else:
+            receipt = {"upgrade": upgrade, "density": density}[args.mode](args.history)
     except (OSError, ValueError, KeyError, TypeError) as error:
         receipt = {"failures": [str(error)]}
     tmp = args.output.with_suffix(".pending")

@@ -72,16 +72,42 @@ phases:
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "95", timeout: 3m, expect: ok}
       - {action: v3_op_read, node: host, volume: v1, lbas: "{{ all_lbas }}", timeout: 12m, expect: ok}
   - include: ../templates/release-b4-teardown.yaml
+  # Judged only after the teardown certified its cleanup with this run's
+  # token (m0-own.sh writes WORK/teardown.certified on exit 0): the proof
+  # goes into the bundle, and without it every judge below exits 3
+  # (UNKNOWN) with no verdict file. The mismatch control then runs the
+  # block judge on this run's own history with one rollback read changed;
+  # a control that is not rejected fails the run.
   - name: judge-blocks
     always: true
     actions:
       - action: exec
         node: host
-        timeout: 5m
+        timeout: 30s
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.OUT: "{{ artifacts_dir }}/teardown.json"
         cmd: |
+          c=$(cat "$WORK/teardown.certified" 2>/dev/null) && [ -n "$TOK" ] && [ "$c" = "$TOK" ] || { echo "the teardown did not certify its cleanup with this run's token: no verdict" >&2; exit 3; }
+          printf '{"teardown_certified": true, "token": "%s"}\n' "$TOK" > "$OUT"
+      - action: exec
+        node: host
+        timeout: 5m
+        env.PROOF: "{{ artifacts_dir }}/teardown.json"
+        cmd: |
+          test -e "$PROOF" || { echo "teardown not certified, no verdict written" >&2; exit 3; }
           python3 -I "{{ runner_src }}/checkers/history_check.py" "{{ bundle_dir }}/history.jsonl" --json "{{ artifacts_dir }}/checks.json" --product "{{ runner_src }}/packs/v3block/product" --checkers C0,C1 --only
       - action: exec
         node: host
         timeout: 30s
+        env.PROOF: "{{ artifacts_dir }}/teardown.json"
         cmd: |
+          test -e "$PROOF" || { echo "teardown not certified, no verdict written" >&2; exit 3; }
           python3 -I "{{ runner_src }}/checkers/release_b4.py" upgrade "{{ bundle_dir }}/history.jsonl" "{{ artifacts_dir }}/block-verification.json"
+      - action: exec
+        node: host
+        timeout: 30s
+        env.PROOF: "{{ artifacts_dir }}/teardown.json"
+        cmd: |
+          test -e "$PROOF" || { echo "teardown not certified, no verdict written" >&2; exit 3; }
+          python3 -I "{{ runner_src }}/checkers/release_b4.py" upgrade-control "{{ bundle_dir }}/history.jsonl" "{{ artifacts_dir }}/mismatch-control.json"
