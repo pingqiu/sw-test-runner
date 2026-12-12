@@ -152,5 +152,26 @@ class B6AccountTest(unittest.TestCase):
         self.assertIn("local", out["why"])
 
 
+    def test_cgroup_totals_and_children(self):
+        d = os.path.join(self.d, "cg")
+        for sub, usage in (("", 900), ("daemons", 600), ("daemons/v1", 400), ("tools", 300)):
+            p = os.path.join(d, sub) if sub else d
+            os.makedirs(p, exist_ok=True)
+            open(os.path.join(p, "cpu.stat"), "w").write("usage_usec %d\nuser_usec %d\nsystem_usec 10\nnr_periods 0\n" % (usage, usage - 10))
+            open(os.path.join(p, "memory.current"), "w").write("4096\n")
+        open(os.path.join(d, "memory.peak"), "w").write("8192\n")
+        out = run(["cgroup", d], self.env)
+        self.assertEqual(out["total"]["usage_usec"], 900)
+        self.assertEqual(out["total"]["memory_peak"], 8192)
+        self.assertEqual(sorted(out["children"]), ["daemons", "daemons/v1", "tools"])
+        self.assertEqual(out["children"]["daemons/v1"]["usage_usec"], 400)
+        # a file not there is null with its why, never zero
+        self.assertIsNone(out["children"]["tools"]["memory_peak"])
+        self.assertIn("memory.peak", out["children"]["tools"]["why"])
+        out = run(["cgroup", os.path.join(self.d, "absent")], self.env)
+        self.assertIsNone(out["total"])
+        self.assertIn("not a directory", out["why"])
+
+
 if __name__ == "__main__":
     unittest.main()

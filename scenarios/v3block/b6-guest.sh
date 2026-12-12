@@ -25,7 +25,9 @@
 #   b6-guest.sh acct LABEL [KEY JSON]   append {"label":LABEL,"mono_ms":now,"net":...,
 #                                       "store":...} to B6_ROWS (and KEY: JSON when given), from
 #                                       b6_account.py (B6_ACC) net-read B6_TABLE and store
-#                                       B6_ROOT B6_WEED B6_WMASTER B6_CP (local and SeaweedFS)
+#                                       B6_ROOT B6_WEED B6_WMASTER B6_CP (local and SeaweedFS),
+#                                       and "cg": cgroup B6_CGROUP (CPU and memory of the run's
+#                                       cgroup subtree and its leaves) when B6_CGROUP is set
 #   b6-guest.sh verify MNT REPO TREE    git fsck --full of MNT/REPO and the tree hash of MNT
 #                                       compared with TREE; JSON: fsck exit, tree, match
 set -euo pipefail
@@ -137,10 +139,12 @@ acct)
   case "$t" in ''|*[!0-9]*) die "no monotonic time: '$t'" ;; esac
   net=$(python3 -I "$B6_ACC" net-read "$B6_TABLE")
   st=$(python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP")
+  cg=null
+  if [ -n "${B6_CGROUP:-}" ]; then cg=$(python3 -I "$B6_ACC" cgroup "$B6_CGROUP"); fi
   if [ $# -eq 4 ]; then
-    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"%s":%s}\n' "$2" "$t" "$net" "$st" "$3" "$4" >> "$B6_ROWS"
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"cg":%s,"%s":%s}\n' "$2" "$t" "$net" "$st" "$cg" "$3" "$4" >> "$B6_ROWS"
   else
-    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s}\n' "$2" "$t" "$net" "$st" >> "$B6_ROWS"
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"cg":%s}\n' "$2" "$t" "$net" "$st" "$cg" >> "$B6_ROWS"
   fi
   ;;
 *)
