@@ -1686,10 +1686,17 @@ class V2Composed(unittest.TestCase):
         self.assertIn('the load volume ld', text(v))
 
     def test_a_declared_environmental_code_on_the_load_volume_is_counted_not_a_reason(self):
-        # write.attached lists remote_full as its environment's: a full store.
         r = self.run_()
         self.load(r)
         r.op('write', 'ld', {'lba': 2}, 'refused', {'code': 'remote_full', 'detail': 'full'}, 800, row=None, generated=False)
+        v = r.judge(load_volume='ld')
+        # The real table has no remote_full device-write answer. The fixture
+        # widens this row only to exercise the declared-code exemption.
+        self.assertIn('the load volume ld', text(v))
+        table = json.loads(r.table)
+        write = next(row for row in table['rows'] if row['id'] == 'write.attached')
+        write['env'].append('remote_full')
+        r.table = json.dumps(table)
         v = r.judge(load_volume='ld')
         self.assertNotIn('the load volume ld', text(v))
         self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['write'], {'ok': 1, 'refused remote_full': 1})

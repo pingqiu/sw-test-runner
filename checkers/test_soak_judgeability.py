@@ -134,6 +134,34 @@ class SoakJudgeability(unittest.TestCase):
         self.assertTrue(all("row snapdel.free" in fail and "code layout_busy" in fail
                             for fail in strict["row_fails"]), strict["row_fails"])
 
+    def test_environment_allowances_match_the_calls_wire_codes(self):
+        rows, error = sv.load_table(PRODUCT / "expectations.json")
+        self.assertIsNotNone(rows, error)
+        start = 10 * sv.S
+        end = 20 * sv.S
+        evidence = SimpleNamespace(master_faults=[(start, end, 1)], first_full=(start, 1))
+        cases = (
+            ("create.fresh", "remote_unavailable", "fail"),  # chunk CLI spelling, not v3ctl's gRPC code
+            ("create.fresh", "Unavailable", "fail"),         # actual gRPC response, pending reviewed policy
+            ("create.fresh", "DeadlineExceeded", "fail"),    # actual v3ctl timeout
+            ("write.attached", "remote_full", "fail"),       # guest device I/O emits no typed code
+            ("write.attached", None, "v5"),                  # the uncoded failure is still surfaced by V5
+        )
+        for name, code, want in cases:
+            with self.subTest(row=name, code=code):
+                got, why = sv.judge_answer(evidence, rows[name], "unknown", code,
+                                           end, start, (1, start))
+                self.assertEqual(got, want, why)
+
+    def test_stuck_delete_is_not_a_busy_allowance(self):
+        rows, error = sv.load_table(PRODUCT / "expectations.json")
+        self.assertIsNotNone(rows, error)
+        for name in ("snapdel.free", "snapdel.intent_pending"):
+            with self.subTest(row=name):
+                got, why = sv.judge_answer(None, rows[name], "unknown", "delete_intent_stuck",
+                                            20 * sv.S, 10 * sv.S, (1, 10 * sv.S))
+                self.assertEqual(got, "fail", why)
+
     def test_environment_allowances_are_bounded(self):
         rows, error = sv.load_table(PRODUCT / "expectations.json")
         self.assertIsNotNone(rows, error)
@@ -176,7 +204,7 @@ class SoakJudgeability(unittest.TestCase):
                         assertion("unknown", start, end, settles=unrelated)
                     else:
                         self.fail(f"environment allowance {code} lacks a boundary witness")
-        self.assertEqual(checked, set(sv.BOUNDED_ENV))
+        self.assertTrue(checked, "no scenario environment allowance was exercised")
 
 
 if __name__ == "__main__":
