@@ -69,14 +69,14 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_renew_volumes", tr.TierDevOps, v3RenewVolumes)
 	r.RegisterFunc("v3_history_end", tr.TierBlock, v3HistoryEnd)
 	// The M1 random run (gen.go, genrun.go): proposals through the same typed operations.
-	r.RegisterFunc("v3_gen_run", tr.TierBlock, v3GenRun)
-	r.RegisterFunc("v3_gen_replay", tr.TierBlock, v3GenReplay) // genreplay.go: re-execute a recorded run, compare outcomes
+	r.RegisterFunc("v3_gen_run", tr.TierBlock, notOnSlotNodes("v3_gen_run", v3GenRun))
+	r.RegisterFunc("v3_gen_replay", tr.TierBlock, notOnSlotNodes("v3_gen_replay", v3GenReplay)) // genreplay.go: re-execute a recorded run, compare outcomes
 	// The tier-1 declared workload loop (looprun.go, product/loops.json): no model.
-	r.RegisterFunc("v3_loop_run", tr.TierBlock, v3LoopRun)
-	r.RegisterFunc("v3_loop_replay", tr.TierBlock, v3LoopReplay)
+	r.RegisterFunc("v3_loop_run", tr.TierBlock, notOnSlotNodes("v3_loop_run", v3LoopRun))
+	r.RegisterFunc("v3_loop_replay", tr.TierBlock, notOnSlotNodes("v3_loop_replay", v3LoopReplay))
 	// One run's ports, work directory and NQN prefix (runplan.go), for concurrent runs.
 	r.RegisterFunc("v3_run_plan", tr.TierDevOps, v3RunPlan)
-	r.RegisterFunc("v3_op_kill_cut", tr.TierBlock, v3OpKillCut)
+	r.RegisterFunc("v3_op_kill_cut", tr.TierBlock, notOnSlotNodes("v3_op_kill_cut", v3OpKillCut))
 	// The run's settings a checker reads (runheader.go): one run_header record.
 	r.RegisterFunc("v3_run_header", tr.TierBlock, v3RunHeader)
 	// FM's HEAD-write cause lists against the census of the product under test (census.go).
@@ -143,6 +143,9 @@ func RegisterPack(r *tr.Registry) {
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).
 		"v3_op_fault_apply_net": driven("v3_op_fault_apply_net"), "v3_op_fault_restore_net": driven("v3_op_fault_restore_net"),
 	} {
+		if stepNodeHolderReaders[name] {
+			f = notOnSlotNodes(name, f)
+		}
 		r.RegisterFunc(name, tr.TierBlock, f)
 	}
 	// The holder's unit (unit.go) is read by these on every call: from the

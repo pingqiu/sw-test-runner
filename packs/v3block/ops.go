@@ -139,17 +139,56 @@ type vsHost struct {
 	// the registry's data, ctrl and plain addresses) admits host 0's calls;
 	// that check is therefore not exercised in such a run.
 	Peer string `json:"peer,omitempty"`
+	// Node, when set, is the scenario node this host is (v3_op_spec
+	// slot_nodes): the actions on the volume while this host holds it (or,
+	// for an attach, will hold it) run on that node, and its data and ctrl
+	// endpoints are on that node's address (slot_addrs). Empty: the action's own node.
+	Node string `json:"node,omitempty"`
 }
 
-// hostNode is node inside h's network namespace, when h lives in one: the
+// hostNode is the node host h is on (its slot's node with slot_nodes,
+// else node), inside h's network namespace when h lives in one: the
 // commands that address h's own endpoints (its status and NVMe listeners,
-// its listener table, its launch) must not cross the namespace's link.
-func hostNode(node runner, h vsHost) runner {
+// its listener table, its launch) run on h's host and must not cross the
+// namespace's link.
+func hostNode(actx *tr.ActionContext, node runner, h vsHost) runner {
+	return inHostNetns(slotRunner(actx, node, h), h)
+}
+
+// inHostNetns is node inside h's namespace, if h has one: node is already
+// h's node.
+func inHostNetns(node runner, h vsHost) runner {
 	n, err := declared.InNetns(node, h.Netns)
 	if err != nil {
 		return node // a name v3_op_spec refused; never reached
 	}
 	return n
+}
+
+// slotRunner is the node host h is on: its slot's node (vsHost.Node, a
+// two-node spec), else node. A slot node the scenario cannot give answers
+// every command with that error, so a read never falls back to another
+// host's processes.
+func slotRunner(actx *tr.ActionContext, node runner, h vsHost) runner {
+	if h.Node == "" {
+		return node
+	}
+	n, err := opNode(actx, h.Node)
+	if err != nil {
+		return refusingRunner{fmt.Errorf("slot node %q: %w", h.Node, err)}
+	}
+	return n
+}
+
+// refusingRunner answers every command with err.
+type refusingRunner struct{ err error }
+
+func (r refusingRunner) Run(context.Context, string) (string, string, int, error) {
+	return "", "", 0, r.err
+}
+
+func (r refusingRunner) RunRoot(context.Context, string) (string, string, int, error) {
+	return "", "", 0, r.err
 }
 
 // cutSpecVar is set by v3_op_spec when it placed host 0 in a namespace:
@@ -340,7 +379,7 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 	if err != nil {
 		return nil, err
 	}
-	octx, cancel := context.WithTimeout(declared.WithOp(ctx, declared.OpRef{History: actx.History, Seq: seq, Volume: vol}), e.deadline)
+	octx, cancel := context.WithTimeout(declared.WithOp(ctx, declared.OpRef{History: actx.History, Seq: seq, Volume: vol, Node: e.node}), e.deadline)
 	outcome, result := do(octx)
 	timedOut := octx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	cancel()
@@ -428,7 +467,9 @@ func v3HistoryEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // (a-<v> first, b-<v> a move target) and a placement on its first host, with
 // no size, so the volume is created later by a timed CreateVolume call (or a
 // restore). Params: volumes (space separated), spec_path, base_port (20000),
-// nqn_prefix. It records nothing: it is the run's setup.
+// nqn_prefix; slot_nodes and slot_addrs (two each: slot a, slot b) put the
+// two hosts on two scenario nodes (placeOnNodes). It records nothing: it is
+// the run's setup.
 func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := opNode(actx, act.Node)
 	if err != nil {
@@ -446,6 +487,17 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	vs, err := specVolumes(names, base, nqn)
 	if err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	slotNodes, slotAddrs := strings.Fields(optionalParam(act, "slot_nodes")), strings.Fields(optionalParam(act, "slot_addrs"))
+	if (len(slotNodes) > 0 || len(slotAddrs) > 0) && optionalParam(act, "cut_volumes") != "" {
+		return nil, errors.New("v3_op_spec: slot_nodes and cut_volumes do not combine (a slot on another node is not a namespace of this one)")
+	}
+	known := map[string]bool{}
+	for n := range actx.Nodes {
+		known[n] = true
+	}
+	if err := placeOnNodes(vs, slotNodes, slotAddrs, known); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
@@ -647,6 +699,46 @@ func registerByPeer(vs []*opVolume, master string) {
 	}
 }
 
+// placeOnNodes puts slot i (0: a-<v>, the first host; 1: b-<v>, the move
+// target) of every volume on scenario node nodes[i]: its data and ctrl
+// listeners on that node's address addrs[i] at their own ports, so a move or
+// a failover crosses two hosts. Status and NVMe stay on the node's loopback
+// (no external-bind flag; their readers run on the node). known is the scenario's node
+// set. No nodes: nothing changes (every endpoint stays on 127.0.0.1).
+// Params of v3_op_spec: slot_nodes, slot_addrs.
+func placeOnNodes(vs []*opVolume, nodes, addrs []string, known map[string]bool) error {
+	if len(nodes) == 0 && len(addrs) == 0 {
+		return nil
+	}
+	if len(nodes) != 2 || len(addrs) != 2 {
+		return fmt.Errorf("slot_nodes %q and slot_addrs %q must each name two slots (a, then b)", strings.Join(nodes, " "), strings.Join(addrs, " "))
+	}
+	for i := range nodes {
+		if !known[nodes[i]] {
+			return fmt.Errorf("slot_nodes: %q is not a node of the scenario", nodes[i])
+		}
+		if ip := net.ParseIP(addrs[i]); ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			return fmt.Errorf("slot_addrs: %q is not an IPv4 address another host can reach", addrs[i])
+		}
+	}
+	if nodes[0] == nodes[1] || addrs[0] == addrs[1] {
+		return fmt.Errorf("slot_nodes %q / slot_addrs %q: the two slots must be two hosts", strings.Join(nodes, " "), strings.Join(addrs, " "))
+	}
+	for _, v := range vs {
+		for i := range v.Hosts {
+			h := &v.Hosts[i]
+			a := addrs[i]
+			// Only the cross-host surfaces move. Status and NVMe stay on
+			// the slot node's loopback, which the holder binds without an
+			// external-bind flag: every action that reads them runs on
+			// that node (driven), the guest connect included.
+			h.Data, h.Ctrl = a+":"+portOf(h.Data), a+":"+portOf(h.Ctrl)
+			h.Node = nodes[i]
+		}
+	}
+	return nil
+}
+
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on
 // ports base+(i+1)*10+0..7 (data, ctrl, status, NVMe; first host, then the
 // move target) and the NQN nqn+name. So n volumes use base+10..base+10n+7.
@@ -688,8 +780,10 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 	// A host in a namespace: its listeners, its launch and its status inside
 	// it; the guest (the scan, the connect, the device) stays in the root
 	// namespace and dials the host's NVMe address through the veth.
+	// node is h's node already (supervise passes the holder's own, under its
+	// session limit).
 	guest := node
-	node = hostNode(node, h)
+	node = inHostNetns(node, h)
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {

@@ -450,12 +450,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "auto-p2.py: unclassified if not 0 \u003c args.seconds \u003c= 600:",
+    "id": "auto-p2.py: unclassified if not 0 < args.seconds <= 600:",
     "value": "0,600",
     "basis": "unmeasured"
   },
   {
-    "id": "auto-p2.py: unclassified p.error(\"wait must be positive and \u003c=600s\")",
+    "id": "auto-p2.py: unclassified p.error(\"wait must be positive and <=600s\")",
     "value": "600",
     "basis": "unmeasured"
   },
@@ -550,7 +550,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "bench-coding-session.yaml: build[2] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
+    "id": "bench-coding-session.yaml: build[2] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip; do command -v \"$t\" >/dev/null || { echo \"$t is not on PATH\" >&2; exit 2; }; done",
     "value": "4,256,2,2",
     "basis": "unmeasured"
   },
@@ -640,12 +640,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "bench-coding-session.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "bench-coding-session.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "bench-coding-session.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "bench-coding-session.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -830,7 +830,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "connect-settings.yaml: negative[2] exec cmd unclassified for i in $(seq 1 {{ io_wait }}); do [ -s \"$f.done\" ] \u0026\u0026 break; sleep 1; done",
+    "id": "connect-settings.yaml: negative[2] exec cmd unclassified for i in $(seq 1 {{ io_wait }}); do [ -s \"$f.done\" ] && break; sleep 1; done",
     "value": "1,1",
     "basis": "unmeasured"
   },
@@ -845,7 +845,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "connect-settings.yaml: positive[4] exec cmd unclassified for i in $(seq 1 {{ io_wait }}); do [ -s \"$f.done\" ] \u0026\u0026 break; sleep 1; done",
+    "id": "connect-settings.yaml: positive[4] exec cmd unclassified for i in $(seq 1 {{ io_wait }}); do [ -s \"$f.done\" ] && break; sleep 1; done",
     "value": "1,1",
     "basis": "unmeasured"
   },
@@ -855,12 +855,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "connect-settings.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "connect-settings.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "connect-settings.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "connect-settings.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -1045,12 +1045,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "fixture-snapshots.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "fixture-snapshots.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "fixture-snapshots.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "fixture-snapshots.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -1100,12 +1100,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "g5-soak.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "g5-soak.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "g5-soak.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "g5-soak.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -1160,12 +1160,12 @@
     "basis": "param: group_grace_seconds"
   },
   {
-    "id": "gotest.go: goTestGroupCleanup string unclassified 2\u003e/dev/null; sleep 1; fi; fi; m=$(",
+    "id": "gotest.go: goTestGroupCleanup string unclassified 2>/dev/null; sleep 1; fi; fi; m=$(",
     "value": "2,1",
     "basis": "unmeasured"
   },
   {
-    "id": "gotest.go: goTestGroupCleanup string unclassified while [ $i -lt %d ] \u0026\u0026 [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
+    "id": "gotest.go: goTestGroupCleanup string unclassified while [ $i -lt %d ] && [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
     "value": "1,1",
     "basis": "unmeasured"
   },
@@ -1390,7 +1390,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "killstart.go: killStartCatchCmd string -m r=$(curl -s -m 1 \"$url\" 2\u003e/dev/null | grep -o '\"FrontendPrimaryReady\": *[a-z]*' | grep -o '[a-z]*$')",
+    "id": "killstart.go: killStartCatchCmd string -m r=$(curl -s -m 1 \"$url\" 2>/dev/null | grep -o '\"FrontendPrimaryReady\": *[a-z]*' | grep -o '[a-z]*$')",
     "value": "1s",
     "basis": "unmeasured"
   },
@@ -1415,7 +1415,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: build[0] exec cmd unclassified for n in \"$PRE\" \"$HOLD\" \"$AFTER\" \"$RH\"; do case \"$n\" in ''|*[!0-9]*) echo \"not a number of seconds: $n\" \u003e\u00262; exit 2 ;; esac; done",
+    "id": "l6-failover-storm.yaml: build[0] exec cmd unclassified for n in \"$PRE\" \"$HOLD\" \"$AFTER\" \"$RH\"; do case \"$n\" in ''|*[!0-9]*) echo \"not a number of seconds: $n\" >&2; exit 2 ;; esac; done",
     "value": "0,9,2,2",
     "basis": "unmeasured"
   },
@@ -1550,7 +1550,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: master[4] exec cmd --timeout got=$(\"$WORK/bin/sw-block\" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo \"the format level could not be read: refused\" \u003e\u00262; exit 2; }",
+    "id": "l6-failover-storm.yaml: master[4] exec cmd --timeout got=$(\"$WORK/bin/sw-block\" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo \"the format level could not be read: refused\" >&2; exit 2; }",
     "value": "20s",
     "basis": "unmeasured"
   },
@@ -1560,12 +1560,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "l6-failover-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "l6-failover-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -1840,12 +1840,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l8-snapshot-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "l8-snapshot-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "l8-snapshot-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "l8-snapshot-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -1865,7 +1865,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: poll for i in $(seq 1 100); do [ -s \"$rcpt\" ] \u0026\u0026 break; [ \"$(proc_state \"$fpid\" \"$fst\")\" = running ] || break; sleep 0.05; done",
+    "id": "m0-own.sh: poll for i in $(seq 1 100); do [ -s \"$rcpt\" ] && break; [ \"$(proc_state \"$fpid\" \"$fst\")\" = running ] || break; sleep 0.05; done",
     "value": "5s",
     "basis": "unmeasured"
   },
@@ -1875,7 +1875,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: poll for i in $(seq 1 200); do [ -s \"$pidf\" ] || [ -s \"$pidf.fail\" ] \u0026\u0026 break; sleep 0.05; done",
+    "id": "m0-own.sh: poll for i in $(seq 1 200); do [ -s \"$pidf\" ] || [ -s \"$pidf.fail\" ] && break; sleep 0.05; done",
     "value": "10s",
     "basis": "unmeasured"
   },
@@ -1895,27 +1895,27 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: poll if [ -n \"${OWN_TEST_PUBLISH_WAIT:-}\" ]; then for _ in $(seq 1 400); do [ -e \"$OWN_TEST_PUBLISH_WAIT\" ] \u0026\u0026 break; sleep 0.05; done; fi",
+    "id": "m0-own.sh: poll if [ -n \"${OWN_TEST_PUBLISH_WAIT:-}\" ]; then for _ in $(seq 1 400); do [ -e \"$OWN_TEST_PUBLISH_WAIT\" ] && break; sleep 0.05; done; fi",
     "value": "20s",
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: timeout out=$(ip netns exec \"$1\" timeout 3 bash -c \"exec 3\u003c\u003e/dev/tcp/$2/$3\" 2\u003e\u00261); rc=$?",
+    "id": "m0-own.sh: timeout out=$(ip netns exec \"$1\" timeout 3 bash -c \"exec 3<>/dev/tcp/$2/$3\" 2>&1); rc=$?",
     "value": "3s",
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified [ \"$(proc_state \"$pid\" \"$st\")\" = running ] \u0026\u0026 kill -9 \"$pid\" 2\u003e/dev/null \u0026\u0026 sleep 1",
+    "id": "m0-own.sh: unclassified [ \"$(proc_state \"$pid\" \"$st\")\" = running ] && kill -9 \"$pid\" 2>/dev/null && sleep 1",
     "value": "9,2,1",
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots ) \u003e /dev/null 2\u003e\u00261 \u003c /dev/null \u0026",
+    "id": "m0-own.sh: unclassified exec sleep infinity' _ \"$ld\" \"$w\" \"$excl\" \"$ack\" $slots ) > /dev/null 2>&1 < /dev/null &",
     "value": "2,1",
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified if [ \"$listed\" = yes ] \u0026\u0026 all_answered \"$pstate\" timeout; then cut_json ok \"\"; exit 0; fi",
+    "id": "m0-own.sh: unclassified if [ \"$listed\" = yes ] && all_answered \"$pstate\" timeout; then cut_json ok \"\"; exit 0; fi",
     "value": "0",
     "basis": "unmeasured"
   },
@@ -1950,7 +1950,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified while [ ! -e \"$ack\" ] \u0026\u0026 [ \"$i\" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do sleep 0.1; i=$((i + 1)); done",
+    "id": "m0-own.sh: unclassified while [ ! -e \"$ack\" ] && [ \"$i\" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do sleep 0.1; i=$((i + 1)); done",
     "value": "5,10,0.1,1",
     "basis": "unmeasured"
   },
@@ -1980,12 +1980,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-sequence.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m0-sequence.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "m0-sequence.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m0-sequence.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2035,12 +2035,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m1-random.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m1-random.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "m1-random.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m1-random.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2095,12 +2095,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m2-faults.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m2-faults.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "m2-faults.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m2-faults.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2165,12 +2165,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m2-netcut.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/m2c-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m2-netcut.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/m2c-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "m2-netcut.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/m2c-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "m2-netcut.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/m2c-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2200,7 +2200,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: master-restart[0] exec cmd poll kill {{ bm_pid }} \u0026\u0026 for i in $(seq 1 60); do kill -0 {{ bm_pid }} 2\u003e/dev/null || exit 0; sleep 0.5; done; echo 'master still running' \u003e\u00262; exit 1",
+    "id": "many-volumes.yaml: master-restart[0] exec cmd poll kill {{ bm_pid }} && for i in $(seq 1 60); do kill -0 {{ bm_pid }} 2>/dev/null || exit 0; sleep 0.5; done; echo 'master still running' >&2; exit 1",
     "value": "30s",
     "basis": "unmeasured"
   },
@@ -2220,22 +2220,22 @@
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/vs-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "many-volumes.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/vs-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "id": "many-volumes.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
     "value": "1s",
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/vs-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "many-volumes.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/vs-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "id": "many-volumes.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2250,12 +2250,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do kill -0 \"$pid\" 2\u003e/dev/null || break; sleep 0.5; done",
+    "id": "many-volumes.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.5; done",
     "value": "30s",
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: teardown[2] exec cmd unclassified kill -0 \"$pid\" 2\u003e/dev/null \u0026\u0026 { kill -9 \"$pid\"; sleep 1; }",
+    "id": "many-volumes.yaml: teardown[2] exec cmd unclassified kill -0 \"$pid\" 2>/dev/null && { kill -9 \"$pid\"; sleep 1; }",
     "value": "0,2,9,1",
     "basis": "unmeasured"
   },
@@ -2265,7 +2265,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "many-volumes.yaml: teardown[3] exec cmd poll for i in $(seq 1 20); do kill -0 \"$PID\" 2\u003e/dev/null || exit 0; sleep 0.5; done",
+    "id": "many-volumes.yaml: teardown[3] exec cmd poll for i in $(seq 1 20); do kill -0 \"$PID\" 2>/dev/null || exit 0; sleep 0.5; done",
     "value": "10s",
     "basis": "unmeasured"
   },
@@ -2385,12 +2385,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "master-restart-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "master-restart-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "master-restart-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "master-restart-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2540,7 +2540,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4-node-loss.yaml: collect[7] exec cmd timeout timeout 30 sudo nvme disconnect -n nqn.2026-11.io.seaweedfs:r4-{{ run_id }}-rf{{ rf }} \u003e/dev/null 2\u003e\u00261; T={{ run_id }}-rf{{ rf }}; S=/var/lib/r4/$T/r4.sh; [ -f $S ] || S=/tmp/r4-$T-x/r4.sh; [ -f $S ] || { echo nothing installed; exit 0; }; sudo bash $S cleanup $T",
+    "id": "r4-node-loss.yaml: collect[7] exec cmd timeout timeout 30 sudo nvme disconnect -n nqn.2026-11.io.seaweedfs:r4-{{ run_id }}-rf{{ rf }} >/dev/null 2>&1; T={{ run_id }}-rf{{ rf }}; S=/var/lib/r4/$T/r4.sh; [ -f $S ] || S=/tmp/r4-$T-x/r4.sh; [ -f $S ] || { echo nothing installed; exit 0; }; sudo bash $S cleanup $T",
     "value": "30s",
     "basis": "unmeasured"
   },
@@ -2550,7 +2550,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4-node-loss.yaml: fenced-successor[0] exec cmd unclassified T={{ run_id }}-rf{{ rf }}; W=/var/lib/r4/$T; DATA=$([ {{ rf }} = 3 ] \u0026\u0026 echo {{ n1_data }} || echo {{ n3_data }}); EXTRA=$([ {{ rf }} = 3 ] \u0026\u0026 echo '--candidate r3={{ n3_data }}:{{ data_port }}' || true); sudo python3 $W/auto-p2.py wait --authority $W/master/authority/v1.v3auth.json --seconds {{ hold_seconds }} --mode {{ failover_mode }} --calls $W/operator-calls --candidate r2=$DATA:{{ data_port }} $EXTRA --out $W/promotion.json",
+    "id": "r4-node-loss.yaml: fenced-successor[0] exec cmd unclassified T={{ run_id }}-rf{{ rf }}; W=/var/lib/r4/$T; DATA=$([ {{ rf }} = 3 ] && echo {{ n1_data }} || echo {{ n3_data }}); EXTRA=$([ {{ rf }} = 3 ] && echo '--candidate r3={{ n3_data }}:{{ data_port }}' || true); sudo python3 $W/auto-p2.py wait --authority $W/master/authority/v1.v3auth.json --seconds {{ hold_seconds }} --mode {{ failover_mode }} --calls $W/operator-calls --candidate r2=$DATA:{{ data_port }} $EXTRA --out $W/promotion.json",
     "value": "4,3,1,3,3,3,3,3,2,1,3,2",
     "basis": "unmeasured"
   },
@@ -2590,7 +2590,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4-node-loss.yaml: hold[1] exec cmd --max-time [ '{{ failover_mode }}' = operator ] \u0026\u0026 [ {{ rf }} = 3 ] || exit 0; bash /var/lib/r4/{{ run_id }}-rf{{ rf }}/r4.sh held 'curl -sf --max-time 5 http://127.0.0.1:{{ status_port }}/status?volume=v1' -- {{ hold_seconds }} 1",
+    "id": "r4-node-loss.yaml: hold[1] exec cmd --max-time [ '{{ failover_mode }}' = operator ] && [ {{ rf }} = 3 ] || exit 0; bash /var/lib/r4/{{ run_id }}-rf{{ rf }}/r4.sh held 'curl -sf --max-time 5 http://127.0.0.1:{{ status_port }}/status?volume=v1' -- {{ hold_seconds }} 1",
     "value": "5s",
     "basis": "unmeasured"
   },
@@ -2650,7 +2650,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4-node-loss.yaml: start[0] exec cmd unclassified T={{ run_id }}-rf{{ rf }}; W=/var/lib/r4/$T; sudo bash $W/r4.sh spec $T {{ rf }} {{ n1_data }} {{ n2_data }} {{ n3_data }} {{ data_port }} {{ ctrl_port }} \u0026\u0026 sudo bash $W/r4.sh unit $T master -- $W/bin/blockmaster --authority-store $W/master/authority --lifecycle-store $W/master/lifecycle --cluster-spec $W/cluster-spec.yaml --expected-slots-per-volume {{ rf }} --lifecycle-product-loop-interval 100ms --launcher-replication-ack sync-quorum --listen 0.0.0.0:{{ master_port }} --tls-cert $W/tls/master.crt --tls-key $W/tls/master.key --tls-client-ca $W/tls/ca.crt --role-file $W/tls/roles --audit-log $W/master/audit.jsonl --failback-runtime-rpc \u0026\u0026 sudo bash $W/r4.sh start $T master",
+    "id": "r4-node-loss.yaml: start[0] exec cmd unclassified T={{ run_id }}-rf{{ rf }}; W=/var/lib/r4/$T; sudo bash $W/r4.sh spec $T {{ rf }} {{ n1_data }} {{ n2_data }} {{ n3_data }} {{ data_port }} {{ ctrl_port }} && sudo bash $W/r4.sh unit $T master -- $W/bin/blockmaster --authority-store $W/master/authority --lifecycle-store $W/master/lifecycle --cluster-spec $W/cluster-spec.yaml --expected-slots-per-volume {{ rf }} --lifecycle-product-loop-interval 100ms --launcher-replication-ack sync-quorum --listen 0.0.0.0:{{ master_port }} --tls-cert $W/tls/master.crt --tls-key $W/tls/master.key --tls-client-ca $W/tls/ca.crt --role-file $W/tls/roles --audit-log $W/master/audit.jsonl --failback-runtime-rpc && sudo bash $W/r4.sh start $T master",
     "value": "4,4,1,2,3,4,100,0.0,0.0,4",
     "basis": "unmeasured"
   },
@@ -2700,7 +2700,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4.sh: timeout timeout 30 nvme disconnect -n \"$nqn\" \u003e/dev/null 2\u003e\u00261 || true",
+    "id": "r4.sh: timeout timeout 30 nvme disconnect -n \"$nqn\" >/dev/null 2>&1 || true",
     "value": "30s",
     "basis": "unmeasured"
   },
@@ -2710,7 +2710,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4.sh: timeout timeout 60 nvme \"${args[@]}\" \u003e\u00262 || die \"connect: nvme connect $addr:$port $nqn failed\"",
+    "id": "r4.sh: timeout timeout 60 nvme \"${args[@]}\" >&2 || die \"connect: nvme connect $addr:$port $nqn failed\"",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -2790,12 +2790,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "r4.sh: unclassified while [[ ! -e \"$d/rc\" ]] \u0026\u0026 (( SECONDS \u003c end )); do sleep 0.2; done",
+    "id": "r4.sh: unclassified while [[ ! -e \"$d/rc\" ]] && (( SECONDS < end )); do sleep 0.2; done",
     "value": "0.2",
     "basis": "unmeasured"
   },
   {
-    "id": "r4.sh: unclassified while kill -0 \"$pid\" 2\u003e/dev/null \u0026\u0026 (( SECONDS \u003c end )); do sleep 0.2; done",
+    "id": "r4.sh: unclassified while kill -0 \"$pid\" 2>/dev/null && (( SECONDS < end )); do sleep 0.2; done",
     "value": "0,2,0.2",
     "basis": "unmeasured"
   },
@@ -2990,7 +2990,7 @@
     "basis": "measured: 79m at soak 4f's judge steps on its 24 h history (checkers 77m and verdict under 1m on one core), run soak-4f"
   },
   {
-    "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
+    "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v \"$t\" >/dev/null || { echo \"$t is not on PATH\" >&2; exit 2; }; done",
     "value": "4,256,2,2",
     "basis": "unmeasured"
   },
@@ -3013,6 +3013,11 @@
     "id": "soak-24h.yaml: build[4] exec timeout",
     "value": "40m",
     "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: checker-preflight[0] exec timeout",
+    "value": "120s",
+    "basis": "measured: 0.51s at 10 configured soak checkers including 2 recorded-history controls, run B2-row-audit-linux-20261212"
   },
   {
     "id": "soak-24h.yaml: env load_cut_timeout_seconds",
@@ -3145,12 +3150,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "soak-24h.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "soak-24h.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -3175,17 +3180,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified if timeout -k 1 \"$(left)\" umount -- \"$cmnt\" 2\u003e /dev/null; then say \"unmounted $cmnt ($want)\"; exit 0; fi",
+    "id": "soak-umount.sh: unclassified if timeout -k 1 \"$(left)\" umount -- \"$cmnt\" 2> /dev/null; then say \"unmounted $cmnt ($want)\"; exit 0; fi",
     "value": "1,2,0",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified if timeout -k 1 5 umount -l -- \"$cmnt\" 2\u003e /dev/null; then",
+    "id": "soak-umount.sh: unclassified if timeout -k 1 5 umount -l -- \"$cmnt\" 2> /dev/null; then",
     "value": "1,5,2",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified list=$(timeout -k 1 5 fuser -m -- \"$cmnt\" 2\u003e /dev/null | tr -cs '0-9' '\\n' | grep -x '[0-9][0-9]*')",
+    "id": "soak-umount.sh: unclassified list=$(timeout -k 1 5 fuser -m -- \"$cmnt\" 2> /dev/null | tr -cs '0-9' '\\n' | grep -x '[0-9][0-9]*')",
     "value": "1,5,2,0,9,0,9,0,9",
     "basis": "unmeasured"
   },
@@ -3195,7 +3200,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified t=$(timeout -k 1 \"$(left)\" cat -- \"$MOUNTINFO\" 2\u003e /dev/null) || return 2",
+    "id": "soak-umount.sh: unclassified t=$(timeout -k 1 \"$(left)\" cat -- \"$MOUNTINFO\" 2> /dev/null) || return 2",
     "value": "1,2,2",
     "basis": "unmeasured"
   },
@@ -3230,12 +3235,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "soak.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "soak.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "soak.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/m1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -3305,7 +3310,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "start-preflight.py: unclassified require(seconds \u003e= 10, 'start observation must be at least 10 seconds')",
+    "id": "start-preflight.py: unclassified require(seconds >= 10, 'start observation must be at least 10 seconds')",
     "value": "10,10",
     "basis": "unmeasured"
   },
@@ -3320,7 +3325,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "status.go: fetchStatus string -m curl -s -m 2 %q 2\u003e/dev/null",
+    "id": "status.go: fetchStatus string -m curl -s -m 2 %q 2>/dev/null",
     "value": "2s",
     "basis": "unmeasured"
   },
@@ -3480,22 +3485,22 @@
     "basis": "unmeasured"
   },
   {
-    "id": "storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "storm.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "id": "storm.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
     "value": "1s",
     "basis": "unmeasured"
   },
   {
-    "id": "storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
   {
-    "id": "storm.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "id": "storm.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo \"port $1 not listening\" >&2; return 1; }",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -3505,7 +3510,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "storm.yaml: store[1] exec cmd -m curl -fs -m 3 \"$M\" | grep -q '^SeaweedFS_filer_request' || { echo \"no filer metrics at $M\" \u003e\u00262; exit 1; }",
+    "id": "storm.yaml: store[1] exec cmd -m curl -fs -m 3 \"$M\" | grep -q '^SeaweedFS_filer_request' || { echo \"no filer metrics at $M\" >&2; exit 1; }",
     "value": "3s",
     "basis": "unmeasured"
   },
@@ -3610,12 +3615,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "t5-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/t5-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t5-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/t5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "t5-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/t5-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t5-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/t5-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -3730,12 +3735,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut-loss-tls.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t8-netcut-loss-tls.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut-loss-tls.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t8-netcut-loss-tls.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -3835,12 +3840,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut-loss.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t8-netcut-loss.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut-loss.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t8-netcut-loss.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -3945,12 +3950,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t8-netcut.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "t8-netcut.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/t8-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -4075,12 +4080,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "v0-holder-profile.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "v0-holder-profile.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "v0-holder-profile.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "v0-holder-profile.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -4200,12 +4205,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "v0-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "v0-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "v0-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "v0-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -4285,12 +4290,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "v11-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "v11-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "v11-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "v11-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "unmeasured"
   },
@@ -4370,12 +4375,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "volset.go: v3VsHost string poll for i in $(seq 1 50); do [ -e %s ] \u0026\u0026 exit 0; sleep 0.1; done; echo 'sampler did not start' \u003e\u00262; exit 1",
+    "id": "volset.go: v3VsHost string poll for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "volset.go: v3VsHost string poll for i in $(seq 1 50); do [ -e %s ] \u0026\u0026 { cat %s; exit 0; }; sleep 0.1; done",
+    "id": "volset.go: v3VsHost string poll for i in $(seq 1 50); do [ -e %s ] && { cat %s; exit 0; }; sleep 0.1; done",
     "value": "5s",
     "basis": "unmeasured"
   },
@@ -4690,7 +4695,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l1-hot-volume.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" \u003e \"$WORK/log/serve-wait.json\" 2\u003e\u00261; rc=$?",
+    "id": "l1-hot-volume.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
     "value": "3,127.0,0.1,001,2,1",
     "basis": "unmeasured"
   },
@@ -4700,12 +4705,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l1-hot-volume.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "l1-hot-volume.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
   },
   {
-    "id": "l1-hot-volume.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "id": "l1-hot-volume.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -fsS -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l1-probe/\" >/dev/null && exit 0; sleep 0.5; done",
     "value": "60s",
     "basis": "progress: filer multipart probe"
   },
@@ -5537,6 +5542,361 @@
   {
     "id": "snapattach.go: sdReleaseBound 360 * time.Second",
     "value": "6m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: poll for _ in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: accounting[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[2] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: image[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-before[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-ready[0] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: -m if curl -fs -m 5 -F file=@\"$work/probe\" \"http://$ip:$fp/b6-probe/\" >/dev/null; then",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: poll for _ in $(seq 1 120); do",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6_account.py: timeout= def run(argv,inp=None,timeout=30):",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "test_b6_account.py: timeout= p = subprocess.run([sys.executable, SCRIPT] + args, capture_output=True, text=True, env=env, timeout=60)",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: poll for _ in $(seq 1 600); do [ -e \"/proc/$pid\" ] || break; sleep 0.1; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified [ -n \"${left// /}\" ] && sleep 0.2",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified deadline=$((t0 + 180000))",
+    "value": "0,180000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env guest_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env pause_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: restarts[1] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: timeout",
+    "value": "90m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: accounting[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: accounting[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[3] exec cmd unclassified ls \"$MNTP\" | xargs -r -P \"$P\" -I{} sh -c 'dd if=/dev/urandom of=\"$0/{}/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none' \"$MNTP\" \"$MIB\"",
+    "value": "0,6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[3] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd poll for _ in $(seq 1 100); do",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd unclassified case \"$out\" in *'\"state\":\"deleted\"'*) echo $(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); return ;; esac",
+    "value": "3,1000,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd unclassified sleep 3",
+    "value": "3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec cmd unclassified t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')",
+    "value": "0,3,1000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd poll for _ in $(seq 1 180); do",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified if [ \"$cur\" -le \"$base\" ]; then ms=$(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); break; fi",
+    "value": "3,1000,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified sleep 5",
+    "value": "5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')",
+    "value": "0,3,1000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec timeout",
+    "value": "16m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[9] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: teardown[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: timeout",
+    "value": "60m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -s INT -k 660 \"$cap\" \"$SWBLOCK\" run -results-dir \"$OUT/$name\" \"$@\" \"$S/$scen\" > \"$OUT/$name.log\" 2>&1 || rc=$?",
+    "value": "660,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-baseline.sh: unclassified dd if=/dev/urandom of=\"$mnt/b6-data.bin\" bs=1M count=\"$1\" conv=fsync status=none",
+    "value": "6,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-suite.sh: unclassified timeout -k 60 \"$cap\" bash \"$B\" \"$@\" > \"$OUT/baseline-$name.log\" 2>&1 || rc=$?",
+    "value": "60,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 2",
+    "value": "2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: volumes[1] exec timeout",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {

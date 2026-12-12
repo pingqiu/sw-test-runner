@@ -408,9 +408,10 @@ BUSY_CODES = ('layout_busy', 'queue_full')
 BUSY_MAX_ANSWERS = 3
 BUSY_MAX_S = 600
 UNAVAILABLE_CODE = 'remote_unavailable'
+CREATE_OUTAGE_CODES = ('Unavailable', 'DeadlineExceeded')
 STALL_CODE = 'cut_stalled'
 REQUEST_ARGS = ('request', 'request_id')
-BOUNDED_ENV = BUSY_CODES + ('remote_full', UNAVAILABLE_CODE, STALL_CODE)
+BOUNDED_ENV = BUSY_CODES + CREATE_OUTAGE_CODES + ('remote_full', UNAVAILABLE_CODE, STALL_CODE)
 # A row's rerun_codes: refusals the product's own procedure answers with a
 # rerun of the same request id (a delete refused "live until T" by the lease
 # barrier, core/authority/workspace.go:485-498). Such a refusal is inside
@@ -944,7 +945,7 @@ def settled(rd, settles, row, of, t):
                for t2, o, c in settles.get((verb, vol, req), ()))
 
 
-def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=None):
+def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=None, create_windows=()):
     """('inside' | 'fail' | 'unknown' | 'v5', why) for one completion
     against its row."""
     classes, named = expect_words(row)
@@ -986,6 +987,13 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=Non
                 return 'inside', ''
             return 'fail', '%s more than %d s after the first one (seq %s): past the store-full tolerance' % (
                 code, FULL_TOLERANCE_S, rd.first_full[1] if rd.first_full else '?')
+        if code in CREATE_OUTAGE_CODES:
+            if (row.get('id') == 'create.fresh' and outcome == 'unknown' and it is not None and t is not None
+                    and it <= t
+                    and any(it <= end and start <= t and (code == 'DeadlineExceeded' or t <= end)
+                            for start, end in create_windows)):
+                return 'inside', ''
+            return 'fail', '%s without a create overlapping a confirmed master-fault window under its completion bound' % code
         if code == UNAVAILABLE_CODE:
             if overlaps_fault(rd, it, t):
                 return 'inside', ''
@@ -1185,6 +1193,11 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
             settles.setdefault((verb, vol, req), []).append((t, outcome, code))
     done = sorted((x for x in rd.v2_completions if x[1] in rd.v2_invokes),
                   key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
+    create_windows = ()
+    if any(code in CREATE_OUTAGE_CODES and rd.v2_invokes[of][3] == 'create.fresh'
+           for _, of, _, _, code in done):
+        create_windows = [(start, end) for _, start, end, _, why in master_windows(rd, include_exit_slack=False)
+                          if why is None]
     for t, of, cseq, outcome, code in done:
         it, verb, vol, rid, _ = rd.v2_invokes[of]
         # Busy state per (volume, operation kind): only snapshot and
@@ -1250,7 +1263,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
             startup_wait += 1
             startup_names.setdefault((vol, rd.v2_targets.get(of)), False)
             continue
-        got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles)
+        got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles, create_windows)
         if got == 'fail' and outcome != 'ok' and code in (row.get('rerun_codes') or ()):
             got, why = judge_rerun(rd, of, verb, vol, req, t, it, settles, reruns, why)
         if got == 'v5':
@@ -1762,7 +1775,7 @@ def unit_restart_inputs(r, dup_seqs=()):
     return ex, status, why, None
 
 
-def master_windows(rd, ev=None):
+def master_windows(rd, ev=None, *, include_exit_slack=True):
     """The restart table's master-fault windows, from ingest_evidence's
     parsed records only: one per ok kill of the blockmaster, paired with
     the ok restart of that same kill; anything else opens none (its exits
@@ -1784,9 +1797,13 @@ def master_windows(rd, ev=None):
       - Without them: the first ok restart after the ok kill in history
         order, no other kill read between them (a tied stamp included); the
         window ends at that restart's completion + MASTER_EXIT_SLACK_S.
+    include_exit_slack=False uses the answer itself (or the legacy restart
+    completion), without padding intended for process-exit attribution.
     A parse failure that names no kill closes every window. Returns
     [(kill seq, start, end, slack used, None)] for open windows and
     [(kill seq, start, end or None, None, why none)] otherwise."""
+    probe_slack = MASTER_ANSWERING_SLACK_S if include_exit_slack else 0
+    legacy_slack = MASTER_EXIT_SLACK_S if include_exit_slack else 0
     inv, bad, closed_all, answering, outages, _ = ev or ingest_evidence(rd)
     if closed_all:
         return [(None, min([e['t'] for e in inv.values()] or [0]), None, None,
@@ -1857,8 +1874,8 @@ def master_windows(rd, ev=None):
                 out.append((kseq, kt, None, None, 'restart seq %s is claimed by kills seq %s: ambiguous'
                             % (e[0][0], ', '.join(map(str, claims[e[0][0]])))))
             elif e:
-                out.append((kseq, kt, e[0][1] + MASTER_ANSWERING_SLACK_S * S,
-                            '%s + %d s' % (MASTER_ANSWERING_VERB, MASTER_ANSWERING_SLACK_S), None))
+                out.append((kseq, kt, e[0][1] + probe_slack * S,
+                            '%s + %d s' % (MASTER_ANSWERING_VERB, probe_slack), None))
             else:
                 out.append((kseq, kt, None, None, kwhy.get(kseq) or
                             'no realized_outage observed and master_answering for kill seq %s' % kseq))
@@ -1876,8 +1893,8 @@ def master_windows(rd, ev=None):
             out.append((kseq, kt, None, None, bad.get(rseq) or 'restart seq %s is not an ok restart after the settled kill'
                         % rseq))
         else:
-            out.append((kseq, kt, inv[rseq]['done'] + MASTER_EXIT_SLACK_S * S,
-                        'restart completion + %d s' % MASTER_EXIT_SLACK_S, None))
+            out.append((kseq, kt, inv[rseq]['done'] + legacy_slack * S,
+                        'restart completion + %d s' % legacy_slack, None))
     return out
 
 

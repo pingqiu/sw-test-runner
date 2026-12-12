@@ -918,7 +918,7 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 			res["sidecars"] = map[string]any{}
 		}
 	}()
-	node := hostNode(s.node, h.host)
+	node := hostNode(s.actx, s.node, h.host)
 	// The identity: the ledger's last record of the name, checked at the status address.
 	var p struct {
 		Proc struct {
