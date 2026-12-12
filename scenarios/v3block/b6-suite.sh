@@ -85,7 +85,9 @@ run churn 1200 b6-churn.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/
 end=$(( $(now) + 1680 ))
 for n in $RESTART_NAMES; do
   left=$(( end - $(now) )); [ "$left" -gt 60 ] || { printf '{"run":"restart-%s","skipped":"cap"}\n' "$n" >> "$SUITE"; continue; }
-  run "restart-$n" "$left" b6-restart.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/b6-restart-$n" -env "names=$n" || true
+  # three restarts need ~2.5 min of guest writes; a shorter window fits every name count into the cap
+  run "restart-$n" "$left" b6-restart.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/b6-restart-$n" -env "names=$n" \
+    -env guest_seconds=240 -env pause_seconds=15 || true
 done
 # 11: the boot storm, last, on its own blockmaster per step; stops at the first failing step or the cap
 listening_in() { # LO HI: the listening TCP ports in [LO, HI]
