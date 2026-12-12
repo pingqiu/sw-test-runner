@@ -87,6 +87,36 @@ class B4(unittest.TestCase):
             self.assertTrue(release_b4.main())
         self.assertFalse(json.loads(out.read_text(encoding="utf-8"))["rejected"])
 
+    def test_teardown_proof_needs_this_runs_certificate(self):
+        work, out = self.root / "work", self.root / "teardown.json"
+        work.mkdir()
+        cert = work / "teardown.certified"
+        cases = [("missing", None, "tok"), ("another run's", "other\n", "tok"),
+                 ("no token", "tok\n", ""), ("partial", "to", "tok")]
+        for name, content, token in cases:
+            with self.subTest(name):
+                cert.unlink(missing_ok=True)
+                if content is not None:
+                    cert.write_text(content, encoding="utf-8")
+                out.write_text("stale", encoding="utf-8")
+                self.assertIsNotNone(release_b4.teardown_proof(work, token, out))
+                self.assertFalse(out.exists(), "a refused proof left an earlier one")
+        cert.write_text("tok\n", encoding="utf-8")
+        self.assertIsNone(release_b4.teardown_proof(work, "tok", out))
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")), {"teardown_certified": True, "token": "tok"})
+
+    def test_teardown_command_exits_3_without_a_certificate(self):
+        work, out = self.root / "work", self.root / "teardown.json"
+        work.mkdir()
+        for argv, want in [(["teardown", str(work), "tok", str(out)], 3),
+                           (["teardown", str(work), "tok"], 2)]:
+            with mock.patch.object(sys, "argv", ["release_b4.py", *argv]):
+                self.assertEqual(release_b4.main(), want)
+        (work / "teardown.certified").write_text("tok\n", encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["release_b4.py", "teardown", str(work), "tok", str(out)]):
+            self.assertEqual(release_b4.main(), 0)
+        self.assertTrue(out.exists())
+
     def test_density_only_reports_complete_timings(self):
         steps = [(verb, f"v{n:02}", {}, {}) for verb in ("create", "attach", "snapshot") for n in range(1,17)]
         self.history_for(steps)

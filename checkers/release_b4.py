@@ -90,6 +90,27 @@ def upgrade_control(path, scratch):
             "failures": [] if rejected else [f"the control was not rejected: want {want!r}"]}
 
 
+def teardown_proof(work, token, output):
+    """Publish the teardown proof for this run, or remove any earlier one.
+
+    WORK/teardown.certified must hold this run's owner token (m0-own.sh
+    teardown writes it only on a clean exit). Returns the failure, or None
+    after the proof is published atomically."""
+    output.unlink(missing_ok=True)
+    if not token:
+        return "no owner token for this run"
+    try:
+        certified = (work / "teardown.certified").read_text(encoding="utf-8").strip()
+    except OSError as error:
+        return f"no teardown certificate: {error}"
+    if certified != token:
+        return "the teardown certificate is not this run's"
+    tmp = output.with_suffix(".pending")
+    tmp.write_text(json.dumps({"teardown_certified": True, "token": token}) + "\n", encoding="utf-8")
+    tmp.replace(output)
+    return None
+
+
 def density(path):
     intended = {f"v{i:02}" for i in range(1, 17)}
     by_verb = collections.defaultdict(dict)
@@ -116,6 +137,18 @@ def density(path):
 
 
 def main():
+    import sys
+    if sys.argv[1:2] == ["teardown"]:
+        # teardown WORK TOKEN OUTPUT: exit 3 (no verdict) unless this run's
+        # teardown certified its cleanup.
+        if len(sys.argv) != 5:
+            print("usage: release_b4.py teardown WORK TOKEN OUTPUT", file=sys.stderr)
+            return 2
+        failure = teardown_proof(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
+        if failure:
+            print(f"{failure}: no verdict", file=sys.stderr)
+            return 3
+        return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("upgrade", "upgrade-control", "density"))
     parser.add_argument("history", type=Path)
