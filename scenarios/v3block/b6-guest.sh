@@ -160,8 +160,11 @@ PY
   t0=$(now); n=0
   while :; do
     n=$((n + 1))
-    if "$cli" ops workspace force-move --master "$master" --volume "$vol" --target-host "$host" --target-data "$data" \
-         --target-ctrl "$ctrl" --request-id "b6-fm-$vol" --confirm-forced "$vol@$epoch" --dry-run > /dev/null 2>&1; then
+    # the dry run exits 0 for either answer; its verdict is the printed line "forced move admitted"
+    # (or "forced move not admitted[: reason]")
+    out=$("$cli" ops workspace force-move --master "$master" --volume "$vol" --target-host "$host" --target-data "$data" \
+         --target-ctrl "$ctrl" --request-id "b6-fm-$vol" --confirm-forced "$vol@$epoch" --dry-run 2>/dev/null) || out=
+    if printf '%s\n' "$out" | grep -qE '^forced move admitted(:|$)'; then
       printf '{"accepted_ms":%s,"attempts":%s,"epoch":%s}\n' "$(( $(now) - t0 ))" "$n" "$epoch"; exit 0
     fi
     [ $(( $(now) - t0 )) -lt $(( bound * 1000 )) ] || die "the forced move's dry run was not accepted within ${bound}s ($n attempts)"
