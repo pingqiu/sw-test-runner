@@ -5543,5 +5543,115 @@
     "id": "snapattach.go: sdReleaseBound 360 * time.Second",
     "value": "6m0s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: poll for _ in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: accounting[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: build[2] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: image[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-before[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-ready[0] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: teardown[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: timeout",
+    "value": "3h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: -m if curl -fs -m 5 -F file=@\"$work/probe\" \"http://$ip:$fp/b6-probe/\" >/dev/null; then",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: poll for _ in $(seq 1 120); do",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-store.sh: unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6_account.py: timeout= def run(argv,inp=None,timeout=30):",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "test_b6_account.py: timeout= p = subprocess.run([sys.executable, SCRIPT] + args, capture_output=True, text=True, env=env, timeout=60)",
+    "value": "60s",
+    "basis": "unmeasured"
   }
 ]
