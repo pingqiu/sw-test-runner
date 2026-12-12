@@ -32,6 +32,16 @@
 # shows the rule separates the master's own expiries from renewals (it would
 # not if the master recomputed an expiry at each query). Then its holder is
 # continued. Every ms is from the SIGTERM. Prints one JSON line.
+#
+# Per holder, its own lease end: a holder's lease is valid for TTL - skew/2
+# (30 s - 10 s = 20 s with the defaults) after its last successful renewal.
+# The holder logs no successful renewal, so its age at the SIGTERM is taken
+# from the master's view before the stop: the master issues expiry = renewal
+# + TTL, so last_renewal_age_ms = SIGTERM (wall) - (expiry_before - TTL).
+# headroom_ms = 20000 - last_renewal_age_ms - renewal_ms: what was left of the
+# holder's own lease when its first renewal after the restart was answered
+# (negative: it ran out first, and the holder fences). B6_TTL_MS and
+# B6_VALIDITY_MS override 30000 and 20000.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OWN="$HERE/m0-own.sh"
@@ -77,7 +87,7 @@ pid=${line%% *}; rest=${line#* }; start=${rest%% *}
 [ -r "/proc/$pid/stat" ] || die "recorded blockmaster pid $pid is not running"
 cur=$(awk '{ print $22 }' "/proc/$pid/stat")
 [ "$cur" = "$start" ] || die "pid $pid is not the recorded blockmaster (start $cur, recorded $start)"
-t0=$(now)
+t0=$(now); w0=$(date +%s%N)
 kill -TERM "$pid"
 for _ in $(seq 1 600); do [ -e "/proc/$pid" ] || break; sleep 0.1; done
 [ ! -e "/proc/$pid" ] || die "blockmaster $pid did not exit within 60 s of SIGTERM"
@@ -111,10 +121,17 @@ r1=$(count 'workspace lease: renewal failed')
 thaw
 valid=null
 if [ -n "$R" ]; then valid=false; [ "$cmax" -le $(( R + margin )) ] && valid=true; fi
-renew="{"; mset="{"; sep=""
-for v in $vols; do renew="$renew$sep\"$v\":${got[$v]:-null}"; mset="$mset$sep\"$v\":${moved[$v]:-null}"; sep=","; done
-renew="$renew}"; mset="$mset}"
+renew="{"; mset="{"; hold="{"; sep=""
+ttl=${B6_TTL_MS:-30000} val=${B6_VALIDITY_MS:-20000}
+for v in $vols; do
+  renew="$renew$sep\"$v\":${got[$v]:-null}"; mset="$mset$sep\"$v\":${moved[$v]:-null}"
+  age=$(( (w0 - (before[$v] - ttl * 1000000)) / 1000000 ))
+  if [ -n "${got[$v]:-}" ]; then head=$(( val - age - got[$v] )); else head=null; fi
+  hold="$hold$sep\"$v\":{\"last_renewal_age_ms\":$age,\"first_renewal_ms\":${got[$v]:-null},\"headroom_ms\":$head}"
+  sep=","
+done
+renew="$renew}"; mset="$mset}"; hold="$hold}"
 never=$(printf '%s\n' $left | grep -c . || true)
-printf '{"from":"SIGTERM","shutdown_ms":%s,"listen_ms":%s,"master_set_ms":%s,"renewal_ms":%s,"never_renewed":%s,"fences_added":%s,"failed_renewals_added":%s,"control":{"volume":"%s","frozen":%s,"expiry_before":%s,"master_set":%s,"max_seen":%s,"detector_valid":%s}}\n' \
-  "$((td - t0))" "$((tl - t0))" "$mset" "$renew" "$never" "$((f1 - f0))" "$((r1 - r0))" "$control" \
+printf '{"from":"SIGTERM","shutdown_ms":%s,"listen_ms":%s,"master_set_ms":%s,"renewal_ms":%s,"holders":%s,"never_renewed":%s,"fences_added":%s,"failed_renewals_added":%s,"control":{"volume":"%s","frozen":%s,"expiry_before":%s,"master_set":%s,"max_seen":%s,"detector_valid":%s}}\n' \
+  "$((td - t0))" "$((tl - t0))" "$mset" "$renew" "$hold" "$never" "$((f1 - f0))" "$((r1 - r0))" "$control" \
   "$([ -n "$cpid" ] && echo true || echo false)" "${c0:-null}" "${R:-null}" "${cmax:-null}" "$valid"
