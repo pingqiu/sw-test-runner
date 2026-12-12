@@ -5785,26 +5785,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "b6-churn.yaml: churn[8] exec cmd poll for _ in $(seq 1 180); do",
-    "value": "900s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "b6-churn.yaml: churn[8] exec cmd unclassified if [ \"$cur\" -le \"$base\" ]; then ms=$(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); break; fi",
-    "value": "3,1000,0",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "b6-churn.yaml: churn[8] exec cmd unclassified sleep 5",
-    "value": "5",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "b6-churn.yaml: churn[8] exec cmd unclassified t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')",
-    "value": "0,3,1000",
-    "basis": "unmeasured"
-  },
-  {
     "id": "b6-churn.yaml: churn[8] exec timeout",
     "value": "16m",
     "basis": "unmeasured"
@@ -5922,6 +5902,21 @@
   {
     "id": "b6-restart.yaml: judge[2] exec timeout",
     "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd poll for _ in $(seq 1 170); do",
+    "value": "850s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified now() { python3 -I -c 'import time; print(int(time.monotonic()*1000))'; }",
+    "value": "3,1000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: churn[8] exec cmd unclassified sleep 5; cur=$(rd)",
+    "value": "5",
     "basis": "unmeasured"
   }
 ]

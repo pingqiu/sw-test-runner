@@ -4,10 +4,11 @@
 # the documented lease wait). Rows in WORK/b6-rows.jsonl: accounting before,
 # after the writes, after the deletes; each delete's ms from its first call to
 # "deleted"; the cleaning, LOGICAL: ms from the last delete until fs.du of
-# chunk_path (the files' logical size) is back at or below its value before the
-# run (bounded); the same row carries the volume servers' stored bytes
-# (volume.list), which do not fall until a vacuum, so the space not yet
-# reclaimed is beside it; and the leak census:
+# chunk_path (the files' logical size) stops falling (unchanged for 30 s; it
+# never returns to its start: each deleted volume keeps a small tombstone,
+# reported as residual_bytes); the same row carries the volume servers'
+# stored and deleted bytes (volume.list), which do not fall until a vacuum,
+# so the space not yet reclaimed is beside it; and the leak census:
 # this run's holder processes still running, kernel controllers of its NQN
 # prefix, and mounts left. Not a continuous loop (labelled "batched"): the
 # runner's set actions take every volume through each stage together.
@@ -239,7 +240,7 @@ phases:
           bash "$G" acct '{"scenario":"churn","at":"deleted","note":"batched"}' delete "$all}"
           rm -rf "$d"
           [ "$fails" -eq 0 ] || { echo "$fails volumes not deleted within 300 s" >&2; exit 1; }
-      # the cleaning: until fs.du of chunk_path is back at or below its value before the run (bounded 15 min)
+      # the cleaning: until fs.du of chunk_path stops falling (stable for 30 s; bounded ~15 min)
       - action: exec
         node: host
         timeout: 16m
@@ -259,14 +260,21 @@ phases:
           for l in open(sys.argv[1]):
               r=json.loads(l)
               if r["label"].get("scenario")=="churn" and r["label"].get("at")=="before": print(r["store"]["seaweedfs_bytes"] or 0); break' "$B6_ROWS")
-          t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
-          ms=-1
-          for _ in $(seq 1 180); do
-            cur=$(python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["seaweedfs_bytes"] or 0)')
-            if [ "$cur" -le "$base" ]; then ms=$(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); break; fi
-            sleep 5
+          # the logical size never returns to its value before the run: a deleted volume keeps a small
+          # tombstone (HEAD, VOLUME, empty pages). Cleaned = it stopped falling: unchanged for 30 s (6 reads
+          # 5 s apart); cleaning_ms is when it last fell, residual_bytes what stays above the start.
+          rd() { python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP" | python3 -I -c 'import json,sys; v=json.load(sys.stdin)["seaweedfs_bytes"]; print(-1 if v is None else v)'; }
+          now() { python3 -I -c 'import time; print(int(time.monotonic()*1000))'; }
+          t0=$(now); last=$(rd); fell=0; same=0
+          for _ in $(seq 1 170); do
+            sleep 5; cur=$(rd)
+            if [ "$cur" -lt "$last" ]; then fell=$(( $(now) - t0 )); same=0; last=$cur; else same=$((same + 1)); fi
+            [ "$same" -ge 6 ] && break
           done
-          bash "$G" acct '{"scenario":"churn","at":"cleaned_logical","note":"batched; fs.du logical size, stored bytes (until a vacuum) beside it"}' cleaning_ms "$ms"
+          if [ "$same" -ge 6 ]; then ms=$fell; else ms=-1; fi
+          printf '{"label":{"scenario":"churn","at":"cleaning","note":"logical size stable for 30 s"},"cleaning_ms":%s,"final_bytes":%s,"start_bytes":%s,"residual_bytes":%s}\n' \
+            "$ms" "$last" "$base" "$(( last - base ))" >> "$B6_ROWS"
+          bash "$G" acct '{"scenario":"churn","at":"cleaned_logical","note":"batched; fs.du logical size stable, stored and deleted bytes (until a vacuum) beside it"}' cleaning_ms "$ms"
       # the leak census: this run's holders, controllers and mounts left
       - action: exec
         node: host
