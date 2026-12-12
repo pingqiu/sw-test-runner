@@ -38,14 +38,16 @@ FAKE_NFT = textwrap.dedent('''
 FAKE_WEED = textwrap.dedent('''
     import sys
     cmd = sys.stdin.read()
+    # lines in the formats weed 4.53 prints (captured from a real store)
     if cmd.startswith("fs.du"):
-        print("block:          3\\tbyte:       4096\\t/b6/v1/a")
-        print("block:         12\\tbyte:    1048576\\t/b6")
+        print("block:   3\\tlogical size:     4096\\t/b6/v1/a")
+        print("block:  12\\tlogical size:  1048576\\t/b6")
     elif cmd.startswith("volume.list"):
         print("Topology volumeSizeLimit:1024 MB hdd(volume:2/30 active:2 free:28 remote:0)")
-        print("        volume id:1  size:2000000  collection:\\"\\"  file_count:4")
-        print("        volume id:2  size:500  collection:\\"\\"  file_count:1")
-        print("        volume id:1  size:1999000  collection:\\"\\"  file_count:4")
+        print("        Disk hdd(volume:2/1466 active:2 free:1464 remote:0) id:0")
+        print("          volume Id:1, Size:2000000, ReplicaPlacement:000, Collection:, Version:3, Ttl:, FileCount:4, DeleteCount:2, DeletedByteCount:1500000, ReadOnly:false, ModifiedAtSecond:1797074671 ")
+        print("          volume Id:2, Size:500, ReplicaPlacement:000, Collection:, Version:3, Ttl:, FileCount:1, DeleteCount:0, DeletedByteCount:0, ReadOnly:false, ModifiedAtSecond:1797074671 ")
+        print("          volume Id:1, Size:1999000, ReplicaPlacement:000, Collection:, Version:3, Ttl:, FileCount:4, DeleteCount:2, DeletedByteCount:1499000, ReadOnly:false, ModifiedAtSecond:1797074671 ")
 ''')
 
 
@@ -132,6 +134,7 @@ class B6AccountTest(unittest.TestCase):
         self.assertEqual((out["seaweedfs_blocks"], out["seaweedfs_bytes"]), (12, 1048576))
         # volume 1 listed twice (two replicas): its larger size counts once
         self.assertEqual((out["seaweedfs_volumes"], out["seaweedfs_volume_bytes"]), (2, 2000500))
+        self.assertEqual(out["seaweedfs_deleted_bytes"], 1500000)
         if hasattr(os.lstat(root), "st_blocks"):
             self.assertIsNotNone(out["local_allocated_bytes"])
             self.assertEqual(out["why"], {})
@@ -171,6 +174,15 @@ class B6AccountTest(unittest.TestCase):
         out = run(["cgroup", os.path.join(self.d, "absent")], self.env)
         self.assertIsNone(out["total"])
         self.assertIn("not a directory", out["why"])
+
+
+    def test_parsers_take_both_weed_formats(self):
+        sys.path.insert(0, os.path.dirname(SCRIPT))
+        import b6_account
+        self.assertEqual(b6_account.fsdu_total("block:   0\tlogical size:     20136\t/b6churn", "/b6churn"), (0, 20136))
+        self.assertEqual(b6_account.fsdu_total("block:  2\tbyte:  8192\t/b6", "/b6/"), (2, 8192))
+        v = b6_account.volume_sizes("  volume id:7  size:900  collection:\"\"\n          volume Id:8, Size:100, DeletedByteCount:40, ReadOnly:false")
+        self.assertEqual(v, {7: (900, 0), 8: (100, 40)})
 
 
 if __name__ == "__main__":
