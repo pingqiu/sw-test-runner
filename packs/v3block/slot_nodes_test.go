@@ -155,7 +155,11 @@ func TestDrivenActionsRunOnTheSlotsNode(t *testing.T) {
 		mu.Lock()
 		asked = nil
 		mu.Unlock()
-		_, _ = driven(action)(context.Background(), actx, tr.Action{Action: action, Node: "h3", Params: params})
+		h := driven
+		if action == "v3_op_restart" {
+			h = func(string) tr.ActionHandlerFunc { return v3OpRestart }
+		}
+		_, _ = h(action)(context.Background(), actx, tr.Action{Action: action, Node: "h3", Params: params})
 		mu.Lock()
 		defer mu.Unlock()
 		if len(asked) == 0 {
@@ -205,6 +209,22 @@ func TestDrivenActionsRunOnTheSlotsNode(t *testing.T) {
 	}
 	delete(actx.Vars, "host")
 	delete(actx.Vars, "process")
+	// v3_op_kill declares process, not volume: a run var volume naming
+	// another volume's slot is no param of it. Explicit blockmaster runs
+	// where its step says; explicit blockvolume:1 (w2, now on slot b) on h2.
+	actx.Vars["volume"] = "w1"
+	if got := ask("v3_op_kill", map[string]string{"process": "blockmaster"}); got != "h3" {
+		t.Errorf("kill blockmaster with a run var volume=w1 ran on %q, want the step's h3", got)
+	}
+	if got := ask("v3_op_kill", map[string]string{"process": "blockvolume:1"}); got != "h2" {
+		t.Errorf("kill blockvolume:1 with a run var volume=w1 ran on %q, want h2 (w2's slot)", got)
+	}
+	delete(actx.Vars, "volume")
+	// A holder restart (v3_op_restart, through v3_op_restart_holder) runs on
+	// its holder's slot node.
+	if got := ask("v3_op_restart", map[string]string{"process": "blockvolume:1"}); got != "h2" {
+		t.Errorf("restart of a holder on slot b ran on %q, want h2", got)
+	}
 	// Without slot nodes: the step's node.
 	one, _, err := slotSpecCtx(t, nil)
 	if err != nil {
