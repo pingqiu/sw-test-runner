@@ -5658,5 +5658,90 @@
     "id": "b6-lifecycle.yaml: env move_wait_seconds",
     "value": "70s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: poll for _ in $(seq 1 600); do [ -e \"/proc/$pid\" ] || break; sleep 0.1; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified [ -n \"${left// /}\" ] && sleep 0.2",
+    "value": "0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.sh: unclassified deadline=$((t0 + 180000))",
+    "value": "0,180000",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: build[2] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env guest_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: env pause_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: master[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: restarts[1] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: store[0] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: timeout",
+    "value": "90m",
+    "basis": "unmeasured"
   }
 ]
