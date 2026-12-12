@@ -30,7 +30,10 @@ func slotSpecCtx(t *testing.T, extra map[string]string) (*tr.ActionContext, *arg
 	t.Cleanup(func() { _ = h.Close() })
 	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...any) {},
 		Nodes: map[string]tr.NodeRunner{"h1": nil, "h2": nil, "h3": nil}}
-	params := map[string]string{"volumes": "w1 w2", "spec_path": "/r/spec/cluster-spec.yaml"}
+	// The spec is written for real on Linux (argLimitNode runs bash): a
+	// path of the test's own.
+	spec := filepath.ToSlash(filepath.Join(t.TempDir(), "spec", "cluster-spec.yaml"))
+	params := map[string]string{"volumes": "w1 w2", "spec_path": spec}
 	maps.Copy(params, extra)
 	_, err = v3OpSpec(context.Background(), actx, tr.Action{Node: "h3", Params: params})
 	return actx, node, err
