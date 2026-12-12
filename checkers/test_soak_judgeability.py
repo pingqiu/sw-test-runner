@@ -5,11 +5,13 @@ import re
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import patch
 
 import history_check as hc
 import soak_verdict as sv
 import test_history_check as history_tests
 import test_rg as rg_tests
+import test_soak_verdict_reruns as recorded_reruns
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +102,37 @@ class SoakJudgeability(unittest.TestCase):
                     self.assertEqual(verdict(row, other), "fail")
         self.assertGreater(checked, 0)
 
+
+    def test_tightening_delete_free_removes_recorded_rerun_allowance(self):
+        recs = recorded_reruns.records(recorded_reruns.DELETES)
+        table = recorded_reruns.real_table()
+        row = next(row for row in table["rows"] if row["id"] == "delete.free")
+        original, _ = recorded_reruns.v2(recs, table)
+        self.assertEqual(original["declared_reruns"], {"harness": 9, "product": 0})
+        self.assertEqual(original["row_fail_count"], 0, original["row_fails"])
+
+        del row["rerun_codes"]
+        tightened, _ = recorded_reruns.v2(recs, table)
+        self.assertEqual(tightened["row_fail_count"], 9, tightened["row_fails"])
+        for seq in recorded_reruns.REFUSED:
+            self.assertTrue(any(f"invoke seq {seq})" in fail for fail in tightened["row_fails"]),
+                            tightened["row_fails"])
+
+    def test_tightening_snapshot_delete_busy_exposes_the_startup_exemption(self):
+        recs = recorded_reruns.records(recorded_reruns.V19)
+        table = recorded_reruns.real_table()
+        row = next(row for row in table["rows"] if row["id"] == "snapdel.free")
+        row["env"].remove("layout_busy")
+        tightened, _ = recorded_reruns.v2(recs, table)
+        self.assertEqual(tightened["row_fail_count"], 0, tightened["row_fails"])
+
+        # The recorded startup-wait answers bypass the ordinary row. A policy
+        # of "must answer ok" would have to remove that exemption as well.
+        with patch.object(sv, "busy_startup_wait", return_value=False):
+            strict, _ = recorded_reruns.v2(recs, table)
+        self.assertEqual(strict["row_fail_count"], 9, strict["row_fails"])
+        self.assertTrue(all("row snapdel.free" in fail and "code layout_busy" in fail
+                            for fail in strict["row_fails"]), strict["row_fails"])
 
     def test_environment_allowances_are_bounded(self):
         rows, error = sv.load_table(PRODUCT / "expectations.json")

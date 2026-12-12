@@ -3017,7 +3017,7 @@
   {
     "id": "soak-24h.yaml: checker-preflight[0] exec timeout",
     "value": "120s",
-    "basis": "measured: 0.40s at 10 configured soak checkers and 7 environment allowances, run B2-preflight-linux-20261212"
+    "basis": "measured: 0.49s at 10 configured soak checkers including 2 recorded-history controls, run B2-preflight-linux-20261212"
   },
   {
     "id": "soak-24h.yaml: env load_cut_timeout_seconds",
