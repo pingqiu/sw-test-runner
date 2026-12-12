@@ -16,7 +16,11 @@
 #   STORE_IP       H3's LAN address; STORE_PORT_BASE (12000: master, +1 volume, +2 filer, +4 metrics, gRPC +10000)
 #   MIRROR COMMIT MODTAR   the workspace image's inputs on H1 (b6-lifecycle.yaml)
 #   RESTART_NAMES  "50 150 300 600 817";  STORM_COUNTS  "50 100 200 400 600 800 1000"
-#   STORM_PORT_BASE STORM_PORT_MAX   the holders' port range for the storm (10 ports per volume)
+#   STORM_PORT_BASE STORM_PORT_MAX   the holders' port range for the storm (10 ports per volume); before
+#                  the first step the driver refuses to start the storm if any port of the range listens
+#                  or an Actions runner job (Runner.Worker) is active; a step whose holder could not bind
+#                  is recorded "stopped: port taken" (not a product result) and ends the storm; at the end
+#                  nothing of this suite may listen in the range
 #   B6_POWER_OFF_CMD  reserved for the RC run on separate hosts (H1 powered off at the platform
 #                  instead of scenario 10's holder kill); v0 refuses it rather than ignore it
 #
@@ -76,8 +80,18 @@ for n in $RESTART_NAMES; do
   run "restart-$n" "$left" b6-restart.yaml "${common[@]}" "${heads[@]}" -env "work=$WORK_ROOT/b6-restart-$n" -env "names=$n" || true
 done
 # 11: the boot storm, last, on its own blockmaster per step; stops at the first failing step or the cap
+listening_in() { # LO HI: the listening TCP ports in [LO, HI]
+  ss -Htln 2>/dev/null | awk -v lo="$1" -v hi="$2" '{ n = split($4, a, ":"); p = a[n] + 0; if (p >= lo && p <= hi) print p }' | sort -un
+}
+storm_ok=true
+busy=$(listening_in "$STORM_PORT_BASE" "$STORM_PORT_MAX" | tr '\n' ' ')
+if [ -n "$busy" ]; then
+  printf '{"run":"storm","skipped":"ports listening in %s-%s before the storm: %s"}\n' "$STORM_PORT_BASE" "$STORM_PORT_MAX" "$busy" >> "$SUITE"; storm_ok=false
+elif ps -eo comm= | grep -qx 'Runner.Worker'; then
+  printf '{"run":"storm","skipped":"an Actions runner job (Runner.Worker) is active"}\n' >> "$SUITE"; storm_ok=false
+fi
 end=$(( $(now) + 1440 ))
-for c in $STORM_COUNTS; do
+$storm_ok && for c in $STORM_COUNTS; do
   if [ $(( STORM_PORT_BASE + 10 * (c + 2) )) -gt "$STORM_PORT_MAX" ]; then
     printf '{"run":"storm-%s","skipped":"port range: %s volumes need %s ports from %s, the grant ends at %s"}\n' \
       "$c" "$c" "$(( 10 * (c + 2) ))" "$STORM_PORT_BASE" "$STORM_PORT_MAX" >> "$SUITE"
@@ -88,8 +102,14 @@ for c in $STORM_COUNTS; do
     -env "weed=$WEED" -env store=remote -env "store_ip=$STORE_IP" -env "store_metrics=$METRICS" \
     -env "weed_filer_grpc_port=$FG" -env "work=$WORK_ROOT/b6-storm-$c" -env "count=$c" -env spares=2 \
     -env base_port="$STORM_PORT_BASE" -env idle_seconds=60 -env storm_seconds=120 -env step_seconds=180 \
-    -env restore_every_seconds=60 -env master_restart_seconds=900 || break
+    -env restore_every_seconds=60 -env master_restart_seconds=900 && continue
+  if grep -q 'already listens' "$OUT/storm-$c.log" 2>/dev/null; then
+    printf '{"run":"storm-%s","stopped":"port taken (another process bound a port of the range): not a product result"}\n' "$c" >> "$SUITE"
+  fi
+  break
 done
+left_over=$(listening_in "$STORM_PORT_BASE" "$STORM_PORT_MAX" | tr '\n' ' ')
+[ -z "$left_over" ] || printf '{"storm_ports_left_listening":"%s"}\n' "$left_over" >> "$SUITE"
 
 # the store's teardown, then the rows of every run in one place
 $H3_SSH "bash '$H3_RUNNER/scenarios/v3block/b6-store.sh' stop '$H3_WORK'" < /dev/null > "$OUT/store-stop.log" 2>&1 ||
