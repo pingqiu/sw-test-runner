@@ -78,9 +78,7 @@ phases:
           [ "$S" -ge 1 ] && [ "$S" -lt "$N" ] || { echo "serving $S must be 1..names-1 (one more is the control): names $N" >&2; exit 2; }
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
           printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
-          mkdir -p "$WORK/src" "$WORK/runner"
-          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
-          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
+          # nothing is written here: WORK is created by the claim below, which refuses an existing one
       - action: exec
         node: host
         timeout: 30s
@@ -92,8 +90,15 @@ phases:
         node: host
         timeout: 30m
         env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
         cmd: |
           set -eu
+          mkdir -p "$WORK/src" "$WORK/runner"
+          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
+          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
           mkdir -p "$WORK/bin" "$WORK/log" "$WORK/ledgers" "$WORK/mnt"
           for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
           mkdir "$WORK/src/.runner-v3ctl"
@@ -249,7 +254,15 @@ phases:
         node: host
         path: "{{ work }}/b6-rows.jsonl"
         name: "b6-rows"
+      # the holders' logs only: the volume directory holds their durable roots (GBs)
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/volume-logs"
+          find "$WORK/vol" -maxdepth 1 -name '*.log' -exec cp -p {} "$WORK/volume-logs/" \;
       - action: collect_path
         node: host
-        path: "{{ work }}/vol"
+        path: "{{ work }}/volume-logs"
         name: "volume-logs"

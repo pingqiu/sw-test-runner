@@ -5928,5 +5928,20 @@
     "id": "b6-lifecycle.yaml: warm-cleanup[1] exec timeout",
     "value": "4m",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-churn.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-restart.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
   }
 ]
