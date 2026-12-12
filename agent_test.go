@@ -155,6 +155,39 @@ func TestAgent_Phase_EchoAction(t *testing.T) {
 	}
 }
 
+func TestAgentRunReceiptRequiresSuccessfulSaveAs(t *testing.T) {
+	const name = "__run_claim"
+	for _, tc := range []struct {
+		name    string
+		action  Action
+		cleanup ResultStatus
+	}{
+		{"arbitrary output", Action{Action: "claim"}, StatusSkip},
+		{"ignored failure", Action{Action: "fail_claim", SaveAs: name, IgnoreError: true}, StatusSkip},
+		{"successful claim", Action{Action: "claim", SaveAs: name}, StatusPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := NewRegistry()
+			registry.RegisterFunc("claim", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+				return map[string]string{"value": "claimed", name: "claimed"}, nil
+			})
+			registry.RegisterFunc("fail_claim", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+				return map[string]string{"value": "claimed", name: "claimed"}, fmt.Errorf("work already claimed")
+			})
+			registry.RegisterFunc("cleanup", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+				return nil, nil
+			})
+			agent := NewAgent(AgentConfig{Registry: registry})
+			got := agent.executePhase(t.Context(), &PhaseRequest{Actions: []Action{
+				tc.action, {Action: "cleanup", When: &StepWhen{Var: name, Equals: "claimed"}},
+			}})
+			if len(got.Results) != 2 || got.Results[1].Status != tc.cleanup {
+				t.Fatalf("want cleanup %s: %+v", tc.cleanup, got)
+			}
+		})
+	}
+}
+
 func TestAgent_Phase_FailStopsExecution(t *testing.T) {
 	registry := NewRegistry()
 	callOrder := []string{}

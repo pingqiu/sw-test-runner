@@ -121,6 +121,28 @@ func linuxShell(t *testing.T) {
 	}
 }
 
+func TestStormWorkClaimRejectsASecondClaimant(t *testing.T) {
+	linuxShell(t)
+	claim := stormExec(t, stormScenario(t), "claim-work", "mkdir")
+	dir := t.TempDir()
+	const concurrent = `
+bash -c "$CLAIM" >"$RESULTS/a" 2>&1 & a=$!
+bash -c "$CLAIM" >"$RESULTS/b" 2>&1 & b=$!
+wait "$a"; ra=$?
+wait "$b"; rb=$?
+printf '%s %s\n' "$ra" "$rb"
+cat "$RESULTS/a" "$RESULTS/b"
+`
+	_, out, timedOut := runScriptWithin(t, 5*time.Second, concurrent, map[string]string{
+		"CLAIM": claim.Params["cmd"], "WORK": filepath.Join(dir, "nested", "storm"), "RESULTS": dir,
+	})
+	status, evidence, _ := strings.Cut(out, "\n")
+	if timedOut || (status != "0 2" && status != "2 0") ||
+		strings.Count(evidence, "claimed\n") != 1 || !strings.Contains(evidence, "cannot claim work directory") {
+		t.Fatalf("want exactly one successful claim: %q", out)
+	}
+}
+
 // The preflight refuses exactly what the driver's own spare predicate would
 // (before any master or volume starts).
 func TestStormScenarioPreflightMatchesTheDriversSparePredicate(t *testing.T) {

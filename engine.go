@@ -17,6 +17,26 @@ import (
 
 var varPattern = regexp.MustCompile(`\{\{\s*(\w+)\s*\}\}`)
 
+// The entire __run_ namespace is reserved for successful current-run
+// save_as receipts, including names a scenario consumes but never produces.
+func clearRunReceipts(vars map[string]string) {
+	for name := range vars {
+		if isRunReceipt(name) {
+			delete(vars, name)
+		}
+	}
+}
+
+func isRunReceipt(name string) bool { return strings.HasPrefix(name, "__run_") }
+
+func skipForRunReceipt(act Action, vars map[string]string) bool {
+	if act.When == nil || !isRunReceipt(act.When.Var) {
+		return false
+	}
+	value, present := vars[act.When.Var]
+	return !present || !act.When.Holds(value)
+}
+
 // Engine executes a Scenario using the given Registry.
 type Engine struct {
 	registry *Registry
@@ -87,6 +107,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			actx.Vars[k] = v
 		}
 	}
+	clearRunReceipts(actx.Vars)
 
 	// Allocate a unique per-run temp directory (T6).
 	if actx.TempRoot == "" {
@@ -141,7 +162,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			// Collect numeric save_as values for aggregation.
 			if iterValues != nil {
 				for _, act := range phase.Actions {
-					if act.SaveAs != "" {
+					if act.SaveAs != "" && !isRunReceipt(act.SaveAs) {
 						if v, ok := actx.Vars[act.SaveAs]; ok {
 							if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
 								iterValues[act.SaveAs] = append(iterValues[act.SaveAs], f)
@@ -455,7 +476,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// A step whose condition does not hold is skipped, and recorded so.
 	if w := act.When; w != nil {
 		got := resolveAction(Action{Params: map[string]string{"v": "{{ " + w.Var + " }}"}}, actx.Vars).Params["v"]
-		if !w.Holds(got) {
+		if skipForRunReceipt(act, actx.Vars) || !w.Holds(got) {
 			if actx.History != nil {
 				res := map[string]any{"action": act.Action, "when_var": w.Var, "when_equals": w.Equals, "value": got}
 				if w.In != nil {
@@ -587,7 +608,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	}
 
 	// Store output as var if save_as is set.
-	if resolved.SaveAs != "" && output != nil {
+	if resolved.SaveAs != "" && output != nil && (err == nil || !isRunReceipt(resolved.SaveAs)) {
 		if v, ok := output["value"]; ok {
 			actx.Vars[resolved.SaveAs] = v
 			e.log("  [var] %s = %s", resolved.SaveAs, truncate(v, 60))
@@ -597,7 +618,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// Store all output keys with double-underscore prefix for cleanup vars.
 	if output != nil {
 		for k, v := range output {
-			if strings.HasPrefix(k, "__") {
+			if strings.HasPrefix(k, "__") && !isRunReceipt(k) {
 				actx.Vars[k] = v
 			}
 		}

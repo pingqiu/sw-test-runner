@@ -151,30 +151,7 @@ func (a *Agent) ListenAddr() string {
 }
 
 func (a *Agent) registerWithCoordinator() {
-	req := RegisterRequest{
-		AgentID:  a.ID,
-		Hostname: a.Hostname,
-		IP:       a.detectIP(),
-		Port:     a.Port,
-		Nodes:    a.Nodes,
-	}
-
-	// Detect capabilities.
-	var caps []string
-	if a.localNode.IsRoot() {
-		caps = append(caps, "root")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, _, code, err := a.localNode.Run(ctx, "which iscsiadm"); err == nil && code == 0 {
-		caps = append(caps, "iscsi")
-	}
-	if _, _, code, err := a.localNode.Run(ctx, "which fio"); err == nil && code == 0 {
-		caps = append(caps, "fio")
-	}
-	req.Capabilities = caps
-
-	body, _ := json.Marshal(req)
+	body, _ := json.Marshal(a.buildRegisterRequest())
 	url := strings.TrimRight(a.CoordinatorURL, "/") + "/register"
 
 	// Retry registration up to 60s with 2s intervals.
@@ -266,7 +243,7 @@ func (a *Agent) buildRegisterRequest() RegisterRequest {
 		Port:     a.Port,
 		Nodes:    a.Nodes,
 	}
-	var caps []string
+	caps := []string{runReceiptGateCapability}
 	if a.localNode.IsRoot() {
 		caps = append(caps, "root")
 	}
@@ -372,6 +349,12 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 	for k, v := range req.GlobalVars {
 		actx.Vars[k] = v
 	}
+	clearRunReceipts(actx.Vars)
+	for k, v := range req.RunReceipts {
+		if isRunReceipt(k) {
+			actx.Vars[k] = v
+		}
+	}
 
 	// Create infra.Node in native mode for local command execution.
 	nativeNode := &infra.Node{IsNative: true}
@@ -425,6 +408,10 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 	engine := NewEngine(a.registry, actx.Log)
 
 	for _, act := range req.Actions {
+		if skipForRunReceipt(act, actx.Vars) {
+			resp.Results = append(resp.Results, ActionResult{Action: act.Action, Status: StatusSkip})
+			continue
+		}
 		start := time.Now()
 		resolved := resolveAction(act, actx.Vars)
 		yamlDef := marshalActionYAML(resolved)
@@ -478,7 +465,7 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 		}
 
 		// Store save_as and __ vars.
-		if resolved.SaveAs != "" && output != nil {
+		if resolved.SaveAs != "" && output != nil && (execErr == nil || !isRunReceipt(resolved.SaveAs)) {
 			if v, ok := output["value"]; ok {
 				actx.Vars[resolved.SaveAs] = v
 				resp.NewVars[resolved.SaveAs] = v
@@ -486,7 +473,7 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 		}
 		if output != nil {
 			for k, v := range output {
-				if strings.HasPrefix(k, "__") {
+				if strings.HasPrefix(k, "__") && !isRunReceipt(k) {
 					actx.Vars[k] = v
 					resp.NewVars[k] = v
 				}
