@@ -226,20 +226,17 @@ phases:
         cmd: |
           set -eu
           d=$(mktemp -d)
-          del() { # VOL: the same request id until deleted (the lease wait), bounded 300 s; prints ms or -1
-            t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
-            for _ in $(seq 1 100); do
-              out=$("$CLI" ops chunk volume-delete --volume "$1" --chunk-filer "$FILER" --master "$M" --chunk-path "$CP" --request-id "b6-del-$1" 2>/dev/null || true)
-              case "$out" in *'"state":"deleted"'*) echo $(( $(python3 -I -c 'import time; print(int(time.monotonic()*1000))') - t0 )); return ;; esac
-              sleep 3
-            done
-            echo -1
-          }
-          export -f del; export CLI M FILER CP
-          for i in $(seq 1 "$N"); do printf 'v%03d\n' "$i"; done | xargs -P "$P" -I{} bash -c 'del {} > "$0/{}"' "$d"
+          # each volume: the same request id until "deleted", through the lease wait (b6-guest.sh delete), P at a time
+          for i in $(seq 1 "$N"); do printf 'v%03d\n' "$i"; done |
+            xargs -P "$P" -I{} sh -c 'bash "$1" delete "$2" "$3" "$4" "$5" {} 300 > "$6/{}" 2> "$6/{}.err" || echo null > "$6/{}"' \
+              _ "$G" "$CLI" "$M" "$FILER" "$CP" "$d"
           all="{"; sep=""; fails=0
-          for i in $(seq 1 "$N"); do v=$(printf 'v%03d' "$i"); ms=$(cat "$d/$v"); [ "$ms" -ge 0 ] || fails=$((fails + 1)); all="$all$sep\"$v\":$ms"; sep=","; done
-          bash "$G" acct '{"scenario":"churn","at":"deleted","note":"batched"}' delete_ms "$all}"
+          for i in $(seq 1 "$N"); do
+            v=$(printf 'v%03d' "$i"); r=$(cat "$d/$v")
+            [ "$r" = null ] && fails=$((fails + 1))
+            all="$all$sep\"$v\":$r"; sep=","
+          done
+          bash "$G" acct '{"scenario":"churn","at":"deleted","note":"batched"}' delete "$all}"
           rm -rf "$d"
           [ "$fails" -eq 0 ] || { echo "$fails volumes not deleted within 300 s" >&2; exit 1; }
       # the cleaning: until fs.du of chunk_path is back at or below its value before the run (bounded 15 min)
