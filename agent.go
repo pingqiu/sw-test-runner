@@ -151,30 +151,7 @@ func (a *Agent) ListenAddr() string {
 }
 
 func (a *Agent) registerWithCoordinator() {
-	req := RegisterRequest{
-		AgentID:  a.ID,
-		Hostname: a.Hostname,
-		IP:       a.detectIP(),
-		Port:     a.Port,
-		Nodes:    a.Nodes,
-	}
-
-	// Detect capabilities.
-	var caps []string
-	if a.localNode.IsRoot() {
-		caps = append(caps, "root")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, _, code, err := a.localNode.Run(ctx, "which iscsiadm"); err == nil && code == 0 {
-		caps = append(caps, "iscsi")
-	}
-	if _, _, code, err := a.localNode.Run(ctx, "which fio"); err == nil && code == 0 {
-		caps = append(caps, "fio")
-	}
-	req.Capabilities = caps
-
-	body, _ := json.Marshal(req)
+	body, _ := json.Marshal(a.buildRegisterRequest())
 	url := strings.TrimRight(a.CoordinatorURL, "/") + "/register"
 
 	// Retry registration up to 60s with 2s intervals.
@@ -266,7 +243,7 @@ func (a *Agent) buildRegisterRequest() RegisterRequest {
 		Port:     a.Port,
 		Nodes:    a.Nodes,
 	}
-	var caps []string
+	caps := []string{runReceiptGateCapability}
 	if a.localNode.IsRoot() {
 		caps = append(caps, "root")
 	}

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -726,6 +727,23 @@ func (c *Coordinator) dispatchSingleAction(ctx context.Context, s *Scenario, pha
 	return lastResult
 }
 
+func phaseNeedsRunReceiptGate(req *PhaseRequest) bool {
+	usesReceipt := func(act Action) bool {
+		return isRunReceipt(act.SaveAs) || (act.When != nil && isRunReceipt(act.When.Var))
+	}
+	if slices.ContainsFunc(req.Actions, usesReceipt) {
+		return true
+	}
+	if req.Scenario != nil {
+		for _, phase := range req.Scenario.Phases {
+			if slices.ContainsFunc(phase.Actions, usesReceipt) {
+				return true // refuse startup too if teardown requires the receipt gate
+			}
+		}
+	}
+	return false
+}
+
 // sendPhaseRequest sends a POST /phase to an agent and returns the response.
 func (c *Coordinator) sendPhaseRequest(ctx context.Context, agentName string, req *PhaseRequest) (*PhaseResponse, error) {
 	c.mu.Lock()
@@ -733,6 +751,16 @@ func (c *Coordinator) sendPhaseRequest(ctx context.Context, agentName string, re
 	c.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("agent %q not registered", agentName)
+	}
+	if !slices.Contains(agent.Capabilities, runReceiptGateCapability) && phaseNeedsRunReceiptGate(req) {
+		reason := fmt.Sprintf("agent %q missing %s capability for receipt-gated actions", agentName, runReceiptGateCapability)
+		refused := &PhaseResponse{PhaseIndex: req.PhaseIndex, Error: reason}
+		for _, act := range req.Actions {
+			refused.Results = append(refused.Results, ActionResult{
+				Action: act.Action, Status: StatusFail, Error: reason, Stopped: true,
+			})
+		}
+		return refused, nil
 	}
 
 	// Transfer established receipts separately from ordinary phase inputs.

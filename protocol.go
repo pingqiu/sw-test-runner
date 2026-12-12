@@ -3,6 +3,8 @@ package testrunner
 // AuthTokenHeader is the HTTP header used for coordinator↔agent authentication.
 const AuthTokenHeader = "X-Auth-Token"
 
+const runReceiptGateCapability = "receipt-gate-v1"
+
 // UploadBasePath is the required prefix for all upload paths.
 const UploadBasePath = "/tmp/sw-test-runner/"
 

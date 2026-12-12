@@ -1,13 +1,74 @@
 package testrunner
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func registerReceiptTestAgent(t *testing.T, coord *Coordinator, addr string, capabilities []string) {
+	t.Helper()
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(RegisterRequest{
+		AgentID: "agent", Nodes: []string{"agent"}, IP: host, Port: port, Capabilities: capabilities,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	coord.handleRegister(w, httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("register: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCoordinatorRefusesReceiptGatedScenarioOnLegacyAgent(t *testing.T) {
+	var dispatched atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dispatched.Add(1)
+		// The old agent would execute any action it receives, even one with When.
+		writeJSON(w, http.StatusOK, PhaseResponse{Results: []ActionResult{{Status: StatusPass}}})
+	}))
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "http://")
+	coord := NewCoordinator(CoordinatorConfig{Expected: map[string]string{"agent": addr}})
+	registerReceiptTestAgent(t, coord, addr, nil)
+	s := &Scenario{
+		Name: "receipt", Env: map[string]string{"__run_claim": "claimed"},
+		Topology: Topology{Nodes: map[string]NodeSpec{"node": {Agent: "agent"}}},
+		Phases: []Phase{
+			{Name: "startup", Actions: []Action{{Action: "startup", Node: "node"}}},
+			{Name: "teardown", Always: true, Actions: []Action{{
+				Action: "cleanup", Node: "node", When: &StepWhen{Var: "__run_claim", Equals: "claimed"},
+			}}},
+		},
+	}
+	got := coord.RunScenario(t.Context(), s, NewRegistry())
+	if got.Status != StatusFail || !strings.Contains(got.Error, "receipt-gate-v1") || dispatched.Load() != 0 {
+		t.Fatalf("want named refusal before any dispatch; sent=%d status=%s error=%s", dispatched.Load(), got.Status, got.Error)
+	}
+	for _, phase := range got.Phases {
+		if len(phase.Actions) != 1 || phase.Actions[0].Status != StatusFail ||
+			!strings.Contains(phase.Actions[0].Error, runReceiptGateCapability) {
+			t.Fatalf("want a named step failure: %+v", phase)
+		}
+	}
+}
 
 func TestRunReceiptConsumerCannotUseStartupValue(t *testing.T) {
 	const key = "__run_claim"
@@ -50,8 +111,8 @@ func TestRunReceiptConsumerCannotUseStartupValue(t *testing.T) {
 			local := NewEngine(registry, nil).Run(t.Context(), s, &ActionContext{
 				Vars: map[string]string{key: "claimed"}, Log: func(string, ...interface{}) {},
 			})
-			coord := NewCoordinator(CoordinatorConfig{})
-			coord.RegisterAgent("agent", addr)
+			coord := NewCoordinator(CoordinatorConfig{Expected: map[string]string{"agent": addr}})
+			registerReceiptTestAgent(t, coord, addr, agent.buildRegisterRequest().Capabilities)
 			dispatched := coord.RunScenario(t.Context(), s, registry)
 			for kind, got := range map[string]*ScenarioResult{"local": local, "dispatched": dispatched} {
 				if got.Status != StatusPass || got.Phases[len(got.Phases)-1].Actions[0].Status != tc.want {
