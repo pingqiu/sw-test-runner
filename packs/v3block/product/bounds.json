@@ -3015,6 +3015,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-24h.yaml: checker-preflight[0] exec timeout",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "soak-24h.yaml: env load_cut_timeout_seconds",
     "value": "60s",
     "basis": "unmeasured"

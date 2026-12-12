@@ -1,0 +1,106 @@
+"""Scenario-shaped positive and missing-evidence controls for the soak preflight."""
+import json
+import os
+import re
+import unittest
+from pathlib import Path
+
+import history_check as hc
+import soak_verdict as sv
+import test_history_check as history_tests
+import test_rg as rg_tests
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCENARIO = ROOT / "scenarios/v3block/soak-24h.yaml"
+PRODUCT = ROOT / "packs/v3block/product"
+# Match each required check to evidence the scenario produces: normal I/O and
+# deletion, a refusal bracket, a holder reset with readback, a master outage,
+# or the continuously active holder and volume sampled throughout the soak.
+WITNESSES = {
+    "C0": "m0 fixture",
+    "C1": "m0 fixture",
+    "C2": "m0 fixture",
+    "C3": "m0 fixture",
+    "C5": "C5 refusal",
+    "C6": "C6 unknown resolved",
+    "C7": "m0 fixture",
+    "DUR": "C6 unknown resolved",
+    "MO": "MO outage",
+    "RG": "steady load",
+}
+
+
+def scenario_value(name):
+    text = SCENARIO.read_text(encoding="utf-8")
+    return re.search(rf'^  {name}: "([^"]+)"$', text, re.M).group(1)
+
+
+class SoakJudgeability(unittest.TestCase):
+    def test_configured_checkers_have_scenario_witnesses(self):
+        configured = os.environ.get("SOAK_CHECKERS", scenario_value("checkers")).split(",")
+        self.assertTrue(configured and all(configured), configured)
+        self.assertEqual(len(set(configured)), len(configured), configured)
+        self.assertEqual(set(configured) - WITNESSES.keys(), set(), "missing scenario witnesses")
+        corpus = history_tests.Judged().corpus()
+        results = {}
+        for name in configured:
+            with self.subTest(checker=name):
+                witness = WITNESSES[name]
+                if witness not in results:
+                    if name == "RG":
+                        load = os.environ.get("SOAK_LOAD_VOLUME", scenario_value("load_volume"))
+                        self.assertEqual(load, rg_tests.RGSteadyLoadVolume.shape["load_volume"])
+                        series = rg_tests.RGSteadyLoadVolume().history(lambda _: 3)
+                        results[witness] = {"RG": rg_tests.rg(series)}
+                    else:
+                        results[witness] = hc.check(history_tests.dump(corpus[witness]))
+                verdict = results[witness][name]
+                self.assertEqual(verdict["verdict"], "PASS", verdict)
+                self.assertGreater(verdict["judged"], 0, verdict)
+
+    def test_end_record_alone_cannot_pass_any_required_checker(self):
+        results = hc.check(history_tests.dump(history_tests.synth()))
+        for name in WITNESSES:
+            with self.subTest(checker=name):
+                self.assertIn(results[name]["verdict"], {"FAIL", "UNKNOWN"}, results[name])
+                self.assertEqual(results[name]["judged"], 0, results[name])
+
+
+    def test_typed_codes_are_justified_and_their_allowance_is_discriminating(self):
+        rows, error = sv.load_table(PRODUCT / "expectations.json")
+        self.assertIsNotNone(rows, error)
+        outcomes = json.loads((PRODUCT / "outcomes.json").read_text(encoding="utf-8"))["rows"]
+        by_id = {"|".join(outcome[field] for field in ("action", "path", "code")): outcome
+                 for outcome in outcomes}
+        checked = 0
+        for row in rows.values():
+            if not row.get("proposed", True):
+                continue
+            for code in row["codes"]:
+                checked += 1
+                with self.subTest(row=row["id"], code=code):
+                    cited = [by_id[key] for key in row["outcome_row"] if by_id[key]["code"] == code]
+                    self.assertTrue(row["rule"].strip())
+                    self.assertTrue(cited, "typed allowance has no cited product outcome")
+                    for outcome in cited:
+                        self.assertTrue(outcome["cite"].strip())
+                        self.assertTrue(outcome["action"] == "*" or outcome["action"] in row["action"])
+                        self.assertEqual(outcome["outcome"], row["expect"])
+
+                    other = "preflight_unregistered_code"
+                    self.assertNotIn(other, row["codes"] + row["env"])
+                    answer = row["expect"]
+
+                    def verdict(candidate, observed_code):
+                        return sv.judge_answer(None, candidate, answer, observed_code, 0, 0, (0, 0))[0]
+
+                    self.assertEqual(verdict(row, code), "inside")
+                    self.assertEqual(verdict(row, other), "fail")
+                    widened = dict(row, codes=[*row["codes"], other])
+                    self.assertEqual(verdict(widened, other), "inside", "negative control must detect the widened allowance")
+        self.assertGreater(checked, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

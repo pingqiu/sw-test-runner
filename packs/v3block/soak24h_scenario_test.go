@@ -98,6 +98,35 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	}
 }
 
+func TestSoak24hRunsCheckerPreflightBeforeBuilding(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflight := false
+	for _, phase := range s.Phases {
+		if phase.Name == "build" {
+			break
+		}
+		if phase.Name != "checker-preflight" {
+			continue
+		}
+		if phase.Parallel || len(phase.Actions) != 1 {
+			t.Fatalf("unexpected checker preflight phase: %+v", phase)
+		}
+		action := phase.Actions[0]
+		if action.Action != "exec" || action.Params["cmd"] != `python3 -B "$CHECKERS_DIR/test_soak_judgeability.py"` ||
+			action.Params["env.CHECKERS_DIR"] != "{{ runner_src }}/checkers" ||
+			action.Params["env.SOAK_CHECKERS"] != "{{ checkers }}" || action.Params["env.SOAK_LOAD_VOLUME"] != "{{ load_volume }}" {
+			t.Fatalf("unexpected checker preflight action: %+v", action)
+		}
+		preflight = true
+	}
+	if !preflight {
+		t.Fatal("checker preflight must finish before the build phase")
+	}
+}
+
 // RG judges a series only under load comparable to its early hours, and a
 // holder's series is one process lifetime: the generator's volumes move,
 // stop and die by its faults, and the session volume's setup calls count as
