@@ -122,7 +122,15 @@ phases:
           # every saved round must come back with its content; the repository intact
           [ "$saved_ok" -eq 20 ] && [ "$fsck" -eq 0 ]
       - {action: v3_op_stop, node: host, volume: "{{ vol }}"}
-      - {action: v3_op_delete, node: host, volume: "{{ vol }}"}
+      - action: exec
+        node: host
+        timeout: 4m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          d=$(bash "$G" delete "{{ bin_dir }}/sw-block" "{{ master }}" "{{ filer }}" "{{ chunk_path }}" "{{ vol }}" 200)
+          printf '{"label":{"scenario":"delete","volume":"{{ vol }}"},"delete":%s}\n' "$d" >> "$ROWS"
       - {action: v3_op_release, node: host, volume: src, target_volume: "{{ vol }}"}
       - action: exec
         node: host

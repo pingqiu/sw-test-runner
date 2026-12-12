@@ -5898,5 +5898,35 @@
     "id": "b6-restart.yaml: volumes[1] exec timeout",
     "value": "10s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-guest.sh: unclassified sleep 3",
+    "value": "3",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[4] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[5] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[6] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: restores-cleanup[7] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: warm-cleanup[1] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
   }
 ]
