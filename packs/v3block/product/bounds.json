@@ -5653,5 +5653,10 @@
     "id": "test_b6_account.py: timeout= p = subprocess.run([sys.executable, SCRIPT] + args, capture_output=True, text=True, env=env, timeout=60)",
     "value": "60s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: env move_wait_seconds",
+    "value": "70s",
+    "basis": "unmeasured"
   }
 ]

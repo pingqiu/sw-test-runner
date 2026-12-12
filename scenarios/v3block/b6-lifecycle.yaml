@@ -8,6 +8,9 @@
 #         not a fork)
 #   9     suspend/resume x5: planned move slot 0 -> slot 1 -> git status
 #         (labelled: same-host slots)
+#   10    host failure x3: 20 saved + 5 unsaved rounds, holder SIGKILL, forced
+#         move to slot 1, rounds recovered (labelled: same-host slots; holder
+#         kill, no network cut, not a power-off)
 # Every measurement is a labelled JSON line in WORK/b6-rows.jsonl (ready
 # times, verify results, nft byte counters and storage before/after); the
 # typed operations' own walls are in the run's history. No pass bar: the run
@@ -52,6 +55,8 @@ env:
   sqlite_mb: "200"
   repo: "repo"
   ws0_tree: ""
+  # scenario 10: from the dry run refused before the re-grant barrier to past its ceiling (as t8-netcut-loss)
+  move_wait_seconds: "70"
   # every typed operation reads these as vars
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
@@ -128,7 +133,8 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        volumes: "src wb c1 c2 c3 c4 c5 p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 mv1 mv2 mv3 mv4 mv5"
+        # order matters: blockvolume:<i> names the holder of the i-th (f1 22, f2 23, f3 24)
+        volumes: "src wb c1 c2 c3 c4 c5 p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 mv1 mv2 mv3 mv4 mv5 f1 f2 f3"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -343,6 +349,11 @@ phases:
   - {include: b6/rep-move.yaml, include_params: {rep: "3", vol: mv3}}
   - {include: b6/rep-move.yaml, include_params: {rep: "4", vol: mv4}}
   - {include: b6/rep-move.yaml, include_params: {rep: "5", vol: mv5}}
+
+  # 10: host failure, three repetitions (holder kill, no network cut, not a power-off; same-host slots)
+  - {include: b6/rep-fail.yaml, include_params: {rep: "1", vol: f1, idx: "22"}}
+  - {include: b6/rep-fail.yaml, include_params: {rep: "2", vol: f2, idx: "23"}}
+  - {include: b6/rep-fail.yaml, include_params: {rep: "3", vol: f3, idx: "24"}}
 
   # Only what this run acquired.
   - name: teardown
