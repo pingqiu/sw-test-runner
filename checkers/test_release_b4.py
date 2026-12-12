@@ -1,8 +1,11 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import release_b4
 
@@ -58,12 +61,28 @@ class B4(unittest.TestCase):
         self.history_for(steps[:-1])
         self.assertEqual(release_b4.density(self.history)["status"], "incomplete")
 
-    def test_72_hour_profile_keeps_all_jobs_and_checkpoint(self):
+    def test_release_gate_is_the_unmodified_canonical_24_hour_profile(self):
+        output = self.root / "gate.yaml"
+        result = subprocess.check_output(
+            [sys.executable, SOAK/"release-b4-soak.py", "plan", output, "--hours", "24"],
+            text=True,
+        )
+        self.assertTrue(json.loads(result)["release_gate"])
+        self.assertEqual(output.read_bytes(), (SOAK/"soak-24h.yaml").read_bytes())
+        gate = output.read_text(encoding="utf-8")
+        self.assertIn('gen_spares: "117"', gate)
+        self.assertIn('checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"', gate)
+        self.assertNotIn("soak-24h-prefix", gate)
+
+    def test_72_hour_profile_keeps_all_jobs_and_nongating_checkpoint(self):
         template = (SOAK/"soak-24h.yaml").read_text(encoding="utf-8")
         rendered, plan = soak.render(template, 4470)
         self.assertEqual(plan["gen_seconds"], 72*3600)
         self.assertGreaterEqual(plan["gen_ops"], 4470*72)
+        self.assertEqual(plan["gen_spares"], 783)
+        self.assertIn('gen_seed: "2"', rendered)
         self.assertIn("timeout: 76h", rendered)
+        self.assertIn("timeout: 26h\n        ignore_error: true", rendered)
         self.assertIn("soak-24h-prefix.jsonl", rendered)
         self.assertIn("v3_capacity_load", rendered)
         self.assertIn("v3_history_end", rendered)
@@ -81,8 +100,20 @@ class B4(unittest.TestCase):
         output = self.root / "prefix.jsonl"
         receipt = soak.checkpoint(self.history,output,interval=0)
         self.assertEqual(receipt["first_excluded_seq"], 4)
+        self.assertFalse(receipt["release_gate"])
         self.assertIsNone(receipt["terminal_verdict"])
         self.assertEqual([json.loads(line) for line in output.read_text().splitlines()], rows[:3])
+
+
+    def test_checkpoint_expires_on_its_own_before_the_action_timeout(self):
+        self.history.write_text("", encoding="utf-8")
+        output = self.root / "prefix.jsonl"
+        with mock.patch.object(soak.time, "monotonic",
+                               side_effect=[0, soak.CHECKPOINT_DEADLINE_SECONDS]):
+            with self.assertRaises(TimeoutError):
+                soak.checkpoint(self.history, output, interval=0)
+        self.assertFalse(output.exists())
+        self.assertFalse(output.with_suffix(".receipt.json").exists())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Render the 72-hour B1 soak profile and seal a live 24-hour history prefix."""
+"""Select the 24-hour release gate or generate the separate 72-hour evidence run."""
 import argparse
 import hashlib
 import json
@@ -10,6 +10,7 @@ import time
 
 HOUR = 3600
 NS = 10**9
+CHECKPOINT_DEADLINE_SECONDS = 25 * HOUR
 START = ("resource_sampling_start", "gen_header")
 
 
@@ -51,6 +52,7 @@ def render(template, ops_per_hour):
         lines[matches[0]] = f'  {key}: "{value}"'
     for old, new in (
         ("name: v3block-soak-24h", "name: v3block-soak-72h"),
+        ('  gen_seed: "1"', '  gen_seed: "2"'),
         ("timeout: 29h", "timeout: 77h"),
         ("always_timeout: 240m", "always_timeout: 675m"),
         ("        timeout: 28h", "        timeout: 76h"),
@@ -67,6 +69,7 @@ def render(template, ops_per_hour):
       - action: exec
         node: host
         timeout: 26h
+        ignore_error: true
         cmd: |
           python3 -I "{{ runner_src }}/scenarios/v3block/release-b4-soak.py" checkpoint "{{ bundle_dir }}/history.jsonl" "{{ artifacts_dir }}/soak-24h-prefix.jsonl"
 """.strip("\n").splitlines()
@@ -83,7 +86,10 @@ def checkpoint(history, output, interval=5):
         raise FileExistsError(output)
     temp = output.with_suffix(".pending")
     with history.open("rb") as source, temp.open("xb") as sink:
+        deadline = time.monotonic() + CHECKPOINT_DEADLINE_SECONDS
         while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("no complete prefix reached the health checkpoint")
             start = source.tell()
             raw = source.readline()
             if not raw.endswith(b"\n"):
@@ -92,18 +98,18 @@ def checkpoint(history, output, interval=5):
                 continue
             rec = json.loads(raw)
             stamp = rec["mono_ns"]
+            if stop_ns is not None and stamp > stop_ns:
+                break
             if rec["kind"] == "end":
                 raise ValueError("run ended before the 24-hour checkpoint")
             if first is None and rec.get("verb") in START:
                 first = stamp
                 stop_ns = stamp + 24*HOUR*NS
-            if stop_ns is not None and stamp > stop_ns:
-                break
             sink.write(raw)
             digest.update(raw)
             count += 1
     temp.replace(output)
-    summary = dict(status="checkpoint_captured", duration_seconds=24*HOUR,
+    summary = dict(status="checkpoint_captured", release_gate=False, duration_seconds=24*HOUR,
                    records=count, start_mono_ns=first, cutoff_mono_ns=stop_ns,
                    first_excluded_seq=rec["seq"], sha256=digest.hexdigest(),
                    terminal_verdict=None)
@@ -116,6 +122,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan")
     plan.add_argument("output", type=Path)
+    plan.add_argument("--hours", type=int, choices=(24, 72), default=72)
     plan.add_argument("--ops-per-hour", type=int, default=4470)
     snap = commands.add_parser("checkpoint")
     snap.add_argument("history", type=Path)
@@ -125,9 +132,14 @@ def main():
         print(json.dumps(checkpoint(args.history,args.output)))
         return
     source = Path(__file__).with_name("soak-24h.yaml")
-    scenario, profile = render(source.read_text(encoding="utf-8"),args.ops_per_hour)
+    if args.hours == 24:
+        args.output.write_bytes(source.read_bytes())
+        print(json.dumps({"hours": args.hours, "release_gate": True,
+                          "profile": source.name}))
+        return
+    scenario, profile = render(source.read_text(encoding="utf-8"), args.ops_per_hour)
     args.output.write_text(scenario, encoding="utf-8", newline="\n")
-    print(json.dumps(profile,indent=2))
+    print(json.dumps({"hours": args.hours, "release_gate": False, **profile}, indent=2))
 
 
 if __name__ == "__main__":

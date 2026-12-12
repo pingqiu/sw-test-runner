@@ -27,32 +27,44 @@ and writes independent bundles. The output directory is created by the script.
 - Both runs use the existing owner ledger and always-teardown phase. The
   top-level summary records the runner exit codes independently.
 
-## Extended B1 soak
+For a density-only rehearsal with the v1.1.3 faf420c1 checkout, provide
+that checkout as the product input:
 
-Render from the current B1 soak scenario rather than copy the 24-hour
-scenario. The render prints the requested capacity envelope for provisioning.
+    /path/to/swblock run -results-dir /results/b4-density \
+      -env runner_src=/src/sw-test-runner -env product_src_new=/src/v113 \
+      -env weed=/path/to/weed /src/sw-test-runner/scenarios/v3block/release-b4-density.yaml
 
-    python3 scenarios/v3block/release-b4-soak.py plan /results/soak-72h.yaml
+## Separate 24-hour gate and 72-hour #49 run
 
-B1 launches the rendered file once with its ordinary product, source, runner,
-Weed, repository mirror and cache inputs. The unchanged load mix, steady
-load, session and sampler run against the same stores for the full 72 hours.
-The generated plan adjusts duration and end bounds together, raises the
-operation and name budgets and retains the existing preflight and teardown
-conditions. The default envelope is 482,760 draws, 783 spare names, 2,900 GiB
-for Weed, and 54 GiB for results. Qualify startup and capacity on the RC.
-In particular, measure a master restart with all 817 names declared. The
-canonical scenario records about 34 ms per name, which would put this larger
-plan beyond the 10-second MO short-outage bound. Keep the rule unchanged
-and demonstrate its coverage on the selected host before the rated soak.
+Use the same exact v1.1.4 RC on two independent hosts and start the runs
+together with distinct effective seeds. The profile commands below write
+their YAML inputs. B1 supplies the host lifecycle and ordinary product,
+runner, Weed, repository mirror and cache inputs.
 
-During that run a parallel read-only job freezes the first 24 hours on the
-same history clock, writes the prefix and its SHA-256 receipt, then exits
-while the workloads continue. The prefix is evidence for B1's live 24-hour
-judge. It contains the actual open operations at the cutoff and does not
-fabricate the generator, session, or ownership teardown's end records. The
-scenario's ordinary terminal verdict and exit status are produced after the
-72-hour run finishes.
+    python3 scenarios/v3block/release-b4-soak.py plan /results/gate-24h.yaml --hours 24
+    python3 scenarios/v3block/release-b4-soak.py plan /results/evidence-72h.yaml --hours 72
 
-The final RC acceptance needs the B1 live-window ruling and runner entry
-point, the exact v1.1.4 RC, and a host that passes the extended preflight.
+- **Release gate.** The 24-hour profile is a byte-for-byte copy of
+  `soak-24h.yaml`. It uses the existing 151-name profile and unchanged
+  10-second MO bound. The run ends and tears down. The gate requires both
+  the judge-of-record exit code 0 and terminal `soak_verdict` PASS with all
+  deciding checks exercised, as in 4g.
+- **#49 evidence.** The 72-hour profile keeps the same load mix and default
+  fault settings. It raises limits to 482,760 draws, 783 spare names
+  (817 declared names total), 2,900 GiB for Weed and 54 GiB for results.
+  Default generator seeds are 1 for the gate and 2 for the evidence run.
+  When supplying both seeds explicitly, keep them different. The 72-hour
+  run gets its own terminal verdict after teardown. Its result has no
+  effect on the v1.1.4 release gate.
+
+At hour 24 of the 72-hour run, a read-only job seals the complete prefix
+and its SHA-256 receipt as a non-gating health checkpoint. This reflects
+the actual records and open operations at the cutoff. A failed checkpoint
+is visible in the action result while the workload continues. Only the
+terminal judge, after the run ends, produces a verdict.
+
+The 72-hour card treats short-outage MO coverage as not applicable to its
+817-name profile. The 10-second bound and the fault settings stay intact.
+The terminal judge currently still requires MO. The B2 fail-closed and
+recovery checker and its preflight witness need to be named and wired in
+before the evidence card can use that treatment.
