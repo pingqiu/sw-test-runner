@@ -1,6 +1,6 @@
 """Unit tests of b6_account.py against a fake nft and a fake weed.
 
-Run: python -m unittest discover -s packs/v3block/scripts/tests
+Run: python -m unittest discover -s scenarios/v3block -p "test_b6_account.py"
 """
 
 import json
@@ -12,7 +12,7 @@ import textwrap
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(os.path.dirname(HERE), "b6_account.py")
+SCRIPT = os.path.join(HERE, "b6_account.py")
 
 # A fake nft: its state is one file (STATE); `-f -` stores the ruleset text,
 # `list table` succeeds only when stored, `-j list` prints counters from

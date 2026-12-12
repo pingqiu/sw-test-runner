@@ -8,7 +8,7 @@ phases:
         node: host
         timeout: 2m
         env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.LABEL: '{"scenario":"warm_boot","rep":{{ rep }},"at":"before"}'
         env.T: "{{ nft_table }}"
         env.ROOT: "{{ root }}"
@@ -38,7 +38,7 @@ phases:
         node: host
         timeout: 2m
         env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.LABEL: '{"scenario":"warm_boot","rep":{{ rep }},"at":"after"}'
         env.T: "{{ nft_table }}"
         env.ROOT: "{{ root }}"

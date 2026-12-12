@@ -145,7 +145,7 @@ phases:
       - action: exec
         node: host
         timeout: 30s
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
         env.PORTS: "{{ weed_master_port }},{{ weed_filer_grpc_port }}"
         env.WORK: "{{ work }}"
@@ -216,7 +216,7 @@ phases:
         node: host
         timeout: 2m
         env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
         env.ROOT: "{{ root }}"
         cmd: |
@@ -261,7 +261,7 @@ phases:
         env.REPO: "{{ repo }}"
         env.TREE: "{{ ws0_tree }}"
         env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
         env.ROOT: "{{ root }}"
         cmd: |
@@ -345,7 +345,7 @@ phases:
       - action: exec
         node: host
         timeout: 30s
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
         env.WORK: "{{ work }}"
         cmd: |

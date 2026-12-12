@@ -5648,5 +5648,10 @@
     "id": "b6_account.py: unclassified timeout=int(os.environ.get(\"B6_WEED_TIMEOUT\",\"120\")))",
     "value": "6,120",
     "basis": "unmeasured"
+  },
+  {
+    "id": "test_b6_account.py: timeout= p = subprocess.run([sys.executable, SCRIPT] + args, capture_output=True, text=True, env=env, timeout=60)",
+    "value": "60s",
+    "basis": "unmeasured"
   }
 ]

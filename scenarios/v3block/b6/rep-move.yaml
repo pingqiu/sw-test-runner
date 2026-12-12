@@ -18,7 +18,7 @@ phases:
         env.REPO: "{{ repo }}"
         env.REP: "{{ rep }}"
         env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
         env.ROOT: "{{ root }}"
         env.LABEL: '{"scenario":"suspend_resume","rep":{{ rep }},"at":"before","placement":"same-host slots"}'
@@ -40,7 +40,7 @@ phases:
         env.REPO: "{{ repo }}"
         env.REP: "{{ rep }}"
         env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
         env.ROOT: "{{ root }}"
         env.LABEL: '{"scenario":"suspend_resume","rep":{{ rep }},"at":"ready","placement":"same-host slots"}'
