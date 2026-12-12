@@ -20,7 +20,7 @@ import (
 // gets the final check's count, and teardown runs when a phase fails. It
 // proves the wiring, not the product.
 func TestStormScenarioWiring(t *testing.T) {
-	for _, fail := range []string{"", "v3_vs_attach", "v3_vs_guest", "v3_vs_storm"} {
+	for _, fail := range []string{"", "claim-work", "v3_vs_attach", "v3_vs_guest", "v3_vs_storm"} {
 		t.Run("fail="+fail, func(t *testing.T) {
 			s, err := tr.ParseFile("../../scenarios/v3block/storm.yaml")
 			if err != nil {
@@ -36,6 +36,12 @@ func TestStormScenarioWiring(t *testing.T) {
 				calls = append(calls, a)
 				n := len(calls)
 				mu.Unlock()
+				if a.SaveAs == "storm_work_claim" {
+					if fail == "claim-work" {
+						return nil, fmt.Errorf("work already claimed")
+					}
+					return map[string]string{"value": "claimed"}, nil
+				}
 				if a.Action == fail && a.Params["mode"] != "verify" {
 					if fail == "v3_vs_storm" {
 						cancel() // interrupt the active storm, as Ctrl-C does
@@ -67,6 +73,12 @@ func TestStormScenarioWiring(t *testing.T) {
 			res := tr.NewEngine(r, nil).Run(ctx, s, actx)
 			if (res.Status == tr.StatusPass) != (fail == "") {
 				t.Fatalf("status %s error %q", res.Status, res.Error)
+			}
+			if fail == "claim-work" {
+				if len(calls) != 1 || calls[0].SaveAs != "storm_work_claim" {
+					t.Fatalf("a losing claimant ran startup or teardown: %v", calls)
+				}
+				return
 			}
 			seen := map[string]int{}
 			var guestRun, storm, sample, check, verify tr.Action

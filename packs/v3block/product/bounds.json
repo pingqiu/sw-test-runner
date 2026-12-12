@@ -3435,6 +3435,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "storm.yaml: claim-work[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "storm.yaml: build[0] exec timeout",
     "value": "30m",
     "basis": "unmeasured"

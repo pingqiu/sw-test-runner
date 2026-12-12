@@ -1287,6 +1287,9 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	disconnect := optionalParam(act, "disconnect_run_controllers") == "true"
 	if disconnect {
 		cmd += " disconnect"
+		for _, nqn := range s.controllerNQNs() {
+			cmd += " " + shellQuote(nqn)
+		}
 	}
 	stdout, stderr, code, sweepErr := node.RunRoot(ctx, cmd)
 	if disconnect {
@@ -1301,6 +1304,16 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 func vsControllerPrefix(root string) string {
 	sum := sha256.Sum256([]byte(root))
 	return "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
+}
+
+func (s *vsSet) controllerNQNs() []string {
+	nqns := make([]string, 0, len(s.Volumes)+len(s.Spares))
+	for _, group := range [][]vsVolume{s.Volumes, s.Spares} {
+		for _, volume := range group {
+			nqns = append(nqns, volume.NQN)
+		}
+	}
+	return nqns
 }
 
 // This sweep is independent of recorded PIDs and per-volume connection state.
@@ -1325,7 +1338,7 @@ def scan(root, disconnect):
             if not nqn:
                 errors.append(name+": empty subsystem NQN")
                 continue
-            if not nqn.startswith(prefix): continue
+            if nqn not in owned: continue
             found.append(nqn)
             if disconnect:
                 # Resolve both attributes through the same open controller
@@ -1350,8 +1363,11 @@ def scan(root, disconnect):
             os.close(ctrl)
     return found
 
-if options == ["disconnect"]:
+if options and options[0] == "disconnect":
+    owned=set(options[1:])
     try:
+        if not owned or "" in owned:
+            raise OSError("disconnect requires configured subsystem NQNs")
         root=os.open("/sys/class/nvme",os.O_RDONLY|os.O_DIRECTORY)
         try:
             scan(root,True)

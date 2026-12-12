@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/pingqiu/sw-test-runner/internal/testkit"
@@ -29,10 +28,14 @@ func TestStormControllerSweepDisconnectsConnectingControllers(t *testing.T) {
 			fx := testkit.NewFixture(t)
 			root := fx.Dir()
 			prefix := vsControllerPrefix(root + "/vol")
-			other := strings.TrimSuffix(prefix, "-") + "x-spare"
+			set := vsSet{
+				Volumes: []vsVolume{{NQN: prefix + "v001"}},
+				Spares:  []vsVolume{{NQN: prefix + "vr001"}}, // no PID
+			}
+			other := prefix + "nested-prefix-spare"
 			for name, nqn := range map[string]string{
-				"nvme1": prefix + "spare01",
-				"nvme2": prefix + "spare02",
+				"nvme1": set.Volumes[0].NQN,
+				"nvme2": set.Spares[0].NQN,
 				"nvme3": other,
 			} {
 				dir := filepath.Join(root, name)
@@ -74,6 +77,7 @@ time.monotonic=lambda: next(ticks)
 			args := []string{"-I", "-c", fixture + hostAbsenceSweep, root, removal, "/owned/blockvolume", prefix}
 			if tc.mode != "" {
 				args = append(args, tc.mode)
+				args = append(args, set.controllerNQNs()...)
 			}
 			out, err := runChildErr(t, fx, py, args, nil)
 			var census struct {

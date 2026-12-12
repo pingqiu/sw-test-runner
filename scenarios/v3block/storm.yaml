@@ -73,6 +73,7 @@ env:
   master_port: "19400"
   chunk_path: "/storm"
   lock_dirs_test_only: "true"
+  storm_work_claim: ""
   seed: "1"
   storm_master_pid: ""
   storm_master_start: ""   # set by the driver with its pid
@@ -116,6 +117,18 @@ topology:
       is_local: true
 
 phases:
+  - name: claim-work
+    actions:
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: storm_work_claim
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          mkdir -p -- "$(dirname -- "$WORK")"
+          mkdir -m 0700 -- "$WORK" || { echo "cannot claim work directory: $WORK" >&2; exit 2; }
+          printf '%s\n' claimed
   - name: build
     actions:
       - action: exec
@@ -131,7 +144,6 @@ phases:
         cmd: |
           set -eu
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
-          [ ! -e "$WORK" ] || { echo "work directory exists: $WORK" >&2; exit 2; }
           printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
           [ "$(git -C "$SRC" rev-parse "$PRODUCT_HEAD^{commit}")" = "$PRODUCT_HEAD" ]
           [ "$(git -C "$RUNNER" rev-parse "$RUNNER_HEAD^{commit}")" = "$RUNNER_HEAD" ]
@@ -388,6 +400,7 @@ phases:
     actions:
       - action: exec
         node: host
+        when: {var: storm_work_claim, equals: "claimed"}
         timeout: 2m
         env.WORK: "{{ work }}"
         cmd: |
@@ -400,11 +413,13 @@ phases:
           exit $rc
       - action: v3_vs_stop
         node: host
+        when: {var: storm_work_claim, equals: "claimed"}
         timeout: 3m
         # Include connecting controllers of this run whose launch never entered the ledger.
         disconnect_run_controllers: "true"
       - action: exec
         node: host
+        when: {var: storm_work_claim, equals: "claimed"}
         timeout: 3m
         env.WORK: "{{ work }}"
         env.M1_PID: "{{ storm_master_pid }}"
