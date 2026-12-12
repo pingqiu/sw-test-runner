@@ -1,0 +1,89 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import release_b4
+
+
+SOAK = Path(__file__).resolve().parents[1] / "scenarios" / "v3block"
+spec = importlib.util.spec_from_file_location("release_b4_soak", SOAK / "release-b4-soak.py")
+soak = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(soak)
+
+
+class B4(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.history = self.root / "history.jsonl"
+
+    def history_for(self, steps):
+        n = 0
+        with self.history.open("w", encoding="utf-8") as stream:
+            for verb, volume, args, answer in steps:
+                inv = dict(seq=n+1, kind="invoke", verb=verb, volume=volume, args=args, mono_ns=n*1000000)
+                done = dict(seq=n+2, kind="complete", of=n+1, verb=verb, volume=volume,
+                            outcome="ok", result=answer, mono_ns=(n+1)*1000000)
+                stream.write(json.dumps(inv)+"\n"+json.dumps(done)+"\n")
+                n += 2
+            stream.write(json.dumps(dict(seq=n+1, kind="end", result={"open_invocations": 0}))+"\n")
+
+    def test_upgrade_detects_missing_and_corrupted_rollback_blocks(self):
+        matrix = [("write", "a"), ("read", "a"), ("read", "a"),
+                  ("write", "b"), ("read", "b"), ("read", "b")]
+        steps = []
+        for verb, byte in matrix:
+            for lba in range(1024):
+                args = {"lba": lba}
+                target = args if verb == "write" else {}
+                target["sha256"] = byte*64
+                steps.append((verb, "v1", args, target if verb == "read" else {}))
+        self.history_for(steps)
+        self.assertEqual(release_b4.upgrade(self.history)["verdict"], "PASS")
+        self.history_for(steps[:-1])
+        self.assertEqual(release_b4.upgrade(self.history)["coverage"]["rollback_reads_v114"], 1023)
+        steps[-1][3]["sha256"] = "c"*64
+        self.history_for(steps)
+        self.assertIn("rollback_reads_v114: hash mismatch at block 1023", release_b4.upgrade(self.history)["failures"])
+
+    def test_density_only_reports_complete_timings(self):
+        steps = [(verb, f"v{n:02}", {}, {}) for verb in ("create", "attach", "snapshot") for n in range(1,17)]
+        self.history_for(steps)
+        report = release_b4.density(self.history)
+        self.assertEqual(report["volumes"], 16)
+        self.assertEqual(report["latency"]["snapshot"]["p95_ms"], 1)
+        self.history_for(steps[:-1])
+        self.assertEqual(release_b4.density(self.history)["status"], "incomplete")
+
+    def test_72_hour_profile_keeps_all_jobs_and_checkpoint(self):
+        template = (SOAK/"soak-24h.yaml").read_text(encoding="utf-8")
+        rendered, plan = soak.render(template, 4470)
+        self.assertEqual(plan["gen_seconds"], 72*3600)
+        self.assertGreaterEqual(plan["gen_ops"], 4470*72)
+        self.assertIn("timeout: 76h", rendered)
+        self.assertIn("soak-24h-prefix.jsonl", rendered)
+        self.assertIn("v3_capacity_load", rendered)
+        self.assertIn("v3_history_end", rendered)
+        self.assertIn("soak-verdict.json", rendered)
+
+    def test_checkpoint_is_a_real_prefix_and_does_not_forge_end(self):
+        edge = 24*3600*10**9 + 7
+        rows = [
+            dict(seq=1, kind="observe", verb="capacity_preflight", mono_ns=0),
+            dict(seq=2, kind="observe", verb="resource_sampling_start", mono_ns=7),
+            dict(seq=3, kind="invoke", verb="write", mono_ns=edge),
+            dict(seq=4, kind="complete", verb="write", of=3, mono_ns=edge+1),
+        ]
+        self.history.write_text("".join(json.dumps(row)+"\n" for row in rows))
+        output = self.root / "prefix.jsonl"
+        receipt = soak.checkpoint(self.history,output,interval=0)
+        self.assertEqual(receipt["first_excluded_seq"], 4)
+        self.assertIsNone(receipt["terminal_verdict"])
+        self.assertEqual([json.loads(line) for line in output.read_text().splitlines()], rows[:3])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5538,5 +5538,135 @@
     "id": "snapattach.go: sdReleaseBound 360 * time.Second",
     "value": "6m0s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-density.yaml: always_timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-density.yaml: numbers[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-density.yaml: timeout",
+    "value": "1h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\" timeout: 180m\", \" timeout: 540m\"),",
+    "value": "180,540",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\" timeout: 28h\", \" timeout: 76h\"),",
+    "value": "28,76",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\" timeout: 30m\", \" timeout: 90m\"),",
+    "value": "30,90",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\"always_timeout: 240m\", \"always_timeout: 675m\"),",
+    "value": "240,675",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\"name: v3block-soak-24h\", \"name: v3block-soak-72h\"),",
+    "value": "3,24,3,72",
+    "basis": "param: scenario_name"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified (\"timeout: 29h\", \"timeout: 77h\"),",
+    "value": "29,77",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified python3 -I \"{{ runner_src }}/scenarios/v3block/release-b4-soak.py\" checkpoint \"{{ bundle_dir }}/history.jsonl\" \"{{ artifacts_dir }}/soak-24h-prefix.jsonl\"",
+    "value": "3,3,4,24",
+    "basis": "param: checkpoint_artifact"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified sample_duration_seconds=seconds+12000, gen_spares=spares,",
+    "value": "12000",
+    "basis": "param: sample_duration_seconds"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified soak_window_seconds=seconds, session_seconds=seconds+10800,",
+    "value": "10800",
+    "basis": "param: session_seconds"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified source = Path(__file__).with_name(\"soak-24h.yaml\")",
+    "value": "24",
+    "basis": "param: scenario_name"
+  },
+  {
+    "id": "release-b4-soak.py: unclassified timeout: 26h",
+    "value": "26",
+    "basis": "param: soak_profile"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: always_timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: judge-blocks[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: judge-blocks[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: rollback[6] v3_op_restart_holder timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: rollback[7] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: seed-old[2] v3_op_write timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: seed-old[4] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: timeout",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[10] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[6] v3_op_restart_holder timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[7] v3_op_read timeout",
+    "value": "12m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "release-b4-upgrade.yaml: upgrade[8] v3_op_write timeout",
+    "value": "12m",
+    "basis": "unmeasured"
   }
 ]
