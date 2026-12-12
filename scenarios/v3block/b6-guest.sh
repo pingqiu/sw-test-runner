@@ -17,7 +17,15 @@
 #                                       write a SQLITE_MB SQLite database (WAL) at MNT/app.db,
 #                                       sync; JSON: the tree hash of MNT (b6-tree) and sizes
 #   b6-guest.sh tree MNT                sha256 over every regular file's path and content
-#                                       under MNT (sorted, lost+found excluded)
+#                                       under MNT (sorted; lost+found and every .git/index
+#                                       excluded: git status may rewrite the index, and its
+#                                       exit plus fsck --full cover the repository)
+#   b6-guest.sh mark LABEL              append {"label":LABEL,"start_ms":now} to B6_ROWS: the
+#                                       request time, taken right before the operation
+#   b6-guest.sh acct LABEL [KEY JSON]   append {"label":LABEL,"mono_ms":now,"net":...,
+#                                       "store":...} to B6_ROWS (and KEY: JSON when given), from
+#                                       b6_account.py (B6_ACC) net-read B6_TABLE and store
+#                                       B6_ROOT B6_WEED B6_WMASTER B6_CP (local and SeaweedFS)
 #   b6-guest.sh verify MNT REPO TREE    git fsck --full of MNT/REPO and the tree hash of MNT
 #                                       compared with TREE; JSON: fsck exit, tree, match
 set -euo pipefail
@@ -25,9 +33,12 @@ die() { echo "b6-guest: $*" >&2; exit 2; }
 now() { python3 -I -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)*1000))'; }
 
 tree() {
-  ( cd "$1" && find . -path ./lost+found -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -z ) |
+  ( cd "$1" && find . \( -path ./lost+found -o -path '*/.git/index' \) -prune -o -type f -print0 | LC_ALL=C sort -z |
+      xargs -0 -r sha256sum -z ) |
     sha256sum | cut -d' ' -f1
 }
+
+need_env() { for v in "$@"; do [ -n "${!v:-}" ] || die "$v is not set"; done; }
 
 case "${1:-}" in
 dev)
@@ -112,7 +123,27 @@ verify)
   printf '{"fsck_exit":%s,"tree":"%s","match":%s}\n' "$rc" "$got" "$m"
   [ "$rc" -eq 0 ] && [ "$m" = true ]
   ;;
+mark)
+  [ $# -eq 2 ] || die "usage: mark LABEL"
+  need_env B6_ROWS
+  t=$(now)
+  case "$t" in ''|*[!0-9]*) die "no monotonic time: '$t'" ;; esac
+  printf '{"label":%s,"start_ms":%s}\n' "$2" "$t" >> "$B6_ROWS"
+  ;;
+acct)
+  [ $# -eq 2 ] || [ $# -eq 4 ] || die "usage: acct LABEL [KEY JSON]"
+  need_env B6_ROWS B6_ACC B6_TABLE B6_ROOT B6_WEED B6_WMASTER B6_CP
+  t=$(now)
+  case "$t" in ''|*[!0-9]*) die "no monotonic time: '$t'" ;; esac
+  net=$(python3 -I "$B6_ACC" net-read "$B6_TABLE")
+  st=$(python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP")
+  if [ $# -eq 4 ]; then
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"%s":%s}\n' "$2" "$t" "$net" "$st" "$3" "$4" >> "$B6_ROWS"
+  else
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s}\n' "$2" "$t" "$net" "$st" >> "$B6_ROWS"
+  fi
+  ;;
 *)
-  die "usage: dev | ready | umount | populate | tree | verify"
+  die "usage: dev | ready | umount | populate | tree | verify | mark | acct"
   ;;
 esac

@@ -1,20 +1,25 @@
 # B6 scenario 2, one repetition (included with rep): stop the volume wb and
-# start it again on the same host slot, mount, git status (first useful
-# work), verify, umount. Accounting rows before and after.
+# start it again on the same host slot. Rows: before (accounting), request
+# (start_ms after the readings, right before the stop), ready (mount + git
+# status, then accounting), full_read (verify, then accounting).
 phases:
   - name: "warm-{{ rep }}"
     actions:
       - action: exec
         node: host
         timeout: 2m
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
-        env.LABEL: '{"scenario":"warm_boot","rep":{{ rep }},"at":"before"}'
-        env.T: "{{ nft_table }}"
-        env.ROOT: "{{ root }}"
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ root }}"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
         cmd: |
           set -eu
-          printf '{"label":%s,"net":%s,"store":%s}\n' "$LABEL" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"before"}'
+          bash "$G" mark '{"scenario":"warm_boot","rep":{{ rep }},"at":"request"}'
       - {action: v3_op_stop, node: host, volume: wb}
       - {action: v3_op_attach, node: host, volume: wb}
       - action: exec
@@ -25,23 +30,19 @@ phases:
         env.MNT: "{{ work }}/mnt/wb"
         env.REPO: "{{ repo }}"
         env.TREE: "{{ ws0_tree }}"
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.LABEL: '{"scenario":"warm_boot","rep":{{ rep }},"at":"ready"}'
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ root }}"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
         cmd: |
           set -eu
           dev=$(bash "$G" dev "$NQN")
           r=$(bash "$G" ready "$dev" "$MNT" "$REPO")
-          v=$(bash "$G" verify "$MNT" "$REPO" "$TREE") || { printf '{"label":%s,"ready":%s,"verify":%s}\n' "$LABEL" "$r" "${v:-null}" >> "$ROWS"; exit 1; }
-          printf '{"label":%s,"ready":%s,"verify":%s}\n' "$LABEL" "$r" "$v" >> "$ROWS"
+          bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"ready"}' ready "$r"
+          rc=0; v=$(bash "$G" verify "$MNT" "$REPO" "$TREE") || rc=$?
+          bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"full_read"}' verify "${v:-null}"
           bash "$G" umount "$MNT"
-      - action: exec
-        node: host
-        timeout: 2m
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
-        env.LABEL: '{"scenario":"warm_boot","rep":{{ rep }},"at":"after"}'
-        env.T: "{{ nft_table }}"
-        env.ROOT: "{{ root }}"
-        cmd: |
-          set -eu
-          printf '{"label":%s,"net":%s,"store":%s}\n' "$LABEL" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          [ "$rc" -eq 0 ]

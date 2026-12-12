@@ -147,14 +147,15 @@ phases:
         timeout: 30s
         env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.T: "{{ nft_table }}"
-        env.PORTS: "{{ weed_master_port }},{{ weed_filer_grpc_port }}"
+        env.MP: "{{ weed_master_port }}"
+        env.IP: "{{ store_ip }}"
         env.WORK: "{{ work }}"
         cmd: |
           set -eu
-          # the store's ports as H3 serves them: master, volume, filer (+ their gRPC)
-          m=$PORTS; mp=${m%%,*}
-          ports="$mp,$((mp+1)),$((mp+2)),$((mp+10000)),$((mp+10001)),$((mp+10002))"
-          out=$(python3 -I "$ACC" net-setup "$T" "$ports")
+          # the store's ports as b6-store.sh serves them (master, volume, filer and their gRPC), and only
+          # traffic to and from the store's address; IP-layer bytes, headers included
+          ports="$MP,$((MP+1)),$((MP+2)),$((MP+10000)),$((MP+10001)),$((MP+10002))"
+          out=$(python3 -I "$ACC" net-setup "$T" "$ports" "$IP")
           printf '%s\n' "$out" > "$WORK/nft-setup.json"
           printf '%s' "$out" | python3 -I -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["ok"] else 1)'
 
@@ -215,15 +216,18 @@ phases:
       - action: exec
         node: host
         timeout: 2m
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
-        env.T: "{{ nft_table }}"
-        env.ROOT: "{{ root }}"
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ root }}"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
         cmd: |
           set -eu
-          t0=$(python3 -I -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)*1000))')
-          printf '{"label":{"scenario":"parallel_restores","n":10,"at":"before","note":"N restores, not a fork"},"start_ms":%s,"net":%s,"store":%s}\n' \
-            "$t0" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          bash "$G" acct '{"scenario":"parallel_restores","n":10,"at":"before","note":"N restores, not a fork"}'
+          bash "$G" mark '{"scenario":"parallel_restores","n":10,"at":"request","note":"N restores, not a fork"}'
   - name: restores
     parallel: true
     actions:
@@ -260,10 +264,13 @@ phases:
         env.MNTP: "{{ work }}/mnt"
         env.REPO: "{{ repo }}"
         env.TREE: "{{ ws0_tree }}"
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
-        env.T: "{{ nft_table }}"
-        env.ROOT: "{{ root }}"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ root }}"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
         cmd: |
           set -eu
           d=$(mktemp -d)
@@ -271,18 +278,21 @@ phases:
             ( dev=$(bash "$G" dev "$NQNP$v") && bash "$G" ready "$dev" "$MNTP/$v" "$REPO" > "$d/$v.ready" ) &
           done
           wait
-          fails=0
+          # every volume's ready times, then the cost of N ready sandboxes, before any verify reads the images
+          all="{"; sep=""
           for v in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10; do
-            r=$(cat "$d/$v.ready" 2>/dev/null || echo null)
+            r=$(cat "$d/$v.ready" 2>/dev/null || true); all="$all$sep\"$v\":${r:-null}"; sep=","
+          done
+          bash "$G" acct '{"scenario":"parallel_restores","n":10,"at":"all_ready","note":"N restores, not a fork"}' ready "$all}"
+          fails=0; vall="{"; sep=""
+          for v in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10; do
             ver=$(bash "$G" verify "$MNTP/$v" "$REPO" "$TREE") || fails=$((fails + 1))
-            printf '{"label":{"scenario":"parallel_restores","n":10,"at":"ready","volume":"%s","note":"N restores, not a fork"},"ready":%s,"verify":%s}\n' \
-              "$v" "$r" "${ver:-null}" >> "$ROWS"
+            vall="$vall$sep\"$v\":${ver:-null}"; sep=","
             bash "$G" umount "$MNTP/$v" || fails=$((fails + 1))
           done
-          printf '{"label":{"scenario":"parallel_restores","n":10,"at":"after","note":"N restores, not a fork"},"net":%s,"store":%s}\n' \
-            "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          bash "$G" acct '{"scenario":"parallel_restores","n":10,"at":"full_read","note":"N restores, not a fork"}' verify "$vall}"
           rm -rf "$d"
-          [ "$fails" -eq 0 ] || { echo "$fails of the 10 restores did not verify" >&2; exit 1; }
+          [ "$fails" -eq 0 ] || { echo "$fails of the 10 restores did not verify or unmount" >&2; exit 1; }
   - name: restores-cleanup
     actions:
       - {action: v3_op_stop, node: host, volume: p01}

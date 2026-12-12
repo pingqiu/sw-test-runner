@@ -3,7 +3,9 @@
 # guest unmounts, a planned move hands vol to slot 1, which starts it; mount,
 # git status (first useful work), and the marker read back. One move per
 # volume, as m0-sequence does. In v0 both slots are on one host (label
-# "same-host slots").
+# "same-host slots"). Rows: before (accounting after the marker, before the
+# move), request (start_ms right before the move), ready (mount + git status,
+# then accounting; marker and fsck results).
 phases:
   - name: "move-{{ rep }}"
     actions:
@@ -17,18 +19,21 @@ phases:
         env.MNT: "{{ work }}/mnt/{{ vol }}"
         env.REPO: "{{ repo }}"
         env.REP: "{{ rep }}"
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
-        env.T: "{{ nft_table }}"
-        env.ROOT: "{{ root }}"
-        env.LABEL: '{"scenario":"suspend_resume","rep":{{ rep }},"at":"before","placement":"same-host slots"}'
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ root }}"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
         cmd: |
           set -eu
           dev=$(bash "$G" dev "$NQN")
           bash "$G" ready "$dev" "$MNT" "$REPO" > /dev/null
           printf 'b6 move marker %s\n' "$REP" > "$MNT/b6-marker"
           bash "$G" umount "$MNT"
-          printf '{"label":%s,"net":%s,"store":%s}\n' "$LABEL" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          bash "$G" acct '{"scenario":"suspend_resume","rep":{{ rep }},"at":"before","placement":"same-host slots"}'
+          bash "$G" mark '{"scenario":"suspend_resume","rep":{{ rep }},"at":"request","placement":"same-host slots"}'
       - {action: v3_op_move, node: host, volume: "{{ vol }}"}
       - {action: v3_op_attach, node: host, volume: "{{ vol }}", host: "1"}
       - action: exec
@@ -39,11 +44,13 @@ phases:
         env.MNT: "{{ work }}/mnt/{{ vol }}"
         env.REPO: "{{ repo }}"
         env.REP: "{{ rep }}"
-        env.ROWS: "{{ work }}/b6-rows.jsonl"
-        env.ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
-        env.T: "{{ nft_table }}"
-        env.ROOT: "{{ root }}"
-        env.LABEL: '{"scenario":"suspend_resume","rep":{{ rep }},"at":"ready","placement":"same-host slots"}'
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ root }}"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
         cmd: |
           set -eu
           dev=$(bash "$G" dev "$NQN")
@@ -52,8 +59,8 @@ phases:
           got=$(cat "$MNT/b6-marker" 2>/dev/null || true)
           ok=false; [ "$got" = "$want" ] && ok=true
           fsck=0; git -C "$MNT/$REPO" fsck --full >/dev/null 2>&1 || fsck=$?
-          printf '{"label":%s,"ready":%s,"marker_ok":%s,"fsck_exit":%s,"net":%s,"store":%s}\n' "$LABEL" "$r" "$ok" "$fsck" \
-            "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          bash "$G" acct '{"scenario":"suspend_resume","rep":{{ rep }},"at":"ready","placement":"same-host slots"}' ready \
+            "$(printf '{"times":%s,"marker_ok":%s,"fsck_exit":%s}' "$r" "$ok" "$fsck")"
           bash "$G" umount "$MNT"
           [ "$ok" = true ] && [ "$fsck" -eq 0 ]
       - {action: v3_op_stop, node: host, volume: "{{ vol }}"}

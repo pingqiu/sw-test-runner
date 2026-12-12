@@ -37,9 +37,15 @@ FAKE_NFT = textwrap.dedent('''
 
 FAKE_WEED = textwrap.dedent('''
     import sys
-    sys.stdin.read()
-    print("block:          3\\tbyte:       4096\\t/b6/v1/a")
-    print("block:         12\\tbyte:    1048576\\t/b6")
+    cmd = sys.stdin.read()
+    if cmd.startswith("fs.du"):
+        print("block:          3\\tbyte:       4096\\t/b6/v1/a")
+        print("block:         12\\tbyte:    1048576\\t/b6")
+    elif cmd.startswith("volume.list"):
+        print("Topology volumeSizeLimit:1024 MB hdd(volume:2/30 active:2 free:28 remote:0)")
+        print("        volume id:1  size:2000000  collection:\\"\\"  file_count:4")
+        print("        volume id:2  size:500  collection:\\"\\"  file_count:1")
+        print("        volume id:1  size:1999000  collection:\\"\\"  file_count:4")
 ''')
 
 
@@ -69,6 +75,20 @@ class B6AccountTest(unittest.TestCase):
         out = run(["net-read", "b6_r1"], self.env)
         self.assertEqual((out["tx_bytes"], out["rx_bytes"], out["why"]), (1000, 5000, ""))
         self.assertTrue(run(["net-teardown", "b6_r1"], self.env)["ok"])
+        self.assertFalse(os.path.exists(self.env["STATE"]))
+
+    def test_address_restricts_both_counters(self):
+        out = run(["net-setup", "b6_r1", "9333", "10.0.0.7"], self.env)
+        self.assertTrue(out["ok"], out)
+        rules = open(self.env["STATE"]).read()
+        self.assertIn("ip daddr 10.0.0.7 tcp dport { 9333 } counter comment \"tx\"", rules)
+        self.assertIn("ip saddr 10.0.0.7 tcp sport { 9333 } counter comment \"rx\"", rules)
+
+    def test_bad_address_is_refused_before_nft(self):
+        for addr in ("10.0.0", "300.1.1.1", "store;x", "::1"):
+            out = run(["net-setup", "b6_r1", "9333", addr], self.env)
+            self.assertFalse(out["ok"])
+            self.assertIn("IPv4", out["why"])
         self.assertFalse(os.path.exists(self.env["STATE"]))
 
     def test_existing_table_is_refused(self):
@@ -110,6 +130,8 @@ class B6AccountTest(unittest.TestCase):
         out = run(["store", root, weed, "127.0.0.1:9333", "/b6/"], self.env)
         self.assertEqual((out["local_apparent_bytes"], out["local_files"]), (150, 2))
         self.assertEqual((out["seaweedfs_blocks"], out["seaweedfs_bytes"]), (12, 1048576))
+        # volume 1 listed twice (two replicas): its larger size counts once
+        self.assertEqual((out["seaweedfs_volumes"], out["seaweedfs_volume_bytes"]), (2, 2000500))
         if hasattr(os.lstat(root), "st_blocks"):
             self.assertIsNotNone(out["local_allocated_bytes"])
             self.assertEqual(out["why"], {})
@@ -122,7 +144,9 @@ class B6AccountTest(unittest.TestCase):
         open(fake, "w").write("import sys; sys.stdin.read(); print('nothing')\n")
         out = run(["store", self.d, "%s %s" % (sys.executable, fake), "m:1", "/b6"], self.env)
         self.assertIsNone(out["seaweedfs_bytes"])
+        self.assertIsNone(out["seaweedfs_volume_bytes"])
         self.assertIn("seaweedfs", out["why"])
+        self.assertIn("seaweedfs_volumes", out["why"])
         out = run(["store", os.path.join(self.d, "absent")], self.env)
         self.assertIsNone(out["local_apparent_bytes"])
         self.assertIn("local", out["why"])
