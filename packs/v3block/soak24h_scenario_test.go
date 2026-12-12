@@ -135,7 +135,7 @@ func TestSoak24hLoadsOneSteadyVolumeForRG(t *testing.T) {
 				smp = a
 			case a.Action == "v3_op_spec":
 				spec = a
-			case a.Params["volume"] == "{{ load_volume }}":
+			case a.Params["volume"] == "{{ load_volume }}" && s.Phases[i].Name == "load-volume":
 				setup = append(setup, *a)
 			}
 		}
@@ -170,6 +170,23 @@ func TestSoak24hLoadsOneSteadyVolumeForRG(t *testing.T) {
 	}
 	if strings.Join(verbs, " ") != "v3_op_create v3_op_observe v3_op_attach v3_op_observe" {
 		t.Errorf("the load volume's setup is %v, want create, observe, attach, observe", verbs)
+	}
+	// C1 owes a read after the last write of every written block: after the
+	// soak, a phase reads the load's blocks (soak 4f's short run: C1 FAIL on
+	// coverage, "written, never read afterwards", ld lba 0..7).
+	soakAt, readAt := -1, -1
+	for i, ph := range s.Phases {
+		if ph.Name == "soak" {
+			soakAt = i
+		}
+		for _, a := range ph.Actions {
+			if a.Action == "v3_op_read" && a.Params["volume"] == "{{ load_volume }}" && a.Params["lbas"] == "{{ load_lbas }}" && !ph.Always {
+				readAt = i
+			}
+		}
+	}
+	if readAt < 0 || readAt <= soakAt {
+		t.Errorf("no read of the load volume's blocks in a phase after the soak (soak %d, read %d)", soakAt, readAt)
 	}
 	// Its rate in an hour is RG's early median: well above the one-off calls.
 	rate, err := strconv.ParseFloat(s.Env["load_rate"], 64)
