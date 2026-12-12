@@ -834,8 +834,9 @@ func TestCatchLedgerAndTheStallWatch(t *testing.T) {
 	// whose target is another process.
 	me := fmt.Sprintf("%d@%s", os.Getpid(), procStartOf(os.Getpid()))
 	// receipt: write the "stopped" receipt too (a STOP that went), or only
-	// the "stop" intent (a STOP that did not).
-	watch := func(name string, stopsIt, receipt bool) map[string]string {
+	// the "stop" intent (a STOP that did not). env: extra environment for the
+	// spawn (a stub PATH).
+	watch := func(name string, stopsIt, receipt bool, env ...string) map[string]string {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -852,6 +853,9 @@ time.sleep(60)`
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		cmd := exec.CommandContext(ctx, "bash", ownScript, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port)
 		cmd.WaitDelay = 5 * time.Second
+		if len(env) > 0 {
+			cmd.Env = append(os.Environ(), env...)
+		}
 		if err := cmd.Start(); err != nil {
 			cancel()
 			t.Fatal(err)
@@ -902,6 +906,23 @@ time.sleep(60)`
 	// go (no "stopped" receipt) is no harness stop.
 	if f := watch("intent", true, false); f["catch_stop"] != "" || !strings.Contains(f["catches_alive"], me+"->") {
 		t.Errorf("red control: a STOP intent without its receipt: %v", f)
+	}
+	// Review P2 (6103229154): a log directory that cannot be listed (here an
+	// ls stub that refuses WORK/log, as root cannot be denied for real) makes
+	// the ledger unreadable, which proves nothing, even though the ledger
+	// holds a receipt of a STOP of the stalled pid.
+	realLs, err := exec.LookPath("ls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := t.TempDir()
+	lsStub := fmt.Sprintf("#!/bin/sh\nfor a; do [ \"$a\" = %s ] && { echo \"ls: cannot open directory '$a': Permission denied\" >&2; exit 2; }; done\nexec %s \"$@\"\n",
+		shellQuote(filepath.Join(work, "log")), realLs)
+	if err := os.WriteFile(filepath.Join(stub, "ls"), []byte(lsStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if f := watch("unlistable", true, true, "PATH="+stub+":"+os.Getenv("PATH")); f["catch_stop"] != "unreadable" || f["catches_alive"] != "unreadable" {
+		t.Errorf("an unlistable log directory: %v", f)
 	}
 }
 
