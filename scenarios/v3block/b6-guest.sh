@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# b6-guest.sh: the guest side of the B6 lifecycle scenarios, run on the holder
+# host (root, kernel NVMe/TCP). Every timed subcommand prints one JSON line;
+# times are CLOCK_MONOTONIC milliseconds read here, so one host's steps can
+# be subtracted.
+#
+#   b6-guest.sh dev NQN                 the one block device of the subsystem NQN
+#                                       (waits up to 30 s); prints /dev/nvmeXnY
+#   b6-guest.sh ready DEV MNT REPO      mount DEV on MNT (created), then run
+#                                       `git -C MNT/REPO status --porcelain`;
+#                                       JSON: start/mounted/ready ms, git exit, entries
+#   b6-guest.sh umount MNT              sync -f, then umount (refused if not a mountpoint)
+#   b6-guest.sh populate DEV MNT REPO MIRROR COMMIT MODTAR SQLITE_MB
+#                                       mkfs.ext4 DEV, mount, clone MIRROR at COMMIT into
+#                                       MNT/REPO (no network: a local bare mirror), unpack
+#                                       MODTAR (a tar of a Go module cache) into MNT/gomod,
+#                                       write a SQLITE_MB SQLite database (WAL) at MNT/app.db,
+#                                       sync; JSON: the tree hash of MNT (b6-tree) and sizes
+#   b6-guest.sh tree MNT                sha256 over every regular file's path and content
+#                                       under MNT (sorted; lost+found and every .git/index
+#                                       excluded: git status may rewrite the index, and its
+#                                       exit plus fsck --full cover the repository)
+#   b6-guest.sh mark LABEL              append {"label":LABEL,"start_ms":now} to B6_ROWS: the
+#                                       request time, taken right before the operation
+#   b6-guest.sh acct LABEL [KEY JSON]   append {"label":LABEL,"mono_ms":now,"net":...,
+#                                       "store":...} to B6_ROWS (and KEY: JSON when given), from
+#                                       b6_account.py (B6_ACC) net-read B6_TABLE and store
+#                                       B6_ROOT B6_WEED B6_WMASTER B6_CP (local and SeaweedFS)
+#   b6-guest.sh verify MNT REPO TREE    git fsck --full of MNT/REPO and the tree hash of MNT
+#                                       compared with TREE; JSON: fsck exit, tree, match
+set -euo pipefail
+die() { echo "b6-guest: $*" >&2; exit 2; }
+now() { python3 -I -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)*1000))'; }
+
+tree() {
+  ( cd "$1" && find . \( -path ./lost+found -o -path '*/.git/index' \) -prune -o -type f -print0 | LC_ALL=C sort -z |
+      xargs -0 -r sha256sum -z ) |
+    sha256sum | cut -d' ' -f1
+}
+
+need_env() { for v in "$@"; do [ -n "${!v:-}" ] || die "$v is not set"; done; }
+
+case "${1:-}" in
+dev)
+  [ $# -eq 2 ] || die "usage: dev NQN"
+  nqn=$2
+  for _ in $(seq 1 60); do
+    ns=$(for d in /sys/class/nvme/nvme*; do
+           [ -e "$d/subsysnqn" ] && [ "$(cat "$d/subsysnqn")" = "$nqn" ] || continue
+           for n in "$d"/nvme*n*; do [ -e "$n" ] && basename "$n"; done
+         done | sed -E 's/^(nvme[0-9]+)c[0-9]+(n[0-9]+)$/\1\2/' | sort -u)
+    if [ "$(printf '%s\n' "$ns" | grep -c .)" = 1 ] && [ -b "/dev/$ns" ]; then echo "/dev/$ns"; exit 0; fi
+    sleep 0.5
+  done
+  echo "b6-guest: no single block device of $nqn: '$ns'" >&2; exit 1
+  ;;
+ready)
+  [ $# -eq 4 ] || die "usage: ready DEV MNT REPO"
+  dev=$2 mnt=$3 repo=$4
+  [ -b "$dev" ] || die "not a block device: $dev"
+  mkdir -p "$mnt"
+  mountpoint -q "$mnt" && die "$mnt is already a mountpoint"
+  t0=$(now)
+  mount "$dev" "$mnt"
+  t1=$(now)
+  out=$(git -C "$mnt/$repo" status --porcelain 2>/dev/null) && rc=0 || rc=$?
+  n=$(printf '%s' "$out" | grep -c . || true)
+  t2=$(now)
+  printf '{"start_ms":%s,"mounted_ms":%s,"ready_ms":%s,"mount_ms":%s,"git_status_ms":%s,"git_exit":%s,"entries":%s}\n' \
+    "$t0" "$t1" "$t2" "$((t1 - t0))" "$((t2 - t1))" "$rc" "$n"
+  [ "$rc" -eq 0 ]
+  ;;
+umount)
+  [ $# -eq 2 ] || die "usage: umount MNT"
+  mountpoint -q "$2" || die "$2 is not a mountpoint"
+  sync -f "$2"
+  umount "$2"
+  ;;
+populate)
+  [ $# -eq 8 ] || die "usage: populate DEV MNT REPO MIRROR COMMIT MODTAR SQLITE_MB"
+  dev=$2 mnt=$3 repo=$4 mirror=$5 commit=$6 modtar=$7 mb=$8
+  [ -b "$dev" ] || die "not a block device: $dev"
+  git -C "$mirror" cat-file -e "$commit^{commit}" || die "commit $commit is not in $mirror"
+  [ -f "$modtar" ] || die "no module cache tar: $modtar"
+  case "$mb" in ''|*[!0-9]*) die "SQLITE_MB is not a number: $mb" ;; esac
+  mkfs.ext4 -F -q -E lazy_itable_init=0,lazy_journal_init=0 "$dev"
+  mkdir -p "$mnt"
+  mount "$dev" "$mnt"
+  git clone -q --no-checkout "$mirror" "$mnt/$repo"
+  git -C "$mnt/$repo" checkout -q "$commit"
+  [ "$(git -C "$mnt/$repo" rev-parse HEAD)" = "$commit" ] || die "checkout is not at $commit"
+  mkdir -p "$mnt/gomod"
+  tar -xf "$modtar" -C "$mnt/gomod"
+  python3 -I - "$mnt/app.db" "$mb" <<'PY'
+import os, sqlite3, sys
+path, mb = sys.argv[1], int(sys.argv[2])
+db = sqlite3.connect(path)
+db.execute("pragma journal_mode=wal")
+db.execute("create table t (id integer primary key, v blob)")
+row = os.urandom(4096)
+for i in range(mb * 256):
+    db.execute("insert into t (v) values (?)", (row,))
+    if i % 1000 == 999:
+        db.commit()
+db.commit()
+db.execute("pragma wal_checkpoint(truncate)")
+db.close()
+PY
+  sync -f "$mnt"
+  printf '{"tree":"%s","used_bytes":%s,"files":%s}\n' "$(tree "$mnt")" \
+    "$(df -B1 --output=used "$mnt" | tail -1 | tr -d ' ')" "$(find "$mnt" -type f | wc -l)"
+  ;;
+tree)
+  [ $# -eq 2 ] || die "usage: tree MNT"
+  tree "$2"
+  ;;
+verify)
+  [ $# -eq 4 ] || die "usage: verify MNT REPO TREE"
+  mnt=$2 repo=$3 want=$4
+  rc=0; git -C "$mnt/$repo" fsck --full >/dev/null 2>&1 || rc=$?
+  got=$(tree "$mnt")
+  m=false; [ "$got" = "$want" ] && m=true
+  printf '{"fsck_exit":%s,"tree":"%s","match":%s}\n' "$rc" "$got" "$m"
+  [ "$rc" -eq 0 ] && [ "$m" = true ]
+  ;;
+mark)
+  [ $# -eq 2 ] || die "usage: mark LABEL"
+  need_env B6_ROWS
+  t=$(now)
+  case "$t" in ''|*[!0-9]*) die "no monotonic time: '$t'" ;; esac
+  printf '{"label":%s,"start_ms":%s}\n' "$2" "$t" >> "$B6_ROWS"
+  ;;
+acct)
+  [ $# -eq 2 ] || [ $# -eq 4 ] || die "usage: acct LABEL [KEY JSON]"
+  need_env B6_ROWS B6_ACC B6_TABLE B6_ROOT B6_WEED B6_WMASTER B6_CP
+  t=$(now)
+  case "$t" in ''|*[!0-9]*) die "no monotonic time: '$t'" ;; esac
+  net=$(python3 -I "$B6_ACC" net-read "$B6_TABLE")
+  st=$(python3 -I "$B6_ACC" store "$B6_ROOT" "$B6_WEED" "$B6_WMASTER" "$B6_CP")
+  if [ $# -eq 4 ]; then
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s,"%s":%s}\n' "$2" "$t" "$net" "$st" "$3" "$4" >> "$B6_ROWS"
+  else
+    printf '{"label":%s,"mono_ms":%s,"net":%s,"store":%s}\n' "$2" "$t" "$net" "$st" >> "$B6_ROWS"
+  fi
+  ;;
+*)
+  die "usage: dev | ready | umount | populate | tree | verify | mark | acct"
+  ;;
+esac
