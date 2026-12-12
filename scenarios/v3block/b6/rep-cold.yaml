@@ -1,0 +1,51 @@
+# B6 scenario 1, one repetition (included by b6-lifecycle.yaml with rep and
+# vol): restore ws0 into vol, attach, mount, git status (first useful work),
+# verify the image, then stop, delete and release vol. Accounting rows before
+# and after; every measurement is a labelled line in WORK/b6-rows.jsonl.
+phases:
+  - name: "cold-{{ rep }}"
+    actions:
+      - action: exec
+        node: host
+        timeout: 2m
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.LABEL: '{"scenario":"cold_boot","rep":{{ rep }},"at":"before"}'
+        env.T: "{{ nft_table }}"
+        env.ROOT: "{{ root }}"
+        cmd: |
+          set -eu
+          printf '{"label":%s,"net":%s,"store":%s}\n' "$LABEL" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: "{{ vol }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ vol }}"}
+      - action: exec
+        node: host
+        timeout: 5m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.NQN: "{{ nqn_prefix }}{{ vol }}"
+        env.MNT: "{{ work }}/mnt/{{ vol }}"
+        env.REPO: "{{ repo }}"
+        env.TREE: "{{ ws0_tree }}"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        env.LABEL: '{"scenario":"cold_boot","rep":{{ rep }},"at":"ready"}'
+        cmd: |
+          set -eu
+          dev=$(bash "$G" dev "$NQN")
+          r=$(bash "$G" ready "$dev" "$MNT" "$REPO")
+          v=$(bash "$G" verify "$MNT" "$REPO" "$TREE") || { printf '{"label":%s,"ready":%s,"verify":%s}\n' "$LABEL" "$r" "${v:-null}" >> "$ROWS"; exit 1; }
+          printf '{"label":%s,"ready":%s,"verify":%s}\n' "$LABEL" "$r" "$v" >> "$ROWS"
+          bash "$G" umount "$MNT"
+      - {action: v3_op_stop, node: host, volume: "{{ vol }}"}
+      - {action: v3_op_delete, node: host, volume: "{{ vol }}"}
+      - {action: v3_op_release, node: host, volume: src, target_volume: "{{ vol }}"}
+      - action: exec
+        node: host
+        timeout: 2m
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.LABEL: '{"scenario":"cold_boot","rep":{{ rep }},"at":"after"}'
+        env.T: "{{ nft_table }}"
+        env.ROOT: "{{ root }}"
+        cmd: |
+          set -eu
+          printf '{"label":%s,"net":%s,"store":%s}\n' "$LABEL" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"

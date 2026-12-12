@@ -1,0 +1,61 @@
+# B6 scenario 9, one repetition (included with rep and vol): vol, restored
+# from ws0, is served on host slot 0; a marker file is written and synced, the
+# guest unmounts, a planned move hands vol to slot 1, which starts it; mount,
+# git status (first useful work), and the marker read back. One move per
+# volume, as m0-sequence does. In v0 both slots are on one host (label
+# "same-host slots").
+phases:
+  - name: "move-{{ rep }}"
+    actions:
+      - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: "{{ vol }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ vol }}"}
+      - action: exec
+        node: host
+        timeout: 5m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.NQN: "{{ nqn_prefix }}{{ vol }}"
+        env.MNT: "{{ work }}/mnt/{{ vol }}"
+        env.REPO: "{{ repo }}"
+        env.REP: "{{ rep }}"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.T: "{{ nft_table }}"
+        env.ROOT: "{{ root }}"
+        env.LABEL: '{"scenario":"suspend_resume","rep":{{ rep }},"at":"before","placement":"same-host slots"}'
+        cmd: |
+          set -eu
+          dev=$(bash "$G" dev "$NQN")
+          bash "$G" ready "$dev" "$MNT" "$REPO" > /dev/null
+          printf 'b6 move marker %s\n' "$REP" > "$MNT/b6-marker"
+          bash "$G" umount "$MNT"
+          printf '{"label":%s,"net":%s,"store":%s}\n' "$LABEL" "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+      - {action: v3_op_move, node: host, volume: "{{ vol }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ vol }}", host: "1"}
+      - action: exec
+        node: host
+        timeout: 5m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.NQN: "{{ nqn_prefix }}{{ vol }}"
+        env.MNT: "{{ work }}/mnt/{{ vol }}"
+        env.REPO: "{{ repo }}"
+        env.REP: "{{ rep }}"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        env.ACC: "{{ runner_src }}/packs/v3block/scripts/b6_account.py"
+        env.T: "{{ nft_table }}"
+        env.ROOT: "{{ root }}"
+        env.LABEL: '{"scenario":"suspend_resume","rep":{{ rep }},"at":"ready","placement":"same-host slots"}'
+        cmd: |
+          set -eu
+          dev=$(bash "$G" dev "$NQN")
+          r=$(bash "$G" ready "$dev" "$MNT" "$REPO")
+          want=$(printf 'b6 move marker %s' "$REP")
+          got=$(cat "$MNT/b6-marker" 2>/dev/null || true)
+          ok=false; [ "$got" = "$want" ] && ok=true
+          fsck=0; git -C "$MNT/$REPO" fsck --full >/dev/null 2>&1 || fsck=$?
+          printf '{"label":%s,"ready":%s,"marker_ok":%s,"fsck_exit":%s,"net":%s,"store":%s}\n' "$LABEL" "$r" "$ok" "$fsck" \
+            "$(python3 -I "$ACC" net-read "$T")" "$(python3 -I "$ACC" store "$ROOT")" >> "$ROWS"
+          bash "$G" umount "$MNT"
+          [ "$ok" = true ] && [ "$fsck" -eq 0 ]
+      - {action: v3_op_stop, node: host, volume: "{{ vol }}"}
+      - {action: v3_op_delete, node: host, volume: "{{ vol }}"}
+      - {action: v3_op_release, node: host, volume: src, target_volume: "{{ vol }}"}
