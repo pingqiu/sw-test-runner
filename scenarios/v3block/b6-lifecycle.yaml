@@ -229,7 +229,7 @@ phases:
         env.ROWS: "{{ work }}/b6-rows.jsonl"
         cmd: |
           set -eu
-          d=$(bash "$G" delete "{{ bin_dir }}/sw-block" "{{ master }}" "{{ filer }}" "{{ chunk_path }}" "wb" 200)
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "wb" 200)
           printf '{"label":{"scenario":"delete","volume":"wb"},"delete":%s}\n' "$d" >> "$ROWS"
       - {action: v3_op_release, node: host, volume: src, target_volume: wb}
 
@@ -244,7 +244,7 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
@@ -280,7 +280,7 @@ phases:
         env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
         env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
         env.B6_TABLE: "{{ nft_table }}"
-        env.B6_ROOT: "{{ root }}"
+        env.B6_ROOT: "{{ work }}/vol"
         env.B6_WEED: "{{ weed }}"
         env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
         env.B6_CP: "{{ chunk_path }}"
@@ -320,7 +320,7 @@ phases:
         env.ROWS: "{{ work }}/b6-rows.jsonl"
         cmd: |
           set -eu
-          d=$(bash "$G" delete "{{ bin_dir }}/sw-block" "{{ master }}" "{{ filer }}" "{{ chunk_path }}" "p01" 200)
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p01" 200)
           printf '{"label":{"scenario":"delete","volume":"p01"},"delete":%s}\n' "$d" >> "$ROWS"
       - action: exec
         node: host
@@ -329,7 +329,7 @@ phases:
         env.ROWS: "{{ work }}/b6-rows.jsonl"
         cmd: |
           set -eu
-          d=$(bash "$G" delete "{{ bin_dir }}/sw-block" "{{ master }}" "{{ filer }}" "{{ chunk_path }}" "p02" 200)
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p02" 200)
           printf '{"label":{"scenario":"delete","volume":"p02"},"delete":%s}\n' "$d" >> "$ROWS"
       - action: exec
         node: host
@@ -338,7 +338,7 @@ phases:
         env.ROWS: "{{ work }}/b6-rows.jsonl"
         cmd: |
           set -eu
-          d=$(bash "$G" delete "{{ bin_dir }}/sw-block" "{{ master }}" "{{ filer }}" "{{ chunk_path }}" "p03" 200)
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p03" 200)
           printf '{"label":{"scenario":"delete","volume":"p03"},"delete":%s}\n' "$d" >> "$ROWS"
       - action: exec
         node: host
@@ -347,7 +347,7 @@ phases:
         env.ROWS: "{{ work }}/b6-rows.jsonl"
         cmd: |
           set -eu
-          d=$(bash "$G" delete "{{ bin_dir }}/sw-block" "{{ master }}" "{{ filer }}" "{{ chunk_path }}" "p04" 200)
+          d=$(bash "$G" delete "{{ work }}/bin/sw-block" "127.0.0.1:{{ master_port }}" "{{ store_ip }}:{{ weed_filer_grpc_port }}" "{{ chunk_path }}" "p04" 200)
           printf '{"label":{"scenario":"delete","volume":"p04"},"delete":%s}\n' "$d" >> "$ROWS"
       - {action: v3_op_release, node: host, volume: src, target_volume: p01}
       - {action: v3_op_release, node: host, volume: src, target_volume: p02}
