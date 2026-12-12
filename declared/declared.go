@@ -485,6 +485,8 @@ type RerunAnswer struct {
 // starts when the first typed answer asks the driver to replay the request.
 type SameRequestReplay struct {
 	Code          string `json:"code"`
+	Exit          int    `json:"exit,omitempty"`
+	Retryable     bool   `json:"retryable,omitempty"`
 	WithinSeconds int    `json:"within_seconds"`
 	EverySeconds  int    `json:"every_seconds"`
 	PageCite      string `json:"page_cite"`
@@ -982,7 +984,7 @@ func (a *Action) check(keys, run map[string]bool) error {
 		}
 		if replay := r.Replay; replay != nil {
 			if replay.Code == "" || replay.EverySeconds <= 0 || replay.WithinSeconds <= replay.EverySeconds ||
-				!pageCite.MatchString(replay.PageCite) {
+				replay.Exit < 0 || replay.Exit > 255 || !pageCite.MatchString(replay.PageCite) {
 				return errors.New("retry.replay needs a typed code, positive spacing below its time limit, and a page citation")
 			}
 		}
@@ -1620,6 +1622,12 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		out["detail"], _ = result["detail"].(string)
 		if code, _ := result["code"].(string); a.Retry.replays(code) {
 			out["code"] = code
+			if exit, ok := result["exit"].(int); ok {
+				out["exit"] = strconv.Itoa(exit)
+			}
+			if retryable, _ := result["retryable"].(bool); retryable {
+				out["retryable"] = "true"
+			}
 		}
 		if transport {
 			out["transport"] = "true"
@@ -1706,6 +1714,10 @@ func (x *Executor) Replay(name string, params, out map[string]string) (budget, s
 		}
 	}
 	replay := a.Retry.Replay
+	if (replay.Exit != 0 && out["exit"] != strconv.Itoa(replay.Exit)) ||
+		(replay.Retryable && out["retryable"] != "true") {
+		return 0, 0
+	}
 	return time.Duration(replay.WithinSeconds) * time.Second, time.Duration(replay.EverySeconds) * time.Second
 }
 
@@ -1826,13 +1838,21 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if action == "" {
 			action = a.Verb
 		}
-		out, errCode, detail, effect := DecodeErrorBody(x.Lookup, action, d.Path, stdout, code)
+		out, body, detail, effect := decodeErrorBody(x.Lookup, action, d.Path, stdout, code)
 		res := map[string]any{}
 		if detail != "" {
 			res["detail"] = detail
 		}
-		if errCode != "" {
-			res["code"] = errCode // the body's typed code: a checker reads it, never the detail's text
+		if body.Code != "" {
+			res["code"] = body.Code // the body's typed code: a checker reads it, never the detail's text
+			if a.Retry != nil && a.Retry.replays(body.Code) {
+				if a.Retry.Replay.Exit != 0 {
+					res["exit"] = code
+				}
+				if a.Retry.Replay.Retryable {
+					res["retryable"] = body.Retryable
+				}
+			}
 		}
 		if effect != nil {
 			res["effect"] = effect
@@ -2010,22 +2030,29 @@ func decodeSelf(d Decode, s *scope, stdout string, code int) (map[string]any, st
 // unknown. The detail is "code: message", or why there is no code; the
 // body's code is also returned as it is ("" when there is no body).
 func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, string, string, map[string]any) {
+	out, body, detail, effect := decodeErrorBody(lookup, action, path, stdout, code)
+	return out, body.Code, detail, effect
+}
+
+type errorBody struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+}
+
+func decodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, errorBody, string, map[string]any) {
 	if code == 0 {
-		return tr.OutcomeOK, "", "", nil
+		return tr.OutcomeOK, errorBody{}, "", nil
 	}
-	var e struct {
-		Code      string `json:"code"`
-		Message   string `json:"message"`
-		Retryable bool   `json:"retryable"`
-	}
+	var e errorBody
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
-		return tr.OutcomeUnknown, "", fmt.Sprintf("exit %d without an error body", code), nil
+		return tr.OutcomeUnknown, errorBody{}, fmt.Sprintf("exit %d without an error body", code), nil
 	}
 	out, effect := lookup(action, path, e.Code, e.Message, code)
 	if out != tr.OutcomeRefusedEffect {
 		effect = nil
 	}
-	return out, e.Code, e.Code + ": " + e.Message, effect
+	return out, e, e.Code + ": " + e.Message, effect
 }
 
 // ShellQuote leaves s bare only when every byte is plainly safe for a POSIX

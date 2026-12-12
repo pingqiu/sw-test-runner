@@ -73,6 +73,24 @@ def real_table():
 
 
 class DeclaredRerunsTest(unittest.TestCase):
+    def test_admitted_delete_barrier_requires_a_typed_answer_and_same_request_settlement(self):
+        for exit_code, retryable, settles, want_fails in (
+            (75, True, True, 0), (1, True, True, 1),
+            (75, False, True, 1), (75, True, False, 1),
+        ):
+            with self.subTest(exit_code=exit_code, retryable=retryable, settles=settles):
+                recs = records(DELETES)
+                for rec in recs:
+                    if rec.get('of') == REFUSED[0]:
+                        rec['outcome'] = 'unknown'
+                        rec['result'].update(
+                            exit=exit_code, retryable=retryable,
+                            detail='not_admitted: retry the same --request-id after 2026-12-11T11:19:50.989395096Z')
+                    if not settles and rec.get('seq') == FINAL_OK[0]:
+                        rec['args']['request'] = 'different-delete-request'
+                got, _ = v2(recs)
+                self.assertEqual(got['row_fail_count'], want_fails, got['row_fails'])
+
     def test_4f_refused_deletes_answered_ok_on_their_rerun_are_inside(self):
         got, reasons = v2(records(DELETES))
         self.assertEqual(got['row_fail_count'], 0, got['row_fails'])
