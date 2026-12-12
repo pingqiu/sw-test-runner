@@ -17,6 +17,24 @@ import (
 
 var varPattern = regexp.MustCompile(`\{\{\s*(\w+)\s*\}\}`)
 
+// A save_as starting with __run_ is a receipt from this run's action, not an
+// input. Clear caller and previous-run values before any action or cleanup.
+func clearRunReceipts(s *Scenario, vars map[string]string) {
+	for _, phase := range s.Phases {
+		for _, action := range phase.Actions {
+			if isRunReceipt(action.SaveAs) {
+				delete(vars, action.SaveAs)
+			}
+		}
+	}
+}
+
+func isRunReceipt(name string) bool { return strings.HasPrefix(name, "__run_") }
+
+func skipForRunReceipt(act Action, vars map[string]string) bool {
+	return act.When != nil && isRunReceipt(act.When.Var) && !act.When.Holds(vars[act.When.Var])
+}
+
 // Engine executes a Scenario using the given Registry.
 type Engine struct {
 	registry *Registry
@@ -87,6 +105,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			actx.Vars[k] = v
 		}
 	}
+	clearRunReceipts(s, actx.Vars)
 
 	// Allocate a unique per-run temp directory (T6).
 	if actx.TempRoot == "" {
@@ -587,7 +606,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	}
 
 	// Store output as var if save_as is set.
-	if resolved.SaveAs != "" && output != nil {
+	if resolved.SaveAs != "" && output != nil && (err == nil || !isRunReceipt(resolved.SaveAs)) {
 		if v, ok := output["value"]; ok {
 			actx.Vars[resolved.SaveAs] = v
 			e.log("  [var] %s = %s", resolved.SaveAs, truncate(v, 60))
@@ -597,7 +616,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// Store all output keys with double-underscore prefix for cleanup vars.
 	if output != nil {
 		for k, v := range output {
-			if strings.HasPrefix(k, "__") {
+			if strings.HasPrefix(k, "__") && !isRunReceipt(k) {
 				actx.Vars[k] = v
 			}
 		}

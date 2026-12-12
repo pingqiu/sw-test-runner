@@ -20,7 +20,7 @@ import (
 // gets the final check's count, and teardown runs when a phase fails. It
 // proves the wiring, not the product.
 func TestStormScenarioWiring(t *testing.T) {
-	for _, fail := range []string{"", "claim-work", "v3_vs_attach", "v3_vs_guest", "v3_vs_storm"} {
+	for _, fail := range []string{"", "claim-work", "cancel-before-claim", "v3_vs_attach", "v3_vs_guest", "v3_vs_storm"} {
 		t.Run("fail="+fail, func(t *testing.T) {
 			s, err := tr.ParseFile("../../scenarios/v3block/storm.yaml")
 			if err != nil {
@@ -29,6 +29,13 @@ func TestStormScenarioWiring(t *testing.T) {
 			s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			if fail == "claim-work" || fail == "cancel-before-claim" {
+				s.Env["storm_work_claim"] = "claimed"
+				s.Env["__run_storm_work_claim"] = "claimed"
+			}
+			if fail == "cancel-before-claim" {
+				cancel()
+			}
 			var mu sync.Mutex
 			var calls []tr.Action
 			handler := func(_ context.Context, actx *tr.ActionContext, a tr.Action) (map[string]string, error) {
@@ -36,9 +43,9 @@ func TestStormScenarioWiring(t *testing.T) {
 				calls = append(calls, a)
 				n := len(calls)
 				mu.Unlock()
-				if a.SaveAs == "storm_work_claim" {
+				if a.SaveAs == "__run_storm_work_claim" {
 					if fail == "claim-work" {
-						return nil, fmt.Errorf("work already claimed")
+						return map[string]string{"value": "claimed"}, fmt.Errorf("work already claimed")
 					}
 					return map[string]string{"value": "claimed"}, nil
 				}
@@ -75,8 +82,14 @@ func TestStormScenarioWiring(t *testing.T) {
 				t.Fatalf("status %s error %q", res.Status, res.Error)
 			}
 			if fail == "claim-work" {
-				if len(calls) != 1 || calls[0].SaveAs != "storm_work_claim" {
-					t.Fatalf("a losing claimant ran startup or teardown: %v", calls)
+				if len(calls) != 1 || calls[0].SaveAs != "__run_storm_work_claim" {
+					t.Fatalf("a losing claimant dispatched %d actions, want only the claim", len(calls))
+				}
+				return
+			}
+			if fail == "cancel-before-claim" {
+				if len(calls) != 0 {
+					t.Fatalf("a cancelled claimant dispatched %d actions, want none", len(calls))
 				}
 				return
 			}

@@ -73,7 +73,7 @@ env:
   master_port: "19400"
   chunk_path: "/storm"
   lock_dirs_test_only: "true"
-  storm_work_claim: ""
+  __run_storm_work_claim: "" # set only by this run's successful claim-work action
   seed: "1"
   storm_master_pid: ""
   storm_master_start: ""   # set by the driver with its pid
@@ -122,7 +122,7 @@ phases:
       - action: exec
         node: host
         timeout: 30s
-        save_as: storm_work_claim
+        save_as: __run_storm_work_claim
         env.WORK: "{{ work }}"
         cmd: |
           set -eu
@@ -400,7 +400,7 @@ phases:
     actions:
       - action: exec
         node: host
-        when: {var: storm_work_claim, equals: "claimed"}
+        when: {var: __run_storm_work_claim, equals: "claimed"}
         timeout: 2m
         env.WORK: "{{ work }}"
         cmd: |
@@ -413,13 +413,13 @@ phases:
           exit $rc
       - action: v3_vs_stop
         node: host
-        when: {var: storm_work_claim, equals: "claimed"}
+        when: {var: __run_storm_work_claim, equals: "claimed"}
         timeout: 3m
         # Include connecting controllers of this run whose launch never entered the ledger.
         disconnect_run_controllers: "true"
       - action: exec
         node: host
-        when: {var: storm_work_claim, equals: "claimed"}
+        when: {var: __run_storm_work_claim, equals: "claimed"}
         timeout: 3m
         env.WORK: "{{ work }}"
         env.M1_PID: "{{ storm_master_pid }}"

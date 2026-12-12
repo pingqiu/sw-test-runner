@@ -257,6 +257,7 @@ func (c *Coordinator) RunScenario(ctx context.Context, s *Scenario, registry *Re
 	for k, v := range s.Env {
 		globalVars[k] = v
 	}
+	clearRunReceipts(s, globalVars)
 
 	// Build node→agent mapping.
 	nodeToAgent := c.buildNodeAgentMap(s)
@@ -1067,6 +1068,9 @@ func (c *Coordinator) isCoordinatorLocalAction(act Action) bool {
 // runCoordinatorLocalAction executes an action locally on the coordinator,
 // using the action registry. Returns an ActionResult.
 func (c *Coordinator) runCoordinatorLocalAction(ctx context.Context, s *Scenario, act Action, globalVars map[string]string) ActionResult {
+	if skipForRunReceipt(act, globalVars) {
+		return ActionResult{Action: act.Action, Status: StatusSkip}
+	}
 	start := time.Now()
 	ar := ActionResult{
 		Action: act.Action,
@@ -1122,7 +1126,14 @@ func (c *Coordinator) runCoordinatorLocalAction(ctx context.Context, s *Scenario
 
 	// Merge produced vars back to global.
 	for k, v := range vars {
-		globalVars[k] = v
+		if !isRunReceipt(k) {
+			globalVars[k] = v
+		}
+	}
+	if isRunReceipt(resolved.SaveAs) && err == nil {
+		if value, ok := vars["value"]; ok {
+			globalVars[resolved.SaveAs] = value
+		}
 	}
 
 	ar.Duration = time.Since(start)

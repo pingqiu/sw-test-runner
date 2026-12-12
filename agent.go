@@ -425,6 +425,10 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 	engine := NewEngine(a.registry, actx.Log)
 
 	for _, act := range req.Actions {
+		if skipForRunReceipt(act, actx.Vars) {
+			resp.Results = append(resp.Results, ActionResult{Action: act.Action, Status: StatusSkip})
+			continue
+		}
 		start := time.Now()
 		resolved := resolveAction(act, actx.Vars)
 		yamlDef := marshalActionYAML(resolved)
@@ -478,7 +482,7 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 		}
 
 		// Store save_as and __ vars.
-		if resolved.SaveAs != "" && output != nil {
+		if resolved.SaveAs != "" && output != nil && (execErr == nil || !isRunReceipt(resolved.SaveAs)) {
 			if v, ok := output["value"]; ok {
 				actx.Vars[resolved.SaveAs] = v
 				resp.NewVars[resolved.SaveAs] = v
@@ -486,7 +490,7 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 		}
 		if output != nil {
 			for k, v := range output {
-				if strings.HasPrefix(k, "__") {
+				if strings.HasPrefix(k, "__") && !isRunReceipt(k) {
 					actx.Vars[k] = v
 					resp.NewVars[k] = v
 				}
