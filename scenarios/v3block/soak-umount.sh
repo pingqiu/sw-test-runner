@@ -21,7 +21,8 @@
 # refused, nothing unmounted. "Not mounted" only from a table read in full
 # and well formed that holds no line for MNT. Every line must hold every
 # mandatory field, well formed: the mount id and the parent id numbers,
-# major:minor two numbers, the root and the mount point paths, the mount
+# major:minor two numbers, the root and the mount point paths (a namespace
+# file's root, fstype nsfs, is its name "net:[N]"), the mount
 # options, the "-" separator, then exactly the fstype, the source and the
 # super options. A table that cannot be read, an empty one, or one with a
 # truncated or malformed line is unknown, each said apart: refused,
@@ -98,7 +99,7 @@ current() {
       if (NF != n + 3) bad("does not hold exactly the fstype, the source and the super options after the separator")
       if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) bad("has a mount id or a parent id that is not a number")
       if ($3 !~ /^[0-9]+:[0-9]+$/) bad("has a major:minor that is not two numbers")
-      if ($4 !~ /^\// || $5 !~ /^\//) bad("has a root or a mount point that is not a path")
+      if (($4 !~ /^\// && !($(n + 1) == "nsfs" && $4 ~ /^[a-z_]+:\[[0-9]+\]$/)) || $5 !~ /^\//) bad("has a root or a mount point that is not a path")
       if ($5 == ENVIRON["M"]) found = $(n + 2) " " $3 }
     END { if (err) exit 3; if (found == "") exit 1; print found }'); rc=$?
   case $rc in

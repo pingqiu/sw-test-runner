@@ -80,11 +80,14 @@ timeout: 29h
 # the first always step): the guest leaves (v3_cgroup_end, reads only), the
 # teardown (2m + 3m, then the daemon leaf's end: 10 s to see it empty and
 # 10 s for its cgroup.kill), the history's end, the logs (2m) and their
-# collection, the checkers (10m) and the soak verdict (30m): 47m of
-# declared step bounds and the unbounded reads, so 60m leaves the verdict
+# collection, the checkers (180m) and the soak verdict (30m): 217m of
+# declared step bounds and the unbounded reads, so 240m leaves the verdict
 # its whole 30m even when every earlier step runs to its bound
-# (TestSoak24hAlwaysPathLeavesTheVerdictItsBound).
-always_timeout: 60m
+# (TestSoak24hAlwaysPathLeavesTheVerdictItsBound). The checkers' bound is
+# measured: soak 4f's checkers ran 77 min on its 24 h history (878 MB, one
+# core), so 180m is over twice that, with room for the steady load's
+# records.
+always_timeout: 240m
 
 env:
   product_src: ""
@@ -164,12 +167,12 @@ env:
   # the cluster spec declares them after the pool, and the generator takes
   # the next one whenever a name leaves the run for good (deleted, reserved,
   # bound or unknown), so 32 names stay in play. The declared set stays at
-  # 150 (the pool, 117 spares, sv): a blockmaster restart reads every
+  # 151 (the pool, 117 spares, sv, ld): a blockmaster restart reads every
   # declared volume before it serves, about 34 ms each (999: about 35 s),
-  # so 150 take about 5 s, within the CLI's 10 s default. The sampler's
-  # list is the pool and the session's volume, and it follows each pool
-  # slot's current occupant by the generator's gen_slot records: a sweep
-  # samples 33 volumes and their holders.
+  # so 151 take about 5 s, within the CLI's 10 s default. The sampler's
+  # list is the pool, the session's volume and the steady load's, and it
+  # follows each pool slot's current occupant by the generator's gen_slot
+  # records: a sweep samples 34 volumes and their holders.
   gen_spares: "117"
   # Capacity budgets. Every bounded resource the run consumes has a budget:
   # its projection (rate an hour x gen_seconds, plus a fixed part) times 1.5
@@ -269,6 +272,31 @@ env:
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
+  # The steady load: one volume of its own, written at a fixed rate for the
+  # planned duration (v3_capacity_load, open loop), so RG has a holder
+  # lifetime and a volume under load comparable from its early hours to
+  # its late window. The generator's volumes move, stop and die by its
+  # faults, and the session volume's setup calls count as a load that
+  # ended, so in soak 4f RG judged no series. It is outside the pool, the
+  # spares and the fault targets (declared after the session's volume: a
+  # holder fault names a spec index the generator holds), and the soak
+  # verdict exempts its calls from expectation rows (--load-volume), as the
+  # session's. Its writes overwrite load_lbas (below load_blocks) and a cut
+  # follows every load_cut_every of them, so with the hourly maintenance
+  # pass its objects stay bounded and its WAL drains: about 3600 writes and
+  # 14 cuts an hour, well above its 4 one-off setup calls. Its local store is
+  # a pool name's (16 MiB, durable_blocks 4096), within fixed_local_gib; its
+  # store objects (a cut uploads its dirty chunks, the pass removes the
+  # superseded) stay within the store budget's 1.5 margin.
+  load_volume: "ld"
+  load_size_bytes: "16777216"
+  load_durable_blocks: "4096"
+  load_rate: "1"
+  load_max_inflight: "8"
+  load_lbas: "0 1 2 3 4 5 6 7"
+  load_blocks: "64"
+  load_cut_every: "256"
+  load_cut_timeout_seconds: "60"
   session_size_bytes: "4294967296"
   session_durable_blocks: "1048576"
   attach_ready_seconds: "600"
@@ -347,7 +375,7 @@ phases:
       - action: v3_run_plan
         node: host
         port_base: "{{ port_base }}"
-        volumes: "{{ gen_pool }} {{ session_volume }}"
+        volumes: "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"
         spares: "{{ gen_spares }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
@@ -447,12 +475,13 @@ phases:
 
   - name: master
     actions:
-      # Every name of the pool, then the spares, then the session's, declared
-      # before the master starts (a holder fault names the k-th spec volume:
-      # the generator's order is the pool, then the spares it takes).
+      # Every name of the pool, then the spares, then the session's and the
+      # steady load's, declared before the master starts (a holder fault
+      # names the k-th spec volume: the generator's order is the pool, then
+      # the spares it takes).
       - action: v3_op_spec
         node: host
-        volumes: "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }}"
+        volumes: "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }} {{ load_volume }}"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -509,7 +538,7 @@ phases:
         workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
         retention_keep_last: "{{ session_volume }}={{ keep_last }}"
         retention_checkpoint: "{{ session_volume }}={{ checkpoint }}"
-        retention_off: "{{ gen_pool }} {{ spare_volumes }}"
+        retention_off: "{{ gen_pool }} {{ spare_volumes }} {{ load_volume }}"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).
   # The capacities against the budgets, before anything consumes them:
@@ -587,6 +616,15 @@ phases:
       - {action: v3_op_cut, node: host, volume: "{{ session_volume }}"}
       - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
 
+  # The steady load's volume: a pool name's size, the maintenance pass on.
+  - name: load-volume
+    actions:
+      - {action: v3_op_create, node: host, volume: "{{ load_volume }}", size_bytes: "{{ load_size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: "{{ load_volume }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ load_volume }}", durable_blocks: "{{ load_durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "1h"}
+      - {action: v3_op_observe, node: host, volume: "{{ load_volume }}"}
+
   - name: soak
     parallel: true
     actions:
@@ -640,9 +678,20 @@ phases:
         env.MIRROR: "{{ mirror }}"
         env.EDIT_FILE: "{{ edit_file }}"
         env.HUSKY: "0"
+      - action: v3_capacity_load
+        node: host
+        step: "1x"
+        volumes: "{{ load_volume }}"
+        duration: "{{ plan_seconds }}s"
+        rate: "{{ load_rate }}"
+        max_inflight: "{{ load_max_inflight }}"
+        lbas: "{{ load_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        cut_every: "{{ load_cut_every }}"
+        cut_timeout_seconds: "{{ load_cut_timeout_seconds }}"
       - action: v3_sample_resources
         node: host
-        volumes: "{{ gen_pool }} {{ session_volume }}"
+        volumes: "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"
         master: "{{ master }}"
         weed_master: "127.0.0.1:{{ weed_master_port }}"
         # The layout the product's chunk assign asks for: it passes no
@@ -662,6 +711,12 @@ phases:
   # run's subtree and the session's mount, anything outside the run's
   # leaves a run stop naming it, never signalled (the run FAILs; the
   # teardown after it runs whatever this answers).
+  # C1 owes a read after the last write of every written block: the steady
+  # load's blocks, read once after the soak (its calls V2-exempt, tallied).
+  - name: load-read
+    actions:
+      - {action: v3_op_read, node: host, volume: "{{ load_volume }}", lbas: "{{ load_lbas }}"}
+
   - name: guest-leaves
     always: true
     actions:
@@ -735,7 +790,7 @@ phases:
         name: "daemon-logs"
       - action: exec
         node: host
-        timeout: 10m
+        timeout: 180m
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
@@ -755,4 +810,4 @@ phases:
         env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
         env.RG_SHORT: "{{ rg_short }}"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc" --require-daemon-leaf             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --load-volume "{{ load_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc" --require-daemon-leaf             --json "$OUT"

@@ -16,10 +16,11 @@ import (
 
 const soak24hScenario = "../../scenarios/v3block/soak-24h.yaml"
 
-// The 24 h soak loads with its seeded generator, its coding session and its
-// resource sampler in ONE parallel phase (the engine runs a phase's actions
-// at once and waits for all), the session on its own volume outside the
-// generator's pool and fault targets, the sampler ending when both write
+// The 24 h soak loads with its seeded generator, its coding session, its
+// steady load and its resource sampler in ONE parallel phase (the engine
+// runs a phase's actions at once and waits for all), the session and the
+// steady load each on its own volume outside the generator's pool and fault
+// targets, the sampler ending when the generator and the session write
 // their end records (bounded by its duration), and the judge naming the
 // deciding checkers and RG.
 func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
@@ -56,8 +57,9 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	for _, a := range soak.Actions {
 		got[a.Action] = a
 	}
-	if len(soak.Actions) != 3 || got["v3_gen_run"].Action == "" || got["v3_op_session"].Action == "" || got["v3_sample_resources"].Action == "" {
-		t.Fatalf("phase soak runs %v, want v3_gen_run, v3_op_session and v3_sample_resources", soak.Actions)
+	if len(soak.Actions) != 4 || got["v3_gen_run"].Action == "" || got["v3_op_session"].Action == "" || got["v3_capacity_load"].Action == "" ||
+		got["v3_sample_resources"].Action == "" {
+		t.Fatalf("phase soak runs %v, want v3_gen_run, v3_op_session, v3_capacity_load and v3_sample_resources", soak.Actions)
 	}
 	gen, ses, smp := got["v3_gen_run"], got["v3_op_session"], got["v3_sample_resources"]
 	if strings.Contains(" "+s.Env["gen_pool"]+" ", " "+ses.Params["volume"]+" ") || ses.Params["volume"] == "" {
@@ -96,6 +98,103 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	}
 }
 
+// RG judges a series only under load comparable to its early hours, and a
+// holder's series is one process lifetime: the generator's volumes move,
+// stop and die by its faults, and the session volume's setup calls count as
+// a load that ended, so in soak 4f no series was judged. The steady load
+// (v3_capacity_load) writes its own volume at a fixed rate for the planned
+// duration: one volume outside the generator's pool, spares and fault
+// targets, never the session's, declared in the cluster spec after the
+// session's (a holder fault names a spec index the generator holds), set up
+// with the maintenance pass on (its objects bounded, its WAL cut), sampled,
+// and declared to the soak verdict (--load-volume: its calls carry no
+// expectation row).
+func TestSoak24hLoadsOneSteadyVolumeForRG(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ld := s.Env["load_volume"]
+	if ld == "" || ld == s.Env["session_volume"] {
+		t.Fatalf("env load_volume %q: a volume of its own, not the session's %q", ld, s.Env["session_volume"])
+	}
+	for _, k := range []string{"gen_pool", "spare_volumes"} {
+		if strings.Contains(" "+s.Env[k]+" ", " "+ld+" ") {
+			t.Errorf("the load volume %s is in %s", ld, k)
+		}
+	}
+	var load, smp, spec *tr.Action
+	var setup []tr.Action
+	for i := range s.Phases {
+		for j := range s.Phases[i].Actions {
+			a := &s.Phases[i].Actions[j]
+			switch {
+			case a.Action == "v3_capacity_load":
+				load = a
+			case a.Action == "v3_sample_resources":
+				smp = a
+			case a.Action == "v3_op_spec":
+				spec = a
+			case a.Params["volume"] == "{{ load_volume }}" && s.Phases[i].Name == "load-volume":
+				setup = append(setup, *a)
+			}
+		}
+	}
+	if load == nil || smp == nil || spec == nil {
+		t.Fatalf("load %v, sampler %v, spec %v", load, smp, spec)
+	}
+	for k, want := range map[string]string{"volumes": "{{ load_volume }}", "duration": "{{ plan_seconds }}s", "step": "1x",
+		"rate": "{{ load_rate }}", "max_inflight": "{{ load_max_inflight }}", "lbas": "{{ load_lbas }}", "load_blocks": "{{ load_blocks }}",
+		"cut_every": "{{ load_cut_every }}", "cut_timeout_seconds": "{{ load_cut_timeout_seconds }}"} {
+		if load.Params[k] != want {
+			t.Errorf("v3_capacity_load %s = %q, want %q", k, load.Params[k], want)
+		}
+	}
+	for _, k := range []string{"until", "min_ok", "inflight", "cut_first"} {
+		if load.Params[k] != "" {
+			t.Errorf("v3_capacity_load %s = %q: the steady load runs its whole duration, open loop", k, load.Params[k])
+		}
+	}
+	if !strings.HasSuffix(smp.Params["volumes"], " {{ load_volume }}") {
+		t.Errorf("the sampler does not sample the load volume: %q", smp.Params["volumes"])
+	}
+	if !strings.HasSuffix(spec.Params["volumes"], "{{ session_volume }} {{ load_volume }}") {
+		t.Errorf("the cluster spec does not declare the load volume last: %q", spec.Params["volumes"])
+	}
+	verbs := []string{}
+	for _, a := range setup {
+		verbs = append(verbs, a.Action)
+		if a.Action == "v3_op_attach" && a.Params["chunk_maintenance_interval"] != "1h" {
+			t.Errorf("the load volume's attach runs no hourly maintenance pass: %v", a.Params)
+		}
+	}
+	if strings.Join(verbs, " ") != "v3_op_create v3_op_observe v3_op_attach v3_op_observe" {
+		t.Errorf("the load volume's setup is %v, want create, observe, attach, observe", verbs)
+	}
+	// C1 owes a read after the last write of every written block: after the
+	// soak, a phase reads the load's blocks (soak 4f's short run: C1 FAIL on
+	// coverage, "written, never read afterwards", ld lba 0..7).
+	soakAt, readAt := -1, -1
+	for i, ph := range s.Phases {
+		if ph.Name == "soak" {
+			soakAt = i
+		}
+		for _, a := range ph.Actions {
+			if a.Action == "v3_op_read" && a.Params["volume"] == "{{ load_volume }}" && a.Params["lbas"] == "{{ load_lbas }}" && !ph.Always {
+				readAt = i
+			}
+		}
+	}
+	if readAt < 0 || readAt <= soakAt {
+		t.Errorf("no read of the load volume's blocks in a phase after the soak (soak %d, read %d)", soakAt, readAt)
+	}
+	// Its rate in an hour is RG's early median: well above the one-off calls.
+	rate, err := strconv.ParseFloat(s.Env["load_rate"], 64)
+	if err != nil || rate*3600 < 1000 {
+		t.Errorf("env load_rate %q: at least 1000 writes an hour", s.Env["load_rate"])
+	}
+}
+
 // The soak verdict is the judge's last step: it reads the checkers' output
 // the step before writes, the window, gap limit and untyped share from the
 // env (24 h, 5 min), and the exit status file of every owned start and
@@ -124,7 +223,8 @@ func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 		t.Fatalf("the judge's last step is not the soak verdict on the checks: %v", v.Params)
 	}
 	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
-		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`, `--session-volume "{{ session_volume }}"`} {
+		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`, `--session-volume "{{ session_volume }}"`,
+		`--load-volume "{{ load_volume }}"`} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
 		}

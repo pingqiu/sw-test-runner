@@ -6,7 +6,7 @@ start and teardown steps.
 python3 -I soak_verdict.py HISTORY.jsonl[.gz] --checks CHECKS.json
     --checkers C0,C1,... --window SECONDS --gap-limit SECONDS
     --untyped-share FRACTION --expectations TABLE.json --sampler-streams "STREAMS"
-    --session-volume NAME
+    --session-volume NAME [--load-volume NAME]
     [--start-rc FILE]... [--teardown-rc FILE]... [--rg-short] [--json OUT]
 
 --rg-short is the 1 h smoke row's (RG_SHORT_LINE below): RG reported, not deciding.
@@ -58,7 +58,16 @@ Validity conditions (the soak model's text, then how it is read here):
       product invoke (an op whose module is not the runner's,
       RUNNER_MODULES) is exempt from a row only positively: on the session's
       declared volume (--session-volume; its setup and checkpoints, counted
-      not_generated). Every other product invoke, anywhere in the history,
+      not_generated), or on the steady load's declared volume (--load-volume,
+      the scenario's v3_capacity_load: its setup, writes and cuts, counted
+      not_generated). A load volume that is the session's is refused; one any
+      invoke with a row names is the generator's, not met (a scenario
+      defect). The load volume's answers are judged by V2 alone: tallied by
+      verb and outcome (load_volume_outcomes; load_volume_ran: its ok cuts,
+      the last of them and the history's end), and
+      an answer other than ok, or a refusal with a code a row of its verb
+      declares env, or a call never answered, is UNKNOWN, named. Every other
+      product invoke, anywhere in the history,
       is the generator's and must carry args.expect_row
       (EXPECT_ROW_FIELD), and every invoke that carries one must name a row
       of the table, not marked proposed false, whose action lists the
@@ -525,6 +534,7 @@ class Reading:
         self.wall_anchors = []        # (mono_ns, wall_ns) pairs the records carry (from_mono_ns, from_wall_ns)
         self.holder_kills = {}        # volume -> [(kill invoke seq, restart invoke seq or None)] of its holder
         self.master_faults = []       # [start ns, end ns or None, the first invoke's seq] of each master-fault span
+        self.first_ns = self.last_ns = None   # the history's first and last record times
         # The restart table's evidence, kept raw and parsed once, strictly, at
         # judgement (ingest_evidence): blockmaster kill/restart invokes, every
         # completion that names a seq, the probe's records, the unit_restarts.
@@ -559,6 +569,9 @@ class Reading:
 
     def feed(self, r):
         t = r.get('mono_ns')
+        if isinstance(t, int):
+            self.first_ns = t if self.first_ns is None else min(self.first_ns, t)
+            self.last_ns = t if self.last_ns is None else max(self.last_ns, t)
         sec = t // S if isinstance(t, int) else None
         kind, verb = r.get('kind'), r.get('verb')
         res = r.get('result') if isinstance(r.get('result'), dict) else {}
@@ -1089,16 +1102,18 @@ def judge_rerun(rd, of, verb, vol, req, t, it, settles, reruns, why):
     return 'fail', 'refused past its own "live until" (%s): a product finding' % note
 
 
-def judge_v2(rd, expectations, reasons, session_volume=None):
+def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
     # Exempt positively: only the session's declared volume (its setup and
-    # checkpoints) runs without rows. Every other product invoke is the
-    # generator's and must name a valid row.
+    # checkpoints) and the steady load's (its setup, writes and cuts) run
+    # without rows. Every other product invoke is the generator's and must
+    # name a valid row.
+    exempt = {v for v in (session_volume, load_volume) if v}
     for seq, x in list(rd.v2_invokes.items()):
-        rd.v2_invokes[seq] = x[:4] + (not (session_volume and x[2] == session_volume),)
+        rd.v2_invokes[seq] = x[:4] + (x[2] not in exempt,)
     not_generated = sum(1 for x in rd.v2_invokes.values() if not x[4])
     without = sum(1 for x in rd.v2_invokes.values() if x[4] and x[3] is None)
     out = cond('met', product_invokes=rd.invokes, without_expect_row=without, field=EXPECT_ROW_FIELD,
-               table=expectations, not_generated=not_generated, session_volume=session_volume)
+               table=expectations, not_generated=not_generated, session_volume=session_volume, load_volume=load_volume)
     rows, err = load_table(expectations)
     if rows is None:
         out.update(status='not met', source='no table')
@@ -1112,8 +1127,11 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
     # their own and are counted (not_generated), not judged against one.
     defects = {'missing': [], 'unknown': [], 'not proposed': [], 'another action': []}
     bad_row = set()
+    load_named = []
     for seq, (_, verb, vol, rid, generated) in rd.v2_invokes.items():
         name = '%s %s seq %s' % (verb, vol, seq)
+        if load_volume and vol == load_volume and rid is not None:
+            load_named.append('%s (row %s)' % (name, rid))
         if rid is None:
             if generated:
                 defects['missing'].append(name)
@@ -1134,6 +1152,9 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
         if got:
             f.append('%d of %d product operations %s (the first: %s): a generator defect'
                      % (len(got), rd.invokes, texts[k], ', '.join(got[:MAX_NAMED])))
+    if load_named:
+        f.append('the load volume %s is the generator\'s: %d operation(s) on it carry a row (the first: %s): a scenario defect'
+                 % (load_volume, len(load_named), ', '.join(load_named[:MAX_NAMED])))
     unbounded = []
     for rid in sorted(rows):
         row = rows[rid]
@@ -1273,6 +1294,44 @@ def judge_v2(rd, expectations, reasons, session_volume=None):
                                    % ('row' if len(rids) == 1 else 'rows', ', '.join(rids), x, sum(per.values()),
                                       '' if len(rids) == 1 else ': ' + ', '.join('%s %d' % (k, per[k]) for k in rids),
                                       FACT_RECORD.get(x, 'it')))
+    if load_volume:
+        # The load volume's calls carry no row, so its answers are judged
+        # here: tallied by verb and outcome (with code), and every answer
+        # other than ok, or a refusal whose code a table row of its verb
+        # declares environmental (env), or a call never answered, is a named
+        # reason that makes V2 UNKNOWN.
+        env = {}
+        for row in rows.values():
+            for a in row.get('action') or []:
+                env.setdefault(a, set()).update(row.get('env') or [])
+        mine = {seq: x for seq, x in rd.v2_invokes.items() if x[2] == load_volume}
+        tally, odd, answered, cut_ts = {}, [], set(), []
+        for t, of, cseq, outcome, code in rd.v2_completions:
+            if of not in mine:
+                continue
+            answered.add(of)
+            verb = mine[of][1]
+            key = outcome if outcome == 'ok' else '%s %s' % (outcome, code or 'uncoded')
+            tally.setdefault(verb, {})
+            tally[verb][key] = tally[verb].get(key, 0) + 1
+            if outcome == 'ok':
+                if verb == 'cut' and t is not None:
+                    cut_ts.append(t)
+            elif not (outcome == 'refused' and code in env.get(verb, ())):
+                odd.append('op seq %s (%s %s, invoke seq %s): %s%s' % (cseq, verb, load_volume, of, outcome,
+                                                                     (' code %s' % code) if code else ' with no code'))
+        for of in sorted(set(mine) - answered, key=str):
+            odd.append('invoke seq %s (%s %s): never answered' % (of, mine[of][1], load_volume))
+        out['load_volume_outcomes'] = tally
+        # That the load ran to the end: its ok cuts, the last of them and the
+        # history's end, in seconds from the history's first record (a rate
+        # over the cuts' own span reads the same for a load that died early).
+        rel = lambda t: None if t is None or rd.first_ns is None else round((t - rd.first_ns) / float(S), 3)
+        out['load_volume_ran'] = {'ok_cuts': len(cut_ts), 'last_ok_cut_s': rel(max(cut_ts) if cut_ts else None),
+                                  'history_end_s': rel(rd.last_ns)}
+        if odd:
+            out['row_unknowns'].append('the load volume %s: %d answer(s) other than ok or a declared environmental code, UNKNOWN '
+                                       '(the first: %s)' % (load_volume, len(odd), '; '.join(odd[:MAX_NAMED])))
     if stuck:
         out['row_unknowns'].append('%d answer(s) in an env class but not within its bound (a stuck intent, or a stall not settled), UNKNOWN (the first: %s)'
                                    % (len(stuck), '; '.join(stuck[:MAX_NAMED])))
@@ -2231,7 +2290,9 @@ def judge_ck(rd, supplied=None):
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
           expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None,
-          require_daemon_leaf=False, ck_cycle_bound=None):
+          require_daemon_leaf=False, ck_cycle_bound=None, load_volume=None):
+    if load_volume and load_volume == session_volume:
+        raise ValueError('the load volume %s is the session\'s volume' % load_volume)
     reasons = []
     rd = read(history)
     conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons,
@@ -2240,7 +2301,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
     else:
-        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume)
+        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
     conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd, require_daemon_leaf=require_daemon_leaf)
@@ -2353,7 +2414,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
                        'gap_limit_seconds': gap_limit_s, 'untyped_share': untyped_share,
                        'start_rcs': list(start_rcs), 'teardown_rcs': list(teardown_rcs), 'expectations': expectations,
                        'sampler_streams': None if sampler_streams is None else list(sampler_streams),
-                       'session_volume': session_volume, 'rg_short': bool(rg_short)}}
+                       'session_volume': session_volume, 'load_volume': load_volume, 'rg_short': bool(rg_short)}}
     out['checkpoint_coverage'] = ck
     if rg_row is not None:
         out['rg_short'] = rg_row
@@ -2374,7 +2435,9 @@ def main(argv):
     p.add_argument('--sampler-streams', required=True,
                    help='the sampler streams the scenario declares, space separated: kind, or kind@N for slots 0..N-1')
     p.add_argument('--session-volume', required=True,
-                   help='the session\'s declared volume: the one volume whose product calls carry no expectation row')
+                   help='the session\'s declared volume: its product calls carry no expectation row')
+    p.add_argument('--load-volume',
+                   help='the steady load\'s declared volume (v3_capacity_load): its product calls carry no expectation row')
     p.add_argument('--product', help='the product directory RG read (history_check.py --product); default the runner\'s')
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row: RG reported, not deciding, and required to be UNKNOWN for the span alone '
@@ -2393,7 +2456,7 @@ def main(argv):
     try:
         v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
                   a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short,
-                  product=a.product, require_daemon_leaf=a.require_daemon_leaf,
+                  product=a.product, require_daemon_leaf=a.require_daemon_leaf, load_volume=a.load_volume,
                   ck_cycle_bound=None if a.session_cycle_bound is None else (a.session_cycle_bound, a.session_cycle_bound_commit))
     except ValueError as e:
         print('soak verdict: refused: %s' % e, file=sys.stderr)

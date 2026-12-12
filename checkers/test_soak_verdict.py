@@ -1610,6 +1610,120 @@ class V2Composed(unittest.TestCase):
         self.assertEqual(v['verdict'], 'INVALID', text(v))
         self.assertIn('carry no expectation row', text(v))
 
+    def load(self, r):
+        """The steady load's calls on its own volume ld: its setup and a
+        write and a cut, none with a row (v3_capacity_load stamps none)."""
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        r.op('write', 'ld', {'lba': 1}, 'ok', {}, 700, row=None, generated=False)
+        r.op('cut', 'ld', {}, 'ok', {}, 701, opname='HolderInterface.Cut', row=None, generated=False)
+
+    def test_red_rowless_load_calls_need_the_load_volume_declared(self):
+        r = self.run_()
+        self.load(r)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+
+    def test_green_the_declared_load_volume_runs_without_rows(self):
+        r = self.run_()
+        base = r.judge()['conditions']['V2']['not_generated']
+        self.load(r)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['not_generated'], base + 3, v['conditions']['V2'])
+        self.assertEqual(v['conditions']['V2']['load_volume'], 'ld', v['conditions']['V2'])
+
+    def test_red_the_load_volume_exempts_no_other_volume(self):
+        r = self.run_()
+        self.load(r)
+        r.op('write', 'v05', {'lba': 1}, 'ok', {}, 900, row=None)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('carry no expectation row', text(v))
+        self.assertIn('v05', text(v))
+
+    def test_red_a_load_volume_the_generator_names_is_invalid(self):
+        # The exemption is positive: a volume any generated call names (a
+        # row, or the generator's proposal) is the generator's, never the
+        # load's, so declaring a pool volume hides none of its calls.
+        r = self.run_()
+        self.load(r)
+        r.op('write', 'ld', {'lba': 2}, 'ok', {}, 900, row='write.attached')
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('load volume ld', text(v))
+
+    def test_red_the_load_volume_is_not_the_session_volume(self):
+        r = self.run_()
+        with self.assertRaises(ValueError):
+            r.judge(load_volume='sv')
+
+    def test_green_the_load_volumes_outcomes_are_tallied(self):
+        r = self.run_()
+        self.load(r)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['load_volume_outcomes'],
+                         {'create': {'ok': 1}, 'write': {'ok': 1}, 'cut': {'ok': 1}}, v['conditions']['V2'])
+
+    def test_red_a_refused_cut_on_the_load_volume_is_unknown(self):
+        r = self.run_()
+        self.load(r)
+        r.op('cut', 'ld', {}, 'refused', {'code': 'layout_busy', 'detail': 'busy'}, 800, opname='HolderInterface.Cut', row=None,
+             generated=False)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('the load volume ld', text(v))
+        self.assertIn('refused code layout_busy', text(v))
+        self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['cut'], {'ok': 1, 'refused layout_busy': 1})
+
+    def test_red_an_uncoded_write_error_on_the_load_volume_is_unknown(self):
+        r = self.run_()
+        self.load(r)
+        r.op('write', 'ld', {'lba': 2}, 'unknown', {'detail': 'timeout after 30s'}, 800, row=None, generated=False)
+        v = r.judge(load_volume='ld', untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('the load volume ld', text(v))
+
+    def test_a_declared_environmental_code_on_the_load_volume_is_counted_not_a_reason(self):
+        # write.attached lists remote_full as its environment's: a full store.
+        r = self.run_()
+        self.load(r)
+        r.op('write', 'ld', {'lba': 2}, 'refused', {'code': 'remote_full', 'detail': 'full'}, 800, row=None, generated=False)
+        v = r.judge(load_volume='ld')
+        self.assertNotIn('the load volume ld', text(v))
+        self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['write'], {'ok': 1, 'refused remote_full': 1})
+
+    def test_red_a_load_call_never_answered_is_unknown(self):
+        # A hung cut: its invoke with no completion.
+        r = self.run_()
+        self.load(r)
+        r.add({'kind': 'invoke', 'client': 'c1', 'op': 'HolderInterface.Cut', 'verb': 'cut', 'volume': 'ld', 'args': {}}, 800)
+        v = r.judge(load_volume='ld')
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('(cut ld): never answered', text(v))
+
+    def test_the_load_ran_check_is_its_last_ok_cut_against_the_history_end(self):
+        # A rate over the ok cuts' own span reads the same for a load that
+        # died early: the check reports the count, the last ok cut and the
+        # history's end (seconds from its first record).
+        r = self.run_()
+        self.load(r)
+        r.op('cut', 'ld', {}, 'ok', {}, 760, opname='HolderInterface.Cut', row=None, generated=False)
+        v2 = r.judge(load_volume='ld')['conditions']['V2']
+        ran = v2['load_volume_ran']
+        self.assertEqual(ran['ok_cuts'], 2, ran)
+        self.assertAlmostEqual(ran['last_ok_cut_s'] + min(x['mono_ns'] for x in r.recs) / S, 760.1 + r.base / S, places=3)
+        self.assertGreater(ran['history_end_s'], ran['last_ok_cut_s'], ran)
+
+    def test_cli_load_volume(self):
+        r = self.run_()
+        self.load(r)
+        v = _run_cli(r)
+        self.assertEqual(v['verdict'], 'INVALID', v.get('reasons'))
+        v = _run_cli(r, extra=['--load-volume', 'ld'])
+        self.assertEqual((v['rc'], v['verdict']), (0, 'PASS'), v.get('reasons'))
+
     def snapdel(self, r, at, name, outcome='refused', result=None, n=1, step=30):
         for k in range(n):
             r.op('snapshot_delete', 'v05', {'name': name}, outcome,

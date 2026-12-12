@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1081,13 +1082,18 @@ func mountTable(table string) ([]mountRow, error) {
 		if e1 != nil || e2 != nil {
 			return bad("has a major:minor out of range")
 		}
-		if !strings.HasPrefix(f[3], "/") || !strings.HasPrefix(f[4], "/") {
+		// A namespace file a container runtime binds (fstype nsfs) has the
+		// namespace's name for its root ("net:[4026532979]"), not a path.
+		if !(strings.HasPrefix(f[3], "/") || f[sep+1] == "nsfs" && nsfsRoot.MatchString(f[3])) || !strings.HasPrefix(f[4], "/") {
 			return bad("has a root or a mount point that is not a path")
 		}
 		rows = append(rows, mountRow{id: id, parent: parent, dev: linuxMkdev(major, minor), point: mountUnescape(f[4])})
 	}
 	return rows, nil
 }
+
+// nsfsRoot is a namespace file's root in the mount table: its type and inode.
+var nsfsRoot = regexp.MustCompile(`^[a-z_]+:\[[0-9]+\]$`)
 
 func cgroupDigits(s string) bool {
 	if s == "" {
