@@ -1845,12 +1845,15 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		}
 		if body.Code != "" {
 			res["code"] = body.Code // the body's typed code: a checker reads it, never the detail's text
-			if a.Retry != nil && a.Retry.replays(body.Code) {
-				if a.Retry.Replay.Exit != 0 {
-					res["exit"] = code
-				}
-				if a.Retry.Replay.Retryable {
-					res["retryable"] = body.Retryable
+			if out == tr.OutcomeUnknown && a.Retry != nil && a.Retry.replays(body.Code) {
+				replay := a.Retry.Replay
+				if (replay.Exit == 0 || code == replay.Exit) && (!replay.Retryable || body.Retryable) {
+					if replay.Exit != 0 {
+						res["exit"] = code
+					}
+					if replay.Retryable {
+						res["retryable"] = body.Retryable
+					}
 				}
 			}
 		}
