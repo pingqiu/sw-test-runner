@@ -2,8 +2,10 @@ package v3block
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -42,6 +44,10 @@ func TestDeleteRequiresFreshReadableObservation(t *testing.T) {
 			}
 			result := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 				h := actx.History
+				// The prior invocation's stamp must not be 0: the overlap
+				// case plants it as the read's FromNs, and FromNs 0 means
+				// "not set" (the read then counts from its own stamp).
+				clockPast(t, h, 0)
 				read := tr.HistoryRecord{Verb: "observe", Volume: "v07",
 					Result: map[string]any{"snapshots": []any{"s0"}}}
 				if err := h.Observe(tr.HistoryObserve, read); err != nil {
@@ -56,6 +62,12 @@ func TestDeleteRequiresFreshReadableObservation(t *testing.T) {
 					if err := h.Complete(seq, tc.outcome, nil); err != nil {
 						t.Fatal(err)
 					}
+					// Every later observation (the planted one, the delete's
+					// own preflight) starts after the completion on the
+					// history's clock. BaselineObservation takes a tie as
+					// stale (completedAt >= started), and a coarse clock
+					// (Windows ticks) stamps the whole case alike.
+					clockPast(t, h, h.Now())
 				}
 				switch tc.latest {
 				case "overlap":
@@ -109,5 +121,18 @@ func TestDeleteRequiresFreshReadableObservation(t *testing.T) {
 				t.Fatalf("delete must answer unknown in the planted history: %v", result.ret)
 			}
 		})
+	}
+}
+
+// clockPast waits until the history's clock reads later than stamp, so the
+// next record is stamped strictly after every record stamped up to it.
+func clockPast(t *testing.T, h *tr.History, stamp int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for h.Now() <= stamp {
+		if time.Now().After(deadline) {
+			t.Fatalf("the history's clock did not move past %d in 5 s", stamp)
+		}
+		runtime.Gosched()
 	}
 }
