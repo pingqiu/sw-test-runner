@@ -3015,6 +3015,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-24h.yaml: checker-preflight[0] exec timeout",
+    "value": "120s",
+    "basis": "measured: 0.51s at 10 configured soak checkers including 2 recorded-history controls, run B2-row-audit-linux-20261212"
+  },
+  {
     "id": "soak-24h.yaml: env load_cut_timeout_seconds",
     "value": "60s",
     "basis": "unmeasured"

@@ -370,6 +370,17 @@ phases:
     actions:
       - action: v3_cgroup_start
         node: host
+  - name: checker-preflight
+    actions:
+      # Prove the deciding checkers have an exercised witness before launching
+      # daemons or spending the soak window.
+      - action: exec
+        node: host
+        timeout: 120s
+        env.CHECKERS_DIR: "{{ runner_src }}/checkers"
+        env.SOAK_CHECKERS: "{{ checkers }}"
+        env.SOAK_LOAD_VOLUME: "{{ load_volume }}"
+        cmd: python3 -B "$CHECKERS_DIR/test_soak_judgeability.py"
   - name: build
     actions:
       - action: v3_run_plan

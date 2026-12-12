@@ -95,7 +95,7 @@ var xRequired = []string{
 var xExpects = map[string]bool{"ok": true, "refused": true, "refused_effect": true, "unknown": true, "observe": true, "ok|unknown": true, "ok|not_ok": true,
 	"layout_busy|queue_full then ok": true}
 
-var xEnv = map[string]bool{"layout_busy": true, "queue_full": true, "remote_full": true, "remote_unavailable": true, "cut_stalled": true}
+var xEnv = map[string]bool{"layout_busy": true, "queue_full": true, "remote_full": true, "remote_unavailable": true, "cut_stalled": true, "Unavailable": true, "DeadlineExceeded": true}
 
 // xCite: a product doc or code line, a model operation, or a named table.
 var xCite = regexp.MustCompile(`[A-Za-z0-9_]:\d+|\.(go|md|json)\b|\b[A-Z][A-Za-z]+\.[A-Z][A-Za-z]+\b`)

@@ -1686,10 +1686,17 @@ class V2Composed(unittest.TestCase):
         self.assertIn('the load volume ld', text(v))
 
     def test_a_declared_environmental_code_on_the_load_volume_is_counted_not_a_reason(self):
-        # write.attached lists remote_full as its environment's: a full store.
         r = self.run_()
         self.load(r)
         r.op('write', 'ld', {'lba': 2}, 'refused', {'code': 'remote_full', 'detail': 'full'}, 800, row=None, generated=False)
+        v = r.judge(load_volume='ld')
+        # The real table has no remote_full device-write answer. The fixture
+        # widens this row only to exercise the declared-code exemption.
+        self.assertIn('the load volume ld', text(v))
+        table = json.loads(r.table)
+        write = next(row for row in table['rows'] if row['id'] == 'write.attached')
+        write['env'].append('remote_full')
+        r.table = json.dumps(table)
         v = r.judge(load_volume='ld')
         self.assertNotIn('the load volume ld', text(v))
         self.assertEqual(v['conditions']['V2']['load_volume_outcomes']['write'], {'ok': 1, 'refused remote_full': 1})
@@ -1927,6 +1934,40 @@ class V2EnvBounds(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('stuck', text(v))
+
+    def test_create_grpc_codes_require_a_confirmed_master_outage(self):
+        with open(REAL_TABLE, encoding="utf-8") as table_file:
+            create = next(row for row in json.load(table_file)["rows"] if row["id"] == "create.fresh")
+        for code in ("Unavailable", "DeadlineExceeded"):
+            for name, invoke_at, duration, restart, paired, want in (
+                ("inside legacy window", 505, 1, "ok", None, "PASS"),
+                ("inside answered window", 505, 1, "ok", True, "PASS"),
+                ("ends before kill", 498, 1, "ok", True, "FAIL"),
+                ("starts before kill", 499, 7, "ok", True, "PASS"),
+                ("ends at answer", 505, 15, "ok", True, "PASS"),
+                ("ends after answer", 505, 20, "ok", True,
+                 "PASS" if code == "DeadlineExceeded" else "FAIL"),
+                ("ends during exit-clock slack", 505, 15.5, "ok", True,
+                 "PASS" if code == "DeadlineExceeded" else "FAIL"),
+                ("starts after answer", 525, 1, "ok", True, "FAIL"),
+                ("restart refused", 505, 1, "refused", None, "FAIL"),
+                ("unconfirmed answer", 505, 1, "ok", False, "FAIL"),
+            ):
+                with self.subTest(code=code, case=name):
+                    r = Run()
+                    r.table = {"rows": [create if row["id"] == "create.fresh" else row for row in TABLE["rows"]]}
+                    restart_seq = r.master_fault(500, 510, 530, restart=restart)
+                    if paired is not None:
+                        r.obs("run_header", 0.02, {"master_answering_version": 1})
+                    if paired:
+                        r.answering(restart_seq, 520)
+                        r.outage(restart_seq, 520, answering_mono_ns=r.base + 520 * S)
+                    r.op("create", "v05", {}, "unknown", {"code": code}, invoke_at,
+                         opname="VolumeCreate.MarkReady", row="create.fresh", dt=duration)
+                    v = r.judge()
+                    self.assertEqual(v["verdict"], want, text(v))
+                    if want == "FAIL":
+                        self.assertIn("create.fresh", text(v))
 
     def test_red_remote_unavailable_outside_a_master_fault_window_is_fail(self):
         r = Run()
