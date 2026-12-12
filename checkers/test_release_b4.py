@@ -23,7 +23,7 @@ class B4(unittest.TestCase):
         self.root = Path(folder.name)
         self.history = self.root / "history.jsonl"
 
-    def history_for(self, steps):
+    def history_for(self, steps, health=None):
         n = 0
         with self.history.open("w", encoding="utf-8") as stream:
             for verb, volume, args, answer in steps:
@@ -32,6 +32,10 @@ class B4(unittest.TestCase):
                             outcome="ok", result=answer, mono_ns=(n+1)*1000000)
                 stream.write(json.dumps(inv)+"\n"+json.dumps(done)+"\n")
                 n += 2
+            if health is not None:
+                n += 1
+                stream.write(json.dumps(dict(seq=n, kind="observe", verb="healthy",
+                                             result=health))+"\n")
             stream.write(json.dumps(dict(seq=n+1, kind="end", result={"open_invocations": 0}))+"\n")
 
     def test_upgrade_detects_missing_and_corrupted_rollback_blocks(self):
@@ -54,11 +58,18 @@ class B4(unittest.TestCase):
 
     def test_density_only_reports_complete_timings(self):
         steps = [(verb, f"v{n:02}", {}, {}) for verb in ("create", "attach", "snapshot") for n in range(1,17)]
-        self.history_for(steps)
+        health = {"healthy": True, "holders": {
+            f"v{n:02}": {"pid": n, "start": "1"} for n in range(1, 17)
+        }}
+        self.history_for(steps, health)
         report = release_b4.density(self.history)
         self.assertEqual(report["volumes"], 16)
+        self.assertEqual(report["serving_holder_pids"], list(range(1, 17)))
         self.assertEqual(report["latency"]["snapshot"]["p95_ms"], 1)
-        self.history_for(steps[:-1])
+        self.history_for(steps[:-1], health)
+        self.assertEqual(release_b4.density(self.history)["status"], "incomplete")
+        health["holders"]["v16"]["pid"] = 15
+        self.history_for(steps, health)
         self.assertEqual(release_b4.density(self.history)["status"], "incomplete")
 
     def test_release_gate_is_the_unmodified_canonical_24_hour_profile(self):

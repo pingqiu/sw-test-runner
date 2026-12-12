@@ -19,7 +19,8 @@ and writes independent bundles. The output directory is created by the script.
   binaries. Digest comparisons are against that run's acknowledged writes.
   The bundle contains the runner checks, the full history and the per-stage
   block-verification receipt.
-- The density run holds sixteen separate 4 MiB volumes open, writes a block
+- The density run holds sixteen separate 4 MiB volumes open and records a
+  census of all sixteen serving holder processes before it writes a block
   and snapshots each volume. Its bundle records every create, attach and
   snapshot latency in milliseconds and the per-operation p50, p95 and p99.
   The run reports how many operations completed. It applies no latency

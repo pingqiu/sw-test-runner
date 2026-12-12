@@ -71,6 +71,9 @@ phases:
       - {action: v3_op_attach, node: host, volume: v14, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
       - {action: v3_op_attach, node: host, volume: v15, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
       - {action: v3_op_attach, node: host, volume: v16, expect: ok, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+  - name: concurrent-holders
+    actions:
+      - {action: v3_op_healthy, node: host, look: single}
   - name: snapshot
     actions:
       - {action: v3_op_write, node: host, volume: v01, lbas: "0", round: density, expect: ok}

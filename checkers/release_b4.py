@@ -79,6 +79,16 @@ def density(path):
             failures.append(f"{verb}: unexpected, duplicate or unsuccessful {volume} at {invoke['seq']}")
             continue
         by_verb[verb][volume] = elapsed / 1_000_000
+    with path.open(encoding="utf-8") as stream:
+        health = [rec["result"] for rec in map(json.loads, stream)
+                  if rec["kind"] == "observe" and rec.get("verb") == "healthy"]
+    holders = health[0].get("holders", {}) if len(health) == 1 else {}
+    pids = {holder.get("pid") for holder in holders.values()
+            if isinstance(holder.get("pid"), int) and holder["pid"] > 0
+            and holder.get("start")}
+    if (len(health) != 1 or health[0].get("healthy") is not True
+            or set(holders) != intended or len(pids) != len(intended)):
+        failures.append("the density census did not witness sixteen distinct serving holders")
     summary = {}
     for verb in ("create", "attach", "snapshot"):
         durations = by_verb[verb]
@@ -91,7 +101,8 @@ def density(path):
                                   for rank in (50, 95, 99)})
     return {"status": "incomplete" if failures else "measured",
             "volume_size_bytes": 4194304, "volumes": len(by_verb["attach"]),
-            "snapshots": len(by_verb["snapshot"]), "latency": summary, "failures": failures}
+            "serving_holder_pids": sorted(pids), "snapshots": len(by_verb["snapshot"]),
+            "latency": summary, "failures": failures}
 
 
 def main():
