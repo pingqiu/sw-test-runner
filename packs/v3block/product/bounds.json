@@ -6055,7 +6055,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "b6-lifecycle.yaml: judge[3] exec timeout",
+    "id": "b6-lifecycle.yaml: judge[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "b6-lifecycle.yaml: judge[4] exec timeout",
     "value": "2m",
     "basis": "unmeasured"
   },
