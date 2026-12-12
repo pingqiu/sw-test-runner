@@ -172,10 +172,19 @@ func onSlotNode(name string, h tr.ActionHandlerFunc) tr.ActionHandlerFunc {
 // slotNode is the node of the host action name addresses, "" when that
 // host has none (or the action addresses no volume's host).
 func slotNode(actx *tr.ActionContext, act tr.Action, name string) string {
+	// A param is read as the action itself reads it: a declared action's
+	// by its declaration (the run's var only for a vars param), any other
+	// action's by opParam, as its Go handler reads it.
+	param := func(k string) string {
+		if v, ok := blockActions.ParamValue(actx, act, name, k); ok {
+			return v
+		}
+		return opParam(act, actx, k)
+	}
 	var v *opVolume
-	if vol := opParam(act, actx, "volume"); vol != "" {
+	if vol := param("volume"); vol != "" {
 		v, _ = loadVolume(actx, vol)
-	} else if rest, ok := strings.CutPrefix(opParam(act, actx, "process"), "blockvolume:"); ok {
+	} else if rest, ok := strings.CutPrefix(param("process"), "blockvolume:"); ok {
 		names := strings.Fields(actx.Vars[specOrderVar])
 		if i, err := strconv.Atoi(rest); err == nil && digits.MatchString(rest) && i < len(names) {
 			v, _ = loadVolume(actx, names[i])
@@ -186,7 +195,7 @@ func slotNode(actx *tr.ActionContext, act tr.Action, name string) string {
 	}
 	i := v.Cur
 	if name == "v3_op_attach" {
-		if hp := opParam(act, actx, "host"); hp != "" {
+		if hp := param("host"); hp != "" {
 			n, err := strconv.Atoi(hp)
 			if err != nil {
 				return ""

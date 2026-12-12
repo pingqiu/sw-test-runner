@@ -141,8 +141,8 @@ type vsHost struct {
 	Peer string `json:"peer,omitempty"`
 	// Node, when set, is the scenario node this host is (v3_op_spec
 	// slot_nodes): the actions on the volume while this host holds it (or,
-	// for an attach, will hold it) run on that node, and its endpoints are
-	// on that node's address (slot_addrs). Empty: the action's own node.
+	// for an attach, will hold it) run on that node, and its data and ctrl
+	// endpoints are on that node's address (slot_addrs). Empty: the action's own node.
 	Node string `json:"node,omitempty"`
 }
 
@@ -666,9 +666,10 @@ func registerByPeer(vs []*opVolume, master string) {
 }
 
 // placeOnNodes puts slot i (0: a-<v>, the first host; 1: b-<v>, the move
-// target) of every volume on scenario node nodes[i]: its data, ctrl, status
-// and NVMe listeners on that node's address addrs[i], each on its own port,
-// so a move or a failover crosses two hosts. known is the scenario's node
+// target) of every volume on scenario node nodes[i]: its data and ctrl
+// listeners on that node's address addrs[i] at their own ports, so a move or
+// a failover crosses two hosts. Status and NVMe stay on the node's loopback
+// (no external-bind flag; their readers run on the node). known is the scenario's node
 // set. No nodes: nothing changes (every endpoint stays on 127.0.0.1).
 // Params of v3_op_spec: slot_nodes, slot_addrs.
 func placeOnNodes(vs []*opVolume, nodes, addrs []string, known map[string]bool) error {
@@ -693,7 +694,11 @@ func placeOnNodes(vs []*opVolume, nodes, addrs []string, known map[string]bool) 
 		for i := range v.Hosts {
 			h := &v.Hosts[i]
 			a := addrs[i]
-			h.Data, h.Ctrl, h.Status, h.NVMe = a+":"+portOf(h.Data), a+":"+portOf(h.Ctrl), a+":"+portOf(h.Status), a+":"+portOf(h.NVMe)
+			// Only the cross-host surfaces move. Status and NVMe stay on
+			// the slot node's loopback, which the holder binds without an
+			// external-bind flag: every action that reads them runs on
+			// that node (driven), the guest connect included.
+			h.Data, h.Ctrl = a+":"+portOf(h.Data), a+":"+portOf(h.Ctrl)
 			h.Node = nodes[i]
 		}
 	}

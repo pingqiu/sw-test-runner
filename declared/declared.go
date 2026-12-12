@@ -1321,6 +1321,26 @@ func paramValue(act tr.Action, actx *tr.ActionContext, p Param) string {
 	return actx.Vars[p.Name]
 }
 
+// ParamValue is param's value for a step of the declared action name, read
+// as the action reads it: the step's param, else the run's var only for a
+// param declared with vars. ok is false when name is not a declared
+// action or param not one of its params.
+func (x *Executor) ParamValue(actx *tr.ActionContext, act tr.Action, name, param string) (v string, ok bool) {
+	for i := range x.File.Actions {
+		a := &x.File.Actions[i]
+		if a.Action != name {
+			continue
+		}
+		for _, p := range a.Params {
+			if p.Name == param {
+				return paramValue(act, actx, p), true
+			}
+		}
+		return "", false
+	}
+	return "", false
+}
+
 func andList(ns []string) string {
 	if len(ns) < 2 {
 		return strings.Join(ns, "")
