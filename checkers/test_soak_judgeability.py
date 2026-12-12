@@ -142,8 +142,8 @@ class SoakJudgeability(unittest.TestCase):
         evidence = SimpleNamespace(master_faults=[(start, end, 1)], first_full=(start, 1))
         cases = (
             ("create.fresh", "remote_unavailable", "fail"),  # chunk CLI spelling, not v3ctl's gRPC code
-            ("create.fresh", "Unavailable", "fail"),         # actual gRPC response, pending reviewed policy
-            ("create.fresh", "DeadlineExceeded", "fail"),    # actual v3ctl timeout
+            ("create.fresh", "Unavailable", "fail"),         # no confirmed outage evidence
+            ("create.fresh", "DeadlineExceeded", "fail"),    # no confirmed outage evidence
             ("write.attached", "remote_full", "fail"),       # guest device I/O emits no typed code
             ("write.attached", None, "v5"),                  # the uncoded failure is still surfaced by V5
         )
@@ -184,7 +184,14 @@ class SoakJudgeability(unittest.TestCase):
                                                       busy, of=1, settles=settles)
                         self.assertEqual(result, want, why)
 
-                    if code == sv.UNAVAILABLE_CODE:
+                    if code in sv.CREATE_OUTAGE_CODES:
+                        for invoke_time, complete_time, expected in (
+                            (start, end, "inside"), (start - 1, end, "fail"), (start, end + 1, "fail"),
+                        ):
+                            result, why = sv.judge_answer(rd, row, "unknown", code, complete_time, invoke_time,
+                                                          (1, start), create_windows=[(start, end)])
+                            self.assertEqual(result, expected, why)
+                    elif code == sv.UNAVAILABLE_CODE:
                         assertion("inside", start, end)
                         assertion("fail", end + 1, end + 2)
                     elif code == sv.FULL_CODE:

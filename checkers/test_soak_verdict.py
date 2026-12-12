@@ -1935,6 +1935,36 @@ class V2EnvBounds(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertIn('stuck', text(v))
 
+    def test_create_grpc_codes_require_a_confirmed_master_outage(self):
+        with open(REAL_TABLE, encoding="utf-8") as table_file:
+            create = next(row for row in json.load(table_file)["rows"] if row["id"] == "create.fresh")
+        for code in ("Unavailable", "DeadlineExceeded"):
+            for name, invoke_at, duration, restart, paired, want in (
+                ("inside legacy window", 505, 1, "ok", None, "PASS"),
+                ("inside answered window", 505, 1, "ok", True, "PASS"),
+                ("starts before kill", 499, 7, "ok", True, "FAIL"),
+                ("ends after answer", 505, 20, "ok", True, "FAIL"),
+                ("ends during exit-clock slack", 505, 15.5, "ok", True, "FAIL"),
+                ("starts after answer", 525, 1, "ok", True, "FAIL"),
+                ("restart refused", 505, 1, "refused", None, "FAIL"),
+                ("unconfirmed answer", 505, 1, "ok", False, "FAIL"),
+            ):
+                with self.subTest(code=code, case=name):
+                    r = Run()
+                    r.table = {"rows": [create if row["id"] == "create.fresh" else row for row in TABLE["rows"]]}
+                    restart_seq = r.master_fault(500, 510, 530, restart=restart)
+                    if paired is not None:
+                        r.obs("run_header", 0.02, {"master_answering_version": 1})
+                    if paired:
+                        r.answering(restart_seq, 520)
+                        r.outage(restart_seq, 520, answering_mono_ns=r.base + 520 * S)
+                    r.op("create", "v05", {}, "unknown", {"code": code}, invoke_at,
+                         opname="VolumeCreate.MarkReady", row="create.fresh", dt=duration)
+                    v = r.judge()
+                    self.assertEqual(v["verdict"], want, text(v))
+                    if want == "FAIL":
+                        self.assertIn("create.fresh", text(v))
+
     def test_red_remote_unavailable_outside_a_master_fault_window_is_fail(self):
         r = Run()
         r.master_fault(2000, 2010, 2030)
