@@ -169,14 +169,54 @@ func onSlotNode(name string, h tr.ActionHandlerFunc) tr.ActionHandlerFunc {
 	}
 }
 
+// stepNodeHolderReaders are the Go-side actions that read a holder (its
+// pid, its status listener, its guest controllers) on the step's node, not
+// routed to a slot node: with slot_nodes they refuse (notOnSlotNodes)
+// rather than read another host.
+var stepNodeHolderReaders = map[string]bool{
+	"v3_op_heap_profile": true, "v3_op_cpu_profile": true, "v3_op_kill_starting": true,
+	"v3_op_holder_liveness": true, "v3_op_identity_probe": true, "v3_op_guest_disconnect": true,
+}
+
+// notOnSlotNodes refuses h when v3_op_spec put a volume's hosts on slot
+// nodes: h (a Go-side holder reader, or a random or loop run, whose
+// handlers are not routed) would run on the step's node.
+func notOnSlotNodes(name string, h tr.ActionHandlerFunc) tr.ActionHandlerFunc {
+	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		if n := slotNodesOf(actx); n != "" {
+			return nil, fmt.Errorf("%s does not run with slot_nodes (it reads holders on the step's node; %s)", name, n)
+		}
+		return h(ctx, actx, act)
+	}
+}
+
+// slotNodesOf names a volume host that is on a slot node, "" when none is.
+func slotNodesOf(actx *tr.ActionContext) string {
+	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
+		v, err := loadVolume(actx, n)
+		if err != nil {
+			continue
+		}
+		for _, h := range v.Hosts {
+			if h.Node != "" {
+				return fmt.Sprintf("volume %s host %s is on node %s", v.Name, h.Server, h.Node)
+			}
+		}
+	}
+	return ""
+}
+
 // slotNode is the node of the host action name addresses, "" when that
 // host has none (or the action addresses no volume's host).
 func slotNode(actx *tr.ActionContext, act tr.Action, name string) string {
 	// A param is read as the action itself reads it: a declared action's
-	// by its declaration (the run's var only for a vars param), any other
-	// action's by opParam, as its Go handler reads it.
+	// by its declaration only (the run's var only for a vars param; a key
+	// it does not declare is no param of it), any other action's by
+	// opParam, as its Go handler reads it.
+	declares := blockActions.Declares(name)
 	param := func(k string) string {
-		if v, ok := blockActions.ParamValue(actx, act, name, k); ok {
+		if declares {
+			v, _ := blockActions.ParamValue(actx, act, name, k)
 			return v
 		}
 		return opParam(act, actx, k)

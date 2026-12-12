@@ -1104,11 +1104,14 @@ func wsLeaseState(out string) (lease, ack string) {
 // is the third state, and why says which.
 func (e opEnv) settle(ctx context.Context, actx *tr.ActionContext, node runner, v *opVolume) (state string, evidence map[string]any, why string) {
 	h := v.Hosts[v.Cur]
+	// The holder's pid and its status are read on its host (one node); the
+	// workspace show below is the master's and stays on node.
+	hn := hostNode(actx, node, h)
 	if v.PID != "" {
-		switch procState(ctx, node, v.PID, v.PIDStart) {
+		switch procState(ctx, hn, v.PID, v.PIDStart) {
 		case procRunning:
-			st, ok := readStatus(ctx, hostNode(actx, node, h), h.Status, v.Name)
-			live := liveHolder(ctx, hostNode(actx, node, h), h.Status)
+			st, ok := readStatus(ctx, hn, h.Status, v.Name)
+			live := liveHolder(ctx, hn, h.Status)
 			if ok && st.serving(v.Name) && fmt.Sprint(live["pid"]) == v.PID && live["start"] == v.PIDStart {
 				return intentHeld, map[string]any{"pid": v.PID, "start": v.PIDStart, "epoch": st.Epoch, "serving": true}, ""
 			}
@@ -1373,7 +1376,7 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		if act.Action == "" {
 			act.Action = "v3_op_restart"
 		}
-		return blockActions.Handler("v3_op_restart_holder")(ctx, actx, act)
+		return onSlotNode("v3_op_restart_holder", blockActions.Handler("v3_op_restart_holder"))(ctx, actx, act)
 	}
 	node, e, err := opConfig(actx, act, "v3_op_restart")
 	if err != nil {

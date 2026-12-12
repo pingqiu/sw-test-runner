@@ -1321,6 +1321,16 @@ func paramValue(act tr.Action, actx *tr.ActionContext, p Param) string {
 	return actx.Vars[p.Name]
 }
 
+// Declares: name is a declared action.
+func (x *Executor) Declares(name string) bool {
+	for i := range x.File.Actions {
+		if x.File.Actions[i].Action == name {
+			return true
+		}
+	}
+	return false
+}
+
 // ParamValue is param's value for a step of the declared action name, read
 // as the action reads it: the step's param, else the run's var only for a
 // param declared with vars. ok is false when name is not a declared
