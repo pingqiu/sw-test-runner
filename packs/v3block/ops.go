@@ -139,6 +139,11 @@ type vsHost struct {
 	// the registry's data, ctrl and plain addresses) admits host 0's calls;
 	// that check is therefore not exercised in such a run.
 	Peer string `json:"peer,omitempty"`
+	// Node, when set, is the scenario node this host is (v3_op_spec
+	// slot_nodes): the actions on the volume while this host holds it (or,
+	// for an attach, will hold it) run on that node, and its endpoints are
+	// on that node's address (slot_addrs). Empty: the action's own node.
+	Node string `json:"node,omitempty"`
 }
 
 // hostNode is node inside h's network namespace, when h lives in one: the
@@ -340,7 +345,7 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 	if err != nil {
 		return nil, err
 	}
-	octx, cancel := context.WithTimeout(declared.WithOp(ctx, declared.OpRef{History: actx.History, Seq: seq, Volume: vol}), e.deadline)
+	octx, cancel := context.WithTimeout(declared.WithOp(ctx, declared.OpRef{History: actx.History, Seq: seq, Volume: vol, Node: e.node}), e.deadline)
 	outcome, result := do(octx)
 	timedOut := octx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	cancel()
@@ -428,7 +433,9 @@ func v3HistoryEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // (a-<v> first, b-<v> a move target) and a placement on its first host, with
 // no size, so the volume is created later by a timed CreateVolume call (or a
 // restore). Params: volumes (space separated), spec_path, base_port (20000),
-// nqn_prefix. It records nothing: it is the run's setup.
+// nqn_prefix; slot_nodes and slot_addrs (two each: slot a, slot b) put the
+// two hosts on two scenario nodes (placeOnNodes). It records nothing: it is
+// the run's setup.
 func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := opNode(actx, act.Node)
 	if err != nil {
@@ -446,6 +453,17 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	vs, err := specVolumes(names, base, nqn)
 	if err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	slotNodes, slotAddrs := strings.Fields(optionalParam(act, "slot_nodes")), strings.Fields(optionalParam(act, "slot_addrs"))
+	if (len(slotNodes) > 0 || len(slotAddrs) > 0) && optionalParam(act, "cut_volumes") != "" {
+		return nil, errors.New("v3_op_spec: slot_nodes and cut_volumes do not combine (a slot on another node is not a namespace of this one)")
+	}
+	known := map[string]bool{}
+	for n := range actx.Nodes {
+		known[n] = true
+	}
+	if err := placeOnNodes(vs, slotNodes, slotAddrs, known); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
@@ -645,6 +663,41 @@ func registerByPeer(vs []*opVolume, master string) {
 			}
 		}
 	}
+}
+
+// placeOnNodes puts slot i (0: a-<v>, the first host; 1: b-<v>, the move
+// target) of every volume on scenario node nodes[i]: its data, ctrl, status
+// and NVMe listeners on that node's address addrs[i], each on its own port,
+// so a move or a failover crosses two hosts. known is the scenario's node
+// set. No nodes: nothing changes (every endpoint stays on 127.0.0.1).
+// Params of v3_op_spec: slot_nodes, slot_addrs.
+func placeOnNodes(vs []*opVolume, nodes, addrs []string, known map[string]bool) error {
+	if len(nodes) == 0 && len(addrs) == 0 {
+		return nil
+	}
+	if len(nodes) != 2 || len(addrs) != 2 {
+		return fmt.Errorf("slot_nodes %q and slot_addrs %q must each name two slots (a, then b)", strings.Join(nodes, " "), strings.Join(addrs, " "))
+	}
+	for i := range nodes {
+		if !known[nodes[i]] {
+			return fmt.Errorf("slot_nodes: %q is not a node of the scenario", nodes[i])
+		}
+		if ip := net.ParseIP(addrs[i]); ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			return fmt.Errorf("slot_addrs: %q is not an IPv4 address another host can reach", addrs[i])
+		}
+	}
+	if nodes[0] == nodes[1] || addrs[0] == addrs[1] {
+		return fmt.Errorf("slot_nodes %q / slot_addrs %q: the two slots must be two hosts", strings.Join(nodes, " "), strings.Join(addrs, " "))
+	}
+	for _, v := range vs {
+		for i := range v.Hosts {
+			h := &v.Hosts[i]
+			a := addrs[i]
+			h.Data, h.Ctrl, h.Status, h.NVMe = a+":"+portOf(h.Data), a+":"+portOf(h.Ctrl), a+":"+portOf(h.Status), a+":"+portOf(h.NVMe)
+			h.Node = nodes[i]
+		}
+	}
+	return nil
 }
 
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on

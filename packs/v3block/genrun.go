@@ -152,6 +152,56 @@ func blockOperationHandler(name string) tr.ActionHandlerFunc {
 // the declarations', not a list. The random run's handlers (genHandlers) are
 // the bare ones: its Runner re-issues.
 func driven(name string) tr.ActionHandlerFunc {
+	return onSlotNode(name, drivenHere(name))
+}
+
+// onSlotNode runs h on the scenario node of the host the action addresses,
+// when v3_op_spec put the volume's hosts on nodes (vsHost.Node): an attach
+// on the host its host param names, a holder process (blockvolume:<i>) on
+// its volume's current host, any other action on a volume on the volume's
+// current host. Without slot nodes the action runs where its step says.
+func onSlotNode(name string, h tr.ActionHandlerFunc) tr.ActionHandlerFunc {
+	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		if n := slotNode(actx, act, name); n != "" {
+			act.Node = n
+		}
+		return h(ctx, actx, act)
+	}
+}
+
+// slotNode is the node of the host action name addresses, "" when that
+// host has none (or the action addresses no volume's host).
+func slotNode(actx *tr.ActionContext, act tr.Action, name string) string {
+	var v *opVolume
+	if vol := opParam(act, actx, "volume"); vol != "" {
+		v, _ = loadVolume(actx, vol)
+	} else if rest, ok := strings.CutPrefix(opParam(act, actx, "process"), "blockvolume:"); ok {
+		names := strings.Fields(actx.Vars[specOrderVar])
+		if i, err := strconv.Atoi(rest); err == nil && digits.MatchString(rest) && i < len(names) {
+			v, _ = loadVolume(actx, names[i])
+		}
+	}
+	if v == nil {
+		return ""
+	}
+	i := v.Cur
+	if name == "v3_op_attach" {
+		if hp := opParam(act, actx, "host"); hp != "" {
+			n, err := strconv.Atoi(hp)
+			if err != nil {
+				return ""
+			}
+			i = n
+		}
+	}
+	if i < 0 || i >= len(v.Hosts) {
+		return ""
+	}
+	return v.Hosts[i].Node
+}
+
+// drivenHere is driven on the step's own node.
+func drivenHere(name string) tr.ActionHandlerFunc {
 	h := blockOperationHandler(name)
 	if blockActions.RequestArg(name) == "" {
 		return h

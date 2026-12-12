@@ -1479,7 +1479,7 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if err := Check(s.ctx, node, actx.History, false); err != nil {
 			return nil, err
 		}
-		s.ctx = WithOp(s.ctx, OpRef{History: actx.History, Volume: vol})
+		s.ctx = WithOp(s.ctx, OpRef{History: actx.History, Volume: vol, Node: node})
 		return x.observe(s, actx, a, vol)
 	}
 	if a.Kind == "device" || a.Kind == "process" || a.Kind == "sequence" {
@@ -1572,7 +1572,7 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	if err != nil {
 		return nil, err
 	}
-	s.ctx = WithOp(opCtx, OpRef{History: actx.History, Seq: seq, Volume: vol})
+	s.ctx = WithOp(opCtx, OpRef{History: actx.History, Seq: seq, Volume: vol, Node: s.node})
 	outcome, result, transport := x.once(s, a, v, cmd)
 	if err := actx.History.Complete(seq, outcome, result); err != nil {
 		return nil, err
