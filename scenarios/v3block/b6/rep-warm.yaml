@@ -22,7 +22,7 @@ phases:
           bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"before"}'
           bash "$G" mark '{"scenario":"warm_boot","rep":{{ rep }},"at":"request"}'
       - {action: v3_op_stop, node: host, volume: wb}
-      - {action: v3_op_attach, node: host, volume: wb}
+      - {action: v3_op_attach, node: host, volume: wb, durable_blocks: "{{ durable_blocks }}"}
       - action: exec
         node: host
         timeout: 5m

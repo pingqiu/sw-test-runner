@@ -47,8 +47,10 @@ env:
   lock_dirs_test_only: "false"
   nft_table: "b6acct"
   cgroup_dir: ""
-  # the image: 16 GiB
+  # the image: 16 GiB; every attach passes its geometry (size_bytes / 4096 blocks: a restore target has
+  # its source's size)
   size_bytes: "17179869184"
+  durable_blocks: "4194304"
   mirror: ""
   commit: ""
   modtar: ""
@@ -175,7 +177,7 @@ phases:
   - name: image
     actions:
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_attach, node: host, volume: src}
+      - {action: v3_op_attach, node: host, volume: src, durable_blocks: "{{ durable_blocks }}"}
       - action: exec
         node: host
         timeout: 30m
@@ -211,7 +213,7 @@ phases:
   - name: warm-setup
     actions:
       - {action: v3_op_restore, node: host, volume: src, snapshot: ws0, target_volume: wb}
-      - {action: v3_op_attach, node: host, volume: wb}
+      - {action: v3_op_attach, node: host, volume: wb, durable_blocks: "{{ durable_blocks }}"}
   - {include: b6/rep-warm.yaml, include_params: {rep: "1"}}
   - {include: b6/rep-warm.yaml, include_params: {rep: "2"}}
   - {include: b6/rep-warm.yaml, include_params: {rep: "3"}}
@@ -258,16 +260,16 @@ phases:
   - name: restores-attach
     parallel: true
     actions:
-      - {action: v3_op_attach, node: host, volume: p01}
-      - {action: v3_op_attach, node: host, volume: p02}
-      - {action: v3_op_attach, node: host, volume: p03}
-      - {action: v3_op_attach, node: host, volume: p04}
-      - {action: v3_op_attach, node: host, volume: p05}
-      - {action: v3_op_attach, node: host, volume: p06}
-      - {action: v3_op_attach, node: host, volume: p07}
-      - {action: v3_op_attach, node: host, volume: p08}
-      - {action: v3_op_attach, node: host, volume: p09}
-      - {action: v3_op_attach, node: host, volume: p10}
+      - {action: v3_op_attach, node: host, volume: p01, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p02, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p03, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p04, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p05, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p06, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p07, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p08, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p09, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_attach, node: host, volume: p10, durable_blocks: "{{ durable_blocks }}"}
   - name: restores-ready
     actions:
       - action: exec
