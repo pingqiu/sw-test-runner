@@ -113,7 +113,13 @@ class LaunchContract(unittest.TestCase):
             with socket.socket() as selected:
                 selected.bind(('127.0.0.1', 0))
                 c['services']['filer_http'] = selected.getsockname()[1]
-            sentinel = Path('/tmp/seaweedfs-filer-' + str(c['services']['filer_http']) + '.sock')
+            # The fixture's default socket path stands for the product's
+            # (/tmp/seaweedfs-filer-<port>.sock); it lives in this test's own
+            # directory, so a real file of that name under /tmp (another
+            # user's, from an earlier run) can never collide with the test.
+            outside = base / 'outside'
+            outside.mkdir(mode=0o700)
+            sentinel = outside / ('seaweedfs-filer-' + str(c['services']['filer_http']) + '.sock')
             # This ELF fixture reproduces af8c's default-path unlink boundary.
             # Only its exec transport replaces the actual product binary.
             source = ('#include <string.h>\n#include <unistd.h>\n#include <fcntl.h>\n'
