@@ -73,6 +73,48 @@ def real_table():
 
 
 class DeclaredRerunsTest(unittest.TestCase):
+    def test_admitted_delete_success_respects_printed_horizon(self):
+        with open(os.path.join(os.path.dirname(REAL_TABLE), 'actions.json'), encoding='utf-8') as fh:
+            actions = json.load(fh)['actions']
+        delete = next(action for action in actions if action['action'] == 'v3_op_delete')
+        self.assertEqual(delete['retry']['replay']['every_seconds'], sv.DELETE_REPLAY_PERIOD_S)
+
+        def candidate(replay_at, admitted=True, skew_ns=2 * sv.S, sweep_ns=20 * sv.S):
+            run = Run()
+            # Wall 2026-12-12T00:00:00Z is the invoke for the first attempt.
+            wall = datetime.datetime(2026, 12, 12, tzinfo=datetime.timezone.utc)
+            header = {} if skew_ns is None else {'workspace_max_clock_skew_ns': skew_ns}
+            run.obs('run_header', 0.02, header)
+            args = {'request': 'delete-v02'}
+            rule = {'opname': 'MoveAdmission.DelMark', 'row': 'delete.free'}
+            if admitted:
+                outcome = 'unknown'
+                body = {'detail': 'not_admitted: retry the same --request-id after 2026-12-12T00:00:10Z',
+                        'exit': 75, 'retryable': True}
+            else:
+                outcome = 'refused'
+                body = {'detail': 'not_admitted: workspace delete: live until 2026-12-12T00:00:10Z'}
+            first = run.op('delete', 'v02', args, outcome, dict(body, code='not_admitted'), 500, **rule)
+            next(rec for rec in run.recs if rec['seq'] == first).update(
+                from_mono_ns=run.base + 500 * sv.S, from_wall_ns=int(wall.timestamp()) * sv.S)
+            # Keep the sweep separate from the exact admission timestamp.
+            finish = run.op('delete', 'v02', args, 'ok', {}, 511, **rule)
+            invoke_ns = run.base + 500 * sv.S + replay_at
+            next(rec for rec in run.recs if rec['seq'] == finish)['mono_ns'] = invoke_ns
+            next(rec for rec in run.recs if rec.get('of') == finish)['mono_ns'] = invoke_ns + sweep_ns
+            table = real_table()
+            table['rows'].append(next(row for row in run.table['rows'] if row['id'] == 'test.any'))
+            return v2(run.recs, table)[0]
+
+        bound = 15 * sv.S  # printed horizon + 2s skew + 3s poll
+        self.assertEqual(candidate(bound)['row_fail_count'], 0)
+        late = candidate(bound + 1)
+        self.assertEqual(late['row_fail_count'], 1, late['row_fails'])
+        self.assertIn('successful replay was invoked after its printed horizon', late['row_fails'][0])
+        self.assertEqual(late['declared_reruns']['product'], 1)
+        self.assertEqual(candidate(bound + sv.S, admitted=False)['row_fail_count'], 0)
+        self.assertEqual(candidate(bound, skew_ns=None)['rows']['unknown'], 1)
+
     def test_admitted_delete_barrier_requires_a_typed_answer_and_same_request_settlement(self):
         for exit_code, retryable, settles, want_fails in (
             (75, True, True, 0), (1, True, True, 1),

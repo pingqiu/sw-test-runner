@@ -420,6 +420,7 @@ BOUNDED_ENV = BUSY_CODES + CREATE_OUTAGE_CODES + ('remote_full', UNAVAILABLE_COD
 # refused past its own T is a product finding (FAIL).
 LIVE_UNTIL = re.compile(r'live until (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z')
 DELETE_REPLAY_AFTER = re.compile(r'not_admitted: retry the same --request-id after (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z')
+DELETE_REPLAY_PERIOD_S = 3  # packs/v3block/product/actions.json, v3_op_delete replay
 # A busy snapshot delete answered by a holder in its startup wait stays
 # exempt across a runner kill and restart of that holder when the new holder
 # is in its own startup wait, at most this many times per snapshot delete
@@ -949,7 +950,7 @@ def settled(rd, settles, row, of, t):
     _, verb, vol, _, _ = rd.v2_invokes[of]
     codes = row.get('codes') or []
     return any(t2 is not None and t2 > t and (o == 'ok' or (o in ('refused', 'refused_effect') and c in codes))
-               for t2, o, c in settles.get((verb, vol, req), ()))
+               for t2, o, c, _ in settles.get((verb, vol, req), ()))
 
 
 def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=None, create_windows=()):
@@ -1098,19 +1099,34 @@ def wall_at(rd, t):
     return w + (t - m)
 
 
-def judge_rerun(rd, of, verb, vol, req, t, it, settles, reruns, why):
-    """A refusal in its row's rerun_codes: inside when an ok on the same request
-    id follows and the refusal's "live until T" is after the invoke (counted
-    a harness gap); a FAIL when no ok follows, when T is not known, or when T
-    is at or before the invoke (refused past its own barrier: a product
-    finding)."""
-    if req is None or t is None or not any(o == 'ok' and t2 is not None and t2 > t for t2, o, _ in settles.get((verb, vol, req), ())):
+def judge_rerun(rd, of, verb, vol, req, t, it, outcome, settles, reruns, why):
+    """A declared rerun must settle by the same request ID. An admitted
+    delete also promises a horizon, with room for skew and one replay poll."""
+    successes = [] if req is None or t is None else [
+        (at, invoke) for at, answer, _, invoke in settles.get((verb, vol, req), ())
+        if answer == 'ok' and at is not None and at > t]
+    if not successes:
         return 'fail', (why + '; ' if why else '') + 'no ok on the same request id after it'
     until, sent = rd.v2_live_until.get(of), wall_at(rd, it)
     if until is None or sent is None:
         return 'fail', (why + '; ' if why else '') + 'its "live until" or the invoke\'s wall time is not recorded'
     note = '%s %s invoke seq %s: live until %+.1f s after the invoke' % (verb, vol, of, (until - sent) / S)
     if until > sent:
+        # Unknown answers contribute a horizon only for a typed admitted delete.
+        if outcome == 'unknown':
+            skew = rd.header.get('workspace_max_clock_skew_ns')
+            if not _int(skew) or skew < 0:
+                return 'unknown', 'cannot judge the admitted delete horizon without recorded workspace clock skew'
+            replay = min((start for end, start in successes if start is not None and t <= start <= end), default=None)
+            if replay is None:
+                return 'unknown', 'cannot judge the admitted delete horizon without a successful replay invoke after the barrier answer'
+            # Measure elapsed time against the same wall anchor as the original
+            # invoke, so a later wall-clock adjustment cannot move the deadline.
+            late = sent + (replay - it) - (until + skew + DELETE_REPLAY_PERIOD_S * S)
+            if late > 0:
+                reruns['product'].append(note)
+                return 'fail', ('admitted delete successful replay was invoked after its printed horizon plus skew and one replay period '
+                                '(%.9f s late): a product finding' % (late / S))
         reruns['harness'].append(note)
         return 'inside', ''
     reruns['product'].append(note)
@@ -1196,8 +1212,8 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
     for t, of, cseq, outcome, code in rd.v2_completions:
         req = rd.v2_requests.get(of)
         if req is not None and of in rd.v2_invokes:
-            _, verb, vol, _, _ = rd.v2_invokes[of]
-            settles.setdefault((verb, vol, req), []).append((t, outcome, code))
+            invoked_at, verb, vol, _, _ = rd.v2_invokes[of]
+            settles.setdefault((verb, vol, req), []).append((t, outcome, code, invoked_at))
     done = sorted((x for x in rd.v2_completions if x[1] in rd.v2_invokes),
                   key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
     create_windows = ()
@@ -1272,7 +1288,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
             continue
         got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles, create_windows)
         if got == 'fail' and outcome != 'ok' and code in (row.get('rerun_codes') or ()):
-            got, why = judge_rerun(rd, of, verb, vol, req, t, it, settles, reruns, why)
+            got, why = judge_rerun(rd, of, verb, vol, req, t, it, outcome, settles, reruns, why)
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
