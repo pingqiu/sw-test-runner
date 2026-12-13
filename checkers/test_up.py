@@ -242,7 +242,7 @@ class StartWritesTheFormat(unittest.TestCase):
         h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
         v = up(h.lines())
         self.assertFalse(any('across start seq' in f and 'turned version' in f for f in v['findings']), v['findings'])
-        self.assertTrue(any('(the cluster format level is not recorded, so not checked)' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('the cluster format level is not recorded, so not checked' in f for f in v['findings']), v['findings'])
 
     def test_version_1_at_a_start_with_no_upgrade_is_a_note(self):
         # The soak's shape: one build throughout, v08 0 -> 1 across a start.
