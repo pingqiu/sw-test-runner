@@ -1175,9 +1175,15 @@ CUT_HEAD_CAUSE = 'commit'
 ZERO_BLOCK_SHA = hashlib.sha256(b'\0' * 4096).hexdigest()   # a never-written block reads zeros (4096-byte blocks)
 
 
+def _nonneg(v):
+    """A typed LSN, generation or position: a nonnegative int (never a bool,
+    float or string), as the load's reader takes them."""
+    return _int(v) and v >= 0
+
+
 def _write_lsn(res):
     v = res.get('lsn_after', res.get('lsn'))
-    return v if _int(v) else None
+    return v if _nonneg(v) else None
 
 
 def _typed_holder(h):
@@ -1320,7 +1326,7 @@ def place_load_resolutions(rd, vol, windows=()):
             return None, 'no observation of %s after the unknown answer (by %r)' % (vol, res.get('by'))
         ores = ob[1].get('result') or {}
         gen, pos = (ores.get('head') or {}).get('gen'), (ores.get('head_diag') or {}).get('position')
-        if not _int(gen):
+        if not _nonneg(gen):
             return None, 'the observation seq %r read no HEAD generation' % res.get('by')
         # The frontier the cut must cover: the last acknowledged (ok) write
         # before its invoke, by its typed LSN. No acknowledged write at all:
@@ -1343,11 +1349,11 @@ def place_load_resolutions(rd, vol, windows=()):
             o = recs[j]
             if o.get('kind') == 'observe' and o.get('verb') == 'observe':
                 ores0 = o.get('result') or {}
-                if _int((ores0.get('head') or {}).get('gen')) and _typed_holder(ores0.get('holder')):
+                if _nonneg((ores0.get('head') or {}).get('gen')) and _typed_holder(ores0.get('holder')):
                     ref = (j, ores0['head']['gen'], _typed_holder(ores0['holder']))
                     break
         after = _typed_holder(ores.get('holder'))
-        if ref is not None and after is not None and after[0] == ref[2][0] and _int(pos) and pos >= lsn and gen > ref[1]:
+        if ref is not None and after is not None and after[0] == ref[2][0] and _nonneg(pos) and pos >= lsn and gen > ref[1]:
             between = 0
             for j in range(ref[0] + 1, i):
                 c = recs[j]
@@ -1364,7 +1370,7 @@ def place_load_resolutions(rd, vol, windows=()):
                 cc = ok_comp(c.get('seq'))
                 if cc is not None:
                     cl = (cc[1].get('result') or {}).get('cut_lsn')
-                    return ('subsumed' if _int(cl) and cl >= lsn else 'not_committed'), None
+                    return ('subsumed' if _nonneg(cl) and cl >= lsn else 'not_committed'), None
         return 'not_committed', None
 
     for z in sorted((x for x in rd.load_resolves if x.get('volume') == vol and _int(x.get('seq'))), key=lambda x: x['seq']):

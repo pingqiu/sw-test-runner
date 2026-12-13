@@ -1862,7 +1862,7 @@ class V2Composed(unittest.TestCase):
     # observations they rest on (the read-back, the HEAD observation).
     FW_KEY = 'store_pause:weed-volume'
 
-    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180, key=None, fault_volumes=None, lsn2=True, writes_before=True):
+    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180, key=None, fault_volumes=None, lsn2=True, writes_before=True, last_lsn=20, head_gens=None):
         """The load volume ld: setup, an observation before the load (HEAD
         gen 5, 3 commit HEAD writes), two ok writes of lba 1 (lsn_after 10,
         20) and an ok cut, then a store pause (H + 100 to H + 175) inside
@@ -1879,7 +1879,9 @@ class V2Composed(unittest.TestCase):
         fault_volumes: the volumes its apply names (default none). lsn2
         False: the second ok write (the last acknowledged before the cut)
         carries no typed LSN; writes_before False: no ok write before the
-        cut at all."""
+        cut at all. last_lsn: that write's lsn_after (default 20);
+        head_gens: (the HEAD gen before the load, after the window) instead
+        of (5, the cut case's)."""
         key = key or self.FW_KEY
         apply_args = {'fault_key': key, 'process': 'weed-volume', 'bound_seconds': 75}
         if fault_volumes is not None:
@@ -1887,12 +1889,12 @@ class V2Composed(unittest.TestCase):
         r = self.run_()
         r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
         holder = lambda n: {'process_id': 'p1', 'head_writes': {'commit': n}, 'unknown_outcome': {}}
-        r.obs('observe', H, {'head': {'gen': 5}, 'head_diag': {'position': 0}, 'holder_pre': holder(3), 'holder': holder(3)},
+        r.obs('observe', H, {'head': {'gen': 5 if head_gens is None else head_gens[0]}, 'head_diag': {'position': 0}, 'holder_pre': holder(3), 'holder': holder(3)},
               volume='ld')
         sha = lambda k: ('%x' % k) * 64
         if writes_before:
             r.op('write', 'ld', {'lba': 1, 'sha256': sha(1), 'round': 'k1'}, 'ok', {'lsn_after': 10}, H + 10, row=None, generated=False)
-            r.op('write', 'ld', {'lba': 1, 'sha256': sha(2), 'round': 'k2'}, 'ok', {'lsn_after': 20} if lsn2 else {}, H + 20,
+            r.op('write', 'ld', {'lba': 1, 'sha256': sha(2), 'round': 'k2'}, 'ok', {'lsn_after': last_lsn} if lsn2 else {}, H + 20,
                  row=None, generated=False)
         r.op('cut', 'ld', {'timeout_seconds': 60}, 'ok', {'head_gen': 6, 'cut_lsn': 20, 'noop': False}, H + 30,
              opname='HolderInterface.Commit', row=None, generated=False)
@@ -1909,7 +1911,7 @@ class V2Composed(unittest.TestCase):
         read_sha = {'new': sha(3), 'old': sha(2), 'neither': 'e' * 64}[write]
         rd = r.op('read', 'ld', {'lba': 1}, 'ok', {'sha256': read_sha}, H + read_at, opname='Guest.Read', row=None, generated=False)
         after = {'committed': (7, 5, 30), 'not_committed': (6, 4, 20), 'subsumed': (6, 4, 20)}[cut]
-        ob = r.obs('observe', H + read_at + 10, {'head': {'gen': after[0]}, 'head_diag': {'position': after[2]},
+        ob = r.obs('observe', H + read_at + 10, {'head': {'gen': after[0] if head_gens is None else head_gens[1]}, 'head_diag': {'position': after[2]},
                                          'holder_pre': holder(after[1]), 'holder': holder(after[1])}, volume='ld')['seq']
         if restored is None:
             restored = restore()
@@ -2016,6 +2018,24 @@ class V2Composed(unittest.TestCase):
             self.assertTrue(named and 'LSN unproven' in named[0], (cut, v2['row_unknowns']))
             ok_cuts = 2 if cut == 'subsumed' else 1
             self.assertEqual(sum(h['cuts_covering'] for h in v2['load_volume_hours']), ok_cuts, (cut, v2['load_volume_hours']))
+
+    def test_red_a_negative_or_untyped_write_lsn_is_unproven(self):
+        # The frontier's LSN is a nonnegative integer (a bool, a string or a
+        # float is no typed LSN), as the load's reader takes it: -1, "20",
+        # 20.5 or true on the last acknowledged write leaves the cut not
+        # placed, unresolved, named.
+        for bad in (-1, '20', 20.5, True):
+            v2 = self.fw_load(last_lsn=bad).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            self.assertIsNone(self.fw_placed(v2)[self.fw_seqs[1]], (bad, v2['load_volume_resolutions']))
+            named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+            self.assertTrue(named and 'LSN unproven' in named[0], (bad, v2['row_unknowns']))
+
+    def test_red_a_negative_head_generation_is_no_head_read(self):
+        # A HEAD generation is a nonnegative integer: an observation reading
+        # -1 (after) over -3 (before) shows no generation rise; the cut is
+        # not placed by it.
+        v2 = self.fw_load(head_gens=(-3, -1)).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertIsNone(self.fw_placed(v2)[self.fw_seqs[1]], v2['load_volume_resolutions'])
 
     def test_no_acknowledged_write_before_the_cut_is_an_empty_frontier(self):
         # The control: no ok write on the volume before the cut, the frontier
