@@ -22,6 +22,7 @@ package v3block
 // volumes recorded since a mark (the resolution's typed observation).
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -140,17 +141,49 @@ type loadOp struct {
 	verb, volume, round, sha string
 	lba                      int // a write's (-1: a cut)
 	// A cut's: the volume's last acknowledged write before its invoke
-	// (ackLSN its lsn_after, nil when none or unread; ackOf its invoke seq).
+	// (ackLSN its typed LSN, nil when none, unread or not a nonnegative
+	// integer literal; ackOf its invoke seq).
 	ackLSN any
 	ackOf  uint64
 }
 
 // loadAck is a volume's last acknowledged (ok) write: its durable LSN read
 // after it (the write's typed result lsn_after, else lsn: checks.json
-// net_cut write_lsn_after / write_lsn) and its invoke seq.
+// net_cut write_lsn_after / write_lsn) and its invoke seq. lsn is nil
+// when that LSN is absent or not a nonnegative integer literal.
 type loadAck struct {
 	lsn any
 	of  uint64
+}
+
+// ackedLSN is an ok write completion's typed LSN: result.lsn_after, else
+// result.lsn, as a JSON integer literal that is nonnegative (the soak
+// verdict's rule). The line is decoded again with json.Number so the
+// literal is seen as written: 20.0, 20.5, 1e3, -1, a string or a bool
+// is no LSN (nil), never a rounded number. Only this read uses
+// json.Number; every other field of the line keeps the view's decoding.
+func ackedLSN(line []byte) any {
+	var c struct {
+		Result map[string]any `json:"result"`
+	}
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.UseNumber()
+	if d.Decode(&c) != nil {
+		return nil
+	}
+	v, ok := c.Result["lsn_after"]
+	if !ok {
+		v = c.Result["lsn"]
+	}
+	n, ok := v.(json.Number)
+	if !ok {
+		return nil
+	}
+	i, err := strconv.ParseInt(string(n), 10, 64) // refuses a fraction or exponent
+	if err != nil || i < 0 {
+		return nil
+	}
+	return i
 }
 
 type loadRead struct {
@@ -289,11 +322,7 @@ func (v *loadWindowView) readLocked() error {
 				switch {
 				case r.Outcome == tr.OutcomeOK && o.verb == "write":
 					v.content[contentKey(o.volume, o.lba)] = o.sha
-					lsn, ok := r.Result["lsn_after"]
-					if !ok {
-						lsn = r.Result["lsn"]
-					}
-					v.acks[o.volume] = loadAck{lsn: lsn, of: o.seq}
+					v.acks[o.volume] = loadAck{lsn: ackedLSN(l), of: o.seq}
 				case r.Outcome == tr.OutcomeUnknown:
 					v.unknown[o.seq] = o
 				}
@@ -624,8 +653,8 @@ func (c *capLoad) resolveUnknown(ctx context.Context, v *capVol, action string, 
 	res["write_lsn"], res["write_lsn_of"] = op.ackLSN, nil
 	if op.ackOf != 0 {
 		res["write_lsn_of"] = op.ackOf
-		if f, ok := op.ackLSN.(float64); !ok || f < 0 || f != float64(int64(f)) {
-			res["write_lsn"], res["write_lsn_unproven"] = nil, true
+		if op.ackLSN == nil {
+			res["write_lsn_unproven"] = true
 		}
 	}
 	head, ok := o.Result["head"].(map[string]any)
