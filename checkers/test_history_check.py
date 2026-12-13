@@ -5244,6 +5244,21 @@ class StoreFault(unittest.TestCase):
             self.assertEqual(v['C6']['verdict'], 'FAIL', (name, v['C6']))
             self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
 
+    RESTORE = [{'action': 'v3_op_restore', 'volume': 'v1', 'params': {'volume': 'v1', 'snapshot': 's0', 'target_volume': 'v1r'}}]
+
+    def test_a_restore_follow_up_is_matched_on_its_target(self):
+        # A follow-up that touches another volume (a restore into a new
+        # name, recorded on its target with the subject as its source)
+        # cannot fail for its name alone.
+        v = self.case([('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's0'})], self.RESTORE)
+        self.assertFalse(any('after the store fault' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_a_restore_from_the_wrong_snapshot_or_refused_still_fails(self):
+        for name, step in (('another snapshot', ('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's9'})),
+                           ('refused', ('restore', 'refused', 'v1r', {'source': 'v1', 'snapshot': 's0'}))):
+            v = self.case([step], self.RESTORE)
+            self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
+
     def test_red_nothing_after_a_store_pause_fails_c6(self):
         v = self.case([])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
