@@ -26,7 +26,7 @@ NEW = '39bcac400827d471c3c9ed1bcea354340675e04a'
 NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary '
          '(version %d; this binary reads only the v1.0 format)')
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
-       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean'}
+       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean', 'stop': 'HolderInterface.Stop'}
 
 
 class H:
@@ -267,7 +267,7 @@ class StartWritesTheFormat(unittest.TestCase):
     def test_level_1_shown_is_a_note(self):
         with self.with_level(1):
             v = up(self.new_build_start().lines())
-        self.assertTrue(any('a start may write HEAD at its format version' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f for f in v['findings']), v['findings'])
         self.assertFalse(any('across start seq' in f and 'turned version' in f for f in v['findings']), v['findings'])
 
     def test_red_level_0_shown_fails(self):
@@ -323,6 +323,50 @@ class StartWritesTheFormat(unittest.TestCase):
         self.assertFalse(any('a start may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
         self.assertNotEqual(v.get('fail_kind'), 'violation', v)
         self.assertTrue(any('of a build that is not known' in f for f in v['findings']), v['findings'])
+
+    def moved(self, head_gen='4', cli_back_to_old=False):
+        # The soak's v05: one build, version 0, an ok move whose answer shows
+        # HEAD's gen advanced, version 1 after; no start or commit between.
+        h = H()
+        if cli_back_to_old:
+            h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+            h.install('blockvolume', NEW).install('sw-block', NEW).install('sw-block', OLD)
+        else:
+            h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0)
+        h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1}, result={'head_gen': head_gen, 'ack_gen': head_gen, 'new_epoch': '2', 'exit': 0})
+        h.obs('v1', 4, 1)
+        return h
+
+    def test_red_a_move_that_wrote_head_at_level_1_is_a_note(self):
+        with self.with_level(1):
+            v = up(self.moved().lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f and 'move seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_move_that_wrote_head_with_no_level_is_not_placed(self):
+        v = up(self.moved().lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('the cluster format level is not recorded (during move seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_any_operation_whose_answer_shows_head_gen_advanced_is_a_writer(self):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0)
+        h.op('stop', 'v1', result={'head_gen': '3'}).obs('v1', 3, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f and 'stop seq' in f for f in v['findings']), v['findings'])
+
+    def test_a_move_whose_head_gen_did_not_advance_is_no_writer(self):
+        with self.with_level(1):
+            v = up(self.moved(head_gen='2').lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
+
+    def test_a_move_by_the_old_cli_in_an_upgrade_is_no_writer(self):
+        with self.with_level(1):
+            v = up(self.moved(cli_back_to_old=True).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
 
     def test_red_only_a_refused_start_fails(self):
         # A refused attach wrote nothing: no HEAD writer explains the rise.
