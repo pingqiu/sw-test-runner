@@ -14,6 +14,10 @@
 #       20 s skew + 2 s), then deleted (a clean move to a host that never
 #       started is deleted without a seal, docs/volume-lifecycle.md:486-494)
 #
+# The 32 s lapse margin is tied to the master's default 20 s skew (1.5 x
+# skew + 2 s): a run whose master has another skew must scale lapse_margin
+# with it. The run reuses M0's ports, so it cannot run beside M0 on one box.
+#
 # One host, run as root (kernel NVMe/TCP), as M0. Inputs: product_src (a
 # checkout of the product under test), runner_src (this checkout), weed (the
 # pinned SeaweedFS binary). The checkers judge the history after the run.
