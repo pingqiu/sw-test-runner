@@ -252,6 +252,8 @@ func (h *History) Invoke(r HistoryRecord) (uint64, error) {
 // hold began stays (it records the hold), followed by an observation of the
 // same client, verb and volume saying the invocation was given up (given_up) and why.
 // Ended by Close, it answers an error and records nothing.
+// ctx is read under the history's lock immediately before the append, held
+// or not: a caller whose ctx has ended gets its error and no record.
 func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error) {
 	if r.Op == "" || r.Verb == "" {
 		return 0, errors.New("history: an invocation names its op and verb")
@@ -259,6 +261,18 @@ func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error
 	h.mu.Lock()
 	r.Kind, r.Of, r.Outcome, r.Result = HistoryInvoke, 0, "", nil
 	stamp := time.Since(h.start).Nanoseconds()
+	var held *HistoryRecord // the last hold's note, if the gate held this invocation
+	// givenUp, under the lock: records that the held invocation was given up
+	// (nothing more once the history is closed) and answers why.
+	givenUp := func(err error) error {
+		if held != nil && h.f != nil {
+			if aerr := h.appendLocked(&HistoryRecord{Kind: HistoryObserve, Client: held.Client, Verb: held.Verb, Volume: held.Volume,
+				Result: map[string]any{"given_up": true, "why": err.Error(), "op": r.Op, "verb": r.Verb}}); aerr != nil {
+				return errors.Join(err, aerr)
+			}
+		}
+		return err
+	}
 	for h.gate != nil {
 		wait, note := h.gate(r, stamp, h.lastOKLocked)
 		if wait <= 0 {
@@ -270,6 +284,7 @@ func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error
 				h.mu.Unlock()
 				return 0, err
 			}
+			held = note
 		}
 		closed := h.closed
 		h.mu.Unlock()
@@ -278,19 +293,9 @@ func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error
 		case <-t.C:
 		case <-ctx.Done():
 			t.Stop()
-			err := ctx.Err()
-			if note != nil {
-				h.mu.Lock()
-				var aerr error
-				if h.f != nil { // closed meanwhile: nothing more is recorded
-					aerr = h.appendLocked(&HistoryRecord{Kind: HistoryObserve, Client: note.Client, Verb: note.Verb, Volume: note.Volume,
-						Result: map[string]any{"given_up": true, "why": err.Error(), "op": r.Op, "verb": r.Verb}})
-				}
-				h.mu.Unlock()
-				if aerr != nil {
-					return 0, errors.Join(err, aerr)
-				}
-			}
+			h.mu.Lock()
+			err := givenUp(ctx.Err())
+			h.mu.Unlock()
 			return 0, err
 		case <-closed:
 			t.Stop()
@@ -298,6 +303,14 @@ func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error
 		}
 		h.mu.Lock()
 		stamp = time.Since(h.start).Nanoseconds()
+	}
+	// The context is read under the lock immediately before the append: a
+	// cancel that lands after a hold's timer fired, or while the gate was
+	// asked again, ends the invocation unrecorded.
+	if err := ctx.Err(); err != nil {
+		err = givenUp(err)
+		h.mu.Unlock()
+		return 0, err
 	}
 	if err := h.appendAtLocked(&r, stamp); err != nil {
 		h.mu.Unlock()
