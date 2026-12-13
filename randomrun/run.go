@@ -477,6 +477,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		now, sleep := r.clock()
 		starts = newStartGuard(r.Driver, now, sleep)
 	}
+	if starts != nil {
+		defer actx.History.SetInvokeGate(nil) // the gate is this run's
+	}
 	// The planned duration runs from here, the run's start (its header).
 	if g.cfg.PlanSeconds > 0 {
 		now := r.Now

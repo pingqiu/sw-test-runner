@@ -9,9 +9,10 @@ import (
 // attach actions and the 30 s / 65 s bounds; a row without its cite, or
 // whose bounds make no interval, gives no rule.
 func TestStartTimingIsTheTMRow(t *testing.T) {
-	after, then, within, notBefore, ok := (&blockModel{}).StartTiming()
-	if !ok || after != "v3_op_move" || then != "v3_op_attach" || within != 30*time.Second || notBefore != 65*time.Second {
-		t.Fatalf("start timing %q %q %v %v %v", after, then, within, notBefore, ok)
+	r, ok := (&blockModel{}).StartRule()
+	if !ok || r.AfterAction != "v3_op_move" || r.ThenAction != "v3_op_attach" || r.AfterVerb != "move" || r.ThenVerb != "attach" ||
+		r.Within != 30*time.Second || r.NotBefore != 65*time.Second {
+		t.Fatalf("start rule %+v %v", r, ok)
 	}
 	for _, bad := range []string{
 		`{"start_after": [{"after": "move", "then": "attach", "within_seconds": 30, "else_not_before_seconds": 65}]}`,

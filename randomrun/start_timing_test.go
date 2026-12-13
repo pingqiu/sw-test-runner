@@ -13,8 +13,8 @@ import (
 // the move's completion, or not before 65 s after it.
 type startDriver struct{ toyDriver }
 
-func (startDriver) StartTiming() (after, then string, within, notBefore time.Duration, ok bool) {
-	return "move", "attach", 30 * time.Second, 65 * time.Second, true
+func (startDriver) StartRule() (StartRule, bool) {
+	return StartRule{AfterAction: "move", ThenAction: "attach", AfterVerb: "move", ThenVerb: "attach", Within: 30 * time.Second, NotBefore: 65 * time.Second}, true
 }
 
 // startRunner is a Runner over toy handlers on a fake runner clock: "move"
@@ -191,8 +191,8 @@ func TestTheStartGuardsMarginAndScope(t *testing.T) {
 // before 2.6 s) so a control can run it on the real history clock.
 type fastStartDriver struct{ toyDriver }
 
-func (fastStartDriver) StartTiming() (after, then string, within, notBefore time.Duration, ok bool) {
-	return "move", "attach", 1300 * time.Millisecond, 2600 * time.Millisecond, true
+func (fastStartDriver) StartRule() (StartRule, bool) {
+	return StartRule{AfterAction: "move", ThenAction: "attach", AfterVerb: "move", ThenVerb: "attach", Within: 1300 * time.Millisecond, NotBefore: 2600 * time.Millisecond}, true
 }
 
 // The rule is judged on the recorded stamps: the move's completion record
@@ -247,6 +247,17 @@ func TestAStartIsGatedAtItsRecordedInvocation(t *testing.T) {
 	}
 	gap := time.Duration(invoked - moved)
 	t.Logf("recorded gap from the move's completion to the start's invocation: %v", gap)
+	// The hold is recorded before the invocation (start_wait, gate invocation).
+	held := false
+	for _, r := range recs {
+		if r.Kind == tr.HistoryInvoke && r.Verb == "attach" {
+			break
+		}
+		held = held || (r.Verb == VerbStartWait && r.Result["gate"] == "invocation" && r.Volume == "v1")
+	}
+	if gap >= 2600*time.Millisecond && !held {
+		t.Errorf("the start was held to %v with no start_wait (gate invocation) before its invocation", gap)
+	}
 	if gap > 1300*time.Millisecond && gap < 2600*time.Millisecond {
 		t.Fatalf("the start's invocation is recorded %v after the move's completion, inside (1.3 s, 2.6 s)", gap)
 	}

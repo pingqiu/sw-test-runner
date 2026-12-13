@@ -83,6 +83,10 @@ type History struct {
 	broken error
 	// onInvoke, when set (OnInvoke), is told of each invocation recorded.
 	onInvoke func(HistoryRecord)
+	// gate, when set (SetInvokeGate), is asked before each invocation is
+	// stamped; okAt is each (volume, verb)'s latest ok completion stamp.
+	gate InvokeGate
+	okAt map[[2]string]int64
 	// guards are the named flags a driver keeps on this history (Guard):
 	// owned by it, they end with it.
 	guards map[string]*atomic.Int32
@@ -169,6 +173,32 @@ func (h *History) OnInvoke(f func(HistoryRecord)) {
 	h.mu.Unlock()
 }
 
+// InvokeGate decides, at an invocation, whether it is recorded now: called
+// under the history's lock with the record and the clock stamp it would
+// take now, and lastOK, the stamp of the latest ok completion of a verb on a
+// volume (as the records carry it), it answers 0 to record it at that very
+// stamp, or a wait. With a wait it may give an observation to append first
+// (why the invocation waits); the wait is spent outside the lock and the
+// gate is asked again. It must not call the history.
+type InvokeGate func(r HistoryRecord, stamp int64, lastOK func(volume, verb string) (int64, bool)) (wait time.Duration, note *HistoryRecord)
+
+// SetInvokeGate sets the history's invocation gate (nil: none). A runner
+// uses it for a product rule judged on the recorded stamps (a start's
+// invocation relative to an earlier completion): the decision is taken on
+// the stamp the invocation record then takes, after whatever the handler
+// did before invoking.
+func (h *History) SetInvokeGate(g InvokeGate) {
+	h.mu.Lock()
+	h.gate = g
+	h.mu.Unlock()
+}
+
+// lastOKLocked is the stamp of the latest ok completion of verb on volume.
+func (h *History) lastOKLocked(volume, verb string) (int64, bool) {
+	t, ok := h.okAt[[2]string{volume, verb}]
+	return t, ok
+}
+
 // OpenHistory creates the history file; an existing file is refused, so a
 // run never appends to another run's history.
 func OpenHistory(path string) (*History, error) {
@@ -215,7 +245,25 @@ func (h *History) Invoke(r HistoryRecord) (uint64, error) {
 	}
 	h.mu.Lock()
 	r.Kind, r.Of, r.Outcome, r.Result = HistoryInvoke, 0, "", nil
-	if err := h.appendLocked(&r); err != nil {
+	stamp := time.Since(h.start).Nanoseconds()
+	for h.gate != nil {
+		wait, note := h.gate(r, stamp, h.lastOKLocked)
+		if wait <= 0 {
+			break
+		}
+		if note != nil {
+			note.Kind, note.Of, note.Outcome = HistoryObserve, 0, ""
+			if err := h.appendLocked(note); err != nil {
+				h.mu.Unlock()
+				return 0, err
+			}
+		}
+		h.mu.Unlock()
+		time.Sleep(wait)
+		h.mu.Lock()
+		stamp = time.Since(h.start).Nanoseconds()
+	}
+	if err := h.appendAtLocked(&r, stamp); err != nil {
 		h.mu.Unlock()
 		return 0, err
 	}
@@ -252,6 +300,12 @@ func (h *History) Complete(of uint64, outcome string, result map[string]any) err
 		return err
 	}
 	delete(h.open, of)
+	if outcome == OutcomeOK && r.Volume != "" {
+		if h.okAt == nil {
+			h.okAt = map[[2]string]int64{}
+		}
+		h.okAt[[2]string{r.Volume, r.Verb}] = r.MonoNs
+	}
 	return nil
 }
 
@@ -299,13 +353,20 @@ func (h *History) Close() error {
 // appendLocked stamps seq and the clock, writes one line and syncs it. Any
 // write or sync failure latches the history broken.
 func (h *History) appendLocked(r *HistoryRecord) error {
+	return h.appendAtLocked(r, time.Since(h.start).Nanoseconds())
+}
+
+// appendAtLocked is appendLocked with the clock stamp read by the caller
+// under the same lock (no record comes between, so the stamps stay in seq
+// order): an invocation is stamped where its gate decided.
+func (h *History) appendAtLocked(r *HistoryRecord, stamp int64) error {
 	if h.broken != nil {
 		return fmt.Errorf("history: failed to record earlier, refusing every later record: %w", h.broken)
 	}
 	if h.f == nil {
 		return errors.New("history: closed")
 	}
-	r.Seq, r.MonoNs = h.next, time.Since(h.start).Nanoseconds()
+	r.Seq, r.MonoNs = h.next, stamp
 	b, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("history: %w", err) // nothing was written; the file is whole

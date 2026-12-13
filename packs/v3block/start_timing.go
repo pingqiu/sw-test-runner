@@ -18,8 +18,9 @@ import (
 // startFacts is the TM row as the runner's guard takes it: the typed
 // actions of its verbs and its two bounds.
 type startFacts struct {
-	after, then       string
-	within, notBefore time.Duration
+	after, then         string // the typed actions
+	afterVerb, thenVerb string // the verbs their records carry (the row's)
+	within, notBefore   time.Duration
 }
 
 // readStartFacts reads the start_after row of a clean move then an attach
@@ -40,7 +41,7 @@ func readStartFacts(b []byte) (startFacts, bool) {
 	}
 	for _, r := range c.StartAfter {
 		if r.After == "move" && r.Then == "attach" && r.Cite != "" && r.Within > 0 && r.NotBefore > r.Within {
-			return startFacts{after: "v3_op_" + r.After, then: "v3_op_" + r.Then,
+			return startFacts{after: "v3_op_" + r.After, then: "v3_op_" + r.Then, afterVerb: r.After, thenVerb: r.Then,
 				within: time.Duration(r.Within * float64(time.Second)), notBefore: time.Duration(r.NotBefore * float64(time.Second))}, true
 		}
 	}
@@ -49,9 +50,11 @@ func readStartFacts(b []byte) (startFacts, bool) {
 
 var genStart, genStartOK = readStartFacts(checksJSON)
 
-// StartTiming is the TM row for the runner's dispatch guard.
-func (m *blockModel) StartTiming() (after, then string, within, notBefore time.Duration, ok bool) {
-	return genStart.after, genStart.then, genStart.within, genStart.notBefore, genStartOK
+// StartRule is the TM row for the runner's start guards: the typed
+// actions (dispatch) and the verbs their records carry (invocation).
+func (m *blockModel) StartRule() (randomrun.StartRule, bool) {
+	return randomrun.StartRule{AfterAction: genStart.after, ThenAction: genStart.then,
+		AfterVerb: genStart.afterVerb, ThenVerb: genStart.thenVerb, Within: genStart.within, NotBefore: genStart.notBefore}, genStartOK
 }
 
 var _ randomrun.StartTimer = (*blockModel)(nil)
