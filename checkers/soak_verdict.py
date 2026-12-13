@@ -1133,7 +1133,49 @@ def judge_rerun(rd, of, verb, vol, req, t, it, outcome, settles, reruns, why):
     return 'fail', 'refused past its own "live until" (%s): a product finding' % note
 
 
-def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
+LOAD_FLOOR = 0.9          # an hour of the load below 90% of its nominal operations is reported slow
+LOAD_HOUR_MIN_S = 600     # a last partial hour shorter than this is reported, never flagged
+
+
+def load_hours(out, rd, mine, load_rate):
+    """The load volume hour by hour, reported and never deciding V2: one at
+    a time, a slow answer holds the next operation, so a slow hour sheds
+    operations instead of overlapping them; each hour (from the load's first
+    invoke) carries its started operations and its longest single wait
+    (invoke to answer; a call never answered waits to the history's end),
+    and with the load's nominal rate (operations a second) its nominal
+    count, its shed (nominal less started) and, below LOAD_FLOOR of nominal,
+    its index in load_volume_slow_hours."""
+    S_ = 1e9
+    done = {of: t for t, of, _, _, _ in rd.v2_completions if of in mine and t is not None}
+    starts = sorted((x[0], seq) for seq, x in mine.items() if x[0] is not None)
+    if not starts or rd.last_ns is None:
+        out['load_volume_hours'] = []
+        return
+    t0 = starts[0][0]
+    n = int((rd.last_ns - t0) // (3600 * S_)) + 1
+    hours = [{'hour': k, 'started': 0, 'longest_wait_s': 0.0} for k in range(n)]
+    for t, seq in starts:
+        h = hours[min(n - 1, int((t - t0) // (3600 * S_)))]
+        h['started'] += 1
+        wait = ((done[seq] if seq in done else rd.last_ns) - t) / S_
+        if wait > h['longest_wait_s']:
+            h['longest_wait_s'] = round(wait, 3)
+            h['longest_wait_answered'] = seq in done
+    if load_rate:
+        slow = []
+        for h in hours:
+            span = min(3600.0, (rd.last_ns - t0) / S_ - 3600.0 * h['hour'])
+            h['nominal'] = int(round(float(load_rate) * span))
+            h['shed'] = max(0, h['nominal'] - h['started'])
+            if span >= LOAD_HOUR_MIN_S and h['started'] < LOAD_FLOOR * h['nominal']:
+                slow.append(h['hour'])
+        out['load_volume_slow_hours'] = slow
+        out['load_volume_floor'] = LOAD_FLOOR
+    out['load_volume_hours'] = hours
+
+
+def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, load_rate=None):
     # Exempt positively: only the session's declared volume (its setup and
     # checkpoints) and the steady load's (its setup, writes and cuts) run
     # without rows. Every other product invoke is the generator's and must
@@ -1365,6 +1407,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None):
         rel = lambda t: None if t is None or rd.first_ns is None else round((t - rd.first_ns) / float(S), 3)
         out['load_volume_ran'] = {'ok_cuts': len(cut_ts), 'last_ok_cut_s': rel(max(cut_ts) if cut_ts else None),
                                   'history_end_s': rel(rd.last_ns)}
+        load_hours(out, rd, mine, load_rate)
         if odd:
             out['row_unknowns'].append('the load volume %s: %d answer(s) other than ok or a declared environmental code, UNKNOWN '
                                        '(the first: %s)' % (load_volume, len(odd), '; '.join(odd[:MAX_NAMED])))
@@ -2330,7 +2373,7 @@ def judge_ck(rd, supplied=None):
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
           expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None,
-          require_daemon_leaf=False, ck_cycle_bound=None, load_volume=None):
+          require_daemon_leaf=False, ck_cycle_bound=None, load_volume=None, load_rate=None):
     if load_volume and load_volume == session_volume:
         raise ValueError('the load volume %s is the session\'s volume' % load_volume)
     reasons = []
@@ -2341,7 +2384,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
     else:
-        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume)
+        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume, load_rate)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
     conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd, require_daemon_leaf=require_daemon_leaf)
@@ -2478,6 +2521,9 @@ def main(argv):
                    help='the session\'s declared volume: its product calls carry no expectation row')
     p.add_argument('--load-volume',
                    help='the steady load\'s declared volume (v3_capacity_load): its product calls carry no expectation row')
+    p.add_argument('--load-rate', type=float,
+                   help='the steady load\'s nominal operations a second (load_rate): V2 reports each hour\'s shed '
+                        'operations and flags an hour below %d%% of nominal (reported, never deciding)' % int(LOAD_FLOOR * 100))
     p.add_argument('--product', help='the product directory RG read (history_check.py --product); default the runner\'s')
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row: RG reported, not deciding, and required to be UNKNOWN for the span alone '
@@ -2496,7 +2542,7 @@ def main(argv):
     try:
         v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
                   a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short,
-                  product=a.product, require_daemon_leaf=a.require_daemon_leaf, load_volume=a.load_volume,
+                  product=a.product, require_daemon_leaf=a.require_daemon_leaf, load_volume=a.load_volume, load_rate=a.load_rate,
                   ck_cycle_bound=None if a.session_cycle_bound is None else (a.session_cycle_bound, a.session_cycle_bound_commit))
     except ValueError as e:
         print('soak verdict: refused: %s' % e, file=sys.stderr)

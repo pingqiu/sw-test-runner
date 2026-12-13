@@ -400,7 +400,7 @@ func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 	}
 	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
 		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`, `--session-volume "{{ session_volume }}"`,
-		`--load-volume "{{ load_volume }}"`} {
+		`--load-volume "{{ load_volume }}"`, `--load-rate "{{ load_rate }}"`} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
 		}
