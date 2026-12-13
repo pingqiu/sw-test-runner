@@ -254,7 +254,7 @@ class StartWritesTheFormat(unittest.TestCase):
         # so its coverage gaps decide the verdict; the rise is not a FAIL).
         v = up(self.new_build_start().lines())
         self.assertNotEqual(v.get('fail_kind'), 'violation', v)
-        self.assertTrue(any('the cluster format level is not recorded, so not placed' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('the cluster format level is not recorded (during start seq' in f for f in v['findings']), v['findings'])
         self.assertFalse(any('turned version' in f for f in v['findings']), v['findings'])
 
     def test_the_soaks_shape_with_no_level_record_is_unknown(self):

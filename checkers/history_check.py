@@ -4375,25 +4375,34 @@ def up(recs):
             rise = '%s: %s rose %d -> %d between observations seq %d and %d' % (vol, vf, va, vb, a['seq'], b['seq'])
             if not okc and unk:
                 unknown.append(Coverage('%s, bracketing only the unknown commit seq %s: not placed' % (rise, ', '.join(map(str, unk))), 'unknown_unobserved'))
-            elif not okc and sts and va == 0 and vb == 1 and not (
-                    new is not None and all(start_build(i, c) == old for v, i, c in starts if v == vol and i['seq'] in sts)) \
-                    and any(c is None or c['outcome'] != 'refused' for v, i, c in starts if v == vol and i['seq'] in sts):
+            elif not okc and sts and va == 0 and vb == 1 and any(
+                    (c is None or c['outcome'] != 'refused') and (new is None or start_build(i, c) != old)
+                    for v, i, c in starts if v == vol and i['seq'] in sts):
                 # HEAD's version is the layout's format version: a HEAD writer,
                 # a holder start included, may raise it 0 -> 1 while the cluster
-                # format level is 1. A start that may have written (not refused)
-                # is needed (a refused one alone FAILS below); so is the level,
-                # from the product reader (format_level_at): 1 or more a note, 0
-                # a FAIL, not shown UNKNOWN.
-                level = PRODUCT.format_level_at(recs, b['seq']) if hasattr(PRODUCT, 'format_level_at') else None
-                if level is None:
-                    unknown.append(Coverage('%s across start seq %s: a start may write %s at its format version (0 -> 1) only at cluster format level 1; '
-                                            'the cluster format level is not recorded, so not placed' % (rise, ', '.join(map(str, sts)), rec), 'unknown_unobserved'))
-                elif level < 1:
-                    f.append('%s across start seq %s at cluster format level %d: a start may raise %s\'s format version only at level 1'
-                             % (rise, ', '.join(map(str, sts)), level, rec))
+                # format level is 1. An eligible writer is one start that was
+                # not refused and is not the old build of an upgrade; the level
+                # is the product reader's (format_level_at) at that start's own
+                # invoke and completion: 1 or more at both a note; 0 at both a
+                # FAIL (a later finalize does not cover it); otherwise (changed
+                # during it, or not shown) UNKNOWN. A bracket with no eligible
+                # writer FAILS below.
+                writers = [(i, c) for v, i, c in starts if v == vol and i['seq'] in sts
+                           and (c is None or c['outcome'] != 'refused') and (new is None or start_build(i, c) != old)]
+                lv = getattr(PRODUCT, 'format_level_at', None)
+                levels = [((lv(recs, i['seq']), lv(recs, c['seq'] if c is not None else b['seq'])) if lv else (None, None)) for i, c in writers]
+                ws = ', '.join(str(i['seq']) for i, _ in writers)
+                if any(a_ is not None and z is not None and a_ >= 1 and z >= 1 for a_, z in levels):
+                    notes.append(Note('%s across start seq %s: a start may write %s at its format version (0 -> 1, cluster format level 1 or more during start seq %s)'
+                                      % (rise, ', '.join(map(str, sts)), rec, ws)))
+                elif all(a_ == 0 and z == 0 for a_, z in levels):
+                    f.append('%s across start seq %s at cluster format level 0 (during start seq %s): a start may raise %s\'s format version only at level 1'
+                             % (rise, ', '.join(map(str, sts)), ws, rec))
                 else:
-                    notes.append(Note('%s across start seq %s: a start may write %s at its format version (0 -> 1, cluster format level %d)'
-                                      % (rise, ', '.join(map(str, sts)), rec, level)))
+                    unknown.append(Coverage('%s across start seq %s: a start may write %s at its format version (0 -> 1) only at cluster format level 1; '
+                                            'the cluster format level is %s (during start seq %s), so not placed'
+                                            % (rise, ', '.join(map(str, sts)), rec,
+                                               'not recorded' if not lv or all(a_ is None and z is None for a_, z in levels) else 'changing', ws), 'unknown_unobserved'))
             elif not okc and sts:
                 f.append('%s across start seq %s with no ok %s of %s between: %s turned version %d at a start'
                          % (rise, ', '.join(map(str, sts)), commit_names, vol, rec, vb))
