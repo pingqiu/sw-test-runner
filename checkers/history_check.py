@@ -3118,7 +3118,7 @@ ENDPOINT_ARGS = ('source', 'target')   # the other volume a restore or a release
 
 def _touched(x):
     got = x.get('args') or {}
-    return {x.get('volume')} | {got.get(k) for k in ENDPOINT_ARGS} - {None, ''}
+    return ({x.get('volume')} | {got.get(k) for k in ENDPOINT_ARGS}) - {None, ''}   # empty: unattributed, kept in the window
 
 
 def after_store_fault(recs):
