@@ -83,7 +83,7 @@ func TestAStartAfterACleanMoveNeverLandsInTheForbiddenInterval(t *testing.T) {
 	for _, recover := range []time.Duration{5 * time.Second, 40 * time.Second, 50 * time.Second, 80 * time.Second} {
 		x := &startRunner{clock: time.Unix(1000, 0), recover: recover}
 		r := x.runner(startDriver{})
-		actx, _ := rerunHistory(t)
+		actx, p := rerunHistory(t)
 		fr := newFaultRun(r, []FaultEvent{{AfterOp: 1, Action: FaultKill, Process: "p1"}, {AfterOp: 1, Action: FaultRestart, Process: "p1"}}, nil,
 			map[string]any{"fault_restart_within": 20}, nil)
 		ctx := context.Background()
@@ -115,5 +115,74 @@ func TestAStartAfterACleanMoveNeverLandsInTheForbiddenInterval(t *testing.T) {
 		if recover < 30*time.Second && gap > 30*time.Second {
 			t.Fatalf("recover %v: the start waited (%v) though it could go within 30 s", recover, gap)
 		}
+		// A held start is recorded (start_wait) before its gen_step, with
+		// the time it waited; a start let go at once has no such record.
+		_, recs := inOpShape(t, p)
+		var waits []tr.HistoryRecord
+		step := -1
+		for i, r := range recs {
+			if r.Verb == VerbStartWait {
+				waits = append(waits, r)
+				if step >= 0 {
+					t.Fatalf("recover %v: start_wait after the start's gen_step", recover)
+				}
+			}
+			if r.Verb == "gen_step" && r.Result["opno"] == float64(2) {
+				step = i
+			}
+		}
+		held := recover > 29*time.Second && recover < 66*time.Second
+		if held != (len(waits) == 1) || len(waits) > 1 {
+			t.Fatalf("recover %v: %d start_wait records, held %v", recover, len(waits), held)
+		}
+		if held {
+			w := waits[0]
+			if w.Volume != "v1" || w.Client != "gen" || w.Result["waited_seconds"] != (66*time.Second-recover).Seconds() || w.Result["opno"] != float64(2) {
+				t.Fatalf("recover %v: start_wait %+v", recover, w)
+			}
+		}
+	}
+}
+
+// The guard's margin, on each side: a start 29.5 s after the move is held
+// (its gen_step and invocation records come just after the guard reads the
+// clock), to 66 s; one at 29 s goes at once; one at 65.5 s is held to 66 s;
+// one at 66 s goes. Only the next start after a move is guarded, and a move
+// answered other than ok starts no rule.
+func TestTheStartGuardsMarginAndScope(t *testing.T) {
+	for _, c := range []struct {
+		elapsed, want time.Duration
+	}{{29 * time.Second, 29 * time.Second}, {29500 * time.Millisecond, 66 * time.Second}, {65500 * time.Millisecond, 66 * time.Second}, {66 * time.Second, 66 * time.Second}} {
+		clock := time.Unix(1000, 0)
+		g := newStartGuard(startDriver{}, func() time.Time { return clock }, func(_ context.Context, d time.Duration) error { clock = clock.Add(d); return nil })
+		actx, _ := rerunHistory(t)
+		t0 := clock
+		g.learnt(Op{Action: "move", Volume: "v1"}, tr.OutcomeOK)
+		clock = clock.Add(c.elapsed)
+		start := Op{No: 2, Action: "attach", Volume: "v1"}
+		if err := g.before(context.Background(), actx, start); err != nil {
+			t.Fatal(err)
+		}
+		if got := clock.Sub(t0); got != c.want {
+			t.Errorf("start %v after the move dispatched at %v, want %v", c.elapsed, got, c.want)
+		}
+		// The rule is spent: a second attach of v1 is not held.
+		clock = t0.Add(40 * time.Second)
+		if err := g.before(context.Background(), actx, start); err != nil || clock.Sub(t0) != 40*time.Second {
+			t.Errorf("a second start after one move was held: %v %v", clock.Sub(t0), err)
+		}
+		actx.History.Close()
+	}
+	clock := time.Unix(1000, 0)
+	g := newStartGuard(startDriver{}, func() time.Time { return clock }, func(_ context.Context, d time.Duration) error { clock = clock.Add(d); return nil })
+	actx, _ := rerunHistory(t)
+	defer actx.History.Close()
+	g.learnt(Op{Action: "move", Volume: "v1"}, tr.OutcomeUnknown)
+	clock = clock.Add(40 * time.Second)
+	if err := g.before(context.Background(), actx, Op{Action: "attach", Volume: "v1"}); err != nil || clock.Sub(time.Unix(1000, 0)) != 40*time.Second {
+		t.Errorf("a move answered unknown held the start: %v", err)
+	}
+	if newStartGuard(toyDriver{}, time.Now, nil) != nil {
+		t.Error("a driver with no rule has a guard")
 	}
 }
