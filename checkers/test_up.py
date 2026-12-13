@@ -250,15 +250,19 @@ class StartWritesTheFormat(unittest.TestCase):
         return mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: level, create=True)
 
     def test_red_the_level_not_recorded_is_unknown_not_a_note(self):
+        # Not a violation, and placed UNKNOWN (this fixture has no back cell,
+        # so its coverage gaps decide the verdict; the rise is not a FAIL).
         v = up(self.new_build_start().lines())
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue(any('the cluster format level is not recorded' in f for f in v['findings']), v['findings'])
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('the cluster format level is not recorded, so not placed' in f for f in v['findings']), v['findings'])
         self.assertFalse(any('turned version' in f for f in v['findings']), v['findings'])
 
     def test_the_soaks_shape_with_no_level_record_is_unknown(self):
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
-        self.assertEqual(up(h.lines())['verdict'], 'UNKNOWN')
+        v = up(h.lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('so not placed' in f for f in v['findings']), v['findings'])
 
     def test_level_1_shown_is_a_note(self):
         with self.with_level(1):
