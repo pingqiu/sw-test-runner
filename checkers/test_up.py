@@ -499,7 +499,13 @@ class StartWritesTheFormat(unittest.TestCase):
         # completion missing, the closing observation does not stand in.
         h = self.recorded_levels(1)
         inv = [r for r in h.recs if r['kind'] == 'invoke' and r.get('verb') == 'attach'][-1]['seq']
-        h.recs = [r for r in h.recs if r.get('of') != inv]
+        keep = [r for r in h.recs if r.get('of') != inv]
+        new = {r['seq']: n + 1 for n, r in enumerate(keep)}
+        for r in keep:
+            r['seq'] = new[r['seq']]
+            if 'of' in r:
+                r['of'] = new[r['of']]
+        h.recs = keep
         v = up(h.lines())
         self.assertFalse(any('a HEAD writer may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
         self.assertNotEqual(v.get('fail_kind'), 'violation', v)

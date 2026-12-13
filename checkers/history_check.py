@@ -5336,7 +5336,7 @@ def up(recs):
                     unknown.append(Coverage('%s across %s: the only %s writer that may have written it (%s) is of a build that is not known, so not placed'
                                             % (rise, across, rec, ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in cands)), 'unknown_unobserved'))
                     continue
-                levels = [((lv(recs, i['seq']), lv(recs, c['seq'] if c is not None else b['seq'])) if lv else (None, None)) for _, i, c, _ in writers]
+                levels = [((lv(recs, i['seq']), lv(recs, c['seq']) if c is not None else None) if lv else (None, None)) for _, i, c, _ in writers]   # a writer with no completion has no second stamp: never a note or a level-0 FAIL
                 ws = ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in writers)
                 if any(a_ is not None and z is not None and a_ >= 1 and z >= 1 for a_, z in levels):
                     notes.append(Note('%s across %s: a %s writer may write %s at its format version (0 -> 1, cluster format level 1 or more during %s)'
