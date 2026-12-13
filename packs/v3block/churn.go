@@ -435,6 +435,13 @@ func (l *loadRun) openLoop(ctx, octx context.Context, cfg churnConfig, window ti
 				l.shed.Add(1)
 				continue
 			}
+			// Look again once the slot is seen free: an operation cancels
+			// ctx before its deferred decrement frees the slot, so a slot
+			// freed by the operation that ended the window is seen with ctx
+			// already cancelled here.
+			if ctx.Err() != nil || l.failed() {
+				return
+			}
 			inflight.Add(1)
 			wg.Add(1)
 			op := next()
