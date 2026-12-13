@@ -186,3 +186,68 @@ func TestTheStartGuardsMarginAndScope(t *testing.T) {
 		t.Error("a driver with no rule has a guard")
 	}
 }
+
+// fastStartDriver states the start rule scaled down (within 1.3 s, not
+// before 2.6 s) so a control can run it on the real history clock.
+type fastStartDriver struct{ toyDriver }
+
+func (fastStartDriver) StartTiming() (after, then string, within, notBefore time.Duration, ok bool) {
+	return "move", "attach", 1300 * time.Millisecond, 2600 * time.Millisecond, true
+}
+
+// The rule is judged on the recorded stamps: the move's completion record
+// and the start's invocation record. A handler may spend time after the
+// runner let the start go and before it records the invocation (the
+// declared executor's watcher check runs before History.Invoke and can take
+// up to 20 s with a watched abandoned child). Here the attach handler
+// spends 1.5 s there, on the real clock, with the rule scaled to 1.3 s /
+// 2.6 s: let go at once after the move, its invocation would be stamped
+// 1.5 s after the move's completion, inside the forbidden interval. The
+// recorded gap must be within 1.3 s or not before 2.6 s.
+func TestAStartIsGatedAtItsRecordedInvocation(t *testing.T) {
+	const preInvoke = 1500 * time.Millisecond
+	rec := func(verb string, delay time.Duration) tr.ActionHandlerFunc {
+		return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			time.Sleep(delay) // the handler's own checks before its invocation record
+			seq, err := actx.History.Invoke(tr.HistoryRecord{Op: "T." + verb, Verb: verb, Volume: act.Params["volume"]})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]string{"value": tr.OutcomeOK}, actx.History.Complete(seq, tr.OutcomeOK, nil)
+		}
+	}
+	r := Runner{Name: "t", Node: "n", Driver: fastStartDriver{}, Handlers: map[string]tr.ActionHandlerFunc{
+		"move": rec("move", 0), "attach": rec("attach", preInvoke),
+		"observe": func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: VerbObserve, Volume: act.Params["volume"]})
+		},
+	}}
+	actx, p := rerunHistory(t)
+	fr := newFaultRun(r, nil, nil, map[string]any{}, nil)
+	ctx := context.Background()
+	if got, err := fr.stepOp(ctx, actx, r, Op{No: 1, Action: "move", Volume: "v1", Params: map[string]string{"volume": "v1"}}); err != nil || got != tr.OutcomeOK {
+		t.Fatalf("move %q %v", got, err)
+	}
+	if got, err := fr.stepOp(ctx, actx, r, Op{No: 2, Action: "attach", Volume: "v1", Params: map[string]string{"volume": "v1"}, Forced: "move-start"}); err != nil || got != tr.OutcomeOK {
+		t.Fatalf("attach %q %v", got, err)
+	}
+	actx.History.Close()
+	_, recs := inOpShape(t, p)
+	var moved, invoked int64 = -1, -1
+	for _, r := range recs {
+		switch {
+		case r.Kind == tr.HistoryComplete && r.Verb == "move" && r.Outcome == tr.OutcomeOK:
+			moved = r.MonoNs
+		case r.Kind == tr.HistoryInvoke && r.Verb == "attach" && invoked < 0:
+			invoked = r.MonoNs
+		}
+	}
+	if moved < 0 || invoked < 0 {
+		t.Fatalf("no move completion (%d) or attach invocation (%d) recorded", moved, invoked)
+	}
+	gap := time.Duration(invoked - moved)
+	t.Logf("recorded gap from the move's completion to the start's invocation: %v", gap)
+	if gap > 1300*time.Millisecond && gap < 2600*time.Millisecond {
+		t.Fatalf("the start's invocation is recorded %v after the move's completion, inside (1.3 s, 2.6 s)", gap)
+	}
+}
