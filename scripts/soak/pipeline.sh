@@ -77,7 +77,7 @@ git -C "$TREE" archive HEAD | tar -xf - -C "$st/tree" && echo "$RUNNER" > "$st/t
 tar -czf "$st/runner.tgz" -C "$st/tree" . && (cd "$st" && sha256sum swblock runner.tgz > staged.sha256)
 say "staged runner $RUNNER product $PRODUCT ($(cut -c1-12 "$st/staged.sha256" | tr '\n' ' '))"
 for i in 1 2 3 4 5 6 7 8 9 10; do on 30 true 2>/dev/null && break; sleep 30; done
-on 30 "mkdir -p soak-in" && put "$st/swblock" "$st/runner.tgz" "$O/env.txt" "$HERE"/box/*.sh "$BOX:soak-in/" || { say "copy FAILED"; exit 1; }
+on 30 "mkdir -p soak-in" && put "$st/swblock" "$st/runner.tgz" "$O/env.txt" "$st"/tree/scripts/soak/box/*.sh "$BOX:soak-in/" || { say "copy FAILED"; exit 1; }
 on 3600 "sudo bash soak-in/prep.sh $R $PRODUCT \$HOME/soak-in $DISK" > "$O/prep.out" 2>&1
 grep -q PREP-OK "$O/prep.out" || { say "prep FAILED: $(grep MISS "$O/prep.out" | head -1)"; exit 1; }
 on 60 "sudo mkdir -p $S && sudo cp soak-in/*.sh soak-in/env.txt $S/" || exit 1
