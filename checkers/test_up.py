@@ -26,7 +26,7 @@ NEW = '39bcac400827d471c3c9ed1bcea354340675e04a'
 NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary '
          '(version %d; this binary reads only the v1.0 format)')
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
-       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean', 'stop': 'HolderInterface.Stop'}
+       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean', 'stop': 'HolderInterface.Stop', 'read': 'HolderInterface.Read'}
 
 
 class H:
@@ -349,12 +349,27 @@ class StartWritesTheFormat(unittest.TestCase):
         self.assertTrue(any('the cluster format level is not recorded (during move seq' in f for f in v['findings']), v['findings'])
 
     def test_red_any_operation_whose_answer_shows_head_gen_advanced_is_a_writer(self):
+        # A verb the product declares a writer of the record (here stop, by
+        # patching the declaration) whose answer shows the gen advanced.
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0)
         h.op('stop', 'v1', result={'head_gen': '3'}).obs('v1', 3, 1)
-        with self.with_level(1):
+        with self.with_level(1), mock.patch.object(hc.PRODUCT, 'RECORD_WRITER_VERBS', ('move', 'stop')):
             v = up(h.lines())
         self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f and 'stop seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_returned_gen_alone_is_no_evidence_of_a_write(self):
+        # An old CLI move answers gen 4, then a new CLI read echoes gen 4: the
+        # read wrote nothing, so the only writer is the old move: a FAIL.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', OLD)
+        h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1}, result={'head_gen': '4', 'new_epoch': '2', 'exit': 0})
+        h.install('sw-block', NEW).op('read', 'v1', {'lba': 0}, result={'head_gen': '4'}).obs('v1', 4, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
 
     def test_a_move_whose_head_gen_did_not_advance_is_no_writer(self):
         with self.with_level(1):
