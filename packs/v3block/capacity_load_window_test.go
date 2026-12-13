@@ -39,6 +39,7 @@ type fwFake struct {
 	faultKey    string // the pause's fault_key ("": fwFaultKey)
 	faultVols   string // the volumes its apply names ("": none)
 	noLSN       bool   // an ok write records no typed LSN
+	lsnValue    any    // an ok write's lsn_after as this value (nil: 10 * n)
 
 	mu       sync.Mutex
 	calls    map[string]int
@@ -145,6 +146,9 @@ func (f *fwFake) handler(name string) tr.ActionHandlerFunc {
 			time.Sleep(time.Millisecond)
 			if verb == "write" && !f.noLSN {
 				res["lsn_after"] = 10 * n // the durable LSN read after an ok write
+				if f.lsnValue != nil {
+					res["lsn_after"] = f.lsnValue
+				}
 			}
 		}
 		if err := h.Complete(seq, outcome, res); err != nil {
@@ -687,15 +691,21 @@ func TestCapacityLoadCutResolutionMarksAnUnreadWriteLSNUnproven(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		noLSN    bool
+		lsn      any
 		over     map[string]string
 		unproven bool
 	}{
-		{"writes without an LSN", true, map[string]string{"cut_every": "2"}, true},
-		{"writes with an LSN", false, map[string]string{"cut_every": "2"}, false},
-		{"no write before the cut", false, map[string]string{"cut_first": "true"}, false},
+		{"writes without an LSN", true, nil, map[string]string{"cut_every": "2"}, true},
+		{"an LSN written 20.0", false, json.Number("20.0"), map[string]string{"cut_every": "2"}, true},
+		{"a negative LSN", false, json.Number("-1"), map[string]string{"cut_every": "2"}, true},
+		{"a fractional LSN", false, json.Number("20.5"), map[string]string{"cut_every": "2"}, true},
+		{"an LSN as a string", false, "20", map[string]string{"cut_every": "2"}, true},
+		{"an LSN as a bool", false, true, map[string]string{"cut_every": "2"}, true},
+		{"writes with an LSN", false, nil, map[string]string{"cut_every": "2"}, false},
+		{"no write before the cut", false, nil, map[string]string{"cut_first": "true"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fwFake{unknownVerb: "cut", unknownAt: 1, window: 300 * time.Millisecond, read: "new", noLSN: tc.noLSN}
+			f := &fwFake{unknownVerb: "cut", unknownAt: 1, window: 300 * time.Millisecond, read: "new", noLSN: tc.noLSN, lsnValue: tc.lsn}
 			_, p := fwRun(t, f, tc.over)
 			m := fwMark(t, p)
 			if m.resolve < 0 {
