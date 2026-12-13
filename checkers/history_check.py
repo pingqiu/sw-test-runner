@@ -3105,15 +3105,19 @@ def _settle(recs, ops_, inv, comp):
 
 
 def _call_matches(x, call):
-    """Whether invocation x is the expected call (verb, volume, {arg: value})."""
+    """Whether invocation x is the expected call (verb, volume, {arg: value}).
+    The call's volume is one x touches: its own, or a restore's source (a
+    restore is recorded on its target, the follow-up names its subject)."""
     verb, vol, args = call
     got = x.get('args') or {}
-    return x['verb'] == verb and (x.get('volume') or '') == vol and all(k in got and str(got[k]) == v for k, v in args.items())
+    return x['verb'] == verb and vol in ((x.get('volume') or ''), got.get('source')) and all(k in got and str(got[k]) == v for k, v in args.items())
 
 
 def after_store_fault(recs):
-    """C6's rule after a store fault: (failures, notes). The requests on
-    the record's volume (its subject: every follow-up names it) between a
+    """C6's rule after a store fault: (failures, notes). The requests that
+    touch the record's volumes (its subject and every volume its follow-ups
+    name, a restore's target included; a request touches its volume and a
+    restore's source) between a
     store_pause record and the run's next step (gen_step, gen_sweep or the
     end) must each answer ok, and there must be at least one; a request on
     another volume there is another writer's (a session's checkpoint, a
@@ -3133,12 +3137,21 @@ def after_store_fault(recs):
             continue
         ran = []
         subject = r.get('volume')
+        subjects = {subject}
+        if hasattr(PRODUCT, 'followup_calls'):
+            for fu in (r.get('result') or {}).get('followups') or []:
+                subjects.add(fu.get('volume') or subject)
+                for c in PRODUCT.followup_calls(fu) or []:
+                    subjects.add(c[1] or subject)
+        subjects.discard('')
+        subjects.discard(None)
         for x in recs[i + 1:]:
             if x['kind'] == 'observe' and x.get('verb') in ('gen_step', 'gen_sweep'):
                 break
             if x['kind'] != 'invoke' or x['verb'] in FAULT_VERBS or x['verb'] in RUNNER_VERBS:
                 continue
-            if subject and x.get('volume') and x['volume'] != subject:
+            touched = {x.get('volume'), (x.get('args') or {}).get('source')} - {None, ''}
+            if subject and touched and not touched & subjects:
                 continue   # another writer's request on another volume (a session's checkpoint, a steady load): not on the fault's subject
             ran.append(x)
             c = comp.get(x['seq'])
