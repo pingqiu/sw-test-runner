@@ -40,8 +40,11 @@ class Release(unittest.TestCase):
             with open(os.path.join(b, n), 'w', newline='\n') as f:
                 f.write('#!/bin/bash\n' + body)
             os.chmod(os.path.join(b, n), 0o755)
-        env = dict(os.environ, PATH=rel(b) + ':' + os.environ.get('PATH', ''), RELEASE_MOUNTS=rel(mounts))
-        r = subprocess.run(['bash', 'box/release.sh', soak, tag], cwd=HERE, env=env, capture_output=True, text=True, timeout=60)
+        # env (the POSIX one) sets PATH in the shell's own form, so bash and the
+        # stand-ins resolve inside it (never a bash.exe found by Windows).
+        r = subprocess.run(['env', 'PATH=%s:/usr/bin:/bin' % rel(b), 'RELEASE_MOUNTS=' + rel(mounts), 'bash', 'box/release.sh', soak, tag],
+                           cwd=HERE, capture_output=True, text=True, timeout=60)
+        self.assertNotIn('WSL', r.stderr)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
         return r, [c for c in calls if not c.startswith('nvme list-subsys')]
 
