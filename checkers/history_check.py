@@ -7432,6 +7432,171 @@ def mark(v):
     return v
 
 
+# The 1 h smoke row (--rg-short here and in soak_verdict.py; soak-24h.yaml
+# rg_short): RG judges a series only with RG_MIN_POINTS points over
+# RG_MIN_SPAN_H hours after its RG_WARMUP_H warm-up, so a run shorter than
+# both can never PASS RG. On that row RG still runs and its answer must be
+# UNKNOWN for the span alone (rg_span_only, the one definition both steps
+# use). Refused on a window, or a recorded run, RG can judge.
+RG_SHORT_LINE = 'RG: not judgeable at 1 h (by design; judged in soak 4)'
+RG_SHORT_MAX_WINDOW_S = (RG_WARMUP_H + RG_MIN_SPAN_H) * 3600
+RG_SHORT_COVERAGE = re.compile(r'^no (\S+) series with enough samples to judge: RG never PASSes on too few samples$')
+RG_SHORT_NOTE = re.compile(r'^(\S+) (.+): (\d+) sample\(s\) over ([0-9.]+) h after its [0-9.]+ h warm-up: '
+                           r'fewer than RG judges \(\d+ over [0-9.]+ h\): not judged$')
+
+
+def _rg_unread_counts(node):
+    """Every 'unread' count in RG's unread report (nested dicts)."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == 'unread' and isinstance(v, (int, float)) and not isinstance(v, bool):
+                yield v
+            else:
+                yield from _rg_unread_counts(v)
+
+
+def rg_run_series(lines):
+    """The series RG owes for this run, from the same source RG reads: the
+    product reader's RESOURCE_SAMPLE_VERB records and RESOURCE_SERIES, each
+    series one (name, owner) with _rg_owner, a numeric value making a
+    point. lines: the history's lines (the product loaded). Returns (series
+    names in the reader's order, the set of (name, owner) the run's samples
+    hold, the run's recorded extent in seconds: the largest of the
+    history's first to last record, each sampler window (the reader's
+    RESOURCE_START_VERB to RESOURCE_END_VERB, or to the history's last
+    record when it never ended) and the first to last sample, on the
+    history's clock)."""
+    prod = PRODUCT
+    names = tuple(sp[2] for sp in prod.RESOURCE_SERIES)
+    sverb, everb = getattr(prod, 'RESOURCE_START_VERB', None), getattr(prod, 'RESOURCE_END_VERB', None)
+    series, lo, hi, first, last, starts, ends = set(), None, None, None, None, [], []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        t = r.get('mono_ns')
+        if not isinstance(t, int) or isinstance(t, bool):
+            t = None
+        if t is not None:
+            first = t if first is None else min(first, t)
+            last = t if last is None else max(last, t)
+        if r.get('kind') != 'observe':
+            continue
+        if t is not None and sverb and r.get('verb') == sverb:
+            starts.append(t)
+        if t is not None and everb and r.get('verb') == everb:
+            ends.append(t)
+        if r.get('verb') != prod.RESOURCE_SAMPLE_VERB:
+            continue
+        if t is not None:
+            lo = t if lo is None else min(lo, t)
+            hi = t if hi is None else max(hi, t)
+        res = r.get('result') or {}
+        for kind, owner_f, name, field, _, _, _ in prod.RESOURCE_SERIES:
+            v = res.get(field)
+            if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
+                series.add((name, str(_rg_owner(res, owner_f))))
+    spans = [0.0]
+    if lo is not None:
+        spans.append((hi - lo) / 1e9)
+    if first is not None:
+        spans.append((last - first) / 1e9)
+    for st in starts:
+        after = [e for e in ends if e >= st]
+        spans.append(((min(after) if after else last) - st) / 1e9)
+    return names, series, max(spans)
+
+
+def rg_short_refusal(window_s, span_s):
+    """Why the 1 h row's switch is refused, or None: the declared window, or
+    the run's recorded extent, is long enough for RG to judge."""
+    if window_s >= RG_SHORT_MAX_WINDOW_S:
+        return ('rg_short: the window (%g s) is long enough for RG to judge (%g s): RG stays deciding'
+                % (window_s, RG_SHORT_MAX_WINDOW_S))
+    if span_s >= RG_SHORT_MAX_WINDOW_S:
+        return ('rg_short: the run\'s samples span %g s, long enough for RG to judge (%g s), whatever the '
+                'window given (%g s): RG stays deciding' % (span_s, RG_SHORT_MAX_WINDOW_S, window_s))
+    return None
+
+
+def rg_span_only(v, names, series):
+    """The 1 h row's RG predicate, UNKNOWN for the span alone: (accepted,
+    [why not]). v: RG's verdict (checks.json's RG); names, series: what the
+    run owes (rg_run_series). Accepted only when RG answered UNKNOWN, not
+    blocked, every coverage finding is a series name's 'no ... series with
+    enough samples' and each name has at least one series, every
+    not-judged series' note gives a span below RG_MIN_SPAN_H, nothing is
+    capped or uncovered and no value went unread."""
+    if not isinstance(v, dict):
+        return False, ['RG did not run: no RG verdict in the checkers\' output']
+    why = []
+    if v.get('blocked'):
+        why.append('RG blocked (%s)' % v['blocked'])
+    if v.get('verdict') != 'UNKNOWN':
+        why.append('RG answered %s, not UNKNOWN' % v.get('verdict'))
+    findings = [str(x) for x in (v.get('findings') or [])]
+    kinds = v.get('kinds') or []
+    cov = v.get('coverage') if isinstance(v.get('coverage'), dict) else {}
+    if not series:
+        why.append('the run holds no RG series: its samples carry no value RG reads')
+    named = set()
+    for i, x in enumerate(findings):
+        kind = kinds[i] if i < len(kinds) else 'coverage'
+        if kind == 'note':
+            continue
+        m = RG_SHORT_COVERAGE.match(x)
+        if m and kind == 'coverage':
+            named.add(m.group(1))
+        else:
+            why.append('RG %s finding other than the span: %s' % (kind, x[:160]))
+    owed = {}
+    for n, o in series:
+        owed[n] = owed.get(n, 0) + 1
+    for n in names:
+        c = cov.get(n)
+        if not isinstance(c, dict):
+            why.append('RG reports no %s coverage: the run owes %d %s series' % (n, owed.get(n, 0), n))
+            continue
+        if c.get('judged'):
+            why.append('RG judged %d %s series' % (c['judged'], n))
+        if not owed.get(n):
+            why.append('the run holds no %s series: missing coverage, not a short span' % n)
+        if c.get('not_judged') != owed.get(n, 0):
+            why.append('RG counts %s %s series not judged, the run holds %d' % (c.get('not_judged'), n, owed.get(n, 0)))
+        if n not in named:
+            why.append('RG gives no span finding for %s' % n)
+    noted = []
+    for x in findings:
+        m = RG_SHORT_NOTE.match(x)
+        if not m:
+            continue
+        noted.append((m.group(1), m.group(2)))
+        if float(m.group(4)) >= RG_MIN_SPAN_H:
+            why.append('RG series %s %s not judged with a span of %s h, not below %g h: short on points, not on span'
+                       % (m.group(1), m.group(2), m.group(4), RG_MIN_SPAN_H))
+    dup = sorted({k for k in noted if noted.count(k) > 1})
+    if dup:
+        why.append('RG notes a series more than once: %s' % ', '.join('%s %s' % k for k in dup[:5]))
+    missing = sorted(set(series) - set(noted))
+    if missing:
+        why.append('RG gives no span note for the run\'s series %s' % ', '.join('%s %s' % k for k in missing[:5]))
+    extra = sorted(set(noted) - set(series))
+    if extra:
+        why.append('RG notes series the run does not hold: %s' % ', '.join('%s %s' % k for k in extra[:5]))
+    for key in ('capped', 'uncovered'):
+        if cov.get(key):
+            why.append('RG %s: %s' % (key, '; '.join(str(x) for x in cov[key])[:200]))
+    unread = sum(_rg_unread_counts(cov.get('unread')))
+    if unread:
+        why.append('RG reports %d unread value(s)' % unread)
+    return not why, why
+
+
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('history')
@@ -7459,7 +7624,15 @@ def main(argv):
                    help="RG's conservation rule: a directory of the holders' logs (every *.log below it), read for the "
                         'cut-phase lines of a volume whose maintenance pass is off; without it such a volume is not '
                         'judged (UNKNOWN)')
+    p.add_argument('--rg-short', action='store_true',
+                   help='the 1 h smoke row (soak_verdict.py --rg-short): an RG that is UNKNOWN for the span alone '
+                        '(rg_span_only) does not fail the run and its line says so; any other RG answer fails it, '
+                        'PASS and a blocked RG included; needs --window and RG in --checkers, and is refused on a '
+                        'window, or a recorded run, RG can judge')
+    p.add_argument('--window', type=float, help='with --rg-short: the declared window, seconds (soak_verdict.py --window)')
     a = p.parse_args(argv)
+    if a.rg_short and a.window is None:
+        p.error('--rg-short needs --window (the declared window, seconds)')
     load_product(a.product)
     global HOLDER_LOGS
     if a.holder_logs:
@@ -7490,7 +7663,18 @@ def main(argv):
                     'name the gating set with --checkers' % name)
         not_applicable[name] = why.strip()
     with open(a.history, encoding='utf-8') as fh:
-        result = check(fh.read().splitlines())
+        lines = fh.read().splitlines()
+    rg_short = None
+    if a.rg_short:
+        rg_names, rg_series, rg_span = rg_run_series(lines)
+        refused = rg_short_refusal(a.window, rg_span)
+        if 'RG' not in required:
+            # The row's switch judges RG: RG must decide the run.
+            refused = 'rg_short: RG is not in the deciding set (--checkers %s): the 1 h row judges RG' % ','.join(required)
+        if refused:
+            print('history check: refused: %s' % refused, file=sys.stderr)
+            return 2
+    result = check(lines)
     # r2.527: --only marks which checkers GATE the run; it never drops a
     # result. Every checker runs and is written and printed; a violation in a
     # non-gating checker prints "FAIL (non-gating)" and fails the run unless
@@ -7502,6 +7686,11 @@ def main(argv):
                                and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
     for name, why in blocked.items():
         result[name] = dict(result[name], blocked=why)
+    if a.rg_short:
+        # (accepted, why not): the predicate soak_verdict.py's row uses, on
+        # RG's verdict as written (a blocked RG carries 'blocked', which the
+        # predicate rejects). The step passes on RG only when it accepts.
+        rg_short = rg_span_only(result.get('RG'), rg_names, rg_series)
     # Never PASS: the verdict written is NOT_APPLICABLE, the checker's own
     # beside it, so no reader takes a precondition not held for a PASS.
     for name, why in not_applicable.items():
@@ -7524,6 +7713,8 @@ def main(argv):
             print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
             continue
         shown = v['verdict'] + (' (coverage)' if v.get('fail_kind') == 'coverage' else '')
+        if name == 'RG' and rg_short and rg_short[0]:
+            shown += ' (the 1 h row: not judgeable at 1 h)'
         unnamed = ' (not named)' if name in NAMED_ONLY else (' (non-gating)' if a.only else ' (not required)')
         print('%s %s%s%s' % (name, shown, '' if name in required else unnamed,
                              (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
@@ -7534,7 +7725,15 @@ def main(argv):
         print(line)
         print(line, file=sys.stderr)
     failed = ['%s %s' % (name, result[name]['verdict']) for name in required
-              if name not in blocked and result[name]['verdict'] != 'PASS']
+              if name not in blocked and result[name]['verdict'] != 'PASS' and not (name == 'RG' and rg_short)]
+    if rg_short and rg_short[0]:
+        print(RG_SHORT_LINE)
+    elif rg_short:
+        # Every answer the predicate rejects fails the row: PASS and a
+        # blocked RG included.
+        failed.insert(0, 'RG %s (the 1 h row: not UNKNOWN for the span alone)'
+                      % ('BLOCKED' if 'RG' in blocked else result['RG']['verdict']))
+        print('RG on the 1 h row: not UNKNOWN for the span alone: ' + '; '.join(rg_short[1][:5]), file=sys.stderr)
     failed += ['%s FAIL (non-gating): a violation' % name for name in unlisted_violations]
     if failed:
         # On stderr too: a caller that shows only stderr (a scenario's exec

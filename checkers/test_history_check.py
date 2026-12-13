@@ -3714,6 +3714,146 @@ class MainOnly(unittest.TestCase):
                 self.run_main(self.recs([cut_obs(12, 7)]), '--only')
 
 
+def rg_1h_history(unread_listing=False, end_s=3701):
+    """A 1 h run's resource samples (the product reader's shape): one holder
+    lifetime and volume v01 sampled every minute, so every RG series is
+    short on span after its warm-up and RG answers UNKNOWN for that alone.
+    unread_listing: every third volume sample's listing unread (no window
+    declared), a finding other than the span. end_s: the end record's time
+    on the history's clock, seconds after the sampler's start."""
+    recs, base, sec = [], 100 * 10 ** 9, 10 ** 9
+
+    def add(r, t):
+        recs.append(dict(r, seq=len(recs) + 1, mono_ns=base + int(t * sec)))
+    add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start',
+         'result': {'interval_seconds': 60, 'start_token': 't1'}}, 0)
+    for i in range(61):
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+             'result': {'kind': 'holder', 'state': 'active', 'holder': 'blockvolume-h1', 'server': 'h1', 'pid': 11,
+                        'start': '22', 'volume': 'v01', 'rss_bytes': 50 << 20, 'heap_inuse_bytes': 10 << 20, 'fds': 20,
+                        'threads': 12, 'wal_retained_lsns': 5, 'store_allocated_bytes': 4096,
+                        'store_apparent_bytes': 4096, 'store_block_bytes': 4096, 'tick': i + 1}}, i * 60)
+        vol = {'kind': 'volume', 'state': 'active', 'volume': 'v01', 'objects': 100, 'tick': i + 1}
+        if unread_listing and i % 3 == 0:
+            vol = {'kind': 'volume', 'state': 'unread', 'volume': 'v01', 'tick': i + 1}
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01', 'result': vol}, i * 60 + 0.1)
+    add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end',
+         'result': {'stopped_by': 'until', 'samples': 122, 'start_token': 't1'}}, 3700)
+    add({'kind': 'end', 'result': {'open_invocations': 0}}, end_s)
+    return recs
+
+
+class MainRgShort(unittest.TestCase):
+    """The 1 h smoke row (soak-24h.yaml rg_short): --rg-short with the
+    declared --window. An RG that is UNKNOWN for the span alone (the same
+    predicate soak_verdict.py's row uses) does not fail the run, and its
+    line says so; any other RG finding still fails it; the switch is refused
+    on a window, or a recorded run, long enough for RG to judge."""
+
+    def run_main(self, recs, *flags):
+        with tempfile.TemporaryDirectory() as d:
+            hist, out = Path(d) / 'h.jsonl', Path(d) / 'v.json'
+            hist.write_text('\n'.join(json.dumps(r) for r in recs) + '\n', encoding='utf-8')
+            err, std = io.StringIO(), io.StringIO()
+            with mock.patch('sys.stdout', std), mock.patch('sys.stderr', err):
+                try:
+                    code = hc.main([str(hist), '--json', str(out), '--checkers', 'RG'] + list(flags))
+                except SystemExit as e:
+                    code = e.code
+            self.stdout = std.getvalue()
+            v = json.loads(out.read_text(encoding='utf-8')) if out.exists() else None
+            return code, v, err.getvalue()
+
+    def rg_line(self):
+        return [l for l in self.stdout.splitlines() if l.startswith('RG ')]
+
+    def test_green_rg_unknown_for_the_span_alone_passes_the_1h_row(self):
+        code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600')
+        self.assertEqual(code, 0, (err, self.stdout))
+        self.assertEqual(v['RG']['verdict'], 'UNKNOWN')
+        self.assertNotIn('required checker(s) not PASS', err)
+        line = self.rg_line()
+        self.assertEqual(len(line), 1, self.stdout)
+        self.assertTrue(line[0].startswith('RG UNKNOWN (the 1 h row: not judgeable at 1 h)'), line)
+
+    def test_red_the_same_history_without_the_switch_fails(self):
+        code, v, err = self.run_main(rg_1h_history())
+        self.assertEqual(code, 1)
+        self.assertIn('required checker(s) not PASS: RG UNKNOWN', err)
+        self.assertNotIn('the 1 h row', self.stdout)
+
+    def test_red_another_rg_finding_fails_the_1h_row(self):
+        # A listing unread outside any declared window: not the span.
+        code, v, err = self.run_main(rg_1h_history(unread_listing=True), '--rg-short', '--window', '3600')
+        self.assertEqual(code, 1, self.stdout)
+        self.assertIn('required checker(s) not PASS: RG UNKNOWN', err)
+        self.assertIn('listing unread', err)
+        self.assertNotIn('the 1 h row: not judgeable', self.stdout)
+
+    def test_red_the_switch_is_refused_on_a_window_rg_can_judge(self):
+        for w in ('10800', '86400'):
+            code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', w)
+            self.assertEqual(code, 2, (w, err))
+            self.assertIn('refused', err)
+            self.assertIn('long enough for RG to judge', err)
+
+    def test_red_the_switch_is_refused_on_a_long_recorded_run(self):
+        code, v, err = self.run_main(rg_1h_history(end_s=3 * 3600), '--rg-short', '--window', '3600')
+        self.assertEqual(code, 2, err)
+        self.assertIn('long enough for RG to judge', err)
+
+    def test_red_the_switch_needs_the_window(self):
+        code, v, err = self.run_main(rg_1h_history(), '--rg-short')
+        self.assertEqual(code, 2, err)
+        self.assertIn('--window', err)
+
+    def test_red_a_seeded_rg_pass_fails_the_1h_row(self):
+        # A 1 h run cannot give RG PASS (soak_verdict.py's row rejects it as
+        # not a 1 h answer): seeded, the switch fails the step.
+        seeded = {'RG': lambda recs: {'verdict': 'PASS', 'judged': 6, 'findings': []}}
+        with mock.patch.dict(hc.CHECKERS, seeded):
+            code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600')
+        self.assertEqual(v['RG']['verdict'], 'PASS', v['RG'])
+        self.assertEqual(code, 1, (err, self.stdout))
+        self.assertIn('RG answered PASS, not UNKNOWN', err)
+        self.assertNotIn('the 1 h row: not judgeable', self.stdout)
+
+    def test_red_a_blocked_rg_fails_the_1h_row(self):
+        # --blocked does not bypass the predicate on the 1 h row.
+        code, v, err = self.run_main(rg_1h_history(unread_listing=True), '--rg-short', '--window', '3600',
+                                     '--blocked', 'RG=control')
+        self.assertEqual(code, 1, (err, self.stdout))
+        self.assertIn('RG blocked (control)', err)
+        code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600', '--blocked', 'RG=control')
+        self.assertEqual(code, 1, (err, self.stdout))
+
+    def test_red_the_switch_needs_rg_in_the_deciding_set(self):
+        code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600', '--checkers', 'C0')
+        self.assertEqual(code, 2, (err, self.stdout))
+        self.assertIn('refused', err)
+        self.assertIn('RG', err)
+
+    def test_the_scenario_passes_the_switch_to_the_checkers_step(self):
+        y = Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'soak-24h.yaml'
+        s = y.read_text(encoding='utf-8')
+        step = s[s.index('env.CHECK: "{{ runner_src }}/checkers/history_check.py"'):]
+        step = step[:step.index('- action:')]
+        self.assertIn('env.RG_SHORT: "{{ rg_short }}"', step)
+        self.assertIn('$([ "$RG_SHORT" = true ] && echo --rg-short --window "{{ soak_window_seconds }}")', step)
+
+    def test_one_predicate_shared_with_the_verdict(self):
+        # soak_verdict.py's 1 h row decides with history_check's predicate,
+        # not a copy of it.
+        import soak_verdict as sv
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / 'c.json'
+            out.write_text(json.dumps({'RG': {'verdict': 'UNKNOWN'}}), encoding='utf-8')
+            with mock.patch.object(hc, 'rg_span_only', return_value=(False, ['seeded'])) as m:
+                self.assertEqual(sv.judge_rg_short(str(out), ('rss',), {('rss', 'o')}), (False, ['seeded']))
+            m.assert_called_once_with({'verdict': 'UNKNOWN'}, ('rss',), {('rss', 'o')})
+        self.assertIs(sv.RG_SHORT_MAX_WINDOW_S, hc.RG_SHORT_MAX_WINDOW_S)
+
+
 def bl_obs(roots, current=1, snaps=(), pool=4, segs=None):
     """An observation whose listing holds root/<hex> for each of roots (the
     byte each 32-byte hash repeats), segs segments (default one per root)
