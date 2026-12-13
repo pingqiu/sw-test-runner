@@ -4387,9 +4387,17 @@ def up(recs):
                 # FAIL (a later finalize does not cover it); otherwise (changed
                 # during it, or not shown) UNKNOWN. A bracket with no eligible
                 # writer FAILS below.
-                writers = [(i, c) for v, i, c in starts if v == vol and i['seq'] in sts
-                           and (c is None or c['outcome'] != 'refused') and (new is None or start_build(i, c) != old)]
+                cands = [(i, c) for v, i, c in starts if v == vol and i['seq'] in sts
+                         and (c is None or c['outcome'] != 'refused') and (new is None or start_build(i, c) != old)]
+                # In an upgrade only a start known to be the new build is a
+                # known writer of the newer format; a start of no known build
+                # may explain the rise but never makes it a note.
+                writers = [(i, c) for i, c in cands if new is None or start_build(i, c) == new]
                 lv = getattr(PRODUCT, 'format_level_at', None)
+                if not writers:
+                    unknown.append(Coverage('%s across start seq %s: the only start that may have written %s (seq %s) is of a build that is not known, so not placed'
+                                            % (rise, ', '.join(map(str, sts)), rec, ', '.join(str(i['seq']) for i, _ in cands)), 'unknown_unobserved'))
+                    continue
                 levels = [((lv(recs, i['seq']), lv(recs, c['seq'] if c is not None else b['seq'])) if lv else (None, None)) for i, c in writers]
                 ws = ', '.join(str(i['seq']) for i, _ in writers)
                 if any(a_ is not None and z is not None and a_ >= 1 and z >= 1 for a_, z in levels):

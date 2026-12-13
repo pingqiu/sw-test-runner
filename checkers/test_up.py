@@ -322,7 +322,7 @@ class StartWritesTheFormat(unittest.TestCase):
             v = up(h.lines())
         self.assertFalse(any('a start may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
         self.assertNotEqual(v.get('fail_kind'), 'violation', v)
-        self.assertTrue(any('build is not known' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('of a build that is not known' in f for f in v['findings']), v['findings'])
 
     def test_red_only_a_refused_start_fails(self):
         # A refused attach wrote nothing: no HEAD writer explains the rise.
