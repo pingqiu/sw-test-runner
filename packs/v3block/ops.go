@@ -375,7 +375,7 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 	if err := declared.Check(ctx, e.node, actx.History, false); err != nil {
 		return nil, err
 	}
-	seq, err := actx.History.Invoke(tr.HistoryRecord{Client: e.client, Op: opIDs[verb], Verb: verb, Volume: vol, Args: args})
+	seq, err := actx.History.InvokeCtx(ctx, tr.HistoryRecord{Client: e.client, Op: opIDs[verb], Verb: verb, Volume: vol, Args: args})
 	if err != nil {
 		return nil, err
 	}

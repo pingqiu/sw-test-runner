@@ -15,6 +15,7 @@ package testrunner
 // already completed one; an invocation left open is the checkers' finding.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,8 @@ type History struct {
 	// stamped; okAt is each (volume, verb)'s latest ok completion stamp.
 	gate InvokeGate
 	okAt map[[2]string]int64
+	// closed is closed by Close: a held invocation's wait ends with it.
+	closed chan struct{}
 	// guards are the named flags a driver keeps on this history (Guard):
 	// owned by it, they end with it.
 	guards map[string]*atomic.Int32
@@ -206,7 +209,7 @@ func OpenHistory(path string) (*History, error) {
 	if err != nil {
 		return nil, fmt.Errorf("history: %w", err)
 	}
-	return &History{f: f, path: path, start: time.Now(), next: 1, open: map[uint64]HistoryRecord{}}, nil
+	return &History{f: f, path: path, start: time.Now(), next: 1, open: map[uint64]HistoryRecord{}, closed: make(chan struct{})}, nil
 }
 
 // HistoryFile is the history's name in a run bundle.
@@ -240,6 +243,16 @@ func (h *History) NextSeq() uint64 {
 // concurrent history into a sequential one, and the checkers would judge an
 // order that never happened.
 func (h *History) Invoke(r HistoryRecord) (uint64, error) {
+	return h.InvokeCtx(context.Background(), r)
+}
+
+// InvokeCtx is Invoke for a caller with a context: an invocation the gate
+// holds (SetInvokeGate) waits no longer than ctx. Ended by ctx, it answers
+// ctx's error and records no invocation; the gate's note recorded when the
+// hold began stays (it records the hold), followed by an observation of the
+// same client, verb and volume saying the invocation was given up (given_up) and why.
+// Ended by Close, it answers an error and records nothing.
+func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error) {
 	if r.Op == "" || r.Verb == "" {
 		return 0, errors.New("history: an invocation names its op and verb")
 	}
@@ -258,8 +271,31 @@ func (h *History) Invoke(r HistoryRecord) (uint64, error) {
 				return 0, err
 			}
 		}
+		closed := h.closed
 		h.mu.Unlock()
-		time.Sleep(wait)
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			err := ctx.Err()
+			if note != nil {
+				h.mu.Lock()
+				var aerr error
+				if h.f != nil { // closed meanwhile: nothing more is recorded
+					aerr = h.appendLocked(&HistoryRecord{Kind: HistoryObserve, Client: note.Client, Verb: note.Verb, Volume: note.Volume,
+						Result: map[string]any{"given_up": true, "why": err.Error(), "op": r.Op, "verb": r.Verb}})
+				}
+				h.mu.Unlock()
+				if aerr != nil {
+					return 0, errors.Join(err, aerr)
+				}
+			}
+			return 0, err
+		case <-closed:
+			t.Stop()
+			return 0, errors.New("history: closed while an invocation was held")
+		}
 		h.mu.Lock()
 		stamp = time.Since(h.start).Nanoseconds()
 	}
@@ -347,6 +383,9 @@ func (h *History) Close() error {
 	}
 	err := h.f.Close()
 	h.f = nil
+	if h.closed != nil {
+		close(h.closed)
+	}
 	return errors.Join(endErr, err)
 }
 

@@ -532,6 +532,11 @@ func (r Runner) Replay(ctx context.Context, actx *tr.ActionContext, src string) 
 		fr.skippedCuts = sc.SkippedCuts
 		fr.inOpRecs = sc.InOp
 		fr.stopOnUnhealthy = true
+		if fr.starts != nil {
+			// Its steps install the start guard's gate (stepOpN): the gate
+			// is this replay's, as a run's is the run's.
+			defer actx.History.SetInvokeGate(nil)
+		}
 	}
 	// The coverage tail's steps ran after the run's end (the final healthy
 	// point): the replay runs them there too.

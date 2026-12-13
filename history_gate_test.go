@@ -119,9 +119,54 @@ func TestAHeldInvocationEndsWithItsContext(t *testing.T) {
 		t.Errorf("%d invocations left open", h.Open())
 	}
 	h.Close()
+	held, abandoned := false, false
 	for _, r := range readHistory(t, path) {
 		if r.Kind == HistoryInvoke && r.Verb == "attach" {
 			t.Fatalf("the cancelled invocation was recorded: %+v", r)
+		}
+		if r.Verb == "start_wait" {
+			if r.Result["given_up"] == true {
+				abandoned = held && r.Result["op"] == "X.attach"
+			} else {
+				held = true
+			}
+		}
+	}
+	if !held || !abandoned {
+		t.Errorf("the hold (%v) and its abandonment (%v) are not both recorded, in that order", held, abandoned)
+	}
+}
+
+// Close ends a held invocation: it answers an error and records nothing.
+func TestCloseEndsAHeldInvocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := OpenHistory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetInvokeGate(func(r HistoryRecord, stamp int64, lastOK func(volume, verb string) (int64, bool)) (time.Duration, *HistoryRecord) {
+		return time.Minute, nil
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.Invoke(HistoryRecord{Op: "X.attach", Verb: "attach", Volume: "v1"})
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the held invocation was recorded after Close")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not end the held invocation")
+	}
+	for _, r := range readHistory(t, path) {
+		if r.Kind == HistoryInvoke {
+			t.Fatalf("an invocation recorded: %+v", r)
 		}
 	}
 }
