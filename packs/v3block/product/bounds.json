@@ -6138,5 +6138,15 @@
     "id": "b6-churn.yaml: churn[8] exec cmd unclassified sleep 5; cur=$(rd)",
     "value": "5",
     "basis": "unmeasured"
+  },
+  {
+    "id": "start_timing.go: readStartFacts r.NotBefore * float64(time.Second)",
+    "value": "derived",
+    "basis": "param: start_after.else_not_before_seconds"
+  },
+  {
+    "id": "start_timing.go: readStartFacts r.Within * float64(time.Second)",
+    "value": "derived",
+    "basis": "param: start_after.within_seconds"
   }
 ]
