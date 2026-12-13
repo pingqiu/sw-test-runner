@@ -212,7 +212,21 @@ func soakCheckerEvidence(s *tr.Scenario) map[string]string {
 	load, _ := action("soak", "v3_capacity_load")
 	loadVolume := resolve(load.Params["volumes"])
 	loadLbas := resolve(load.Params["lbas"])
-	lastRead, readAt := action("load-read", "v3_op_read")
+	// The final read is conditional on the load's settlement only: it runs
+	// whenever the load settled (settled_as), and an unsettled load leaves
+	// C1 its unknown, never a read beside an unsettled operation.
+	lastRead, readAt := tr.Action{}, -1
+	for i, p := range s.Phases {
+		if p.Name != "load-read" || p.Always {
+			continue
+		}
+		for _, a := range p.Actions {
+			if w := a.When; a.Action == "v3_op_read" && !a.IgnoreError && w != nil && w.Var == "load_settled" && w.Equals == "settled" && w.In == nil &&
+				load.Params["settled_as"] == "load_settled" {
+				lastRead, readAt = a, i
+			}
+		}
+	}
 	loadRead := loadVolume != "" && loadLbas != "" && soakAt >= 0 && readAt > soakAt &&
 		resolve(lastRead.Params["volume"]) == loadVolume && resolve(lastRead.Params["lbas"]) == loadLbas
 	faults := positive(gen.Params["faults"]) && resolve(gen.Params["fault_processes"]) != ""
@@ -348,6 +362,24 @@ func TestSoak24hLoadsOneSteadyVolumeForRG(t *testing.T) {
 	if readAt < 0 || readAt <= soakAt {
 		t.Errorf("no read of the load volume's blocks in a phase after the soak (soak %d, read %d)", soakAt, readAt)
 	}
+	// The read runs only when the load settled: an unknown answer stops the
+	// load and leaves load_settled unresolved (a read beside an unsettled
+	// operation would overlap it physically).
+	if readAt >= 0 {
+		var read tr.Action
+		for _, a := range s.Phases[readAt].Actions {
+			if a.Action == "v3_op_read" {
+				read = a
+			}
+		}
+		if w := read.When; w == nil || w.Var != "load_settled" || w.Equals != "settled" || w.In != nil {
+			t.Errorf("the load volume's final read runs without the load's settlement: when %v", read.When)
+		}
+	}
+	if load.Params["settled_as"] != "load_settled" || s.Env["load_settled"] == "settled" {
+		t.Errorf("v3_capacity_load settled_as %q, env load_settled %q: the load must set load_settled, and it must not start settled",
+			load.Params["settled_as"], s.Env["load_settled"])
+	}
 	// Its rate in an hour is RG's early median: well above the one-off calls.
 	rate, err := strconv.ParseFloat(s.Env["load_rate"], 64)
 	if err != nil || rate*3600 < 1000 {
@@ -359,6 +391,22 @@ func TestSoak24hLoadsOneSteadyVolumeForRG(t *testing.T) {
 // the step before writes, the window, gap limit and untyped share from the
 // env (24 h, 5 min), and the exit status file of every owned start and
 // teardown step, each written by that step whatever it answers.
+// TestSoak24hLoadRunsOneOperationAtATime: the history checkers C1, C2, C3,
+// C5, C6 and DUR judge only one-at-a-time histories; one overlapping pair on
+// any volume makes each of them UNKNOWN for the whole run. The load volume's
+// open loop starts its next operation only while fewer than max_inflight are
+// in flight, so only max_inflight 1 keeps its operations from overlapping
+// when one answers slowly (a soak of record found 69 overlaps at 8).
+func TestSoak24hLoadRunsOneOperationAtATime(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Env["load_max_inflight"]; got != "1" {
+		t.Fatalf("env load_max_inflight %q: the load volume's operations must not overlap (the one-at-a-time checkers refuse any overlap): 1", got)
+	}
+}
+
 func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 	s, err := tr.ParseFile(soak24hScenario)
 	if err != nil {
@@ -384,7 +432,7 @@ func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 	}
 	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
 		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`, `--sampler-streams "{{ soak_sampler_streams }}"`, `--session-volume "{{ session_volume }}"`,
-		`--load-volume "{{ load_volume }}"`} {
+		`--load-volume "{{ load_volume }}"`, `--load-rate "{{ load_rate }}"`} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
 		}

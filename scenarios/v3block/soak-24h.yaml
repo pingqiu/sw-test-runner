@@ -287,15 +287,25 @@ env:
   # a pool name's (16 MiB, durable_blocks 4096), within fixed_local_gib; its
   # store objects (a cut uploads its dirty chunks, the pass removes the
   # superseded) stay within the store budget's 1.5 margin.
+  # max_inflight 1: the history checkers C1, C2, C3, C5, C6 and DUR judge
+  # only one-at-a-time histories, and the open loop starts its next
+  # operation while fewer than max_inflight are in flight, so any higher cap
+  # lets a slowly answered write overlap the next one.
   load_volume: "ld"
   load_size_bytes: "16777216"
   load_durable_blocks: "4096"
   load_rate: "1"
-  load_max_inflight: "8"
+  load_max_inflight: "1"
   load_lbas: "0 1 2 3 4 5 6 7"
   load_blocks: "64"
   load_cut_every: "256"
   load_cut_timeout_seconds: "60"
+  # An unknown answer of the load (its runner deadline: the command may run
+  # on, a cut may still commit) stops the load for the rest of the soak
+  # rather than start a next operation beside it; the load then sets
+  # load_settled to unresolved and the final read of its blocks is skipped
+  # (recorded step_skipped), never run beside an unsettled operation.
+  load_settled: "not_run"
   session_size_bytes: "4294967296"
   session_durable_blocks: "1048576"
   attach_ready_seconds: "600"
@@ -699,6 +709,7 @@ phases:
         load_blocks: "{{ load_blocks }}"
         cut_every: "{{ load_cut_every }}"
         cut_timeout_seconds: "{{ load_cut_timeout_seconds }}"
+        settled_as: load_settled
       - action: v3_sample_resources
         node: host
         volumes: "{{ gen_pool }} {{ session_volume }} {{ load_volume }}"
@@ -722,10 +733,11 @@ phases:
   # leaves a run stop naming it, never signalled (the run FAILs; the
   # teardown after it runs whatever this answers).
   # C1 owes a read after the last write of every written block: the steady
-  # load's blocks, read once after the soak (its calls V2-exempt, tallied).
+  # load's blocks, read once after the soak (its calls V2-exempt, tallied),
+  # only when the load settled (load_settled above).
   - name: load-read
     actions:
-      - {action: v3_op_read, node: host, volume: "{{ load_volume }}", lbas: "{{ load_lbas }}"}
+      - {action: v3_op_read, node: host, volume: "{{ load_volume }}", lbas: "{{ load_lbas }}", when: {var: load_settled, equals: settled}}
 
   - name: guest-leaves
     always: true
@@ -820,4 +832,4 @@ phases:
         env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
         env.RG_SHORT: "{{ rg_short }}"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --load-volume "{{ load_volume }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc" --require-daemon-leaf             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short)             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --sampler-streams "{{ soak_sampler_streams }}" --session-volume "{{ session_volume }}" --load-volume "{{ load_volume }}" --load-rate "{{ load_rate }}" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc" --require-daemon-leaf             --json "$OUT"
