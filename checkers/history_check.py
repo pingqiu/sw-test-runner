@@ -5277,6 +5277,17 @@ def up(recs):
             out.append((i['verb'], i, c, cli_at.get(i['seq'])))
         return out
 
+    # The cluster's format level at a record: the product reader's
+    # format_levels, built once (format_level_at, when a product names one,
+    # takes its place).
+    if hasattr(PRODUCT, 'format_level_at'):
+        level_at = PRODUCT.format_level_at
+    elif hasattr(PRODUCT, 'format_levels'):
+        _levels = PRODUCT.format_levels(recs)
+        level_at = lambda _recs, seq: _levels(seq)[0]
+    else:
+        level_at = None
+
     def eligible(w):
         _, i, c, build = w
         return (c is None or c['outcome'] != 'refused') and (new is None or build != old)
@@ -5320,7 +5331,7 @@ def up(recs):
                 cands = [w for w in hw if eligible(w)]
                 writers = [w for w in cands if new is None or w[3] == new]
                 across = ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in hw)
-                lv = getattr(PRODUCT, 'format_level_at', None)
+                lv = level_at
                 if not writers:
                     unknown.append(Coverage('%s across %s: the only %s writer that may have written it (%s) is of a build that is not known, so not placed'
                                             % (rise, across, rec, ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in cands)), 'unknown_unobserved'))
