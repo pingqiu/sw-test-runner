@@ -25,7 +25,8 @@ the second runs at the end, also after a failure.
 5. **Hourly health** (`box/health.sh`): unit state, `[FAIL]` lines, free disk, and the V2 peek on a history copy.
    An UNKNOWN in the copy's last records is reported as a recheck, not a finding (`gates.peek_lines`): on a live
    run the answer or observation that settles it can come after the copy was cut. The step (`hourly.sh`) tries up
-   to 3 times, 30 s apart, within 20 min; an hour still unread is recorded in `health.jsonl` as
+   to 3 times, 30 s apart, within 20 min, and reads only `health.sh`'s success payload (`"health": "ok"`; an error
+   object it prints is a failed attempt); an hour still unread is recorded in `health.jsonl` as
    `{"hour": N, "health": "unreadable", "attempts": A, "why": "<last ssh error line>"}`. `health.sh` is safe to
    run again: it reads the run only and holds its peek's lock while it rewrites it.
 6. **Mid-run checks** (`box/midcheck.sh`, at `--mid`, default 2h,7h): every checker on a fresh copy

@@ -1,5 +1,8 @@
 #!/bin/bash
 # On the box, as root, reads the run only: one health line (JSON) for a running soak, with the V2 peek on a copy.
+# Its output contract (hourly.sh reads it): the last line is either the success payload, "health": "ok" with unit,
+# fail_lines, free_gib, records, v2, rows, declared_reruns, load_volume_outcomes, findings and recheck, or an error
+# object {"error": why}; anything else (a traceback, nothing) is no line.
 # Usage: health.sh ROOT SOAKDIR UNIT LOAD_VOLUME SESSION_VOLUME [WINDOW_SECONDS]
 set -u
 R=$1; S=$2; UNIT=$3; LD=$4; SV=$5; WIN=${6:-86400}
@@ -30,7 +33,7 @@ try:
     fails = sum(1 for l in open(os.path.join(sys.argv[4], 'run.out'), errors='replace') if '[FAIL]' in l)
 except OSError:
     pass
-print(json.dumps({'unit': unit, 'fail_lines': fails, 'free_gib': st.f_bavail * st.f_frsize // 2**30,
+print(json.dumps({'health': 'ok', 'unit': unit, 'fail_lines': fails, 'free_gib': st.f_bavail * st.f_frsize // 2**30,
                   'records': cp['records'], 'v2': v2.get('status'), 'rows': v2.get('rows'),
                   'declared_reruns': v2.get('declared_reruns'), 'load_volume_outcomes': v2.get('load_volume_outcomes'),
                   'findings': findings, 'recheck': recheck}, sort_keys=True))
