@@ -1723,6 +1723,83 @@ class V2Composed(unittest.TestCase):
         self.assertAlmostEqual(ran['last_ok_cut_s'] + min(x['mono_ns'] for x in r.recs) / S, 760.1 + r.base / S, places=3)
         self.assertGreater(ran['history_end_s'], ran['last_ok_cut_s'], ran)
 
+    def steady(self, r, rate_s=1.0, slow=None):
+        """The load at one write a second through the 2 h window; within
+        slow=(start, end, wait) each write takes `wait` seconds to answer
+        and, one at a time, the next starts only after it."""
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        t = 1.0
+        while t < r.window - 1:
+            dt = 0.01
+            if slow and slow[0] <= t < slow[1]:
+                dt = slow[2]
+            r.op('write', 'ld', {'lba': 1}, 'ok', {}, t, row=None, generated=False, dt=dt)
+            t += max(rate_s, dt)
+
+    def test_green_a_steady_load_has_no_slow_hour(self):
+        r = self.run_()
+        self.steady(r)
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        hours = v2['load_volume_hours']
+        # The load's measured window: from its first write (1 s; the create
+        # 20 s before the window is setup, not the load) to its last answer,
+        # about two hours, so two hours each at its nominal rate, none shed.
+        self.assertEqual([h['hour'] for h in hours], [0, 1], hours)
+        self.assertEqual(hours[0]['started'], 3600, hours)
+        self.assertEqual([h['shed'] for h in hours], [0, 0], hours)
+        self.assertEqual(v2['load_volume_slow_hours'], [], hours)
+        self.assertLessEqual(max(h['longest_wait_s'] for h in hours), 0.1, hours)
+
+    def test_red_an_hour_of_slow_answers_is_flagged_with_its_shed_and_longest_wait(self):
+        # One at a time, a 9.8 s answer holds the next write: the second hour
+        # runs far below its nominal 3600 (a slow cut sheds writes, it does not
+        # overlap them), and the report names it rather than only a count.
+        r = self.run_()
+        self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(v2['load_volume_slow_hours'], [1], v2['load_volume_hours'])
+        h1 = v2['load_volume_hours'][1]
+        self.assertGreater(h1['shed'], 2500, h1)
+        self.assertAlmostEqual(h1['longest_wait_s'], 9.8, places=2)
+        self.assertEqual(v2['status'], 'met', v2.get('findings'))  # reported, the verdict unchanged
+
+    def test_without_a_load_rate_the_hours_carry_waits_but_no_floor(self):
+        r = self.run_()
+        self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))
+        v2 = r.judge(load_volume='ld')['conditions']['V2']
+        self.assertNotIn('load_volume_slow_hours', v2)
+        self.assertNotIn('shed', v2['load_volume_hours'][1])
+        self.assertAlmostEqual(v2['load_volume_hours'][1]['longest_wait_s'], 9.8, places=2)
+
+    def test_red_setup_readback_and_a_tail_after_the_load_are_not_shed(self):
+        # The load writes one a second for its first hour only; before it the
+        # volume's setup (create, attach), after it the final readback, and the
+        # history goes on for another hour (the generator, the teardown). None
+        # of that is the load's: nominal and shed count only the load's own
+        # writes and cuts, over the load's measured window (its first invoke
+        # to its last answer), so the hour after it is no shed hour.
+        r = self.run_()
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        r.op('attach', 'ld', {}, 'ok', {}, -10, opname='HolderInterface.Attach', row=None, generated=False)
+        for k in range(3600):
+            r.op('write', 'ld', {'lba': 1}, 'ok', {}, 100 + k, row=None, generated=False, dt=0.01)
+        r.op('cut', 'ld', {}, 'ok', {}, 3690.5, opname='HolderInterface.Cut', row=None, generated=False, dt=0.4)
+        r.op('read', 'ld', {'lbas': [1]}, 'ok', {}, 3720, opname='HolderInterface.Read', row=None, generated=False)
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        hours = v2['load_volume_hours']
+        self.assertEqual([h['hour'] for h in hours], [0], hours)
+        self.assertEqual(hours[0]['started'], 3601, hours)        # the writes and the cut, not the setup or the read
+        self.assertEqual(hours[0]['shed'], 0, hours)
+        self.assertEqual(v2['load_volume_slow_hours'], [], hours)
+        w = v2['load_volume_window']
+        self.assertAlmostEqual(w['end_s'] - w['start_s'], 3599.01, places=2)
+
+    def test_cli_load_rate(self):
+        r = self.run_()
+        self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))
+        v = _run_cli(r, extra=['--load-volume', 'ld', '--load-rate', '1'])
+        self.assertEqual(v['conditions']['V2']['load_volume_slow_hours'], [1])
+
     def test_cli_load_volume(self):
         r = self.run_()
         self.load(r)
