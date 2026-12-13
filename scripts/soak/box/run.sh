@@ -6,7 +6,9 @@
 #   scenario's 1 h smoke row (rg_short). ENVFILE: extra KEY=VALUE lines passed as -env (one per line).
 set -u
 R=$1; S=$2; TAG=$3; SEED=$4; PRODUCT_SHA=$5; RUNNER_SHA=$6; HOURS=$7; ENVFILE=${8:-}
-mkdir -p "$S/results"
+mkdir -p "$S/results" /run/standing; MARK=/run/standing/job-soak-$3; touch "$MARK"
+# A run started under systemd-run inherits INVOCATION_ID; the runner must not take it for its own unit.
+unset INVOCATION_ID
 export PATH=/opt/node20/bin:/usr/local/go/bin:$PATH
 cd "$R/src/sw-test-runner" || exit 2
 secs=$((HOURS * 3600)); extra=()
@@ -32,4 +34,5 @@ W=$S/w-$TAG
 { date -u +%FT%TZ; for b in blockmaster blockvolume sw-block v3ctl; do echo "$b"; go version -m "$W/bin/$b" | grep -E 'vcs.revision|vcs.modified'; done
   echo "product.sha $(cat "$W/product.sha" 2>/dev/null)"; echo "runner $(cat RUNNER_BASE_COMMIT 2>/dev/null)"; } > "$d/stamp.txt" 2>&1
 echo "$(date -u +%FT%TZ) done rc=$rc dir=$d" >> "$S/driver.log"
+rm -f "$MARK"
 echo "$(date -u +%FT%TZ) DRIVER END" >> "$S/driver.log"

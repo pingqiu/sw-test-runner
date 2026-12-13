@@ -5,19 +5,24 @@
 #
 # Usage: pipeline.sh --hours H --seed N --product SHA --runner-tree DIR --out DIR (--box USER@HOST --key PATH | --provision CMD)
 #                    [--tag T] [--known-hosts F] [--root /data/soak] [--disk DEV] [--env K=V ...] [--mid 2h,7h]
-#                    [--notify CMD] [--destroy CMD] [--poll SECONDS]
+#                    [--notify CMD] [--destroy CMD] [--poll SECONDS] [--hour-seconds N] [--alive-after N]
+#                    [--replay HISTORY --replay-seconds N]
 #   --provision CMD prints USER@HOST (and may print KEY=PATH on a second line); --destroy CMD runs at the end, also
 #   after a failure. --notify CMD gets each event line as its last argument. --mid lists the mid-run check times
 #   (h or m suffix). Nothing on the controller is deleted; on the box only ROOT is created.
+#   --replay is the rehearsal: no product and no prep; box/replay.sh writes the recorded HISTORY over N seconds and
+#   every later step runs on it. --hour-seconds shortens the health cadence for a rehearsal.
 set -u
 HOURS= SEED= PRODUCT= TREE= OUT= BOX= KEY= TAG= KH= ROOT=/data/soak DISK= MID= NOTIFY= PROV= DESTROY= POLL=300
+HS=3600 ALIVE=300 REPLAY= REPLAY_S=600
+PY=$(command -v python3 || command -v python)
 ENVS=()
 while (($#)); do
   case "$1" in
     --hours) HOURS=$2 ;; --seed) SEED=$2 ;; --product) PRODUCT=$2 ;; --runner-tree) TREE=$2 ;; --out) OUT=$2 ;;
     --box) BOX=$2 ;; --key) KEY=$2 ;; --tag) TAG=$2 ;; --known-hosts) KH=$2 ;; --root) ROOT=$2 ;; --disk) DISK=$2 ;;
     --env) ENVS+=("$2") ;; --mid) MID=$2 ;; --notify) NOTIFY=$2 ;; --provision) PROV=$2 ;; --destroy) DESTROY=$2 ;;
-    --poll) POLL=$2 ;;
+    --poll) POLL=$2 ;; --hour-seconds) HS=$2 ;; --alive-after) ALIVE=$2 ;; --replay) REPLAY=$2 ;; --replay-seconds) REPLAY_S=$2 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -33,7 +38,7 @@ O=$OUT/$TAG; mkdir -p "$O"; LOG=$O/pipeline.log
 UNIT=soak-$TAG; S=$ROOT/$TAG; R=$ROOT/r
 LD=ld; SV=sv
 say() { local l; l="$(date -u +%FT%TZ) $TAG: $*"; echo "$l" | tee -a "$LOG"; [ -z "$NOTIFY" ] || $NOTIFY "$l" >/dev/null 2>&1 || true; }
-card() { python3 -I - "$O/card.json" "$@" <<'PY'
+card() { "$PY" -I - "$O/card.json" "$@" <<'PY'
 import json, sys
 p = sys.argv[1]
 try:
@@ -78,18 +83,25 @@ tar -czf "$st/runner.tgz" -C "$st/tree" . && (cd "$st" && sha256sum swblock runn
 say "staged runner $RUNNER product $PRODUCT ($(cut -c1-12 "$st/staged.sha256" | tr '\n' ' '))"
 for i in 1 2 3 4 5 6 7 8 9 10; do on 30 true 2>/dev/null && break; sleep 30; done
 on 30 "mkdir -p soak-in" && put "$st/swblock" "$st/runner.tgz" "$O/env.txt" "$st"/tree/scripts/soak/box/*.sh "$BOX:soak-in/" || { say "copy FAILED"; exit 1; }
-on 3600 "sudo bash soak-in/prep.sh $R $PRODUCT \$HOME/soak-in $DISK" > "$O/prep.out" 2>&1
-grep -q PREP-OK "$O/prep.out" || { say "prep FAILED: $(grep MISS "$O/prep.out" | head -1)"; exit 1; }
+if [ -n "$REPLAY" ]; then
+  put "$REPLAY" "$BOX:soak-in/replay.jsonl" || exit 1
+  on 300 "sudo mkdir -p $R/src/sw-test-runner $S && sudo tar -xzf soak-in/runner.tgz -C $R/src/sw-test-runner && sudo cp soak-in/replay.jsonl $S/" || { say "rehearsal stage FAILED"; exit 1; }
+  card replay="\"$(basename "$REPLAY")\""
+else
+  on 3600 "sudo bash soak-in/prep.sh $R $PRODUCT \$HOME/soak-in $DISK" > "$O/prep.out" 2>&1
+  grep -q PREP-OK "$O/prep.out" || { say "prep FAILED: $(grep MISS "$O/prep.out" | head -1)"; exit 1; }
+fi
 on 60 "sudo mkdir -p $S && sudo cp soak-in/*.sh soak-in/env.txt $S/" || exit 1
 
 # Launch in its own unit (its cgroup holds every process the run starts).
-on 60 "sudo systemd-run --unit=$UNIT --property=Delegate=yes --collect --quiet bash $S/run.sh $R $S $TAG $SEED $PRODUCT $RUNNER $HOURS $S/env.txt" || { say "launch FAILED"; exit 1; }
+if [ -n "$REPLAY" ]; then RUN="bash $S/replay.sh $S $TAG $S/replay.jsonl $REPLAY_S"; else RUN="bash $S/run.sh $R $S $TAG $SEED $PRODUCT $RUNNER $HOURS $S/env.txt"; fi
+on 60 "sudo systemd-run --unit=$UNIT --property=Delegate=yes --collect --quiet $RUN" || { say "launch FAILED"; exit 1; }
 t0=$(date +%s); card started="\"$(date -u +%FT%TZ)\""
 say "launched unit $UNIT on ${BOX#*@}: $HOURS h, seed $SEED"
-sleep 300
+sleep "$ALIVE"
 a=$(on 60 "systemctl is-active $UNIT; sudo grep -c '\[FAIL\]' $S/run.out; sudo tail -1 $S/driver.log" 2>&1)
-echo "$a" | head -1 | grep -qx active || { say "alive check FAILED at +5 min: $(echo "$a" | tr '\n' ' ')"; }
-say "alive at +5 min: $(echo "$a" | tr '\n' ' ')"
+echo "$a" | head -1 | grep -qx active || { say "alive check: not active at +${ALIVE}s: $(echo "$a" | tr '\n' ' ')"; }
+say "alive at +${ALIVE}s: $(echo "$a" | tr '\n' ' ')"
 
 # Hourly health and the mid-run checks, until the run ends.
 IFS=, read -ra MIDS <<< "$MID"; next_h=1; stopped=
@@ -98,10 +110,10 @@ while :; do
   active=$(on 60 "systemctl is-active $UNIT" 2>/dev/null)
   ended=$(on 60 "sudo grep -c 'DRIVER END' $S/driver.log" 2>/dev/null)
   if [ "${ended:-0}" -ge 1 ] || { [ -n "$active" ] && [ "$active" != active ] && [ "$active" != activating ]; }; then break; fi
-  if [ "$el" -ge $((next_h * 3600)) ]; then
+  if [ "$el" -ge $((next_h * HS)) ]; then
     h=$(on 900 "sudo bash $S/health.sh $R $S $UNIT.service $LD $SV $((HOURS * 3600))" 2>>"$LOG" | tail -1)
     if [ -n "$h" ]; then
-      echo "$h" | python3 -I -c "import json,sys;d=json.loads(sys.stdin.read());d['hour']=$next_h;print(json.dumps(d,sort_keys=True))" >> "$O/health.jsonl" \
+      echo "$h" | "$PY" -I -c "import json,sys;d=json.loads(sys.stdin.read());d['hour']=$next_h;print(json.dumps(d,sort_keys=True))" >> "$O/health.jsonl" \
         && say "h$next_h $(tail -1 "$O/health.jsonl" | cut -c1-600)"
     else
       say "h$next_h health line not read"
@@ -112,7 +124,7 @@ while :; do
     m=${MIDS[$i]}; [ -n "$m" ] || continue
     if [ "$el" -ge "$(secs "$m")" ]; then
       MIDS[$i]=
-      hr=$(python3 -c "print(round($(secs "$m")/3600, 2))")
+      hr=$("$PY" -c "print(round($(secs "$m")/3600, 2))")
       g=$(on 3600 "sudo bash $S/midcheck.sh $R $S $LD $hr" 2>>"$LOG" | tail -1); rc=$?
       echo "${g:-{\}}" > "$O/mid-$m.json"
       if echo "$g" | grep -q '"gate": "stop"'; then
@@ -128,7 +140,7 @@ while :; do
   done
   sleep "$POLL"
 done
-card ended="\"$(date -u +%FT%TZ)\"" ended_hour="$(python3 -c "print(round(($(date +%s)-$t0)/3600, 2))")"
+card ended="\"$(date -u +%FT%TZ)\"" ended_hour="$("$PY" -c "print(round(($(date +%s)-$t0)/$HS, 2))")"
 [ -z "$stopped" ] || card stopped_by="\"$stopped\""
 say "run ended: $(on 60 "sudo tail -2 $S/driver.log" 2>&1 | tr '\n' ' ')"
 
@@ -146,13 +158,13 @@ if [ -s "$D/artifacts/soak-verdict.json" ]; then
   cp "$D/artifacts/checks.json" "$D/artifacts/soak-verdict.json" "$O/" 2>/dev/null; card judge='"the run'"'"'s own"'
 else
   card judge='"the pipeline'"'"'s, on the harvested history (the run did not judge itself)"'
-  python3 -I "$HERE/histcopy.py" "$D/history.jsonl" "$O/history.judged.jsonl" > "$O/copy.json"
-  nice -n 10 python3 -I "$TREE/checkers/history_check.py" "$O/history.judged.jsonl" --json "$O/checks.json" \
+  "$PY" -I "$HERE/histcopy.py" "$D/history.jsonl" "$O/history.judged.jsonl" > "$O/copy.json"
+  nice -n 10 "$PY" -I "$TREE/checkers/history_check.py" "$O/history.judged.jsonl" --json "$O/checks.json" \
     --product "$TREE/packs/v3block/product" --checkers C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG > "$O/check.out" 2>&1
-  nice -n 10 python3 -I "$TREE/checkers/soak_verdict.py" "$O/history.judged.jsonl" --checks "$O/checks.json" \
+  nice -n 10 "$PY" -I "$TREE/checkers/soak_verdict.py" "$O/history.judged.jsonl" --checks "$O/checks.json" \
     --checkers C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG --window $((HOURS * 3600)) --gap-limit 300 --untyped-share 0.05 \
     --expectations "$TREE/packs/v3block/product/expectations.json" --sampler-streams "volume@32 holder:holder host master store" \
-    --session-volume $SV --load-volume $LD --load-rate 1 $([ "$HOURS" = 1 ] && echo --rg-short) --json "$O/soak-verdict.json" > "$O/verdict.out" 2>&1
+    --session-volume $SV --load-volume $LD $(grep -q -- "'--load-rate'" "$TREE/checkers/soak_verdict.py" && echo --load-rate 1) $([ "$HOURS" = 1 ] && echo --rg-short) --json "$O/soak-verdict.json" > "$O/verdict.out" 2>&1
 fi
-python3 -I "$HERE/summary.py" "$O" > /dev/null
+"$PY" -I "$HERE/summary.py" "$O" > /dev/null
 say "summary: $(grep -m1 '^\*\*Verdict' "$O/summary.md") -> $O/summary.md"
