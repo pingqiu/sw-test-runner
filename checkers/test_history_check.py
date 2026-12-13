@@ -5126,8 +5126,8 @@ class StoreFault(unittest.TestCase):
             vol, args = (step[2:] + (None, None))[:2]
             args = dict(self.ARGS.get(verb, {}), **(args or {}))
             n = len(recs)
-            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol or 'v1', 'args': args, 'mono_ns': n + 1})
-            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': vol or 'v1', 'mono_ns': n + 2, 'outcome': out, 'result': {}})
+            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': 'v1' if vol is None else vol, 'args': args, 'mono_ns': n + 1})
+            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': 'v1' if vol is None else vol, 'mono_ns': n + 2, 'outcome': out, 'result': {}})
         recs.append(end)
         for i, r in enumerate(recs):
             if r['kind'] == 'complete' and r['outcome'] == 'unknown':
@@ -5275,6 +5275,12 @@ class StoreFault(unittest.TestCase):
         # touches the subject: it is in scope, and not a named follow-up.
         v = self.case(self.RIGHT[:2] + [('release', 'ok', 'v9', {'target': 'v1'})] + self.RIGHT[2:])
         self.assertTrue(any('is not the follow-up it names next' in x and 'release v9' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_an_unattributed_request_before_the_named_restore_is_judged(self):
+        # A request with no volume and no endpoint cannot be told another
+        # writer's: it stays in the window and is not the named follow-up.
+        v = self.case([('restore', 'ok', '', {}), ('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's0'})], self.RESTORE)
+        self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), v['C6'])
 
     def test_red_nothing_after_a_store_pause_fails_c6(self):
         v = self.case([])
