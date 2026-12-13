@@ -107,7 +107,7 @@ echo "$a" | head -1 | grep -qx active || { say "alive check: not active at +${AL
 say "alive at +${ALIVE}s: $(echo "$a" | tr '\n' ' ')"
 
 # Hourly health and the mid-run checks, until the run ends.
-IFS=, read -ra MIDS <<< "$MID"; next_h=1; stopped=
+IFS=, read -ra MIDS <<< "$MID"; next_h=1; stopped=; leftover=
 while :; do
   el=$(( $(date +%s) - t0 ))
   active=$(on 60 "systemctl is-active $UNIT" 2>/dev/null)
@@ -134,7 +134,9 @@ while :; do
         stopped="mid-run check at $m"; say "STOP at $m: $g"
         on 120 "sudo systemctl stop $UNIT" >> "$LOG" 2>&1
         # A stopped unit runs no teardown: release the run's own mounts and nvme connections.
-        say "released: $(on 300 "sudo bash $S/release.sh $S $TAG" 2>>"$LOG" | tail -1)"
+        rel=$(on 300 "sudo bash $S/release.sh $S $TAG" 2>>"$LOG"); rrc=$?
+        say "released (rc $rrc): $(echo "$rel" | tail -1)"
+        [ "$rrc" -eq 0 ] || leftover="release.sh rc $rrc: $(echo "$rel" | tail -1)"
         break 2
       elif echo "$g" | grep -q '"gate": "judged"'; then
         say "mid-run check at $m: judged"
@@ -173,3 +175,5 @@ else
 fi
 "$PY" -I "$HERE/summary.py" "$O" > /dev/null
 say "summary: $(grep -m1 '^\*\*Verdict' "$O/summary.md") -> $O/summary.md"
+# A stopped run whose leftovers were not all released holds the box: an error, so no next run starts on it.
+if [ -n "$leftover" ]; then say "ERROR: $TAG's leftovers are still on the box ($leftover): release them before any next run"; exit 5; fi
