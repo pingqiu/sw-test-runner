@@ -8,7 +8,10 @@ package v3block
 // completion of a fault_restore of the same key invoked after it. It covers
 // the volumes the apply names in the row's subjects_arg (space separated);
 // naming none, every volume for a shared_backend row, none for a
-// per_volume one. The load learns of a window only from those records
+// per_volume one. A second apply of a key whose window is open (or whose
+// apply is still unanswered) leaves that window open for good: no restore
+// closes it, the load keeps holding, and the run's judge FAILs it as never
+// closed. The load learns of a window only from those records
 // (read from the history's first record as it grows), never from another
 // source.
 //
@@ -25,6 +28,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +102,9 @@ type loadWindow struct {
 	openSeq  uint64          // its ok completion: the window opens
 	closeSeq uint64          // the restore's ok completion: it closes (0: open)
 	restores map[uint64]bool // restore invokes of the key not completed yet
+	// orphaned: the key was applied again while it was open; no restore
+	// closes it (the checkers' declared_windows), it stays open for good.
+	orphaned bool
 }
 
 func (w *loadWindow) covers(vol string) bool { return w.all || w.vols[vol] }
@@ -188,6 +195,18 @@ func (v *loadWindowView) readLocked() error {
 			switch {
 			case r.Verb == "fault_apply":
 				if k, vols, all, ok := v.windowFault(r.Args); ok {
+					// A second apply of an open key leaves the open window
+					// unclosable, whatever it answers (as C0 reads it).
+					for _, w := range v.windows {
+						if w.key == k && w.closeSeq == 0 {
+							w.orphaned = true
+						}
+					}
+					for _, w := range v.pending {
+						if w.key == k { // proven later, it is the earlier apply's window
+							w.orphaned = true
+						}
+					}
 					v.pending[r.Seq] = &loadWindow{key: k, vols: vols, all: all, applySeq: r.Seq, restores: map[uint64]bool{}}
 				}
 			case r.Verb == "fault_restore":
@@ -195,7 +214,7 @@ func (v *loadWindowView) readLocked() error {
 					for i := len(v.windows) - 1; i >= 0; i-- {
 						// Only a restore invoked after the apply's proof closes
 						// it (one sent before may have run before the fault).
-						if w := v.windows[i]; w.key == k && w.closeSeq == 0 && w.openSeq < r.Seq {
+						if w := v.windows[i]; w.key == k && w.closeSeq == 0 && !w.orphaned && w.openSeq < r.Seq {
 							w.restores[r.Seq] = true
 							break
 						}
@@ -311,6 +330,21 @@ func (v *loadWindowView) covering(vol string, from, to uint64) (*loadWindow, err
 		}
 	}
 	return nil, nil
+}
+
+// all is every window read so far, in the order of their applies.
+func (v *loadWindowView) all() ([]loadWindow, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.readLocked(); err != nil {
+		return nil, err
+	}
+	out := make([]loadWindow, 0, len(v.windows))
+	for _, w := range v.windows {
+		out = append(out, *w)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].applySeq < out[j].applySeq })
+	return out, nil
 }
 
 // setMark keeps the reads and observations of the load volumes from seq on.

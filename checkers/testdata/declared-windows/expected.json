@@ -1,0 +1,120 @@
+{
+ "about": "the declared fault windows of history.jsonl under rows.json, in apply order: the Go load reader (packs/v3block load_window.go) and the checkers' declared_windows (history_check.py) must both yield exactly these; covers is among rows.json volumes; a refused apply (seq 37) and a fault no row declares (seq 39) are no window",
+ "windows": [
+  {
+   "key": "store_pause:a",
+   "apply_seq": 1,
+   "proof_seq": 2,
+   "end_seq": 4,
+   "closed": true,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "a normal window: proven at its apply's ok completion, closed by the restore invoked after it"
+  },
+  {
+   "key": "store_pause:b",
+   "apply_seq": 5,
+   "proof_seq": 7,
+   "end_seq": null,
+   "closed": false,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "its restore was invoked before the proof: it closes nothing"
+  },
+  {
+   "key": "store_pause:c",
+   "apply_seq": 9,
+   "proof_seq": 10,
+   "end_seq": null,
+   "closed": false,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "applied again while open: never closed"
+  },
+  {
+   "key": "store_pause:c",
+   "apply_seq": 11,
+   "proof_seq": 12,
+   "end_seq": 14,
+   "closed": true,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "the second apply's window, closed by the restore"
+  },
+  {
+   "key": "store_pause:h",
+   "apply_seq": 15,
+   "proof_seq": 16,
+   "end_seq": null,
+   "closed": false,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "applied again while open (the second refused): never closed"
+  },
+  {
+   "key": "store_pause:i",
+   "apply_seq": 21,
+   "proof_seq": 23,
+   "end_seq": null,
+   "closed": false,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "applied again before either answered: never closed"
+  },
+  {
+   "key": "store_pause:i",
+   "apply_seq": 22,
+   "proof_seq": 24,
+   "end_seq": 26,
+   "closed": true,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "the second apply's window, closed by the restore"
+  },
+  {
+   "key": "vol_pause:d",
+   "apply_seq": 27,
+   "proof_seq": 28,
+   "end_seq": 30,
+   "closed": true,
+   "covers": [
+    "v2"
+   ],
+   "why": "a per_volume row: the volumes its apply names"
+  },
+  {
+   "key": "vol_pause:e",
+   "apply_seq": 31,
+   "proof_seq": 32,
+   "end_seq": null,
+   "closed": false,
+   "covers": [],
+   "why": "a per_volume row whose apply names none: no volume"
+  },
+  {
+   "key": "store_pause:f",
+   "apply_seq": 33,
+   "proof_seq": 34,
+   "end_seq": 36,
+   "closed": true,
+   "covers": [
+    "v1"
+   ],
+   "why": "a shared_backend row whose apply names v1: v1 only"
+  }
+ ]
+}

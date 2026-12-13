@@ -561,3 +561,71 @@ func TestLoadWindowDoubleApplyKeepsTheWindowOpen(t *testing.T) {
 		})
 	}
 }
+
+// The golden windows: one synthetic history judged by both the load's
+// window reader and the checkers' declared_windows
+// (checkers/testdata/declared-windows; the Python side is
+// checkers/test_declared_windows_golden.py). The two must yield the same
+// windows with the same open or closed verdicts.
+func TestLoadWindowsMatchTheGoldenDeclaredWindows(t *testing.T) {
+	dir := filepath.Join("..", "..", "checkers", "testdata", "declared-windows")
+	rb, err := os.ReadFile(filepath.Join(dir, "rows.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := readLoadWindowRows(rb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var universe struct {
+		Volumes []string `json:"volumes"`
+	}
+	if err := json.Unmarshal(rb, &universe); err != nil {
+		t.Fatal(err)
+	}
+	eb, err := os.ReadFile(filepath.Join(dir, "expected.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type win struct {
+		Key      string   `json:"key"`
+		ApplySeq uint64   `json:"apply_seq"`
+		ProofSeq uint64   `json:"proof_seq"`
+		EndSeq   *uint64  `json:"end_seq"`
+		Closed   bool     `json:"closed"`
+		Covers   []string `json:"covers"`
+	}
+	var exp struct {
+		Windows []win `json:"windows"`
+	}
+	if err := json.Unmarshal(eb, &exp); err != nil {
+		t.Fatal(err)
+	}
+	v, err := newLoadWindowView(filepath.Join(dir, "history.jsonl"), universe.Volumes, 0, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := v.all()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []win
+	for _, w := range ws {
+		g := win{Key: w.key, ApplySeq: w.applySeq, ProofSeq: w.openSeq, Closed: w.closeSeq != 0, Covers: []string{}}
+		if w.closeSeq != 0 {
+			e := w.closeSeq
+			g.EndSeq = &e
+		}
+		for _, vol := range universe.Volumes {
+			if w.covers(vol) {
+				g.Covers = append(g.Covers, vol)
+			}
+		}
+		got = append(got, g)
+	}
+	gb, _ := json.Marshal(got)
+	wb, _ := json.Marshal(exp.Windows)
+	if string(gb) != string(wb) {
+		t.Errorf("the load's windows differ from the golden ones:\n got  %s\n want %s", gb, wb)
+	}
+}
