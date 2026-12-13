@@ -58,8 +58,11 @@ type outcomeRow struct {
 	Code            string `json:"code"`    // ops chunk error code, or ops workspace exit
 	Outcome         string `json:"outcome"` // refused | refused_effect | unknown
 	MessageContains string `json:"message_contains,omitempty"`
-	Cite            string `json:"cite"`
-	Why             string `json:"why,omitempty"`
+	// Exit narrows a refusal to the calls that ended with this exit (the
+	// CLI's exit code): a row with it never matches another exit.
+	Exit *int   `json:"exit,omitempty"`
+	Cite string `json:"cite"`
+	Why  string `json:"why,omitempty"`
 	// Effect is what a refused_effect call changed anyway, as a page states
 	// it: the observation part, its value after, and the PAGE line.
 	Effect *rowEffect `json:"effect,omitempty"`
@@ -69,6 +72,25 @@ type outcomeRow struct {
 	// product_gaps). Once the phrase's pinned_by is set it counts, with no
 	// other edit.
 	PendingPin bool `json:"pending_pin,omitempty"`
+	// NoEmitter, on an unknown row, says the product has no line that emits
+	// this code for this call at the pin, with the code lines that show it:
+	// an answer there is a finding to report, never a known environment
+	// answer. It does not change how the row decides.
+	NoEmitter string `json:"no_emitter,omitempty"`
+	// Placement, on an unknown row, is how the history checker places the
+	// answer: "first_observation" says its cite shows the operation takes
+	// no effect after it answered (its id fresh and never sent again,
+	// nothing else runs it), so the first observation of the volume after
+	// it places it, healthy point or not (checkers/product_block.py
+	// placed_by_first_observation). "not_sent", on a path-specific unknown
+	// row with message_contains, says its cite shows the call answered
+	// before it sent or wrote anything (its message carrying that phrase):
+	// C6 resolves it "did not" (not_sent_by_description). Empty: the
+	// healthy-point rule.
+	Placement string `json:"placement,omitempty"`
+	// SnapshotNameNotCreated excludes this create from the churn drain even
+	// when another effect of the create remains unknown.
+	SnapshotNameNotCreated bool `json:"snapshot_name_not_created,omitempty"`
 	// effective is the outcome the row decides with (set at load).
 	effective string
 }
@@ -177,8 +199,16 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 			return t, fmt.Errorf("%s: no cite", at)
 		case r.Outcome != "refused" && r.Outcome != "refused_effect" && r.Outcome != "unknown":
 			return t, fmt.Errorf("%s: outcome %q is not refused, refused_effect or unknown", at, r.Outcome)
-		case r.MessageContains != "" && r.Outcome == "unknown":
-			return t, fmt.Errorf("%s: message_contains narrows a refusal only", at)
+		case r.MessageContains != "" && r.Outcome == "unknown" && r.Placement != "not_sent":
+			return t, fmt.Errorf("%s: message_contains narrows a refusal, or a not_sent declaration, only", at)
+		case r.Exit != nil && r.Outcome == "unknown":
+			return t, fmt.Errorf("%s: exit narrows a refusal only", at)
+		case r.Placement != "" && (r.Placement != "first_observation" && r.Placement != "not_sent" || r.Outcome != "unknown"):
+			return t, fmt.Errorf("%s: placement %q: only first_observation or not_sent, on an unknown row", at, r.Placement)
+		case r.Placement == "not_sent" && (r.Path == "*" || r.MessageContains == ""):
+			return t, fmt.Errorf("%s: placement not_sent needs a specific path and the message_contains phrase that narrows it", at)
+		case r.SnapshotNameNotCreated && (r.Action != "snapshot" || r.Path == "*" || r.Outcome != "unknown"):
+			return t, fmt.Errorf("%s: snapshot_name_not_created requires a path-specific unknown snapshot answer", at)
 		case (r.Effect != nil) != (r.Outcome == "refused_effect"):
 			return t, fmt.Errorf("%s: an effect exactly when the outcome is refused_effect", at)
 		case r.Effect != nil && (r.Effect.Part == "" || len(r.Effect.To) == 0):
@@ -234,6 +264,9 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 		t.Rows[i].effective = r.Outcome
 		if r.PendingPin && r.Outcome != "refused_effect" {
 			return t, fmt.Errorf("%s: pending_pin marks a refused_effect row only", at)
+		}
+		if r.NoEmitter != "" && (r.Outcome != "unknown" || !strings.Contains(r.NoEmitter, ".go:")) {
+			return t, fmt.Errorf("%s: no_emitter marks an unknown row only, with the code lines that show no emitter", at)
 		}
 		if r.Effect == nil {
 			continue
@@ -306,8 +339,16 @@ func (t outcomeTable) lookup(p opPath, code, message string) string {
 
 // decide decides a failed answer: refused (or refused_effect, with its
 // effect) only when a matching row of that outcome holds for the message
-// and no matching row says unknown.
+// and no matching row says unknown. No exit is known here, so a row keyed
+// on an exit never holds.
 func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect) {
+	return t.decideExit(p, code, message, -1)
+}
+
+// decideExit decides a failed answer of a call that ended with exit: a
+// refusing row keyed on an exit holds only for that exit (decide passes
+// -1, no exit, so such a row never holds there).
+func (t outcomeTable) decideExit(p opPath, code, message string, exit int) (string, *rowEffect) {
 	var hit *outcomeRow
 	for i, r := range t.Rows {
 		if !r.matches(p, code) {
@@ -316,7 +357,7 @@ func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect
 		if r.decides() == "unknown" {
 			return "unknown", nil
 		}
-		if hit == nil && (r.MessageContains == "" || strings.Contains(message, r.MessageContains)) {
+		if hit == nil && (r.MessageContains == "" || strings.Contains(message, r.MessageContains)) && (r.Exit == nil || *r.Exit == exit) {
 			hit = &t.Rows[i]
 		}
 	}
@@ -337,6 +378,32 @@ func (r outcomeRow) decides() string {
 		return r.effective
 	}
 	return r.Outcome
+}
+
+// placedFirstObservation says every row of action and code declares
+// placement first_observation (at least one): its answer took no effect by
+// the description, on whichever path the call took.
+func (t outcomeTable) placedFirstObservation(action, code string) bool {
+	n := 0
+	for _, r := range t.Rows {
+		if r.Action != action || r.Code != code {
+			continue
+		}
+		if r.Placement != "first_observation" {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
+func (t outcomeTable) snapshotNameNotCreated(p opPath, code string) bool {
+	for _, row := range t.Rows {
+		if row.SnapshotNameNotCreated && row.matches(p, code) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t outcomeTable) hasRow(action, path, code, outcome string) bool {
@@ -379,14 +446,14 @@ func chunkOutcome(op opPath, stdout string, code int) (string, string) {
 }
 
 func chunkOutcomeIn(t outcomeTable, op opPath, stdout string, code int) (string, string) {
-	out, detail, _ := declared.DecodeErrorBody(t.lookupFunc(), op.action, op.path, stdout, code)
+	out, _, detail, _ := declared.DecodeErrorBody(t.lookupFunc(), op.action, op.path, stdout, code)
 	return out, detail
 }
 
 // lookupFunc is the table as the executor asks for it.
 func (t outcomeTable) lookupFunc() declared.LookupFunc {
-	return func(action, path, code, message string) (string, map[string]any) {
-		out, effect := t.decide(opPath{action, path}, code, message)
+	return func(action, path, code, message string, exit int) (string, map[string]any) {
+		out, effect := t.decideExit(opPath{action, path}, code, message, exit)
 		if effect == nil {
 			return out, nil
 		}

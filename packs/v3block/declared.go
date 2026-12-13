@@ -295,6 +295,7 @@ var blockActions = func() *declared.Executor {
 }()
 
 func init() {
+	blockActions.DeviceReconnectWindow = faultDeviceReconnectWindow
 	// The placement rows (product/checks.json placement): how the driver
 	// places a rerun's unknown, the same rows C6 reads.
 	p, err := declared.ParsePlacements(checksJSON)
@@ -323,6 +324,11 @@ func init() {
 	}
 	// A process param: the runner's record of the process (faults.go). A
 	// name it does not know is a refusal the history records.
+	blockActions.ProcessKilled = func(ctx context.Context, subject declared.Subject) {
+		if s, ok := subject.(*processSubject); ok {
+			s.p.markMasterKill(ctx)
+		}
+	}
 	blockActions.Process = func(ctx context.Context, actx *tr.ActionContext, act tr.Action, node declared.Runner, name string) (declared.Subject, string) {
 		p, why := resolveProc(ctx, actx, node, opEnv{work: opParam(act, actx, "work")}, name)
 		if why != "" {
@@ -335,6 +341,87 @@ func init() {
 		return s, ""
 	}
 
+}
+
+func reconnectBoundWrite(action string, params map[string]string) bool {
+	return action == "v3_op_write" && params[declared.ExpectRowParam] == "fault.inop_write"
+}
+
+// The forced in-operation write or snapshot (fault.inop_write) runs while
+// its target holder is killed: the guest's kernel controller loses its
+// target and fails the I/O only when it gives up. That is derived from the
+// connect the kernel SHOWED at the volume's attach (the readback's effective
+// values, never the declared profile alone):
+//
+//	removal  = D + N x (reconnect_delay + A) + R, N = ceil(ctrl_loss_tmo / reconnect_delay)
+//	failfast = D + fast_io_fail_tmo + (reconnect_delay + A) + R, when fast_io_fail_tmo is on
+//
+// and the window is the smaller. D, A and R are the killed-target kind's
+// overheads (faultKilledTarget*). A connect without a finite positive
+// ctrl_loss_tmo and reconnect_delay, or a volume without a readback, is not
+// derived: the step is refused, never given a guessed bound. Ordinary
+// device I/O and short coverage probes keep their own bounds. Multipath is
+// out of scope (the head requeues I/O across paths).
+func faultDeviceReconnectWindow(actx *tr.ActionContext, act tr.Action) (time.Duration, map[string]any, error) {
+	if !reconnectBoundWrite(act.Action, act.Params) {
+		return 0, nil, nil
+	}
+	volume := opParam(act, actx, "volume")
+	eff, ok := effectiveConnect(actx.History, volume)
+	if !ok {
+		return 0, nil, fmt.Errorf("fault.inop_write: volume %q has no guest connect readback in this run: its reconnect window is not derived", volume)
+	}
+	return killedTargetWindow(eff)
+}
+
+// effectiveConnect is the readback's effective values (a test's seam).
+var effectiveConnect = declared.EffectiveConnect
+
+// The killed-target kind's overheads, from soak 4d's killed write 136972
+// (V:/share timeline: kill 28 ms after the invoke, error recovery at once,
+// 90 failed reconnects at 2 s, the controller removed 186.9 s after the
+// invoke):
+//   - D, detection: a killed target refuses the connection at once (~0).
+//   - A, one reconnect attempt past reconnect_delay: 186.9 s / 90 - 2 s
+//     = 77 ms at most (the kernel trace: 21-77 ms per attempt).
+//   - R, the runner seeing the failed I/O and its leaf ending: unmeasured
+//     for the I/O-error exit (4d's runner killed the leaf first); the kill
+//     path's drain (the leaf emptied 5.77 s after cgroup.kill) stands in,
+//     until a step's reconnect_window record measures it.
+//
+// The form gives N = 90 for 180/2 (the kernel's fabrics.c computes
+// max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo, reconnect_delay)); the 4d
+// kernel log's own count of failed attempts is to be confirmed against it.
+// The failfast branch's one-attempt slack is unmeasured (no fast_faults
+// record of a kill to a failed I/O yet).
+const faultKilledTargetDetect = 1 * time.Second
+
+const faultKilledTargetAttempt = 100 * time.Millisecond
+
+const faultKilledTargetSeen = 6 * time.Second
+
+func killedTargetWindow(eff map[string]int) (time.Duration, map[string]any, error) {
+	const maxSeconds = 1<<31 - 1
+	tmo, okT := eff["ctrl_loss_tmo"]
+	delay, okD := eff["reconnect_delay"]
+	if !okT || tmo <= 0 || tmo > maxSeconds {
+		return 0, nil, fmt.Errorf("fault.inop_write: the kernel shows no finite positive ctrl_loss_tmo (%v): the reconnect window is not derived", eff)
+	}
+	if !okD || delay <= 0 || delay > maxSeconds {
+		return 0, nil, fmt.Errorf("fault.inop_write: the kernel shows no finite positive reconnect_delay (%v): the reconnect window is not derived", eff)
+	}
+	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
+	n := (tmo + delay - 1) / delay
+	window := faultKilledTargetDetect + time.Duration(n)*(sec(delay)+faultKilledTargetAttempt) + faultKilledTargetSeen
+	terms := map[string]any{"kind": "killed_target", "branch": "removal", "ctrl_loss_tmo_s": tmo, "reconnect_delay_s": delay, "n": n,
+		"d_ns": faultKilledTargetDetect.Nanoseconds(), "a_ns": faultKilledTargetAttempt.Nanoseconds(), "r_ns": faultKilledTargetSeen.Nanoseconds()}
+	if ff, on := eff["fast_io_fail_tmo"]; on && ff >= 0 && ff <= maxSeconds {
+		terms["fast_io_fail_tmo_s"] = ff
+		if f := faultKilledTargetDetect + sec(ff) + sec(delay) + faultKilledTargetAttempt + faultKilledTargetSeen; f < window {
+			window, terms["branch"] = f, "failfast"
+		}
+	}
+	return window, terms, nil
 }
 
 // boundedNode bounds every command of a Go handler: a command runs at most
@@ -387,7 +474,8 @@ func runnerDeadline(name string, params map[string]string) (time.Duration, error
 				d = max(d, v.Deadline(params))
 			}
 			for _, st := range a.Steps {
-				d += st.Deadline(params)
+				// a stable read's bracketed steps may run up to its attempts (StepRuns)
+				d += st.Deadline(params) * time.Duration(a.StepRuns(st.Name))
 			}
 			return d, nil
 		}

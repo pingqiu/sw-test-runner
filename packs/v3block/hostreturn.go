@@ -72,7 +72,7 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		return nil, fmt.Errorf("v3_op_host_return: volume %s was not moved by v3_op_force_move (no moved_from_host)", name)
 	}
 	h := v.Hosts[idx]
-	hnode := hostNode(node, h)
+	hnode := hostNode(actx, node, h)
 	from := *v
 	from.Cur = idx
 	label := hostLabel(actx, &from)

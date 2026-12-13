@@ -36,6 +36,7 @@ type simJob struct {
 	err         error
 	pid         int
 	killed      bool
+	t0, t1      int64 // the job's clock around its Inner call (ns, its start's wall clock plus the monotonic run time), as the waiter's date +%s%N
 }
 
 func (h *SimHost) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -122,6 +123,7 @@ func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (s
 		if err != nil {
 			return "", "bad launch", 2, nil
 		}
+		lw := time.Now().UnixNano() // the launch's node clock reading, before the waiter starts
 		h.mu.Lock()
 		h.pid++
 		j = &simJob{done: make(chan struct{}), pid: 40000 + h.pid}
@@ -136,7 +138,9 @@ func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (s
 			if root {
 				run = h.Inner.RunRoot
 			}
+			start := time.Now()
 			j.out, j.errOut, j.code, j.err = run(context.WithoutCancel(ctx), inner)
+			j.t0, j.t1 = start.UnixNano(), start.UnixNano()+time.Since(start).Nanoseconds()
 			close(j.done)
 		}()
 		wait := h.LaunchWait
@@ -150,7 +154,7 @@ func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (s
 			}
 		case <-time.After(wait):
 		}
-		return fmt.Sprintf("launched %d 777\n", j.pid), "", 0, nil
+		return fmt.Sprintf("launched %d 777\nwall %d\n", j.pid, lw), "", 0, nil
 	case "poll":
 		if j == nil {
 			return "running\n", "", 0, nil
@@ -160,7 +164,7 @@ func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (s
 			if j.killed {
 				return "running\n", "", 0, nil
 			}
-			return fmt.Sprintf("done\n%d\n%s\n%s\n", j.code, base64.StdEncoding.EncodeToString([]byte(j.out)), base64.StdEncoding.EncodeToString([]byte(j.errOut))), "", 0, nil
+			return fmt.Sprintf("done\n%d\n%s\n%s\n%d %d\n%d\n", j.code, base64.StdEncoding.EncodeToString([]byte(j.out)), base64.StdEncoding.EncodeToString([]byte(j.errOut)), j.t0, j.t1, time.Now().UnixNano()), "", 0, nil
 		default:
 			return "running\n", "", 0, nil
 		}

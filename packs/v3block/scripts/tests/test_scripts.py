@@ -417,6 +417,65 @@ class FakeStatusPath:
         self.srv.server_close()
 
 
+
+class HolderReady(unittest.TestCase):
+    """holder_ready.py ADDR VOLUME: the holder's readiness from its own GET
+    /status: ready only when the answer names VOLUME with
+    FrontendPrimaryReady; NotReadyReason and MasterWait as they come; no
+    answer is answered false and ready false (exit 0: a holder that does not
+    answer is not ready)."""
+
+    def status(self, body):
+        f = FakeStatusPath(body)
+        self.addCleanup(f.close)
+        return f
+
+    def test_ready(self):
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": True, "AuthorityRole": "primary", "Epoch": 3})
+        code, out, err = run("holder_ready.py", f.addr, "v1")
+        self.assertEqual(code, 0, err)
+        st = json.loads(out)["status"]
+        self.assertEqual((st["answered"], st["ready"], st["not_ready_reason"], st["epoch"]), (True, True, "", 3))
+
+    def test_a_fence_names_its_reason(self):
+        mw = {"Reason": "unreachable", "SinceMs": 5}
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": False, "NotReadyReason": "lease_not_held", "MasterWait": mw})
+        code, out, err = run("holder_ready.py", f.addr, "v1")
+        self.assertEqual(code, 0, err)
+        st = json.loads(out)["status"]
+        self.assertEqual((st["answered"], st["ready"], st["not_ready_reason"], st["master_wait"]), (True, False, "lease_not_held", mw))
+
+    def test_red_another_volume_is_not_this_volumes_answer(self):
+        # A status naming v2 while v1 is asked: not answered for v1, its
+        # readiness and reason not copied, the error says why.
+        f = self.status({"VolumeID": "v2", "FrontendPrimaryReady": False, "NotReadyReason": "lease_not_held"})
+        code, out, _ = run("holder_ready.py", f.addr, "v1")
+        st = json.loads(out)["status"]
+        self.assertEqual((code, st["answered"], st["ready"], st["not_ready_reason"], st["volume_id"]), (0, False, False, None, "v2"))
+        self.assertIn("names volume 'v2', not 'v1'", st["error"])
+
+    def test_the_status_listeners_owner_is_recorded(self):
+        import shutil
+        if not os.path.exists("/proc/self/stat") or shutil.which("ss") is None:
+            self.skipTest("needs /proc and ss (Linux)")
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": True})
+        code, out, err = run("holder_ready.py", f.addr, "v1")
+        st = json.loads(out)["status"]
+        # The fake listener is this test process: its pid, and its start time from /proc.
+        with open("/proc/self/stat") as s:
+            mine = s.read()
+        self.assertEqual((st["owner_pid"], st["owner_start"]), (str(os.getpid()), mine[mine.rindex(")") + 2:].split()[19]))
+
+    def test_red_no_answer_is_not_ready(self):
+        f = self.status({})
+        addr = f.addr
+        f.close()
+        code, out, _ = run("holder_ready.py", addr, "v1")
+        st = json.loads(out)["status"]
+        self.assertEqual((code, st["answered"], st["ready"]), (0, False, False))
+        self.assertNotEqual(st["error"], "")
+
+
 BS = 4096
 
 
@@ -559,9 +618,10 @@ class FakeRoutes:
 
 
 class HolderMetrics(unittest.TestCase):
-    """holder_metrics.py ADDR VOLUME: /status Memory and /status/durable
-    Chunk.Stats of the volume, each null with why in Unread when the holder
-    did not answer or did not send it (never zero); always one JSON object."""
+    """holder_metrics.py ADDR VOLUME: /status Memory and FormatLevel and
+    /status/durable Chunk.Stats of the volume, each null with why in Unread
+    when the holder did not answer or did not send it (never zero); always
+    one JSON object."""
 
     MEM = {"HeapAllocBytes": 10, "HeapInuseBytes": 11, "HeapSysBytes": 12, "HeapReleasedBytes": 0, "SoftLimitBytes": -1, "RSSBytes": 20, "AnonymousRSSBytes": 15}
     STATS = {"CutSeq": 3, "DirtyChunks": 0, "KnownZeroChunks": 4, "LastCut": {"CandidateChunks": 2, "UploadedChunks": 1, "BarrierPauseNs": 99}}
@@ -572,10 +632,10 @@ class HolderMetrics(unittest.TestCase):
         return h
 
     def test_both_sources(self):
-        h = self.holder({"/status": {"Memory": self.MEM}, "/status/durable": {"Volumes": [{"VolumeID": "v2"}, {"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
+        h = self.holder({"/status": {"Memory": self.MEM, "FormatLevel": 1}, "/status/durable": {"Volumes": [{"VolumeID": "v2"}, {"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
         code, out, err = run("holder_metrics.py", h.addr, "v1")
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out), {"Memory": self.MEM, "ChunkStats": self.STATS, "Unread": {}})
+        self.assertEqual(json.loads(out), {"Memory": self.MEM, "ChunkStats": self.STATS, "FormatLevel": 1, "Unread": {}})
         self.assertEqual(sorted(h.queries), ["/status/durable?volume=v1", "/status?volume=v1"])
 
     def test_red_control_a_status_without_memory_is_null_not_zero(self):
@@ -585,7 +645,20 @@ class HolderMetrics(unittest.TestCase):
         got = json.loads(out)
         self.assertIsNone(got["Memory"])
         self.assertIsNone(got["ChunkStats"])
-        self.assertEqual(sorted(got["Unread"]), ["ChunkStats", "Memory"])
+        self.assertIsNone(got["FormatLevel"])
+        self.assertEqual(sorted(got["Unread"]), ["ChunkStats", "FormatLevel", "Memory"])
+
+    def test_red_control_a_format_level_that_is_not_a_level_is_null(self):
+        # A build before the format gate sends no FormatLevel; a value that
+        # is not a non-negative integer is not read as one.
+        for bad in (True, "1", -1, 1.5, None):
+            h = self.holder({"/status": {"Memory": self.MEM, "FormatLevel": bad}, "/status/durable": {"Volumes": [{"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
+            code, out, err = run("holder_metrics.py", h.addr, "v1")
+            self.assertEqual(code, 0, err)
+            got = json.loads(out)
+            self.assertIsNone(got["FormatLevel"], bad)
+            self.assertEqual(got["Memory"], self.MEM)
+            self.assertIn("FormatLevel", got["Unread"])
 
     def test_red_control_one_failing_route_keeps_the_other(self):
         h = self.holder({"/status": 500, "/status/durable": {"Volumes": [{"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
@@ -736,6 +809,43 @@ class ProcPeak(unittest.TestCase):
         got = self.peak("reset")
         self.assertEqual((got["pid"], got["reset"]), (None, False))
         self.assertEqual(rd(os.path.join(d, "clear_refs")), b"")
+
+    def test_fd_count_and_threads_of_the_owned_process(self):
+        # The owned process's open file descriptors (entries of /proc/PID/fd)
+        # and OS threads (its status Threads line), read with its identity.
+        d = self.proc(4242, "777", "Name:\tblockvolume\nThreads:\t12\nVmHWM:\t 10 kB\nVmRSS:\t 5 kB\n")
+        os.makedirs(os.path.join(d, "fd"))
+        for i in range(41):
+            wr(os.path.join(d, "fd", str(i)), b"")
+        got = self.peak("read")
+        self.assertEqual((got["pid"], got["FDCount"], got["Threads"], got["why"]), (4242, 41, 12, ""))
+
+    def test_red_control_unread_fds_or_threads_are_null_not_zero(self):
+        # No fd directory and no Threads line: each null, its why in Unread;
+        # the identity and the peak still read.
+        self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        got = self.peak("read")
+        self.assertEqual((got["pid"], got["FDCount"], got["Threads"], got["VmHWMBytes"]), (4242, None, None, 10240))
+        self.assertIn("FDCount", got["Unread"])
+        self.assertIn("Threads", got["Unread"])
+        # A refused identity reads neither.
+        got = self.peak("read", name="blockmaster")
+        self.assertEqual((got["FDCount"], got["Threads"]), (None, None))
+
+    def test_identity_state_owned_absent_or_unread(self):
+        # owned: the identity holds; absent: the owned process is positively
+        # not there (not in the ledger, not the port's listener, its pid
+        # reused); unread: the identity could not be read.
+        self.proc(4242, "777", "Threads:\t3\nVmHWM:\t 10 kB\n")
+        self.assertEqual(self.peak("read")["state"], "owned")
+        self.assertEqual(self.peak("read", name="blockmaster")["state"], "absent")
+        self.assertEqual(self.peak("read", listeners="5555")["state"], "absent")
+        self.assertEqual(self.peak("read", listeners="")["state"], "absent")
+        self.proc(4242, "999", "VmHWM:\t 10 kB\n")
+        self.assertEqual(self.peak("read")["state"], "absent")
+        os.remove(self.ledger)
+        got = self.peak("read")
+        self.assertEqual((got["state"], got["pid"]), ("unread", None))
 
     def test_red_control_no_peak_line_is_null_not_zero(self):
         d = self.proc(4242, "777", "Name:\tx\nVmRSS:\t 5 kB\n")

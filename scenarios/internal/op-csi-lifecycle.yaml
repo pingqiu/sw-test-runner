@@ -37,7 +37,8 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "sw-block-system"
-        timeout: "3m"
+        within: 3m
+        timeout: 270s
 
   - name: create_cr
     actions:
@@ -55,7 +56,8 @@ phases:
         resource: "seaweedblockcluster/sw-block-sample"
         namespace: "default"
         condition: "CSIReady=True"
-        timeout: "5m"
+        within: 5m
+        timeout: 450s
 
   - name: verify_resources
     actions:

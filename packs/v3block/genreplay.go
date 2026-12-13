@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/childcg"
 	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
@@ -54,7 +55,7 @@ func judgeArgs(runnerSrc, hist, out, checkers string) []string {
 func pythonJudge(python, runnerSrc string) randomrun.JudgeFunc {
 	return func(ctx context.Context, hist, checkers string) (map[string]randomrun.CheckerVerdict, error) {
 		out := hist + ".checks.json"
-		cmd := exec.CommandContext(ctx, python, judgeArgs(runnerSrc, hist, out, checkers)...)
+		cmd := childcg.CommandContext(ctx, python, judgeArgs(runnerSrc, hist, out, checkers)...)
 		b, err := cmd.CombinedOutput()
 		var ee *exec.ExitError
 		if err != nil && !(errors.As(err, &ee) && ee.ExitCode() == 1) {

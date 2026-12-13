@@ -787,3 +787,47 @@ func TestCutLookerRunsOncePerCutInsideTheHold(t *testing.T) {
 		}
 	}
 }
+
+// beforeDriver observes the subject of a "write" right before it (BeforeObserver).
+type beforeDriver struct{ stepDriver }
+
+func (beforeDriver) ObserveBefore(o Op) bool { return o.Action == "write" }
+
+// An operation the driver asks to be observed right before (BeforeObserver) gets one observation of each
+// subject right before it, outside or inside a cut, and the cut's bound counts it.
+func TestObservationBeforeAnOperationIsTakenAndBounded(t *testing.T) {
+	ctx := context.Background()
+	events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}
+	bounds := map[string]time.Duration{"write": 20 * time.Second, "observe": 30 * time.Second, FaultNetUncut: 10 * time.Second}
+	w := Op{No: 2, Action: "write", Volume: "v1", Params: map[string]string{"volume": "v1"}}
+	run := func(d Driver) string {
+		t.Helper()
+		f, actx, calls, clock := netCutRun(t, d, events)
+		_ = f.afterOp(ctx, actx, 1)
+		*clock = clock.Add(5 * time.Second)
+		if _, err := f.stepOp(ctx, actx, f.r, w); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(*calls, " ")
+	}
+	// Without it: the write and the observation after a refusal (5 + 20 + 30 + 10 < 85), inside the cut.
+	if got := run(stepDriver{spanDriver: spanDriver{span: 85, bounds: bounds}}); got != "net_cut write" {
+		t.Fatalf("without an observation before: %q", got)
+	}
+	// With it: one more observation (5 + 20 + 60 + 10 >= 85): the run uncuts first, then observes, then writes.
+	if got := run(beforeDriver{stepDriver{spanDriver: spanDriver{span: 85, bounds: bounds}}}); got != "net_cut net_uncut healthy observe write" {
+		t.Fatalf("with an observation before: %q", got)
+	}
+	// Outside any cut: observe, then write.
+	f, actx, calls, _ := netCutRun(t, beforeDriver{stepDriver{spanDriver: spanDriver{span: 85, bounds: bounds}}}, nil)
+	if _, err := f.stepOp(ctx, actx, f.r, w); err != nil || strings.Join(*calls, " ") != "observe write" {
+		t.Fatalf("outside a cut: %v %q", err, *calls)
+	}
+	// A negative already has its two observations before: none is added.
+	neg := w
+	neg.Negative = "a limit"
+	f, actx, calls, _ = netCutRun(t, beforeDriver{stepDriver{spanDriver: spanDriver{span: 85, bounds: bounds}}}, nil)
+	if _, err := f.stepOp(ctx, actx, f.r, neg); err != nil || strings.Join(*calls, " ") != "observe observe write observe" {
+		t.Fatalf("a negative: %v %q", err, *calls)
+	}
+}

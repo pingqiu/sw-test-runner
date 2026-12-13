@@ -279,6 +279,9 @@ phases:
   # v2 from the root namespace beside it.
   - name: sequence
     actions:
+      # The cluster's format level as the master answers it, before any create:
+      # a fresh cluster at the pin is at level 1 (typed evidence for the lease rows).
+      - {action: v3_op_format_level, node: host}
       - {action: v3_op_create, node: host, volume: v1}
       - {action: v3_op_create, node: host, volume: v2}
       - {action: v3_op_attach, node: host, volume: v1}

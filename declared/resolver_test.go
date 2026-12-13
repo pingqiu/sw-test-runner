@@ -3,10 +3,12 @@ package declared
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // A resolver that is not NVMe: the executor runs whatever the product
@@ -138,6 +140,8 @@ func readbackDesc(res string) string {
 // a value it does not show, a failing command, and a resolver
 // that declares no read-back (refused at load).
 func TestReadbackIsTheResolvers(t *testing.T) {
+	var last *tr.History
+	var lastVolume string
 	start := func(rb answer) (string, map[string]any, *ruleNode) {
 		n := (&ruleNode{}).on("ss -Hltnp", answer{}, answer{out: held}).on("setsid sh -c", answer{out: "5555\n"}).
 			on("/proc/5555", answer{out: "start 77\n"}).on("curl ", answer{out: `{"Name":"s1","Epoch":3}`}).on("looprb", rb)
@@ -149,11 +153,21 @@ func TestReadbackIsTheResolvers(t *testing.T) {
 			t.Fatal(err)
 		}
 		rs := readRecords(t, p)
+		last, lastVolume = actx.History, rs[len(rs)-1].Volume
 		return out["value"], rs[len(rs)-1].Result, n
 	}
 	v, res, n := start(answer{out: "unit u7\nval o_file 1\nval p_file never\nend\n"})
 	if v != tr.OutcomeOK || !strings.Contains(strings.Join(n.calls, "\n"), "looprb s1 'o_file p_file'") {
 		t.Fatalf("green: %v %v, calls %q", v, res, n.calls)
+	}
+	// The effective values are kept for the volume, as integers (a value
+	// text the resolver maps, as its integer), for the bounds derived from
+	// them (EffectiveConnect).
+	if got, ok := EffectiveConnect(last, lastVolume); !ok || len(got) != 2 || got["o"] != 1 || got["p"] != -1 {
+		t.Fatalf("green: effective values kept for %q: %v %v", lastVolume, got, ok)
+	}
+	if _, ok := EffectiveConnect(last, lastVolume+"-other"); ok {
+		t.Fatal("another volume has effective values it never read")
 	}
 	if eff, _ := res["eff"].(map[string]any); eff == nil || eff["unit"] != "u7" {
 		t.Fatalf("green: the read is not recorded: %v", res)
@@ -181,4 +195,207 @@ func TestReadbackIsTheResolvers(t *testing.T) {
 	if _, err := Parse([]byte(readbackDesc(noReadback))); err == nil || !strings.Contains(err.Error(), "declares no readback") {
 		t.Errorf("a read-back through a resolver with none: %v", err)
 	}
+}
+
+// A lookup's trace is every scan's state in order: the evidence of what a
+// read waited for (a namespace absent or incomplete while a controller
+// resets, or one at once), summarized run-length for the record.
+func TestDeviceOfTraceRecordsEveryScanState(t *testing.T) {
+	x := loopExecutor(t)
+	ctx, cancel := testkit.Deadline(t, context.Background(), 10*time.Second)
+	defer cancel()
+	n := (&ruleNode{}).on("looptab", answer{out: "done\n"}, answer{out: "done\n"}, answer{out: "dev loop3\ndev loop4\ndone\n"}, answer{out: "dev loop9\ndone\n"})
+	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", time.Second)
+	if dev != "/dev/loop9" || why != "" {
+		t.Fatalf("lookup: %q %q", dev, why)
+	}
+	var states []string
+	for _, sc := range scans {
+		states = append(states, sc.State)
+		if sc.Ns < 0 {
+			t.Fatalf("scan duration %d", sc.Ns)
+		}
+	}
+	if got := strings.Join(states, ","); got != "absent,absent,incomplete,one" {
+		t.Fatalf("scans %q; want absent,absent,incomplete,one", got)
+	}
+	if got := ScanSummary(scans); got != "absent*2,incomplete,one" {
+		t.Fatalf("summary %q; want absent*2,incomplete,one", got)
+	}
+	if SlowestScan(scans) < scans[0].Ns {
+		t.Fatalf("slowest scan %d below a scan of %d", SlowestScan(scans), scans[0].Ns)
+	}
+	// Absent past the bound: the trace still names every scan it made, all
+	// absent (one, or a few within the clock's granularity at a zero bound).
+	_, why, scans = x.DeviceOfTrace(ctx, (&ruleNode{}).on("looptab", answer{out: "done\n"}), "loop", "s1", 0)
+	if sum := ScanSummary(scans); why != "no device of s1" || !(sum == "absent" || strings.HasPrefix(sum, "absent*")) {
+		t.Fatalf("absent: %q %q", why, sum)
+	}
+}
+
+// A present device found by a slow scan is a slow lookup, told apart from an
+// absent one by the scan's own duration.
+func TestDeviceOfTraceTellsASlowScanFromAnAbsentDevice(t *testing.T) {
+	x := loopExecutor(t)
+	ctx, cancel := testkit.Deadline(t, context.Background(), 10*time.Second)
+	defer cancel()
+	n := &slowNode{t: t, delay: 150 * time.Millisecond, out: "dev loop9\ndone\n"}
+	dev, _, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", time.Second)
+	if dev != "/dev/loop9" || ScanSummary(scans) != "one" || SlowestScan(scans) < int64(100*time.Millisecond) {
+		t.Fatalf("a slow scan of a present device: %q %q slowest %d ns", dev, ScanSummary(scans), SlowestScan(scans))
+	}
+}
+
+// slowNode answers every command with out after delay, or the caller's
+// context error when that ends first: its wait is a testkit deadline under
+// the caller's context, so it never outlives the call.
+type slowNode struct {
+	t     *testing.T
+	delay time.Duration
+	out   string
+}
+
+func (n *slowNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	wait, stop := testkit.Deadline(n.t, ctx, n.delay)
+	defer stop()
+	select {
+	case <-wait.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", -1, err
+	}
+	return n.out, "", 0, nil
+}
+
+func (n *slowNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return n.Run(ctx, cmd)
+}
+
+// A scan that stalls past the caller's deadline: the deadline reaches the
+// scan (through the node's context), the lookup returns at it, not at the
+// stall, its trace names the unreadable scan, and the scan's worker (the
+// goroutine declared.Call runs it on) is joined.
+func TestDeviceOfTraceReturnsAtTheCallersDeadlineOnAStalledScan(t *testing.T) {
+	n := newStallNode(t, false)
+	dev, why, scans, took := stalledLookup(t, n)
+	if took > 5*time.Second {
+		t.Fatalf("the lookup held %s past a 200 ms deadline", took)
+	}
+	if dev != "" || why == "" || ScanSummary(scans) != DeviceUnreadable {
+		t.Fatalf("a stalled scan: %q %q %q", dev, why, ScanSummary(scans))
+	}
+	n.mustHaveEntered(t)
+	if !n.joined(t, 2*time.Second) {
+		t.Fatal("the stalled scan's worker did not end at the caller's deadline")
+	}
+}
+
+// The negative control: a fake that ignores cancellation still lets the
+// caller return (Call races its context), but its worker is not joined, and
+// the control above would see that. The fixture's owned-worker settlement
+// releases and joins it, so it leaves no worker behind.
+func TestDeviceOfTraceStallControlSeesAWorkerThatIgnoresCancellation(t *testing.T) {
+	n := newStallNode(t, true)
+	if _, why, _, _ := stalledLookup(t, n); why == "" {
+		t.Fatal("a lookup over a stalled scan named no reason")
+	}
+	n.mustHaveEntered(t)
+	if n.joined(t, 500*time.Millisecond) {
+		t.Fatal("a worker that ignores cancellation reads as joined: the control cannot see a leaked worker")
+	}
+}
+
+// stallNode is a Runner whose scan stalls: it witnesses its worker entering
+// and ending. Honoring cancellation, the worker ends at the caller's
+// context; ignoring it, only at release. The worker is owned by a testkit
+// fixture before any launch (release, then a bounded join), so it settles
+// before the test's teardown on every path; a failed join keeps the fixture.
+type stallNode struct {
+	ignoreCancel   bool
+	entered, done  chan struct{}
+	released       context.Context
+	release        context.CancelFunc
+	enterOnce      sync.Once
+	launchedFlagMu sync.Mutex
+	launched       bool
+}
+
+func newStallNode(t *testing.T, ignoreCancel bool) *stallNode {
+	f := testkit.NewFixture(t)
+	released, release := context.WithCancel(context.Background())
+	n := &stallNode{ignoreCancel: ignoreCancel, entered: make(chan struct{}), done: make(chan struct{}), released: released, release: release}
+	// A worker that never launched has nothing to join: release closes done
+	// for it, so the settlement is immediate.
+	f.OwnWorker(func() {
+		n.release()
+		n.launchedFlagMu.Lock()
+		if !n.launched {
+			n.launched = true
+			close(n.done)
+		}
+		n.launchedFlagMu.Unlock()
+	}, n.done, 5*time.Second)
+	return n
+}
+
+func (n *stallNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	n.launchedFlagMu.Lock()
+	if n.launched {
+		n.launchedFlagMu.Unlock()
+		return "", "released", -1, nil
+	}
+	n.launched = true
+	n.launchedFlagMu.Unlock()
+	n.enterOnce.Do(func() { close(n.entered) })
+	defer close(n.done)
+	wait := ctx
+	if n.ignoreCancel {
+		wait = n.released
+	}
+	select {
+	case <-wait.Done():
+	}
+	if n.ignoreCancel {
+		return "", "released", -1, nil
+	}
+	return "", "", -1, ctx.Err()
+}
+
+func (n *stallNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return n.Run(ctx, cmd)
+}
+
+// mustHaveEntered requires the stall fake's scan to have started.
+func (n *stallNode) mustHaveEntered(t *testing.T) {
+	t.Helper()
+	ctx, cancel := testkit.Deadline(t, context.Background(), 2*time.Second)
+	defer cancel()
+	select {
+	case <-n.entered:
+	case <-ctx.Done():
+		t.Fatal("the stall fake's scan never started")
+	}
+}
+
+// joined reports whether the stall fake's worker ended within the budget.
+func (n *stallNode) joined(t *testing.T, within time.Duration) bool {
+	ctx, cancel := testkit.Deadline(t, context.Background(), within)
+	defer cancel()
+	select {
+	case <-n.done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// stalledLookup runs one lookup over n under a 200 ms caller deadline.
+func stalledLookup(t *testing.T, n *stallNode) (string, string, []ScanStep, time.Duration) {
+	t.Helper()
+	x := loopExecutor(t)
+	ctx, cancel := testkit.Deadline(t, context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", 30*time.Second)
+	return dev, why, scans, time.Since(start)
 }

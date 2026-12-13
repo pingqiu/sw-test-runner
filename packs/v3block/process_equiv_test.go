@@ -68,7 +68,9 @@ func checkProcEquivalentTo(t *testing.T, rep reporter, action string, frozen tr.
 			}
 			c.vars = vars
 		}
-		want, got := runEq(t, frozen, c, false), runEq(t, h, c, false)
+		declaredCase := c
+		c.afterCommand = nil
+		want, got := runEq(t, frozen, c, false), runEq(t, h, declaredCase, false)
 		got = withoutReadback(got)
 		if (want.err == nil) != (got.err == nil) {
 			rep.Errorf("%s %s: error %v, frozen %v", action, c.name, got.err, want.err)
@@ -437,6 +439,16 @@ var maintenanceFlag = regexp.MustCompile(` '?--chunk-maintenance-interval'? '?[0
 // a subject keeps, its quotes escaped or not).
 var maintenanceArgv = regexp.MustCompile(`,\\?"--chunk-maintenance-interval\\?",\\?"[0-9a-z]+\\?"`)
 
+// The fourth deliberate addition: in a cgroup run the unit wrapper is
+// placed in the run's daemon leaf before it exists (declared.WrapperLaunch;
+// its own tests on the kernel, cgroup_place_linux_test.go). Set aside: the
+// placing shell in front of the wrapper's setsid, and the launch's look at
+// the refused placement's reason.
+var (
+	wrapperPlace  = regexp.MustCompile(`sh -c '[^']*' sh "\$\{SWT_DAEMON_CGROUP:-\}" ('[^']*'|\S+) `)
+	wrapperRefuse = regexp.MustCompile(`\[ -s ('[^']*'|\S+) \] && \{ cat ('[^']*'|\S+) >&2; exit 1; \}; `)
+)
+
 func withoutReadback(r eqRun) eqRun {
 	var calls []string
 	for _, c := range r.calls {
@@ -447,6 +459,9 @@ func withoutReadback(r eqRun) eqRun {
 			// The third deliberate addition: the holder's maintenance
 			// interval on its command line (the frozen handler passes none,
 			// so the product default, 1h, the attach's default too).
+			if strings.Contains(c, "cannot be moved into the daemon leaf") {
+				c = wrapperRefuse.ReplaceAllString(wrapperPlace.ReplaceAllString(c, "setsid sh -c "), "")
+			}
 			calls = append(calls, maintenanceFlag.ReplaceAllString(c, ""))
 		}
 	}
@@ -843,6 +858,50 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 		t.Errorf("a deviation recorded that no step gave: %+v", recs[0].Result)
 	} else if _, ok := recs[0].Result["master_same_host"]; ok {
 		t.Errorf("master_same_host recorded that no step gave: %+v", recs[0].Result)
+	}
+	// The master's lease settings (X7 derives the holders' validity floor
+	// from them): recorded in ns when given; a value that is not a positive
+	// duration refuses the step; none given, none recorded. (The history
+	// reads numbers back as JSON floats.)
+	if recs, err := run(map[string]string{"product_loop_interval": "", "workspace_ttl": "30s", "workspace_max_clock_skew": "20s"}); err != nil || len(recs) != 1 ||
+		recs[0].Result["workspace_ttl_ns"] != float64(30e9) || recs[0].Result["workspace_max_clock_skew_ns"] != float64(20e9) {
+		t.Errorf("a header with the lease settings: %+v %v", recs, err)
+	}
+	for _, bad := range []string{"0s", "-5s", "20"} {
+		if recs, err := run(map[string]string{"product_loop_interval": "", "workspace_max_clock_skew": bad}); err == nil || len(recs) != 0 {
+			t.Errorf("a header with skew %q: %+v %v, want refused", bad, recs, err)
+		}
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["workspace_ttl_ns"]; ok {
+		t.Errorf("a ttl recorded that no step gave: %+v", recs[0].Result)
+	}
+	// The upgrade scenario's cell, recorded as given (UP reads which gate
+	// rows the run exercises from it); none given, none recorded.
+	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_cell": "rolling"}); err != nil || len(recs) != 1 || recs[0].Result["upgrade_cell"] != "rolling" {
+		t.Errorf("a header with an upgrade cell: %+v %v", recs, err)
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["upgrade_cell"]; ok {
+		t.Errorf("an upgrade cell recorded that no step gave: %+v", recs[0].Result)
+	}
+	// The upgrade scenario's back cell, recorded whenever a step gives it,
+	// empty included: "" declares a run with no back cell (gate row 2), and
+	// UP reads items 2-4 as not applicable there; no param, no field.
+	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_back": ""}); err != nil || len(recs) != 1 {
+		t.Errorf("a header with an empty upgrade back: %+v %v", recs, err)
+	} else if v, ok := recs[0].Result["upgrade_back"]; !ok || v != "" {
+		t.Errorf("an empty upgrade back not recorded as given: %+v", recs[0].Result)
+	}
+	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_back": "after_cut"}); err != nil || len(recs) != 1 || recs[0].Result["upgrade_back"] != "after_cut" {
+		t.Errorf("a header with an upgrade back: %+v %v", recs, err)
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["upgrade_back"]; ok {
+		t.Errorf("an upgrade back recorded that no step gave: %+v", recs[0].Result)
 	}
 	// The master's clock against the runner's, typed.
 	recs, err := run(map[string]string{"product_loop_interval": "", "master_same_host": "false", "master_clock_offset_ns": "-1500", "master_clock_offset_err_ns": "200"})

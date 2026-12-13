@@ -82,47 +82,82 @@ func TestAwaitEndsWhenTheFieldChanges(t *testing.T) {
 // ok when maintenance.passesOk moves, a completed pass. Red controls: an
 // observation without the field (product main before the maintenance
 // status) answers unknown, and an observe action outside the two is refused.
+// awaitPassWithin is the bound of TestAwaitAMaintenancePass's completed
+// pass. That await ends at the third try, when the field moves, so a wide
+// bound costs nothing on a quiet host and leaves room for slow probes on a
+// loaded one (a 1 s bound failed under the full pack). The no-field case
+// keeps its 1 s bound: it waits the bound out by design.
+const awaitPassWithin = "30"
+
 func TestAwaitAMaintenancePass(t *testing.T) {
 	run := func(passes []any, observe string) (map[string]string, error) {
-		defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
-		i := 0
-		var asked string
-		awaitObserve = func(action string) tr.ActionHandlerFunc {
-			asked = action
-			return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-				m := map[string]any{"present": false}
-				if p := passes[min(i, len(passes)-1)]; p != nil {
-					m = map[string]any{"present": true, "passesOk": p}
-				}
-				i++
-				// An ordinary observation in between, which the await must not read.
-				_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"], Result: map[string]any{"maintenance": map[string]any{"passesOk": 99}}})
-				return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "maintenance", Volume: act.Params["volume"],
-					Result: map[string]any{"maintenance": m}})
-			}
-		}
-		p := filepath.Join(t.TempDir(), "h.jsonl")
-		h, err := tr.OpenHistory(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer h.Close()
-		actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
-		out, err := v3OpAwait(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "field": "maintenance.passesOk", "within_seconds": "1", "every_seconds": "0", "observe": observe}})
-		if err == nil && asked != observe {
-			t.Fatalf("repeated %q, not %q", asked, observe)
-		}
-		return out, err
+		return awaitPassRun(t, passes, observe, awaitPassWithin, 0)
 	}
 	if out, err := run([]any{0, 0, 1}, "v3_op_maintenance"); err != nil || out["value"] != tr.OutcomeOK || out["from"] != "0" || out["to"] != "1" {
 		t.Fatalf("a completed pass: %v %v", out, err)
 	}
-	if out, err := run([]any{nil}, "v3_op_maintenance"); err != nil || out["value"] != tr.OutcomeUnknown {
+	if out, err := awaitPassRun(t, []any{nil}, "v3_op_maintenance", "1", 0); err != nil || out["value"] != tr.OutcomeUnknown {
 		t.Fatalf("no field: %v %v", out, err)
 	}
 	if _, err := run([]any{0}, "v3_op_verify"); err == nil {
 		t.Fatal("an observe action outside the two was accepted")
 	}
+}
+
+// The completed pass of TestAwaitAMaintenancePass on a loaded host: each
+// observation (a history append) takes 300 ms, as under the full pack. The
+// await does not dispatch a probe when less than twice the last probe's time
+// is left, so at a 1 s bound it stops after two tries and answers unknown
+// with from 0 and no to: the full-pack failure at e48cf885
+// (map[from:0 to: value:unknown]). The pass is the same; only the bound
+// assumed fast probes.
+func TestAwaitAMaintenancePassOnALoadedHost(t *testing.T) {
+	out, err := awaitPassRun(t, []any{0, 0, 1}, "v3_op_maintenance", awaitPassWithin, 300*time.Millisecond)
+	if err != nil || out["value"] != tr.OutcomeOK || out["from"] != "0" || out["to"] != "1" {
+		t.Fatalf("a completed pass with 300 ms probes at bound %ss: %v %v", awaitPassWithin, out, err)
+	}
+}
+
+// awaitPassRun runs v3_op_await over a fake maintenance observation that
+// reads passes[i] at its i-th try, each try taking delay on the await's
+// clock: nowFn is moved forward by the fake probe, nothing sleeps.
+func awaitPassRun(t *testing.T, passes []any, observe, within string, delay time.Duration) (map[string]string, error) {
+	t.Helper()
+	spent := time.Duration(0)
+	if delay > 0 {
+		defer func(f func() time.Time) { nowFn = f }(nowFn)
+		nowFn = func() time.Time { return time.Now().Add(spent) }
+	}
+	defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
+	i := 0
+	var asked string
+	awaitObserve = func(action string) tr.ActionHandlerFunc {
+		asked = action
+		return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			spent += delay
+			m := map[string]any{"present": false}
+			if p := passes[min(i, len(passes)-1)]; p != nil {
+				m = map[string]any{"present": true, "passesOk": p}
+			}
+			i++
+			// An ordinary observation in between, which the await must not read.
+			_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"], Result: map[string]any{"maintenance": map[string]any{"passesOk": 99}}})
+			return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "maintenance", Volume: act.Params["volume"],
+				Result: map[string]any{"maintenance": m}})
+		}
+	}
+	p := filepath.Join(t.TempDir(), "h.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	out, err := v3OpAwait(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "field": "maintenance.passesOk", "within_seconds": within, "every_seconds": "0", "observe": observe}})
+	if err == nil && asked != observe {
+		t.Fatalf("repeated %q, not %q", asked, observe)
+	}
+	return out, err
 }
 
 // A field the product says it does not answer (present: false, the

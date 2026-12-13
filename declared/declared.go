@@ -57,8 +57,9 @@ type Subject interface {
 
 // LookupFunc decides a failed answer from the product's outcome table:
 // refused, refused_effect (with the documented effect: part, to, cite) or
-// unknown, for (action, path, code, message).
-type LookupFunc func(action, path, code, message string) (string, map[string]any)
+// unknown, for (action, path, code, message) of a call that ended with
+// exit (a row keyed on an exit matches only that exit).
+type LookupFunc func(action, path, code, message string, exit int) (string, map[string]any)
 
 // File is a product's actions description.
 type File struct {
@@ -184,6 +185,9 @@ type Action struct {
 	// operation; it has no op and no outcome.
 	Kind  string `json:"kind,omitempty"`
 	Steps []Step `json:"steps,omitempty"`
+	// StableRead, on an observation: a bracketed read taken with no counted
+	// write across it (observe.go).
+	StableRead *StableRead `json:"stable_read,omitempty"`
 	// Derived values, {{derived.<name>}} (observe.go).
 	Derived map[string]Derived `json:"derived,omitempty"`
 	Note    string             `json:"note,omitempty"`
@@ -443,7 +447,8 @@ type Decode struct {
 // answer in the product marked "retryable" is not one. The rerun is for the
 // answer whose error code is WhileCode and whose message contains
 // WhileMessageContains (the page's answer), and only when that answer
-// decodes refused: an unknown is never re-issued. The executor runs ONE attempt
+// decodes refused or can be placed. Replay separately names a typed answer
+// authorizing the same request ID until its time limit. The executor runs ONE attempt
 // per call and never loops: the DRIVER re-issues the action (Rerun says
 // when), so every attempt is its OWN operation in the history: an invoke
 // and a complete, its args carrying the request id (RequestArg, one of the
@@ -457,6 +462,7 @@ type Retry struct {
 	WhileMessageContains string `json:"while_message_contains,omitempty"`
 	// Answers lists the page's answers when there are several, each a code
 	// and (optional, when the page names the code alone) a message phrase.
+	Replay          *SameRequestReplay    `json:"replay,omitempty"`
 	Answers         []RerunAnswer         `json:"answers,omitempty"`
 	MaxAttempts     int                   `json:"max_attempts"`
 	EverySeconds    int                   `json:"every_seconds"`
@@ -473,6 +479,17 @@ type Retry struct {
 type RerunAnswer struct {
 	Code            string `json:"code"`
 	MessageContains string `json:"message_contains,omitempty"`
+}
+
+// SameRequestReplay bounds settlement of an admitted request. Its clock
+// starts when the first typed answer asks the driver to replay the request.
+type SameRequestReplay struct {
+	Code          string `json:"code"`
+	Exit          int    `json:"exit,omitempty"`
+	Retryable     bool   `json:"retryable,omitempty"`
+	WithinSeconds int    `json:"within_seconds"`
+	EverySeconds  int    `json:"every_seconds"`
+	PageCite      string `json:"page_cite"`
 }
 
 // scriptRefs lists the paths every {"script": path} word of a description
@@ -509,7 +526,7 @@ func scriptRefs(b []byte) []string {
 func (r *Retry) answers() []RerunAnswer {
 	var out []RerunAnswer
 	if r.WhileCode != "" {
-		out = append(out, RerunAnswer{r.WhileCode, r.WhileMessageContains})
+		out = append(out, RerunAnswer{Code: r.WhileCode, MessageContains: r.WhileMessageContains})
 	}
 	return append(out, r.Answers...)
 }
@@ -523,6 +540,13 @@ func (r *Retry) matches(detail string) bool {
 		}
 	}
 	return false
+}
+
+// replays matches a typed answer that authorizes replay of the original
+// admitted request. A textual error, transport loss or generic unknown is
+// never evidence for this branch.
+func (r *Retry) replays(code string) bool {
+	return r.Replay != nil && r.Replay.Code == code
 }
 
 // ExpectedRefusalRetry names the bool param that lets a step declaring
@@ -787,6 +811,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 			return fmt.Errorf("not_ok_when %q: not <subject>.<field>", a.NotOKWhen.Field)
 		}
 	}
+	if a.StableRead != nil && a.Kind != "observe" {
+		return errors.New("stable_read belongs to observations")
+	}
 	if a.Kind == "observe" {
 		return a.checkObserve(defined)
 	}
@@ -955,6 +982,12 @@ func (a *Action) check(keys, run map[string]bool) error {
 				return errors.New("retry: an answer without its code")
 			}
 		}
+		if replay := r.Replay; replay != nil {
+			if replay.Code == "" || replay.EverySeconds <= 0 || replay.WithinSeconds <= replay.EverySeconds ||
+				replay.Exit < 0 || replay.Exit > 255 || !pageCite.MatchString(replay.PageCite) {
+				return errors.New("retry.replay needs a typed code, positive spacing below its time limit, and a page citation")
+			}
+		}
 		if r.WithinParam != "" && !ints[r.WithinParam] {
 			return errors.New("retry.within_param must be an int param")
 		}
@@ -1040,9 +1073,15 @@ type Executor struct {
 	Compute func(config map[string]string) (vals, why map[string]string)
 	// OpDeadline, when set, replaces a step kind's runner deadline (tests).
 	OpDeadline func(declared time.Duration) time.Duration
+	// DeviceReconnectWindow supplies a reconnect floor for a device step,
+	// and the terms it was derived from (recorded with the step's I/O as
+	// reconnect_window). Zero retains the ordinary I/O and cleanup bounds.
+	DeviceReconnectWindow func(*tr.ActionContext, tr.Action) (time.Duration, map[string]any, error)
 	// Process resolves a process param: the process's record as a subject,
 	// or why the runner knows no such process (the operation is refused).
 	Process func(ctx context.Context, actx *tr.ActionContext, act tr.Action, node Runner, name string) (Subject, string)
+	// ProcessKilled observes a signal confirmed sent to a process.
+	ProcessKilled func(context.Context, Subject)
 	// BeforeStart, when set, checks a process's argv on its node before the
 	// launch: an error refuses the start with nothing launched; the values
 	// it returns join the step's result. actx is the action's context (the
@@ -1087,8 +1126,10 @@ type scope struct {
 	// scripts: the description's script files, by path.
 	scripts map[string]string
 	// unresolved: process params the product could not resolve, and why.
-	unresolved map[string]string
-	procName   string
+	unresolved      map[string]string
+	procName        string
+	reconnectWindow time.Duration
+	reconnectTerms  map[string]any
 	// fatal: a probe found the run's evidence configuration broken; the
 	// action fails the run after its record.
 	fatal string
@@ -1282,6 +1323,36 @@ func paramValue(act tr.Action, actx *tr.ActionContext, p Param) string {
 	return actx.Vars[p.Name]
 }
 
+// Declares: name is a declared action.
+func (x *Executor) Declares(name string) bool {
+	for i := range x.File.Actions {
+		if x.File.Actions[i].Action == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ParamValue is param's value for a step of the declared action name, read
+// as the action reads it: the step's param, else the run's var only for a
+// param declared with vars. ok is false when name is not a declared
+// action or param not one of its params.
+func (x *Executor) ParamValue(actx *tr.ActionContext, act tr.Action, name, param string) (v string, ok bool) {
+	for i := range x.File.Actions {
+		a := &x.File.Actions[i]
+		if a.Action != name {
+			continue
+		}
+		for _, p := range a.Params {
+			if p.Name == param {
+				return paramValue(act, actx, p), true
+			}
+		}
+		return "", false
+	}
+	return "", false
+}
+
 func andList(ns []string) string {
 	if len(ns) < 2 {
 		return strings.Join(ns, "")
@@ -1300,11 +1371,11 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	}
 	s := &scope{ctx: ctx, actx: actx, node: node, vals: map[string]string{}, subjects: map[string]Subject{}, params: act.Params, scripts: x.File.scripts}
 	expect := act.Params["expect"]
-	if expect != "" && expect != tr.OutcomeRefused && expect != ExpectNotOK {
-		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q or %q", name, expect, tr.OutcomeRefused, ExpectNotOK)
+	if expect != "" && expect != tr.OutcomeRefused && expect != ExpectNotOK && expect != ExpectRecovering {
+		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q, %q or %q", name, expect, tr.OutcomeRefused, ExpectNotOK, ExpectRecovering)
 	}
-	if expect == ExpectNotOK && a.Kind != "device" {
-		return nil, fmt.Errorf("%s: expect %q is a device step's (an I/O expected not to answer ok)", name, ExpectNotOK)
+	if (expect == ExpectNotOK || expect == ExpectRecovering) && a.Kind != "device" {
+		return nil, fmt.Errorf("%s: expect %q is a device step's (an I/O to a cut or recovering holder)", name, expect)
 	}
 	if a.Retry == nil && act.Params[AttemptParam] != "" {
 		return nil, fmt.Errorf("%s: %s is the driver's, for an action with a declared rerun only", name, AttemptParam)
@@ -1440,7 +1511,7 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if err := Check(s.ctx, node, actx.History, false); err != nil {
 			return nil, err
 		}
-		s.ctx = WithOp(s.ctx, OpRef{History: actx.History, Volume: vol})
+		s.ctx = WithOp(s.ctx, OpRef{History: actx.History, Volume: vol, Node: node})
 		return x.observe(s, actx, a, vol)
 	}
 	if a.Kind == "device" || a.Kind == "process" || a.Kind == "sequence" {
@@ -1491,6 +1562,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
+		if val.Optional && t == "" {
+			continue // left out when it expands to "" (Value), as a process step's record
+		}
 		if val.Type == "int" {
 			n, err := strconv.Atoi(t)
 			if err != nil {
@@ -1503,6 +1577,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	}
 	if expect != "" {
 		args["expect"] = expect
+	}
+	if row := s.params[ExpectRowParam]; row != "" {
+		args[ExpectRowParam] = row
 	}
 	if err := Check(s.ctx, node, actx.History, false); err != nil {
 		return nil, err
@@ -1527,7 +1604,7 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	if err != nil {
 		return nil, err
 	}
-	s.ctx = WithOp(opCtx, OpRef{History: actx.History, Seq: seq, Volume: vol})
+	s.ctx = WithOp(opCtx, OpRef{History: actx.History, Seq: seq, Volume: vol, Node: s.node})
 	outcome, result, transport := x.once(s, a, v, cmd)
 	if err := actx.History.Complete(seq, outcome, result); err != nil {
 		return nil, err
@@ -1543,6 +1620,15 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		// What the driver matches against the declared rerun answers
 		// (Rerun), so it never reads the history to decide.
 		out["detail"], _ = result["detail"].(string)
+		if code, _ := result["code"].(string); a.Retry.replays(code) {
+			out["code"] = code
+			if exit, ok := result["exit"].(int); ok {
+				out["exit"] = strconv.Itoa(exit)
+			}
+			if retryable, _ := result["retryable"].(bool); retryable {
+				out["retryable"] = "true"
+			}
+		}
 		if transport {
 			out["transport"] = "true"
 		}
@@ -1571,8 +1657,8 @@ func (x *Executor) RequestArg(name string) string {
 // answered out (the handler's value, detail and transport) since the
 // first attempt began, and after what pause. An attempt that answered
 // refused, with an answer the operator page names (Retry.matches), is
-// re-issued (again). An UNKNOWN is never re-issued as it stands: one with a
-// page-named answer, of a verb with a placement row (Placements), answers
+// re-issued (again). An unknown with a page-named answer, of a verb with a
+// placement row (Placements), answers
 // why "place": the driver observes the subject, places the attempt
 // (Place), and re-issues only when it did not take effect (did_not), with
 // that observation as the next attempt's "before". Any other unknown, a
@@ -1589,7 +1675,8 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 	}
 	r := a.Retry
 	place := out["value"] == tr.OutcomeUnknown && x.Placements[a.Verb] != nil
-	if out["transport"] != "" || (out["value"] != tr.OutcomeRefused && !place) || !r.matches(out["detail"]) {
+	namedAnswer := (out["value"] == tr.OutcomeRefused || place) && r.matches(out["detail"])
+	if out["transport"] != "" || !namedAnswer {
 		return false, 0, ""
 	}
 	if params["expect"] == tr.OutcomeRefused {
@@ -1611,6 +1698,27 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		return false, pause, "place"
 	}
 	return true, pause, ""
+}
+
+// Replay gives the driver the time budget and spacing for a positively
+// typed same-request replay. Legacy refusal reruns have their own policy.
+func (x *Executor) Replay(name string, params, out map[string]string) (budget, spacing time.Duration) {
+	a := x.action(name)
+	if a == nil || a.Retry == nil || out["value"] != tr.OutcomeUnknown ||
+		out["transport"] != "" || !a.Retry.replays(out["code"]) {
+		return 0, 0
+	}
+	if params["expect"] == tr.OutcomeRefused {
+		if er := a.Retry.ExpectedRefusal; er == nil || !a.boolParam(er.Param, params) {
+			return 0, 0
+		}
+	}
+	replay := a.Retry.Replay
+	if (replay.Exit != 0 && out["exit"] != strconv.Itoa(replay.Exit)) ||
+		(replay.Retryable && out["retryable"] != "true") {
+		return 0, 0
+	}
+	return time.Duration(replay.WithinSeconds) * time.Second, time.Duration(replay.EverySeconds) * time.Second
 }
 
 // Placeable says whether an unknown of action name can be placed by an
@@ -1730,10 +1838,24 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if action == "" {
 			action = a.Verb
 		}
-		out, detail, effect := DecodeErrorBody(x.Lookup, action, d.Path, stdout, code)
+		out, body, detail, effect := decodeErrorBody(x.Lookup, action, d.Path, stdout, code)
 		res := map[string]any{}
 		if detail != "" {
 			res["detail"] = detail
+		}
+		if body.Code != "" {
+			res["code"] = body.Code // the body's typed code: a checker reads it, never the detail's text
+			if out == tr.OutcomeUnknown && a.Retry != nil && a.Retry.replays(body.Code) {
+				replay := a.Retry.Replay
+				if (replay.Exit == 0 || code == replay.Exit) && (!replay.Retryable || body.Retryable) {
+					if replay.Exit != 0 {
+						res["exit"] = code
+					}
+					if replay.Retryable {
+						res["retryable"] = body.Retryable
+					}
+				}
+			}
 		}
 		if effect != nil {
 			res["effect"] = effect
@@ -1908,24 +2030,32 @@ func decodeSelf(d Decode, s *scope, stdout string, code int) (map[string]any, st
 // DecodeErrorBody maps one call's exit code and JSON error body to an
 // outcome: exit 0 ok; a code the table refuses for (action, path), refused,
 // or refused_effect with its documented effect; every other answer
-// unknown. The detail is "code: message", or why there is no code.
-func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, string, map[string]any) {
+// unknown. The detail is "code: message", or why there is no code; the
+// body's code is also returned as it is ("" when there is no body).
+func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, string, string, map[string]any) {
+	out, body, detail, effect := decodeErrorBody(lookup, action, path, stdout, code)
+	return out, body.Code, detail, effect
+}
+
+type errorBody struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+}
+
+func decodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, errorBody, string, map[string]any) {
 	if code == 0 {
-		return tr.OutcomeOK, "", nil
+		return tr.OutcomeOK, errorBody{}, "", nil
 	}
-	var e struct {
-		Code      string `json:"code"`
-		Message   string `json:"message"`
-		Retryable bool   `json:"retryable"`
-	}
+	var e errorBody
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
-		return tr.OutcomeUnknown, fmt.Sprintf("exit %d without an error body", code), nil
+		return tr.OutcomeUnknown, errorBody{}, fmt.Sprintf("exit %d without an error body", code), nil
 	}
-	out, effect := lookup(action, path, e.Code, e.Message)
+	out, effect := lookup(action, path, e.Code, e.Message, code)
 	if out != tr.OutcomeRefusedEffect {
 		effect = nil
 	}
-	return out, e.Code + ": " + e.Message, effect
+	return out, e, e.Code + ": " + e.Message, effect
 }
 
 // ShellQuote leaves s bare only when every byte is plainly safe for a POSIX

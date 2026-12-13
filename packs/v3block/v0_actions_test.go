@@ -289,3 +289,55 @@ func TestV0DeleteExtraDeadline(t *testing.T) {
 		}
 	}
 }
+
+// v3_op_delete passes an explicit --timeout so its budgets are kept: at the
+// pin the command bounds the master resolve of the name, the single-filer
+// check and each sweep (to the last progress + --timeout) by --timeout
+// (cmd/sw-block/chunk_b.go:99, :53; cmd/sw-block/chunk_volume_delete.go:150,
+// :195-197), so a delete that makes no progress answers within about 3 x
+// --timeout. That must lie below the runner deadline with room for the
+// process itself, or the runner cuts the answer off and records unknown. Red
+// at the declaration before it: no --timeout, so the product's default 120 s
+// (cmd/sw-block/chunk_volume_delete.go:35-37) above the 90 s deadline.
+// sweep_timeout_seconds is checked like every int param: out of range is the
+// runner's error, no command run.
+func TestDeleteSweepTimeoutBelowDeadline(t *testing.T) {
+	const margin = 15 * time.Second
+	deleted := []eqRule{{"volume-delete", []eqAnswer{{out: "{}"}}}}
+	sweep := func(call string) (time.Duration, bool) {
+		f := strings.Fields(call)
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] == "--timeout" {
+				d, err := time.ParseDuration(f[i+1])
+				return d, err == nil
+			}
+		}
+		return 0, false
+	}
+	for _, params := range []map[string]string{
+		{"volume": "v1"},
+		{"volume": "v1", "extra_deadline_seconds": "1800", "sweep_timeout_seconds": "120"},
+	} {
+		d, err := runnerDeadline("v3_op_delete", params)
+		if err != nil {
+			t.Fatalf("%v: deadline: %v", params, err)
+		}
+		r := runEq(t, blockActions.Handler("v3_op_delete"), eqCase{name: "delete", params: params, rules: deleted}, true)
+		if r.err != nil || len(r.calls) != 1 {
+			t.Fatalf("%v: %v %q", params, r.err, r.calls)
+		}
+		s, ok := sweep(r.calls[0])
+		if !ok {
+			t.Fatalf("%v: the delete passes no --timeout, so the product's default 120 s per window (deadline %s): %q", params, d, r.calls[0])
+		}
+		if 3*s+margin > d {
+			t.Errorf("%v: 3 x --timeout %s + %s is above the runner deadline %s", params, s, margin, d)
+		}
+	}
+	for _, v := range []string{"0", "-1", "86401", "x"} {
+		r := runEq(t, blockActions.Handler("v3_op_delete"), eqCase{name: "delete", params: map[string]string{"volume": "v1", "sweep_timeout_seconds": v}, rules: deleted}, true)
+		if r.err == nil || len(r.calls) != 0 {
+			t.Errorf("sweep_timeout_seconds %q: %v %q", v, r.err, r.calls)
+		}
+	}
+}

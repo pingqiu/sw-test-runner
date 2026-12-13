@@ -21,11 +21,18 @@
 #   create, attach, [fill], first cut, one-chunk cut (one block written, then
 #   a cut), verify at N = 0, snapshot, restart then cut (the holder stopped by
 #   SIGTERM, started again, then a cut), cleaning at N = 1 (a snapshot delete
-#   through the holder, which kicks one maintenance pass, awaited by its
-#   completed passes: the pass runs at N = 0), snapshots up to N = 10 (the
+#   through the holder, which kicks one maintenance pass; the runner's probe
+#   of the holder's maintenance status records what it observes
+#   (v3_op_await_maintenance: the span from the delete's invoke to a pass end
+#   observed, at a 100 ms resolution, a start and an end seen, and whether that
+#   pass began after the invoke: never one pass's duration, never its cause)
+#   and awaited by its completed passes: the pass runs at N = 0), snapshots up to N = 10 (the
 #   product's limit, core/frontend/chunkstore/layout/head.go:25 MaxSnapshots),
 #   verify at N = 10, restore into a new volume v2 and its attach, cleaning at
-#   N = 10 (the pass runs at N = 9) and a snapshot back to N = 10, master
+#   N = 10 (the pass runs at N = 9; its own kick, timed by a second probe) and a snapshot back to N = 10, retention at
+#   N = 10 (v3_op_retain: one pass dropping the two oldest under a stored policy,
+#   one of them refused for its restore target, then the default policy back and
+#   a snapshot back to N = 10), master
 #   restart (a graceful stop, then the start), delete at N = 0 (v2) and at
 #   N = 10 (v1, released from v2 first), each followed by a create of the
 #   deleted name, declared refused (the master keeps the name's reservation).
@@ -103,6 +110,11 @@ env:
   # keeps sweeping). A 1 TiB perchunk delete (about 262k objects) ran past
   # 90 s; the lab cohort sets more.
   delete_extra_deadline_seconds: "0"
+  # The delete's --timeout, its no-progress window (1..86400; 25 s by
+  # default, so a delete that makes no progress answers within the 90 s
+  # deadline). A cohort that raises the extra deadline may raise this with
+  # it while 3 x it + 15 s stays within 90 s + the extra.
+  delete_sweep_timeout_seconds: "25"
   healthy_wait: "95"
   # A cleaning pass's wait: the holder's completed passes, polled every second.
   cleaning_wait: "1800"
@@ -364,6 +376,11 @@ phases:
       - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_snapshot_delete, node: host, volume: v1, name: s1}
+      # the runner's observation of a pass after it (the product records no pass duration): the holder's
+      # maintenance status polled every 100 ms from the delete's invoke until a pass end is seen (the span from the
+      # invoke to that observation, a start and an end seen, whether that pass began after the invoke; no pass
+      # duration and no cause claimed), then the await as before
+      - {action: v3_op_await_maintenance, node: host, volume: v1, every_ms: "100", within_seconds: "{{ cleaning_wait }}"}
       - {action: v3_op_await, node: host, volume: v1, field: holder.passes_ok, start: last, every_seconds: "1", within_seconds: "{{ cleaning_wait }}", observe_files: skipped, observe_peaks: read}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # snapshots up to N = 10, the product's limit: one block written before each
@@ -423,11 +440,29 @@ phases:
       - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_snapshot_delete, node: host, volume: v1, name: s11}
+      # the second probe, after this delete's own kick (F12: two pass ends observed, each with its removed counts and
+      # whether its error names a deadline; reported only when the pass began after the invoke on runner order)
+      - {action: v3_op_await_maintenance, node: host, volume: v1, every_ms: "100", within_seconds: "{{ cleaning_wait }}"}
       - {action: v3_op_await, node: host, volume: v1, field: holder.passes_ok, start: last, every_seconds: "1", within_seconds: "{{ cleaning_wait }}", observe_files: skipped, observe_peaks: read}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_write, node: host, volume: v1, lbas: "13", round: n12}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_snapshot, node: host, volume: v1, name: s12}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # retention at the cap (N = 10: s2..s10 and s12; the product's retain has a fixed 5 min bound): the policy keeps
+      # the newest 8 with no age keep, so the one pass plans two expired, the oldest: s2 (the restore target v2
+      # depends on it: the snapshot delete refuses it, recorded under refused) and s3 (deleted); then the product's
+      # default policy back (newest 10, younger than 1 h), so the holder's own retention keeps all ten for the deletes
+      # after, and one block written and s13 taken bring N back to 10
+      - {action: v3_op_retain_policy, node: host, volume: v1, keep_newest: "8", keep_younger_seconds: "0"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_retain, node: host, volume: v1, timeout_seconds: "300"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_retain_policy, node: host, volume: v1, keep_newest: "10", keep_younger_seconds: "3600"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "14", round: n13}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s13}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # master restart: a graceful stop, then the start; the holders serve again
       - {action: v3_op_stop_master, node: host}
@@ -439,7 +474,7 @@ phases:
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
       - {action: v3_op_stop, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
-      - {action: v3_op_delete, node: host, volume: v2, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}"}
+      - {action: v3_op_delete, node: host, volume: v2, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}", sweep_timeout_seconds: "{{ delete_sweep_timeout_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v2, peaks: reset}
       # The deleted name again: v1 of the product keeps a deleted name's
       # reservation, so this create is REFUSED (declared at this step, C0); C7
@@ -453,7 +488,7 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
-      - {action: v3_op_delete, node: host, volume: v1, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}"}
+      - {action: v3_op_delete, node: host, volume: v1, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}", sweep_timeout_seconds: "{{ delete_sweep_timeout_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v1, peaks: reset}
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}", expect: refused}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}

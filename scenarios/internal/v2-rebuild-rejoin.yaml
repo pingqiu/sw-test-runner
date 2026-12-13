@@ -129,7 +129,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       # Main workload: fio + dd checkpoint at known offset.
       - action: fio_json
@@ -193,7 +194,8 @@ phases:
       - action: wait_block_primary
         name: "{{ volume_name }}"
         not: "{{ pri1_server }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
         save_as: after
 
       - action: discover_primary
@@ -263,7 +265,8 @@ phases:
       # Wait for the volume to become healthy (rebuild complete).
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 120s
+        within: 120s
+        timeout: 3m
 
       - action: print
         msg: "Rebuild complete — volume healthy with 2 replicas"
@@ -288,7 +291,8 @@ phases:
       - action: wait_block_primary
         name: "{{ volume_name }}"
         not: "10.0.0.3:18480"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       # Connect to rebuilt replica (now promoted to primary on m01).
       - action: iscsi_login_direct

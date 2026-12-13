@@ -1,0 +1,494 @@
+# The storm: one host, N mounted volumes, snapshots and restores without pause.
+#
+# One run is one scale step (count = 25, then 50, then 100, each on a fresh
+# work directory). Every volume gets one blockvolume process, a kernel
+# NVMe/TCP connection, ext4, and a guest that writes to it (stormguest: 4 KiB
+# fsynced block writes and atomic file replacements, every acknowledged one in
+# a ledger on the host's own disk). After idle_seconds of guests alone, the
+# storm driver runs for storm_seconds:
+#   - inflight snapshots in flight across the set, seeded;
+#   - each volume's newest `keep` snapshots kept, older ones deleted;
+#   - one restore every restore_every_seconds into a spare volume, verified
+#     against the source's ledger as of the snapshot's window;
+#   - a master restart every master_restart_seconds.
+# The sampler records the host, every holder and the filer throughout. Then
+# every volume is checked against its ledger, and checkers/storm_check.py
+# judges the step against budgets.json (written below from the env).
+#
+# SeaweedFS: store=local starts weed on the host (the smoke); store=remote
+# uses the weed already serving at store_ip (its own box), with its filer's
+# metrics at store_metrics.
+#
+# One host, run as root (kernel NVMe/TCP, mount). Inputs: product_src,
+# product_head, runner_src, runner_head, weed (+ weed_sha256 for store=local).
+# Every run needs a fresh work directory; work is kept as evidence.
+#
+# Stated limits of the verdict (what a PASS does not cover):
+#   - The ledgers survive a guest's death, not the host's: a host crash can
+#     lose ledger lines in the page cache, and such a run judges nothing.
+#   - A supervisor that hangs in the kernel is bounded last by its action's
+#     timeout; its exit 6 (not terminal) means no final verify judges it. A
+#     guest start that completes after its supervisor exited is outside the
+#     supervisor's reach (teardown's residue sweep still finds its process).
+#   - Samples are point-in-time readings; an HTTP read is cut at its
+#     deadline, and a peer slower than that leaves that sample null.
+#   - Teardown signals only processes whose pid and start time it recorded;
+#     anything else of the run's binaries is reported as residue, not stopped.
+#   - The verify reads the image's names without following symlinks; it is
+#     not a sandbox against a concurrent writer of the restored image.
+#
+#   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
+#     -env runner_src=$PWD -env runner_head=<40hex> -env weed=/path/weed -env weed_sha256=<64hex> \
+#     -env work=/root/storm-25 -env count=25 scenarios/v3block/storm.yaml
+
+name: v3block-storm
+timeout: 180m
+always_timeout: 10m
+
+env:
+  product_src: ""
+  product_head: ""
+  runner_src: ""
+  runner_head: ""
+  weed: ""
+  weed_sha256: ""
+  # The released binaries instead of a build: a release tarball holding
+  # blockmaster, blockvolume and sw-block, and its sha256 (both or neither).
+  bins_tarball: ""
+  bins_sha256: ""
+  work: "/root/storm-run"
+  store: "local"
+  store_ip: "127.0.0.1"
+  store_metrics: "http://127.0.0.1:19327/metrics"
+  count: "4"
+  spares: "60"   # one per restore period: storm_seconds / restore_every_seconds (checked below, before anything starts)
+  size_bytes: "1073741824"
+  parallel: "16"
+  base_port: "20000"
+  weed_master_port: "19333"
+  weed_volume_port: "19380"
+  weed_filer_port: "19388"
+  weed_filer_grpc_port: "29388"
+  weed_metrics_port: "19327"
+  master_port: "19400"
+  chunk_path: "/storm"
+  lock_dirs_test_only: "true"
+  __run_storm_work_claim: "" # set only by this run's successful claim-work action
+  seed: "1"
+  storm_master_pid: ""
+  storm_master_start: ""   # set by the driver with its pid
+  bm_pid: ""     # set by the first master's start
+  bm_start: ""
+  mount_failed: ""   # set by v3_vs_mount (save_as mount): "0" once every volume is mounted
+  final_refused: ""
+  final_unknown: ""
+  final_volumes: ""
+  idle_seconds: "900"
+  storm_seconds: "3600"
+  step_seconds: "4500"   # idle_seconds + storm_seconds: the guests' and the sampler's span (checked below)
+  inflight: "4"
+  keep: "6"
+  restore_every_seconds: "60"
+  master_restart_seconds: "900"
+  sample_seconds: "10"
+  block_iops: "20"
+  file_ops: "5"
+  block_mib: "256"
+  # Budget lines: where the scale-up stops, written before any run.
+  min_samples: "60"
+  p99_ratio_max: "5"
+  p99_ms_max: "50"
+  p999_ms_max: "500"
+  stall_s_max: "5"
+  cut_wall_p99_s_max: "60"
+  rss_mib_max: "128"
+  host_mem_pct_max: "80"
+  host_cpu_pct_max: "85"
+  host_cpu_minutes: "5"
+  filer_p99_ms_max: "1000"
+  busy_clear_s_max: "600"
+  full_retry_s_max: "300"
+  master_start_s_max: "60"
+  rss_slope_mib_h_max: "2"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: claim-work
+    actions:
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: __run_storm_work_claim
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          mkdir -p -- "$(dirname -- "$WORK")"
+          mkdir -m 0700 -- "$WORK" || { echo "cannot claim work directory: $WORK" >&2; exit 2; }
+          printf '%s\n' claimed
+  - name: build
+    actions:
+      - action: exec
+        node: host
+        timeout: 30m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
+        env.TARBALL: "{{ bins_tarball }}"
+        env.TARBALL_SHA: "{{ bins_sha256 }}"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
+          [ "$(git -C "$SRC" rev-parse "$PRODUCT_HEAD^{commit}")" = "$PRODUCT_HEAD" ]
+          [ "$(git -C "$RUNNER" rev-parse "$RUNNER_HEAD^{commit}")" = "$RUNNER_HEAD" ]
+          mkdir -p "$WORK/bin" "$WORK/log" "$WORK/src" "$WORK/runner" "$WORK/ledgers" "$WORK/mnt" "$WORK/restores"
+          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
+          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
+          printf '%s\n' "$PRODUCT_HEAD" > "$WORK/product.sha"
+          printf '%s\n' "$RUNNER_HEAD" > "$WORK/runner.sha"
+          if [ -n "$TARBALL" ]; then
+            [ -n "$TARBALL_SHA" ] || { echo "bins_tarball without bins_sha256" >&2; exit 2; }
+            printf '%s  %s\n' "$TARBALL_SHA" "$TARBALL" | sha256sum -c -
+            mkdir "$WORK/release" && tar -xzf "$TARBALL" -C "$WORK/release"
+            for b in blockmaster blockvolume sw-block; do
+              f=$(find "$WORK/release" -type f -name "$b" | head -1); [ -n "$f" ] || { echo "$b not in $TARBALL" >&2; exit 2; }
+              install -m 0755 "$f" "$WORK/bin/$b"
+            done
+            printf '%s\n' "$TARBALL_SHA" > "$WORK/bins.sha256"
+          else
+            for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          fi
+          mkdir "$WORK/src/.runner-v3ctl"
+          tail -n +2 "$WORK/runner/packs/v3block/v3ctl/main.go" > "$WORK/src/.runner-v3ctl/main.go"
+          (cd "$WORK/src" && go build -o "$WORK/bin/v3ctl" ./.runner-v3ctl)
+          (cd "$WORK/runner" && go build -o "$WORK/bin/stormguest" ./cmd/stormguest)
+          # Provenance: what actually runs, not only the requested pins. Release
+          # mode binds the released binaries' own revision to product_head;
+          # a source build (from an archive: no VCS stamp) is labelled as such.
+          if [ -n "$TARBALL" ]; then mode=release; else mode="source (archive build: no VCS stamp; not release-byte evidence)"; fi
+          {
+            echo "mode: $mode"
+            echo "product_head: $PRODUCT_HEAD"
+            echo "runner_head: $RUNNER_HEAD (runner tree clean: $([ -z "$(git -C "$RUNNER" status --porcelain)" ] && echo yes || echo no))"
+            echo "runner_executing: $(readlink -f /proc/$PPID/exe 2>/dev/null) sha256 $(sha256sum "$(readlink -f /proc/$PPID/exe 2>/dev/null)" 2>/dev/null | cut -c1-64)"
+            for b in blockmaster blockvolume sw-block v3ctl stormguest; do
+              echo "$b: sha256 $(sha256sum "$WORK/bin/$b" | cut -c1-64) | $("$WORK/bin/$b" --version 2>&1 | head -1)"
+            done
+          } > "$WORK/provenance.txt"
+          cat "$WORK/provenance.txt"
+          if [ -n "$TARBALL" ]; then
+            for b in blockmaster blockvolume sw-block; do
+              v=$("$WORK/bin/$b" --version 2>&1 | head -1)
+              case "$v" in *"revision=$PRODUCT_HEAD modified=false"*) ;; *) echo "$b from $TARBALL is not $PRODUCT_HEAD unmodified: $v" >&2; exit 2 ;; esac
+            done
+          fi
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        when: {var: store, equals: local}
+        env.WEED: "{{ weed }}"
+        env.WEED_SHA: "{{ weed_sha256 }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.XP: "{{ weed_metrics_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          printf '%s  %s\n' "$WEED_SHA" "$WEED" | sha256sum -c -
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null "http://127.0.0.1:$1/" || rc=$?; [ $rc -ne 7 ] && [ $rc -ne 28 ] && return 0; sleep 0.5; done; echo "port $1 not listening" >&2; return 1; }
+          # Each daemon's pid file holds "pid start" (start: /proc/PID/stat field 22): teardown signals only that process.
+          own() { s=$(cat /proc/$1/stat) && s=${s##*) } && set -- $1 $s && echo "$1 ${21}"; }
+          setsid "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=1024 -defaultReplication=000 >"$WORK/log/weed-master.log" 2>&1 </dev/null & own $! > "$WORK/weed-master.pid"
+          up $MP
+          setsid "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=256 >"$WORK/log/weed-volume.log" 2>&1 </dev/null & own $! > "$WORK/weed-volume.pid"
+          setsid "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" -metricsPort=$XP >"$WORK/log/weed-filer.log" 2>&1 </dev/null & own $! > "$WORK/weed-filer.pid"
+          up $((FP+10000))
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/storm-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+      - action: exec
+        node: host
+        timeout: 1m
+        when: {var: store, equals: remote}
+        env.IP: "{{ store_ip }}"
+        env.FGP: "{{ weed_filer_grpc_port }}"
+        env.M: "{{ store_metrics }}"
+        cmd: |
+          set -eu
+          case "$IP" in 127.*) echo "store=remote with a loopback store_ip" >&2; exit 2 ;; esac
+          rc=0; curl -s -m 3 -o /dev/null "http://$IP:$FGP/" || rc=$?
+          [ $rc -ne 7 ] && [ $rc -ne 28 ] || { echo "filer gRPC $IP:$FGP not listening" >&2; exit 1; }
+          curl -fs -m 3 "$M" | grep -q '^SeaweedFS_filer_request' || { echo "no filer metrics at $M" >&2; exit 1; }
+
+  - name: spec
+    actions:
+      - action: v3_vs_spec
+        node: host
+        bin_dir: "{{ work }}/bin"
+        master: "127.0.0.1:{{ master_port }}"
+        filer: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        chunk_path: "{{ chunk_path }}"
+        root: "{{ work }}/vol"
+        count: "{{ count }}"
+        spares: "{{ spares }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        size_bytes: "{{ size_bytes }}"
+        base_port: "{{ base_port }}"
+        parallel: "{{ parallel }}"
+        lock_dirs_test_only: "{{ lock_dirs_test_only }}"
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        env.IDLE: "{{ idle_seconds }}"
+        env.STORM: "{{ storm_seconds }}"
+        env.STEP: "{{ step_seconds }}"
+        env.SPARES: "{{ spares }}"
+        env.RESTORE: "{{ restore_every_seconds }}"
+        env.BUDGETS: '{"step": {{ count }}, "min_samples": {{ min_samples }}, "p99_ratio_max": {{ p99_ratio_max }}, "p99_ms_max": {{ p99_ms_max }}, "p999_ms_max": {{ p999_ms_max }}, "stall_s_max": {{ stall_s_max }}, "cut_wall_p99_s_max": {{ cut_wall_p99_s_max }}, "rss_mib_max": {{ rss_mib_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "host_cpu_pct_max": {{ host_cpu_pct_max }}, "host_cpu_minutes": {{ host_cpu_minutes }}, "filer_p99_ms_max": {{ filer_p99_ms_max }}, "busy_clear_s_max": {{ busy_clear_s_max }}, "full_retry_s_max": {{ full_retry_s_max }}, "master_start_s_max": {{ master_start_s_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}}'
+        cmd: |
+          set -eu
+          [ "$((IDLE + STORM))" -eq "$STEP" ] || { echo "step_seconds $STEP is not idle_seconds + storm_seconds ($IDLE + $STORM)" >&2; exit 2; }
+          # The driver's own spare predicate (one spare per restore period), before any master or volume starts.
+          if [ "$RESTORE" -gt 0 ]; then
+            need=$(( (STORM + RESTORE - 1) / RESTORE ))
+            [ "$SPARES" -ge "$need" ] || { echo "spares $SPARES: a restore every ${RESTORE}s for ${STORM}s needs $need" >&2; exit 2; }
+          fi
+          printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
+          python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
+
+  - name: master
+    actions:
+      - action: v3_start_blockmaster
+        node: host
+        save_as: bm
+        bin: "{{ work }}/bin/blockmaster"
+        listen: "127.0.0.1:{{ master_port }}"
+        authority_dir: "{{ work }}/master/authority"
+        lifecycle_store: "{{ work }}/master/lifecycle"
+        cluster_spec: "{{ work }}/cluster-spec.yaml"
+        expected_slots: "1"
+        extra_args: "--workspace-rpc --chunk-filer {{ store_ip }}:{{ weed_filer_grpc_port }} --chunk-path {{ chunk_path }}"
+        log_path: "{{ work }}/log/blockmaster-1.log"
+        ready_timeout: "60"
+      # The first master's start time: teardown signals only that process.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: bm_start
+        env.PID: "{{ bm_pid }}"
+        cmd: |
+          set -eu
+          s=$(cat /proc/$PID/stat); s=${s##*) }; set -- $s; echo "${20}"
+
+  - name: volumes
+    actions:
+      - action: v3_vs_create
+        node: host
+        save_as: create
+      - action: v3_vs_attach
+        node: host
+        save_as: attach
+        ready_seconds: "120"
+      - action: v3_vs_mount
+        node: host
+        save_as: mount
+        mount_root: "{{ work }}/mnt"
+
+  - name: storm
+    parallel: true
+    actions:
+      - action: v3_vs_guest
+        node: host
+        mode: run
+        guest_bin: "{{ work }}/bin/stormguest"
+        mount_root: "{{ work }}/mnt"
+        ledger_dir: "{{ work }}/ledgers"
+        duration_seconds: "{{ step_seconds }}"
+        seed: "{{ seed }}"
+        block_iops: "{{ block_iops }}"
+        file_ops: "{{ file_ops }}"
+        block_mib: "{{ block_mib }}"
+        save_as: guest
+      - action: v3_vs_storm
+        node: host
+        ignore_error: true
+        save_as: storm
+        start_after_seconds: "{{ idle_seconds }}"
+        duration_seconds: "{{ storm_seconds }}"
+        inflight: "{{ inflight }}"
+        seed: "{{ seed }}"
+        keep: "{{ keep }}"
+        restore_every_seconds: "{{ restore_every_seconds }}"
+        guest_bin: "{{ work }}/bin/stormguest"
+        ledger_dir: "{{ work }}/ledgers"
+        restore_mount_root: "{{ work }}/restores"
+        events: "{{ work }}/storm-events.jsonl"
+        master_restart_seconds: "{{ master_restart_seconds }}"
+        master_pid: "{{ bm_pid }}"
+        master_start: "{{ bm_start }}"
+        master_bin: "{{ work }}/bin/blockmaster"
+        master_listen: "127.0.0.1:{{ master_port }}"
+        master_authority_dir: "{{ work }}/master/authority"
+        master_lifecycle_store: "{{ work }}/master/lifecycle"
+        master_cluster_spec: "{{ work }}/cluster-spec.yaml"
+        master_expected_slots: "1"
+        master_extra_args: "--workspace-rpc --chunk-filer {{ store_ip }}:{{ weed_filer_grpc_port }} --chunk-path {{ chunk_path }}"
+        master_log_path: "{{ work }}/log/blockmaster-1.log"
+        master_ready_timeout: "60"
+      - action: v3_vs_sample
+        node: host
+        duration_seconds: "{{ step_seconds }}"
+        interval_seconds: "{{ sample_seconds }}"
+        out: "{{ work }}/storm-samples.jsonl"
+        filer_metrics: "{{ store_metrics }}"
+
+  # Always, once every volume was mounted (the guests could have written):
+  # a guest or driver failure must not skip the check of what the guests
+  # acknowledged; a run that never mounted claims no coverage. Both actions
+  # run even when the first fails (an always phase settles all).
+  - name: verify
+    always: true
+    actions:
+      - action: v3_vs_guest
+        node: host
+        when: {var: mount_failed, equals: "0"}
+        mode: verify
+        save_as: final
+        guest_bin: "{{ work }}/bin/stormguest"
+        mount_root: "{{ work }}/mnt"
+        ledger_dir: "{{ work }}/ledgers"
+      - action: exec
+        node: host
+        when: {var: mount_failed, equals: "0"}
+        timeout: 10m
+        save_as: verdict
+        env.WORK: "{{ work }}"
+        env.REFUSED: "{{ final_refused }}"
+        env.UNKNOWN: "{{ final_unknown }}"
+        env.VOLS: "{{ final_volumes }}"
+        cmd: |
+          set -u
+          final=""
+          # The final check's counts, only when it ran: without them integrity is UNKNOWN.
+          [ -n "$REFUSED" ] && [ -n "$UNKNOWN" ] && [ -n "$VOLS" ] && final="--final-refused $REFUSED --final-unknown $UNKNOWN --final-volumes $VOLS"
+          python3 -I "$WORK/runner/checkers/storm_check.py" --events "$WORK/storm-events.jsonl" --samples "$WORK/storm-samples.jsonl" \
+            --ledgers "$WORK/ledgers" --budgets "$WORK/budgets.json" $final > "$WORK/storm-check.json"
+          rc=$?
+          python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))["checks"]; [print("%-16s %s %s" % (k, v["verdict"], json.dumps(v["value"])[:160])) for k, v in sorted(c.items())]' "$WORK/storm-check.json"
+          exit $rc
+
+  # Teardown signals only processes it can prove are the run's own (pid and
+  # start time recorded at their start: weed's pid files, both masters, every
+  # holder and spare through v3_vs_stop), unmounts every mount under the
+  # work directory (the volumes' and the restores'), and fails the run when
+  # any owned process or mount remains.
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        when: {var: __run_storm_work_claim, equals: "claimed"}
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -u; rc=0
+          MI=${MOUNTINFO:-/proc/self/mountinfo}
+          # The mounts under the work directory, deepest first, from a mount table that was read.
+          under() { test -r "$MI" || return 1; m=$(awk -v w="$WORK/" 'index($5, w) == 1 {print $5}' "$MI") || return 1; [ -z "$m" ] || printf '%s\n' "$m" | sort -r; }
+          mnts=$(under) || { echo "the mount table could not be read: unmounts unknown" >&2; exit 1; }
+          for m in $mnts; do umount "$m" || { echo "umount $m failed" >&2; rc=1; }; done
+          exit $rc
+      - action: v3_vs_stop
+        node: host
+        when: {var: __run_storm_work_claim, equals: "claimed"}
+        timeout: 3m
+        # Include connecting controllers of this run whose launch never entered the ledger.
+        disconnect_run_controllers: "true"
+      - action: exec
+        node: host
+        when: {var: __run_storm_work_claim, equals: "claimed"}
+        timeout: 3m
+        env.WORK: "{{ work }}"
+        env.M1_PID: "{{ storm_master_pid }}"
+        env.M1_START: "{{ storm_master_start }}"
+        env.M0_PID: "{{ bm_pid }}"
+        env.M0_START: "{{ bm_start }}"
+        cmd: |
+          set -u; rc=0
+          MI=${MOUNTINFO:-/proc/self/mountinfo}
+          # start_of PID: its start time (stat field 22); status 1 when the
+          # process is gone, 2 when it exists and its stat cannot be read.
+          start_of() {
+            s=$(cat "/proc/$1/stat" 2>/dev/null) || { [ -e "/proc/$1" ] && return 2; return 1; }
+            s=${s##*) }; set -- $s; echo "${20}"
+          }
+          # stop PID START NAME: TERM then KILL, each only while PID still has
+          # START. No identity at all: nothing of the run to stop. A partial
+          # or malformed one: not signalled, and the teardown is not clean.
+          stop() {
+            [ -z "$1" ] && [ -z "$2" ] && return 0
+            case "$1/$2" in */|/*|*[!0-9/]*) echo "$3: pid '$1' start '$2' is not an owned identity: not signalled" >&2; return 1 ;; esac
+            for sig in TERM KILL; do
+              cur=$(start_of "$1"); st=$?
+              [ $st -eq 1 ] && return 0
+              [ $st -eq 2 ] && { echo "$3 (pid $1): its stat cannot be read: unknown" >&2; return 1; }
+              [ "$cur" = "$2" ] || return 0
+              kill -$sig "$1" 2>/dev/null
+              for i in $(seq 1 60); do
+                cur=$(start_of "$1"); st=$?
+                [ $st -eq 1 ] && return 0
+                [ $st -eq 0 ] && [ "$cur" != "$2" ] && return 0
+                sleep 0.5
+              done
+            done
+            echo "$3 (pid $1 start $2) still running after TERM and KILL" >&2; return 1
+          }
+          for p in "$WORK"/weed-filer.pid "$WORK"/weed-volume.pid "$WORK"/weed-master.pid; do
+            [ -f "$p" ] || continue
+            pid=""; start=""
+            read -r pid start < "$p" || true
+            stop "$pid" "$start" "$p" || rc=1
+          done
+          stop "$M1_PID" "$M1_START" storm-master || rc=1
+          stop "$M0_PID" "$M0_START" first-master || rc=1
+          # Residue: no process of the run's binaries, no mount under the work
+          # directory. A process whose executable cannot be read (not gone,
+          # not a kernel thread or zombie, not another user's) leaves the
+          # residue unknown.
+          left=""; unread=""
+          P=${PROC_ROOT:-/proc}
+          me=$(id -u)
+          for d in "$P"/[0-9]*; do
+            exe=$(readlink "$d/exe" 2>/dev/null) || {
+              [ -e "$d" ] || continue                          # gone since the listing
+              # The run's processes run as this user: an unreadable process
+              # whose real uid was read and is another user's is not the run's.
+              u=$(awk '/^Uid:/ {print $2; exit}' "$d/status" 2>/dev/null)
+              [ -n "$u" ] && [ "$u" != "$me" ] && continue
+              if c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null); then
+                [ -n "$c" ] || continue                        # read, and empty: a kernel thread or a zombie
+              elif [ ! -e "$d" ]; then
+                continue                                       # gone while it was read
+              fi
+              unread="$unread ${d#"$P"/}"; continue           # neither its executable nor its command line read
+            }
+            case "$exe" in "$WORK"/*) left="$left ${d#"$P"/}:$exe" ;; esac
+          done
+          [ -z "$left" ] || { echo "processes of the run remain:$left" >&2; rc=1; }
+          [ -z "$unread" ] || { echo "processes whose executable could not be read (residue unknown):$unread" >&2; rc=1; }
+          test -r "$MI" && mounts=$(awk -v w="$WORK/" 'index($5, w) == 1 {print $5}' "$MI") || { echo "the mount table could not be read: mount residue unknown" >&2; rc=1; mounts=""; }
+          [ -z "$mounts" ] || { echo "mounts remain: $mounts" >&2; rc=1; }
+          exit $rc

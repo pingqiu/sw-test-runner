@@ -72,9 +72,10 @@ func TestLoopRunSoakOverTheBlockHandlers(t *testing.T) {
 	// 4 volumes x 40 iterations: a write of 4 lbas (4 calls) and a read; a
 	// snapshot at 10, 20, 30, 40, each observed first (the "before" the
 	// driver places an unknown snapshot by); a delete at 40 of the one taken
-	// at 10. The sweep: one read per volume, then an observation of each.
+	// at 10, its volume observed right before it (ObserveBefore). The sweep: one read per volume, then an
+	// observation of each.
 	want := map[string]int{"v3_op_create": 4, "v3_op_attach": 4, "v3_op_write": 4 * 40 * 4, "v3_op_read": 4*40 + 4,
-		"v3_op_snapshot": 16, "v3_op_snapshot_delete": 4, "v3_op_observe": 4 + 16, "v3_op_stop": 4}
+		"v3_op_snapshot": 16, "v3_op_snapshot_delete": 4, "v3_op_observe": 4 + 16 + 4, "v3_op_stop": 4}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		t.Fatalf("calls %v\nwant  %v", calls, want)
 	}
@@ -103,7 +104,8 @@ func TestLoopRunSoakOverTheBlockHandlers(t *testing.T) {
 }
 
 // The soak scenario is M2's setup and teardown with phase soak running
-// v3_loop_run, judged by the checkers that need no model.
+// v3_loop_run, judged by the checkers that need no model; its master phase
+// adds the serving wait.
 func TestSoakScenarioIsM2SetupWithTheLoop(t *testing.T) {
 	m2, err := tr.ParseFile(m2Scenario)
 	if err != nil {
@@ -129,6 +131,12 @@ func TestSoakScenarioIsM2SetupWithTheLoop(t *testing.T) {
 				}
 				if strings.HasSuffix(a.Params["env.CHECK"], "/checkers/history_check.py") && sc == s {
 					judge = a.Params["cmd"]
+				}
+				// The soak waits until blockmaster serves (listening is
+				// not serving); M2 does not yet. That one step is the
+				// only difference allowed, and only in its exact form.
+				if sc == s && p.Name == "master" && strings.TrimSpace(a.Params["cmd"]) == servingWaitCmd {
+					continue
 				}
 				if p.Name != skip {
 					out = append(out, p.Name+"/"+a.Action)

@@ -41,11 +41,25 @@ func TestNetCutCausesMatchTheCensus(t *testing.T) {
 		t.Skip("PRODUCT_SRC is NOT SET: net_cut's HEAD-write causes are NOT compared with the product's census at causes_read_at. " +
 			"Set PRODUCT_SRC to a seaweed-block checkout that has net_cut.causes_read_at (CI does).")
 	}
+	// The pin names its repository: the standalone seaweed-block (PRODUCT_SRC)
+	// or the seaweedfs monorepo (PRODUCT_MONO_SRC), whose module root is
+	// seaweed-block/.
+	prefix := ""
 	pin, ok := strings.CutPrefix(nc.ReadAt, "seaweed-block ")
+	if !ok {
+		if pin, ok = strings.CutPrefix(nc.ReadAt, "seaweedfs "); ok {
+			if src = os.Getenv("PRODUCT_MONO_SRC"); src == "" {
+				t.Skip("PRODUCT_MONO_SRC is NOT SET: net_cut's HEAD-write causes are NOT compared with the product's census at causes_read_at. " +
+					"Set PRODUCT_MONO_SRC to a seaweedfs checkout that has net_cut.causes_read_at (CI does).")
+			}
+			prefix = "seaweed-block/"
+		}
+	}
 	if !ok || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(pin) {
-		t.Fatalf("net_cut.causes_read_at %q is not \"seaweed-block <40-hex commit>\"", nc.ReadAt)
+		t.Fatalf("net_cut.causes_read_at %q is not \"seaweed-block <40-hex commit>\" or \"seaweedfs <40-hex commit>\"", nc.ReadAt)
 	}
 	show := func(path string) []byte {
+		path = prefix + path
 		b, err := exec.Command("git", "-C", src, "show", pin+":"+path).Output()
 		if err != nil {
 			t.Fatalf("%s at %s (PRODUCT_SRC %s): %v", path, pin[:12], src, err)
@@ -292,5 +306,33 @@ func TestANetCutInAnAlwaysPhaseIsRefusedAtLoad(t *testing.T) {
 		if c.refuse && !strings.Contains(got, "phase \"later\", action 0") {
 			t.Errorf("%s: the refusal does not name the step: %s", name, got)
 		}
+	}
+}
+
+// The census of the build of record (seaweedfs 8ac17a92, seaweed-block/):
+// testdata/census-8ac17a92 holds its head-write-census.json and
+// head_cause.go as read there. net_cut's lists agree with it, the check
+// v3_census_check runs against the product under test (the L-6 run at that
+// build stopped on it while write_causes lacked list-publish, list-advance
+// and snapshot-delete-intent).
+func TestNetCutCausesMatchTheBuildOfRecord(t *testing.T) {
+	nc := loadNetCutCauses(t)
+	raw, err := os.ReadFile("testdata/census-8ac17a92/head-write-census.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl, err := os.ReadFile("testdata/census-8ac17a92/head_cause.go.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	census, err := censusCauses(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(census) != 21 {
+		t.Fatalf("the build of record's census has %d rows, want 21", len(census))
+	}
+	for _, d := range causeDrift(census, declaredCauses(string(decl)), nc) {
+		t.Errorf("at 8ac17a92: %s", d)
 	}
 }

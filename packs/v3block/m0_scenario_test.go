@@ -72,7 +72,7 @@ func TestM0ScenarioWiring(t *testing.T) {
 			}
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_start_blockmaster", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
-				"v3_op_snapshot", "v3_op_snapshot_delete", "v3_op_restore", "v3_op_release", "v3_op_stop", "v3_op_move", "v3_op_delete", "v3_op_observe"} {
+				"v3_op_snapshot", "v3_op_snapshot_delete", "v3_op_restore", "v3_op_release", "v3_op_stop", "v3_op_move", "v3_op_delete", "v3_op_observe", "v3_op_format_level"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}

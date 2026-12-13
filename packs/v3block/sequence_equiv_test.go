@@ -3,18 +3,19 @@ package v3block
 // Equivalence of the declared sequence actions (v3_op_stop, v3_op_move)
 // with the Go handlers they replaced (frozen_sequence_test.go), on the same
 // scripted answers, compared as the process actions are
-// (process_equiv_test.go). The waits whose bounds are the product's own
-// (the holder's exit within 40 s, the ACK within 30 s) are ended by the
-// operation's runner deadline instead, set short for both.
+// (process_equiv_test.go). The holder-exit and ACK cases hit the runner
+// deadline before their product bounds, using virtual time for both paths.
 
 import (
 	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 func chunkBody(code, msg string) eqAnswer {
@@ -120,8 +121,34 @@ func TestDeclaredMoveEquivalent(t *testing.T) {
 // that does not exit after the revoke, one with no identity recorded, and
 // an ACK that never comes.
 func TestDeclaredHandOverWaitsEquivalent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		checkHandOverWaitsEquivalent(t, nil)
+	})
+}
+
+func TestDeclaredHandOverWaitsEquivalentUnderLoad(t *testing.T) {
+	synctest.Test(t, func(bubble *testing.T) {
+		checkHandOverWaitsEquivalent(bubble, func(ctx context.Context, cmd string) {
+			if !strings.Contains(cmd, "ops workspace revoke") {
+				return
+			}
+			// Model a delayed delivery of the fake revoke's answer on
+			// the same clock that drives the operation's deadline.
+			wait, cancel := testkit.Deadline(t, context.WithoutCancel(ctx), 800*time.Millisecond)
+			defer cancel()
+			select {
+			case <-wait.Done():
+			}
+		})
+	})
+}
+
+func checkHandOverWaitsEquivalent(t *testing.T, afterCommand func(context.Context, string)) {
+	t.Helper()
 	defer func(d time.Duration) { exceptionDeadlineOverride = d }(exceptionDeadlineOverride)
-	exceptionDeadlineOverride = 700 * time.Millisecond
+	// Leave room for the delayed revoke reply while ending both paths
+	// at the runner deadline, before the 30 s ACK and 40 s holder bounds.
+	exceptionDeadlineOverride = 2 * time.Second
 	p := map[string]string{"volume": "v1"}
 	noID := heldVols()
 	noID[0].PIDStart = ""
@@ -130,6 +157,9 @@ func TestDeclaredHandOverWaitsEquivalent(t *testing.T) {
 		{name: "the holder's state unreadable", params: p, vols: heldVols(), rules: handOverRules(map[string][]eqAnswer{"/proc/4242": {{errOut: "x", code: 3}}})},
 		{name: "no start time recorded", params: p, vols: noID, rules: handOverRules(nil)},
 		{name: "no ACK", params: p, vols: heldVols(), rules: handOverRules(map[string][]eqAnswer{"ops workspace show": {{out: "recorded ACK: none\n"}}})},
+	}
+	for i := range cases {
+		cases[i].afterCommand = afterCommand
 	}
 	checkProcEquivalent(t, "v3_op_stop", v3OpStopFrozen, cases)
 	checkProcEquivalent(t, "v3_op_move", v3OpMoveFrozen, cases)

@@ -532,21 +532,25 @@ func TestLoopConfigAndDuration(t *testing.T) {
 // declaration; the execution boundary stands behind it:
 // TestExecBoundaryRefusesTheScenarioOnlyExpect).
 func TestLoopRunRefusesTheScenarioOnlyExpect(t *testing.T) {
-	c := baseConfig(t)
-	c.Loop.Cycle = append([]LoopStep(nil), c.Loop.Cycle...)
-	p := map[string]string{}
-	for k, v := range c.Loop.Cycle[0].Params {
-		p[k] = v
-	}
-	p["expect"] = ScenarioOnlyExpect
-	c.Loop.Cycle[0].Params = p
-	actx, _ := loopCtx(t)
-	f := &fakeLoopProduct{}
-	r := LoopRunner{Runner: Runner{Name: "loop", Node: "n", Driver: testDriver{}, Handlers: f.handlers()}}
-	if _, err := r.RunLoop(context.Background(), actx, c); err == nil || !strings.Contains(err.Error(), `expect "not_ok"`) || !strings.Contains(err.Error(), "never a") {
-		t.Fatalf("a loop step with expect not_ok: %v", err)
-	}
-	if f.seen[c.Loop.Cycle[0].Action] != 0 {
-		t.Fatalf("the step ran: %v", f.seen)
+	for _, expect := range []string{ScenarioOnlyExpect, ProbeSeriesOnlyExpect} {
+		t.Run(expect, func(t *testing.T) {
+			c := baseConfig(t)
+			c.Loop.Cycle = append([]LoopStep(nil), c.Loop.Cycle...)
+			p := map[string]string{}
+			for k, v := range c.Loop.Cycle[0].Params {
+				p[k] = v
+			}
+			p["expect"] = expect
+			c.Loop.Cycle[0].Params = p
+			actx, _ := loopCtx(t)
+			f := &fakeLoopProduct{}
+			r := LoopRunner{Runner: Runner{Name: "loop", Node: "n", Driver: testDriver{}, Handlers: f.handlers()}}
+			if _, err := r.RunLoop(context.Background(), actx, c); err == nil || !strings.Contains(err.Error(), `expect "`+expect+`"`) || !strings.Contains(err.Error(), "never a") {
+				t.Fatalf("a loop step with expect %s: %v", expect, err)
+			}
+			if f.seen[c.Loop.Cycle[0].Action] != 0 {
+				t.Fatalf("the step ran: %v", f.seen)
+			}
+		})
 	}
 }

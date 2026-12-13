@@ -86,6 +86,85 @@ type IO struct {
 	// once the write is acknowledged) into the result. It never changes the
 	// outcome: an unreadable fact is recorded as <result>_unread with why.
 	AfterOK *AfterRead `json:"after_ok,omitempty"`
+	// Parts names the result fields of the operation's timed parts,
+	// recorded on ok only (never changing the outcome).
+	Parts *IOParts `json:"parts,omitempty"`
+}
+
+// IOParts names, for one device operation, the result field of each part's
+// time (ns), each measured by the runner around that part, so the
+// operation's wall (invoke to complete) is never read as one of them:
+//
+//	resolve  the device lookup (the resolver's scan)
+//	before   the after_ok read right before the I/O (its time, read or not)
+//	io       the I/O command's own run time on the node: the detached
+//	         waiter's clock around the command (RunTime); when the node
+//	         does not report it, <io>_unread says why, never a time
+//	io_wait  the runner's wait for the I/O: from its launch to the poll that
+//	         saw it end (the poll interval included)
+//	after    the after_ok read right after the ok I/O (its time, read or not)
+//
+// Clock domains: io is the node's wall clock (RunTime); resolve, before,
+// io_wait and after are the runner's monotonic clock. A node clock step
+// during the I/O is not detected, and io <= io_wait is not guaranteed on a
+// real node.
+//
+// Only io is required; before needs after_ok's before, after needs after_ok.
+type IOParts struct {
+	Resolve string `json:"resolve,omitempty"`
+	// ResolveScans names the result field of the device lookup's scan
+	// states, run-length (ScanSummary: "absent*12,one"), and ResolveSlowest
+	// the field of its slowest scan, ns: why a lookup waited, an absent or
+	// incomplete device versus a present one found by a slow scan.
+	ResolveScans   string `json:"resolve_scans,omitempty"`
+	ResolveSlowest string `json:"resolve_slowest,omitempty"`
+	Before         string `json:"before,omitempty"`
+	IO             string `json:"io"`
+	IOWait         string `json:"io_wait,omitempty"`
+	After          string `json:"after,omitempty"`
+}
+
+// checkParts refuses parts that time a read the I/O does not make, or whose
+// names (and io's generated _unread) collide with each other, an io result
+// or an after_ok name.
+func checkParts(io *IO) error {
+	p := io.Parts
+	if p.IO == "" {
+		return errors.New("io: parts needs its io name")
+	}
+	if p.Before != "" && (io.AfterOK == nil || io.AfterOK.Before == "") {
+		return errors.New("io: parts.before times after_ok's before read, which is not declared")
+	}
+	if p.After != "" && io.AfterOK == nil {
+		return errors.New("io: parts.after times the after_ok read, which is not declared")
+	}
+	taken := map[string]bool{}
+	for k := range io.Result {
+		taken[k] = true
+	}
+	if r := io.AfterOK; r != nil {
+		for _, n := range []string{r.Result, r.Result + "_unread"} {
+			taken[n] = true
+		}
+		if r.Before != "" {
+			taken[r.Before], taken[r.Before+"_unread"] = true, true
+		}
+	}
+	w := strings.TrimSuffix(p.IOWait, "_ns")
+	waitParts := []string{}
+	if p.IOWait != "" {
+		waitParts = []string{w + "_launch_ns", w + "_polls", w + "_slowest_poll_ns", w + "_start_delay_ns", w + "_seen_delay_ns", w + "_clock_unread"}
+	}
+	for _, n := range append([]string{p.Resolve, p.ResolveScans, p.ResolveSlowest, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After}, waitParts...) {
+		if n == "" || n == "_unread" {
+			continue
+		}
+		if taken[n] {
+			return fmt.Errorf("io: parts' name %q collides with another result", n)
+		}
+		taken[n] = true
+	}
+	return nil
 }
 
 // AfterRead is one command run after an ok I/O, and the fact it picks from
@@ -184,12 +263,28 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 // ok (an I/O to a holder that has fenced: it hangs to its runner deadline
 // or fails): recorded as args.expect, judged by C0 (an ok answer is the
 // finding; an unknown or a refusal is the expected outcome, not an
-// unresolved one). Its limits: a written scenario step's param only,
-// declared in the plan before the run, never generated (randomrun refuses
-// it at its execution boundary); a device action's only, and only where
+// unresolved one). Its limits: a written scenario step's param, declared
+// in the plan before the run, or the probe series' past a proven cut's
+// serving bound (packs/v3block/probeseries.go), never generated (randomrun
+// refuses it at its execution boundary); a device action's only, and only where
 // the action's not_ok_when holds (the step's host is the cut one); C0
 // accepts it only inside a proven cut of that host.
 const ExpectNotOK = "not_ok"
+
+// ExpectRecovering is the declaration of a device step to a cut volume
+// after the heal, before its first ok answer (its holder may still be
+// relaunching): recorded as args.expect, judged by C0 (an ok is the first
+// ok; a refusal or an unknown is accepted only where the history shows the
+// volume still recovering; an unknown write stays C6's and C1's, as it may
+// have been applied). The probe series' only (packs/v3block/probeseries.go),
+// never generated; a device action's only.
+const ExpectRecovering = "recovering"
+
+// ExpectRowParam names the rule row a generated operation's expected outcome
+// class comes from (the pack's expectation table). It is carried into the
+// operation's invoke args as it is, next to expect, so the verdict reads the
+// expectation from the history; the typed action never judges by it.
+const ExpectRowParam = "expect_row"
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
 func Pause(ctx context.Context, d time.Duration) bool {
@@ -319,6 +414,11 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 			return fmt.Errorf("io: %w", err)
 		}
 	}
+	if io.Parts != nil {
+		if err := checkParts(io); err != nil {
+			return err
+		}
+	}
 	if r := io.AfterOK; r != nil {
 		if len(r.Command) == 0 || r.Pick != "durable_head_lsn" || r.Result == "" || r.Volume == "" || r.RunnerDeadlineSeconds <= 0 || strings.TrimSpace(r.Cite) == "" {
 			return errors.New("io: after_ok needs a command, pick durable_head_lsn, volume, result, runner_deadline_seconds and cite")
@@ -341,6 +441,13 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 
 // device runs a device action: one bounded operation per item.
 func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Action, expect string) (map[string]string, error) {
+	if x.DeviceReconnectWindow != nil {
+		window, terms, err := x.DeviceReconnectWindow(actx, act)
+		if err != nil {
+			return nil, err
+		}
+		s.reconnectWindow, s.reconnectTerms = window, terms
+	}
 	if expect == ExpectNotOK {
 		if a.NotOKWhen == nil {
 			return nil, fmt.Errorf("expect %q: this action declares no not_ok_when (where an I/O may be expected not to answer ok)", ExpectNotOK)
@@ -442,7 +549,26 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
 	}
-	dev, why := x.DeviceOf(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	// Each part's time, measured around it (io.parts).
+	parts := map[string]any{}
+	timed := func(name string, t0 time.Time) {
+		if name != "" {
+			parts[name] = time.Since(t0).Nanoseconds()
+		}
+	}
+	var pn IOParts
+	if io.Parts != nil {
+		pn = *io.Parts
+	}
+	t0 := time.Now()
+	dev, why, scans := x.DeviceOfTrace(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	timed(pn.Resolve, t0)
+	if pn.ResolveScans != "" {
+		parts[pn.ResolveScans] = ScanSummary(scans)
+	}
+	if pn.ResolveSlowest != "" {
+		parts[pn.ResolveSlowest] = SlowestScan(scans)
+	}
 	if why != "" {
 		return tr.OutcomeUnknown, map[string]any{"detail": why}
 	}
@@ -455,12 +581,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 	}
-	deadline := time.Duration(io.RunnerDeadlineSeconds) * time.Second
-	if io.WithinParam != "" {
-		if n, err := strconv.Atoi(s.vals[io.WithinParam]); err == nil && n >= 1 && n < io.RunnerDeadlineSeconds {
-			deadline = time.Duration(n) * time.Second
-		}
-	}
+	deadline := max(time.Duration(io.RunnerDeadlineSeconds)*time.Second-a.ioShortening(s.vals), s.reconnectWindow)
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
@@ -474,9 +595,50 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	var beforeV uint64
 	var beforeID, beforeWhy string
 	if r := io.AfterOK; r != nil && r.Before != "" {
+		t0 = time.Now()
 		beforeV, beforeID, beforeWhy = x.afterRead(s, ctx, r)
+		timed(pn.Before, t0)
 	}
-	stdout, stderr, code, err := RunDetached(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
+	t0 = time.Now()
+	stdout, stderr, code, rt, err := runDetachedTimed(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll(), s.reconnectWindow)
+	elapsed := time.Since(t0)
+	timed(pn.IOWait, t0)
+	// A step under a reconnect window records the window's terms, its
+	// bound and how the I/O ended against it: the runner's bound
+	// (runner_bound: the kernel had not answered), the I/O failing
+	// (io_failed: the kernel gave up, elapsed measured from the launch) or
+	// answering ok. Its own field: the outcome stays the I/O's.
+	window := func(res map[string]any, ended string) map[string]any {
+		if s.reconnectWindow <= 0 {
+			return res
+		}
+		if res == nil {
+			res = map[string]any{}
+		}
+		w := map[string]any{"bound_ns": s.reconnectWindow.Nanoseconds(), "elapsed_ns": elapsed.Nanoseconds(), "ended": ended}
+		for k, v := range s.reconnectTerms {
+			w[k] = v
+		}
+		res["reconnect_window"] = w
+		return res
+	}
+	if pn.IOWait != "" {
+		// The wait's parts (io_wait split, named from io_wait without _ns).
+		b := strings.TrimSuffix(pn.IOWait, "_ns")
+		parts[b+"_launch_ns"], parts[b+"_polls"], parts[b+"_slowest_poll_ns"] = rt.LaunchNs, rt.Polls, rt.SlowestPollNs
+		if rt.Why == "" && rt.Clock == "" {
+			parts[b+"_start_delay_ns"], parts[b+"_seen_delay_ns"] = rt.StartDelayNs, rt.SeenDelayNs
+		} else if rt.Why == "" {
+			parts[b+"_clock_unread"] = rt.Clock
+		}
+	}
+	if pn.IO != "" {
+		if rt.Why == "" {
+			parts[pn.IO] = rt.Ns
+		} else {
+			parts[pn.IO+"_unread"] = rt.Why
+		}
+	}
 	if err != nil {
 		// No answer: its deadline ended it (what survived is abandoned and
 		// watched), or it could not be run.
@@ -488,17 +650,17 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 			v, _ := s.expand(tpl)
 			res[k] = v
 		}
-		return tr.OutcomeUnknown, res
+		return tr.OutcomeUnknown, window(res, "runner_bound")
 	}
 	s.vals["exit"], s.vals["stderr_first_line"] = fmt.Sprint(code), FirstLine(stderr)
 	out := strings.TrimSpace(stdout)
 	if code != 0 || (io.OKStdout != "" && !regexp.MustCompile(io.OKStdout).MatchString(out)) {
 		msg, _ := s.expand(io.Failure)
-		return tr.OutcomeUnknown, map[string]any{"detail": msg}
+		return tr.OutcomeUnknown, window(map[string]any{"detail": msg}, "io_failed")
 	}
 	s.vals["io.stdout"] = out
-	if len(io.Result) == 0 && io.AfterOK == nil {
-		return tr.OutcomeOK, nil
+	if len(io.Result) == 0 && io.AfterOK == nil && io.Parts == nil {
+		return tr.OutcomeOK, window(nil, "io_ok")
 	}
 	res := map[string]any{}
 	for k, tpl := range io.Result {
@@ -506,7 +668,9 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		res[k] = v
 	}
 	if r := io.AfterOK; r != nil {
+		t0 = time.Now()
 		v, id, why := x.afterRead(s, ctx, r)
+		timed(pn.After, t0)
 		if r.Before != "" && why == "" && beforeWhy == "" && id != beforeID {
 			// Not one store's history: neither bound belongs to this write.
 			why = "the store's identity changed between the reads (" + beforeID + " -> " + id + ")"
@@ -525,7 +689,13 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 			}
 		}
 	}
-	return tr.OutcomeOK, res
+	// The parts only on ok: every other outcome's result is as before.
+	if io.Parts != nil {
+		for k, v := range parts {
+			res[k] = v
+		}
+	}
+	return tr.OutcomeOK, window(res, "io_ok")
 }
 
 // afterRead runs one after_ok read under its own deadline (scaled like the

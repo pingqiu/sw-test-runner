@@ -6,11 +6,87 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/randomrun"
 )
+
+func TestDeleteAfterStopReplaysOnlyTypedLeaseBarrier(t *testing.T) {
+	reg := tr.NewRegistry()
+	RegisterPack(reg)
+	stop, err := reg.Get("v3_op_stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteAction, err := reg.Get("v3_op_delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const body = `{"code":"not_admitted","message":"retry the same --request-id after 2026-12-12T10:06:00Z","retryable":true}`
+	for _, tc := range []struct {
+		name           string
+		answer         eqAnswer
+		want           string
+		attempts       int
+		staysAtBarrier bool
+	}{
+		{"lease barrier", eqAnswer{out: body, code: 75}, tr.OutcomeOK, 2, false},
+		{"non-retryable", eqAnswer{out: strings.Replace(body, "true", "false", 1), code: 75}, tr.OutcomeUnknown, 1, false},
+		{"wrong exit", eqAnswer{out: body, code: 1}, tr.OutcomeUnknown, 1, false},
+		{"budget spent", eqAnswer{out: body, code: 75}, tr.OutcomeUnknown, 40, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				volumes := eqVolumes()
+				volumes[0].Epoch = 2
+				volumes[0].PID = "4242"
+				volumes[0].PIDStart = "7"
+				answers := []eqAnswer{tc.answer}
+				if !tc.staysAtBarrier {
+					answers = append(answers, eqAnswer{out: `{"volume":"v1","state":"deleted"}`})
+				}
+				r := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+					act.Action = "v3_op_stop"
+					out, err := stop.Execute(ctx, actx, act)
+					if err != nil || out["value"] != tr.OutcomeOK {
+						t.Fatalf("stop: %v, %v", out, err)
+					}
+					time.Sleep(time.Nanosecond) // advance the synthetic clock past stop before observing
+					act.Action = "v3_op_delete"
+					return deleteAction.Execute(ctx, actx, act)
+				}, eqCase{vols: volumes, params: map[string]string{"volume": "v1"}, rules: []eqRule{
+					{"delete_controller", []eqAnswer{{out: "deleted 1\n"}}},
+					{"subsysnqn", []eqAnswer{{out: "end\n"}}},
+					{"ops chunk detach", []eqAnswer{{out: `{"volumeID":"v1","headGen":7,"headEpoch":2}`, errOut: "sealed HEAD generation: 7\n"}}},
+					{"ops workspace revoke", []eqAnswer{{}}},
+					{"/proc/4242", []eqAnswer{{out: "absent\n"}}},
+					{"ops workspace show", []eqAnswer{{out: "recorded ACK: r1@2 HEAD generation 7\n"}}},
+					{"ops chunk show", []eqAnswer{{out: `{"head":{"Gen":7,"Snapshots":{}}}`}}},
+					{"volume-delete", answers},
+				}}, true)
+				var request any
+				attempts := 0
+				for _, rec := range r.records {
+					if rec.Kind != tr.HistoryInvoke || rec.Verb != "delete" {
+						continue
+					}
+					attempts++
+					if request == nil {
+						request = rec.Args["request"]
+					}
+					if request == nil || request == "" || rec.Args["request"] != request {
+						t.Fatalf("retried delete changed request: %+v", rec)
+					}
+				}
+				if r.err != nil || r.ret["value"] != tc.want || attempts != tc.attempts {
+					t.Fatalf("delete after stop: %v, %v, %d attempts; history %v", r.ret, r.err, attempts, recordShape(r))
+				}
+			})
+		})
+	}
+}
 
 // recordShape is a run's records as "kind verb volume [attempt] [outcome]".
 func recordShape(r eqRun) []string {
@@ -31,16 +107,20 @@ func recordShape(r eqRun) []string {
 // The delete refused twice (the lease-horizon refusal before persistence),
 // then ok, as a SCRIPTED step runs it (the handler register.go registers)
 // and as a random run's driver runs it (Runner.Exec over the bare
-// handlers): three operations, the volume observed right after each refused
-// attempt the driver re-issues and again right before the next. Red control (f): a registration that
-// bypasses the driver makes one call.
+// handlers): a readable baseline before the first delete, then three
+// operations with an observation right after each reissued refusal and again
+// before its next attempt. A registration that bypasses the driver makes one call.
 func TestDriverObservesAfterEachRefusedAttempt(t *testing.T) {
 	defer func(p func(time.Duration) time.Duration) { blockActions.Pause = p }(blockActions.Pause)
 	blockActions.Pause = func(time.Duration) time.Duration { return time.Millisecond }
 	live := chunkErr("not_admitted", "layout: delete reservation: workspace: deletion refused before persistence: live until T")
 	deleted := eqAnswer{out: `{"volume":"v1","state":"deleted"}`}
-	c := eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{{"volume-delete", []eqAnswer{live, live, deleted}}}}
+	c := eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{
+		{"ops chunk show", []eqAnswer{{out: `{"head":{"Gen":1,"Snapshots":{}}}`}}},
+		{"volume-delete", []eqAnswer{live, live, deleted}},
+	}}
 	want := []string{
+		"observe observe v1",
 		"invoke delete v1 attempt 1", "complete refused", "observe observe v1", "observe observe v1",
 		"invoke delete v1 attempt 2", "complete refused", "observe observe v1", "observe observe v1",
 		"invoke delete v1 attempt 3", "complete ok",

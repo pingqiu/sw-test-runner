@@ -197,6 +197,16 @@ func TestForceMoveTypedAnswer(t *testing.T) {
 	if got, res := forceMoveTypedOutcome("v1-force-3", 1, refused, "refused by the master (nothing moved)\n"); got != tr.OutcomeRefused || res["admissible_at_ns"] != int64(1796169665500000000) {
 		t.Errorf("a typed refusal's time from the typed until, not the text: %s %v", got, res)
 	}
+	// The master's typed reason is recorded from the answer's reason field
+	// (a move to a host whose binary is too old), never from the stderr text;
+	// an answer without one records none.
+	tooOld := `{"admitted":false,"until":"","code":"FailedPrecondition","reason":"BINARY_TOO_OLD"}`
+	if got, res := forceMoveTypedOutcome("v1-force-3", 1, tooOld, "refused by the master (nothing moved): ... (binary_too_old)\n"); got != tr.OutcomeRefused || res["typed_reason"] != "BINARY_TOO_OLD" || res["reason"] != "refused" {
+		t.Errorf("a typed reason: %s %v", got, res)
+	}
+	if _, res := forceMoveTypedOutcome("v1-force-3", 1, refused, "... (binary_too_old)\n"); res["typed_reason"] != nil {
+		t.Errorf("a reason read from text: %v", res)
+	}
 	if got, _ := forceMoveTypedOutcome("v1-force-3", 0, "forced move issued: ...", ""); got != tr.OutcomeUnknown {
 		t.Errorf("text where JSON was asked: %s", got)
 	}

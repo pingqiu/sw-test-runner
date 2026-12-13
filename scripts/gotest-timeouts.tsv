@@ -1,0 +1,3 @@
+mode	package	seconds	source
+full	./packs/v3block	1950	measured: the WSL guard's row (scripts/gotest-durations.tsv), the largest of four whole-package runs on WSL, 2026-12
+short	./packs/v3block	1550	measured: go test -short ./packs/v3block on WSL, go's reported time, the larger of two runs (1487 and 1550 s), 2026-12-09; a lab box reported 595 s at an earlier head and over 600 s at m2 5cc0c680

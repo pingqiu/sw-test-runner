@@ -8,8 +8,13 @@ directories and files, the tombstone a delete leaves, and the process names
 of a kill. Numbers and names a page states live in checks.json, not here.
 
   bind(checks)                  receives checks.json once, at load
-  observed_state(obs, parts, wall_fit=None)
-                                an observation's comparable parts
+  observed_state(obs, parts, wall_fit=None, level=None)
+                                an observation's comparable parts (level: the
+                                cluster's format level then, format_levels)
+  master_format_level(obs)      the cluster's format level the master answered
+                                (sw-block cluster format-level), or None
+  format_levels(recs)           seq -> (the cluster's format level at that record
+                                or None, why) (checks.json format_level)
   wall_fit(observations)        a history's wall clock minus its own clock,
                                 fitted from the leases' printed facts, for
                                 observations without from_wall_ns (or None)
@@ -27,7 +32,10 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   same_part(part, before, after, restart_wall_ns=None, released=0)
                                 whether a later value shows the same state
                                 (across a master restart at that wall time:
-                                checks.json observation.across_master_restart)
+                                checks.json observation.across_master_restart);
+                                None when it cannot be decided (undecided_why)
+  undecided_why(part, before, after, restart_wall_ns=None)
+                                why same_part could not decide a pair
   expiry_rule(part, before, after, restart_wall_ns=None)
                                 which across_master_restart rule compared a
                                 pair's expiry, or None
@@ -37,11 +45,12 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   VERIFY_VERBS                  the observations that hold a store verify's answer
   verify_result(obs)            (clean | findings | unknown, why) of one, decoded as its typed result
   WRITE_PAUSE_BUDGET_NS, WRITE_PAUSE_RULE
-                                W, the write-pause budget of one cut's barrier, and the rule it cites
+                                W, the write-pause budget of one cut's barrier less its in-pause sync, and the rule it cites
   WRITE_PAUSE_VERBS             the operations whose ok answer carries the barrier's pause
   GUEST_LOAD_VERBS              the guest I/O operations (a cut under one is under load)
-  answer_pause(comp)            (ns, why) of such an ok answer's barrierPauseNs
-  observed_cut(obs)             (process, cut_seq, ns, why) of the last cut an observation shows (cut_seq 0: none yet), or None
+  WRITE_PAUSE_FIELDS            a cut's measurements read: pause, sync (in the pause), ops (per-candidate, in the pause)
+  answer_pause(comp)            {pause, sync, ops} (each with its why) of such an ok answer's stats
+  observed_cut(obs)             (process, cut_seq, {pause, sync, ops}) of the last cut an observation shows (cut_seq 0: none yet), or None
   GO_TEST_VERB, GO_TEST_RUN_VERB
                                 the observations of named product tests run K times
                                 (packs/v3block gotest.go): the step's summary, one run
@@ -81,6 +90,20 @@ of a kill. Numbers and names a page states live in checks.json, not here.
                                 UP: the versioned record's name and its version's result field, for findings
   newer_version_refusal(obs)    UP: N when the show answered the typed newer-version refusal, else None
   FINAL_START_STATUSES          UP: the holder's exit statuses its unit never restarts
+  attach_level(obs)             UP: (level, behind) the observed holder's layer attached at, or None
+  assigned_level(obs)           UP: the format level of the observed holder's latest assignment, or None
+  FINALIZE_VERB, RETIRE_VERB    UP: the format gate's operator operations
+  GATE_CELLS                    UP: the upgrade cells of the format gate's rows (run_header upgrade_cell)
+  typed_reason(comp)            UP: the product's typed reason an answer carried (result typed_reason), or None
+  finalize_refused_hosts(comp)  UP: the hosts a finalize's typed hosts refusal names, or None
+  BINARY_TOO_OLD, FORMAT_HOSTS_TOO_OLD
+  FRESHNESS_WINDOW_NS           UP: how long a read-level report stays fresh after its last heartbeat
+                                UP: the format gate's typed reasons (a move or placement; the finalize)
+  upgrade_pass(obs)             UP: the state of the observed holder's upgrade compare pass, or None
+  upgrade_pass_held(comp)       UP: whether a commit's answer is the pass's typed hold (in_progress)
+  UPGRADE_PASS_RUNNING, UPGRADE_PASS_NONE, UPGRADE_PASS_SEEDED, UPGRADE_PASS_COMPARED,
+  UPGRADE_PASS_ENDED, UPGRADE_PASS_FAILED
+                                UP: the pass's states (none at level 0; seeded or compared at level 1)
 """
 import json
 import os
@@ -89,33 +112,40 @@ import statistics
 
 TOMBSTONE = {'HEAD', 'VOLUME'}   # a deleted volume's directory keeps exactly these
 LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least these
-# `ops chunk show` of a name the master has no record of: the CLI resolves
-# the name at the master first and answers bad_request with this message
-# (cmd/sw-block/chunk_b.go:101-103 "resolve --%s %q at the master: %w";
-# core/host/master/services.go:236-237 GetVolume answers NotFound "volume not
-# found" when it has no record; chunk_b.go:132-133 refs() failing is
-# bad_request). The same code answers every other bad request (a flag, the
-# filer dial, ...), so only this exact message, for the observed name, says
-# "no such volume".
-NO_SUCH_VOLUME = 'resolve --volume "%s" at the master: rpc error: code = NotFound desc = volume not found'
+# `ops chunk show` answers the typed code volume_not_found (exit 1) both for
+# a name the master has no record of (the resolve's NotFound,
+# cmd/sw-block/chunk_b.go:143-146) and for an absent HEAD of a name it knows
+# (chunk_b.go:361, layout.ErrHeadAbsent). Only the code is read, never a
+# message: where the two cases would place an operation differently and
+# nothing else recorded tells them apart, it is not placed.
+NOT_FOUND = 'volume_not_found'
 
 
-_restore_refusal_text = None
+_restore_refusal_code = None
+# The (verb, code) pairs whose unknown answer the product description places
+# by the first observation of the volume after it (outcomes.json rows with
+# "placement": "first_observation"): each row's cite shows the operation can
+# take no effect after it answered.
+_first_observation = set()
+# (verb, code, phrase) of the rows that declare an answer not sent
+# (placement "not_sent", narrowed by message_contains): resolved "did not".
+_not_sent = []
 
 
 def replay_refusals(recs):
     """Completions the runner recorded refused that the checkers read as
     unknown (the architect's ruling on #201): a restore refused with the
-    foreign-source text (outcomes.json) whose target an EARLIER restore
+    foreign-source code (outcomes.json, restore_source_not_own: the product's
+    typed answer, recorded as the result's code) whose target an EARLIER restore
     attempt in the history left possibly recorded, that attempt answered
     unknown (Unavailable among them) or never completed. Product #710
-    removes the target's record before it answers that text, so on a replay
+    removes the target's record before it answers that code, so on a replay
     the refusal removes the earlier attempt's record: it changed something,
     and "a refusal changes nothing" does not hold. Both are then placed by
     the observation (place_by_status: no record at the master and no
     directory is did not take effect). A first such refusal of a target, with
     no earlier attempt of it, stays refused. Returns {complete seq: why}."""
-    if not _restore_refusal_text:
+    if not _restore_refusal_code:
         return {}
     out, pending = {}, {}   # pending: target -> seq of an earlier restore attempt answered unknown or never completed
     comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
@@ -123,8 +153,8 @@ def replay_refusals(recs):
         if r['kind'] != 'invoke' or r.get('verb') != 'restore':
             continue
         vol, c = r.get('volume'), comp.get(r['seq'])
-        detail = str((c.get('result') or {}).get('detail', '')) if c else ''
-        if c is not None and c['outcome'] == 'refused' and _restore_refusal_text in detail and vol in pending:
+        code = (c.get('result') or {}).get('code') if c else None
+        if c is not None and c['outcome'] == 'refused' and code == _restore_refusal_code and vol in pending:
             out[c['seq']] = ('a replay of restore %s: the earlier attempt seq %d answered unknown or never completed, and the '
                              'refusal removes its target record (product #710): not a refusal that changed nothing' % (vol, pending[vol]))
         if c is None or c['outcome'] == 'unknown':
@@ -160,6 +190,250 @@ def head_gen_step(hb, ha):
         return None
     d = ha[1] - hb[1]
     return d if d > 0 else None
+
+
+# A snapshot operation's receipt, at the v1.1.1 release candidate
+# (seaweed-block 98849ed7). A snapshot create with a request id
+# (core/host/volume/chunk_control.go:937) and a snapshot delete (the holder's
+# route, chunk_control.go:1150, under a fresh id per request,
+# newHolderDeleteID :1196-1203; the store's, cmd/sw-block/
+# catalog_snapshot_operation.go:101, under an id made once per invocation,
+# cmd/sw-block/chunk_b.go:263) are admitted before their work. Admission of a
+# NEW operation id allocates one index slot and writes one receipt op-<16 hex>
+# of the sequence the index's next names (core/frontend/chunkstore/
+# snapshot_operation.go:245-261; the name, snapshot_operation_index.go:68),
+# under the volume's operations/<volume id>-0000000000000001/ (:64-66,
+# relative to the volume's directory, where HEAD is). A volume that never had
+# one has no INDEX: the first admission starts at sequence 1 (:99-120) and
+# creates the INDEX with its slot (:166-212). "refused" is a terminal state
+# the receipt keeps (snapshot_operation.go:111-114), so a retry with the same
+# id finds its slot and replays the answer without a new entry (:177-197).
+# Refusals before admission write nothing: an invalid intent (:161-168), an
+# invalid name or a resolver error (snapshot_delete_operation.go:31-33, :52-55), a
+# deleting or deleted volume (snapshot_operation_index.go:95-97),
+# operation_capacity (snapshot_operation.go:239). At 4096 slots
+# (snapshot_operation_index.go:19) an admission retires the oldest terminal
+# slot in the same index update and deletes its receipt (snapshot_operation.go:
+# 211-219, :255-258). A kill inside an admission can leave a slot without its
+# receipt (a same-id retry then creates it) or one orphan receipt a later repair
+# sweeps (snapshot_operation_index.go:271-304).
+SNAPSHOT_OPERATION_VERBS = ('snapshot', 'snapshot_delete')
+# the directory is the volume id in full, 32 lowercase hex (layout.VolumeID is 16 bytes, String is hex,
+# layout/volume.go:24, :35), then -0000000000000001 (snapshot_operation_index.go:64-66); anything else is no
+# receipt of the volume (its change is judged by the old rule)
+OPERATION_RECORD = re.compile(r'operations/([0-9a-f]{32})-0000000000000001/(op-([0-9a-f]{16})|INDEX)')
+OPERATION_SLOTS = 4096
+# The refused answers (outcomes.json refused rows of the two verbs) by where
+# they come: ADMITTED after the admission wrote the receipt, BEFORE it (none).
+# layout_refused is both (chunk_control.go:422-423: ErrHasDependents after
+# admission; ErrVolumeDeleting before it, read from HEAD's state, and
+# ErrIdentity before it): it counts as admitted only with HEAD live before it.
+# A refused code in neither is not known: an added receipt beside it is
+# UNKNOWN, never a pass. layout_refused is four product errors
+# (chunk_control.go:422-423: ErrHasDependents, ErrVolumeDeleting, ErrDetached,
+# ErrIdentity): only the dependents one ("layout: a snapshot has dependents",
+# core/frontend/chunkstore/layout/delete.go:25) comes after admission, so it
+# counts as admitted only when the answer's message names it. not_found on a
+# live HEAD is admitted: a name absent at admission is admitted with target
+# generation 0 and refused not_found after it (snapshot_delete_operation.go:
+# 33-41, :46-60; snapshot_operation.go:85-91); with no HEAD (ErrHeadAbsent,
+# layout/head.go:573) it comes before admission.
+ADMITTED_REFUSALS = {'snapshot': ('snapshot_limit',),   # chunk_control.go:984-990, after CreateSnapshotOperation (:937)
+                     'snapshot_delete': ('layout_refused', 'snapshot_has_dependents', 'not_found')}   # after AdmitSnapshotDeleteOperation
+DEPENDENTS_MESSAGE = 'a snapshot has dependents'
+# before admission: a bad request, an invalid name, label or class (chunk_control.go:902-910, before :937;
+# snapshot_delete_operation.go:31-33), a deleting volume (snapshot_operation_index.go:95-97), no capacity
+# (snapshot_operation.go:239). A resolver error (snapshot_delete_operation.go:52-55) is a read error, no refusal.
+BEFORE_ADMISSION = ('bad_request', 'volume_deleting', 'operation_capacity', 'invalid_name', 'invalid_label', 'invalid_class')
+NOT_LIVE = ('deleting', 'deleted', 'purging')
+
+
+def _operation_id(recs, inv):
+    """The operation id an invocation is admitted under, as far as the history
+    shows it: its record's request (args.request). A snapshot always carries
+    one (v3_op_snapshot's --request-id <volume>-<name>). The runner's
+    snapshot_delete (v3_op_snapshot_delete) carries none: through the holder
+    (curl POST /chunk/snapshot/delete) the holder makes a fresh id per request
+    (chunk_control.go:1150, :1196-1203); through the store (sw-block ops chunk
+    snapshot-delete without --request-id) the CLI makes one per invocation
+    (cmd/sw-block/chunk_b.go:263). A record that names a request (a delete
+    sent with --request-id, which reuses it) is read as that id."""
+    return (inv.get('args') or {}).get('request')
+
+
+def _admission(recs, inv, comp, head_before):
+    """How a refused snapshot operation stands to its admission: ('new',
+    why) it admitted a new id; ('none', why) it wrote nothing (a retry of an
+    id an earlier invocation was admitted under, or a refusal before
+    admission); ('unknown', why)."""
+    verb, code = inv.get('verb'), (comp.get('result') or {}).get('code')
+    detail = str((comp.get('result') or {}).get('detail') or '')
+    oid = _operation_id(recs, inv)
+    if oid is not None:
+        comps = {r.get('of'): r for r in recs if r['kind'] == 'complete'}
+        earlier = [r for r in recs if r['kind'] == 'invoke' and r['seq'] < inv['seq'] and r.get('verb') == verb
+                   and r.get('volume') == inv.get('volume') and (r.get('args') or {}).get('request') == oid]
+        for e in earlier:
+            c = comps.get(e['seq'])
+            # admitted under the id: it answered ok, or it was refused after admission (or itself a retry of an admitted one)
+            if c is not None and (c.get('outcome') == 'ok' or (c.get('outcome') == 'refused' and _admission(recs, e, c, head_before)[0] in ('new', 'retry'))):
+                return 'retry', 'a retry of operation id %r admitted at seq %d: its slot exists, nothing is added' % (oid, e['seq'])
+        if earlier:
+            return 'unknown', 'operation id %r invoked before (seq %s) but not shown admitted: this may be its first admission' % (
+                oid, ', '.join(str(e['seq']) for e in earlier))
+    if code in BEFORE_ADMISSION:
+        return 'none', 'refused %s before admission' % code
+    live = isinstance(head_before, dict)
+    state = head_before.get('state') if live else None
+    if verb == 'snapshot_delete' and code == 'layout_refused':
+        if state in NOT_LIVE:
+            return 'none', 'refused layout_refused with HEAD %s: before admission' % state
+        if not live:
+            return 'unknown', 'refused layout_refused with no HEAD read before it'
+        if DEPENDENTS_MESSAGE not in detail:
+            return 'unknown', 'refused layout_refused (%r) not naming dependents: whether it was admitted is not known' % detail[:80]
+    if verb == 'snapshot_delete' and code == 'not_found' and not live:
+        return 'none', 'refused not_found with no HEAD read before it: before admission'
+    if code in ADMITTED_REFUSALS.get(verb, ()):
+        return 'new', 'refused %s after admitting a new operation id' % code
+    return 'unknown', 'refused %r: whether it was admitted is not known' % code
+
+
+def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
+    """C5's hook for a refused snapshot or snapshot_delete whose only changed
+    part is the file listing, every change under an operations/ directory
+    (else the diff is returned as it was and judged as before).
+
+    Ownership first: every credited INDEX or receipt path must lie in ONE
+    full directory id, the volume's: the id of the directory already holding
+    the volume's receipts or INDEX in the earlier listing (its prefix the
+    volume directory's 8 hex, layout.VolumeDir, layout/volume.go:59-61), or,
+    when the volume has none yet, the single new directory, and only if no
+    other directory with that prefix is listed. A changed path under another
+    full id is a violation; two directories with the volume's prefix before,
+    or no directory listing, leave the owner not established (UNKNOWN).
+
+    Then the refused snapshot operations of the volume between the two
+    observations (_admission) say what the listing may show: each that
+    admitted a new id adds exactly one receipt, the sequences following the
+    highest receipt the owner held before (the INDEX only with the first,
+    sequence 1, of a volume that had none); none other is added; nothing is
+    removed. A count that fits is no proof of whose receipts they are, so
+    before a fit is credited, any admission that could own an added or
+    removed receipt makes the listing NOT explained (UNKNOWN): a refusal
+    whose admission is not known; a snapshot operation of the volume whose
+    answer is neither refused nor ok (its admission may still write); a
+    refusal invoked before the earlier observation. Then: receipts added
+    where no refusal between them admitted a new id (a torn admission a
+    retry completed), a volume at OPERATION_SLOTS receipts (the oldest
+    terminal slot retires, the listing cannot show which), or a mismatch
+    after a kill of a process (a torn admission) are UNKNOWN; a fit is
+    explained; any other mismatch is a violation. Returns (diff, explained,
+    not explained, violations); the listing leaves the diff when judged."""
+    if comp.get('outcome') != 'refused' or inv.get('verb') not in SNAPSHOT_OPERATION_VERBS or list(diff) != ['files']:
+        return diff, [], [], []
+    fb, fa, dirs = sa.get('files'), sb.get('files'), sa.get('dirs')
+    if not isinstance(fb, (list, tuple)) or not isinstance(fa, (list, tuple)):
+        return diff, [], [], []
+    added, removed = sorted(set(fa) - set(fb)), sorted(set(fb) - set(fa))
+    if not all(OPERATION_RECORD.fullmatch(x) for x in added + removed):
+        return diff, [], [], []   # a change outside the operation records: judged as before
+    vol = inv.get('volume') or ''
+    span = 'observations seq %d, %d' % (before['seq'], after['seq'])
+    changed = 'operation records +%s -%s (%s)' % (', '.join(added) or 'none', ', '.join(removed) or 'none', span)
+
+    def dir_id(path):
+        m = OPERATION_RECORD.fullmatch(path)
+        return m.group(1) if m else None
+
+    # ownership: one full directory id
+    if not isinstance(dirs, (list, tuple)):
+        return [], [], ['NOT explained: %s: no directory listing, the volume\'s operation directory cannot be established' % changed], []
+    own = [d[len(vol) + 1:] for d in dirs if isinstance(d, str) and d.startswith(vol + '-')]
+    if not own:
+        return [], [], ['NOT explained: %s: no directory of %s listed (%s), the volume\'s operation directory cannot be established'
+                        % (changed, vol, ', '.join(map(str, dirs)) or 'none')], []
+    ours = lambda i: i is not None and any(i.startswith(p) for p in own)
+    before_ids = sorted({dir_id(x) for x in fb if ours(dir_id(x))})
+    changed_ids = sorted({dir_id(x) for x in added + removed})
+    if len(before_ids) > 1:
+        return [], [], ['NOT explained: %s: %d operation directories with the volume\'s prefix listed before (%s): ownership not established'
+                        % (changed, len(before_ids), ', '.join(before_ids))], []
+    if before_ids:
+        owner = before_ids[0]
+    elif len(changed_ids) == 1 and ours(changed_ids[0]):
+        owner = changed_ids[0]
+    else:
+        owner = None
+    stray = [i for i in changed_ids if i != owner]
+    if owner is None or stray:
+        return [], [], [], ['a VIOLATION: %s: a changed path under another full id (%s) than the volume\'s operation directory (%s)'
+                            % (changed, ', '.join(stray or changed_ids), owner or 'none established')]
+
+    def receipts(files):
+        return sorted(int(m.group(3), 16) for m in map(OPERATION_RECORD.fullmatch, files) if m and m.group(3) and m.group(1) == owner)
+
+    def has_index(files):
+        return any(m and m.group(2) == 'INDEX' and m.group(1) == owner for m in map(OPERATION_RECORD.fullmatch, files))
+
+    inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+    comps = {r.get('of'): r for r in recs if r['kind'] == 'complete'}
+    head_before = ((before.get('result') or {}).get('head'))
+    between = [(inv_of[r['of']], r) for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'refused' and r.get('volume') == vol
+               and r.get('verb') in SNAPSHOT_OPERATION_VERBS and before['seq'] < r['seq'] < after['seq'] and r.get('of') in inv_of]
+    kinds = [(i, _admission(recs, i, c, head_before)) for i, c in between]
+    new = [i for i, (k, _) in kinds if k == 'new']
+    rb, add_r, rem_r = receipts(fb), receipts(added), receipts(removed)
+    k = len(new)
+    hi = rb[-1] if rb else 0
+    want_added = list(range(hi + 1, hi + k + 1))
+    retire = max(0, len(rb) + k - OPERATION_SLOTS)
+    index_ok = has_index(added) == (k > 0 and not rb and not has_index(fb))
+    fits = add_r == want_added and not rem_r and not has_index(removed) and index_ok
+    line = '%s; %d refused snapshot operation(s) between: %s' % (
+        changed, len(kinds), '; '.join('seq %d %s' % (i['seq'], why) for i, (_, why) in kinds) or 'none')
+    want = 'want +%s%s' % (', '.join('op-%016x' % n for n in want_added) or 'none', ' and the INDEX' if k > 0 and not rb and not has_index(fb) else '')
+    moved = bool(add_r or rem_r)
+
+    # admissions that could own a changed receipt, before any fit is credited
+    owners = ['seq %d %s %s' % (i['seq'], i['verb'], why) for i, (kd, why) in kinds if kd == 'unknown']
+    lost = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') in SNAPSHOT_OPERATION_VERBS and r.get('volume') == vol
+            and r['seq'] < after['seq'] and r['seq'] != inv['seq'] and (comps.get(r['seq']) or {}).get('outcome') not in ('refused', 'ok')]
+    early = [i['seq'] for i, _ in between if i['seq'] < before['seq']]
+    if moved and (owners or lost or early):
+        why = []
+        if owners:
+            why.append('admission not known: %s' % '; '.join(owners))
+        if lost:
+            why.append('the snapshot operation(s) at seq %s answered neither refused nor ok and may write a receipt after their admission'
+                       % ', '.join(map(str, lost)))
+        if early:
+            why.append('the refusal(s) at seq %s were invoked before the earlier observation, so a receipt of theirs may be listed there'
+                       % ', '.join(map(str, early)))
+        return [], [], ['NOT explained: %s, %s: %s; nothing binds a changed receipt to this refusal' % (line, want, '; '.join(why))], []
+    if k == 0 and add_r and not rem_r and not has_index(removed):
+        # Receipts added where no refused request between the observations
+        # admitted a new id (a same-id retry, a refusal before admission): a
+        # kill inside an earlier admission can leave a slot without its
+        # receipt, which a same-id retry creates (snapshot_operation.go:177-197;
+        # an orphan a later repair sweeps, snapshot_operation_index.go:271-304).
+        # Never a pass; a removal beside it stays a violation.
+        return [], [], ['NOT explained: %s: no refused request between them admitted a new operation id; a kill inside an earlier admission '
+                         'can leave a slot without its receipt, which a retry of the same id creates' % line], []
+    if retire:
+        # at capacity the product retires the oldest TERMINAL slot (a stalled one never retires,
+        # snapshot_operation.go:211-219), which the listing cannot show
+        return [], [], ['NOT explained: %s: %d receipts before and %d admission(s): at %d slots the product retires the oldest terminal slot, '
+                        'which the file listing cannot tell from a pending one' % (line, len(rb), k, OPERATION_SLOTS)], []
+    if fits:
+        return [], ['explained: ' + line + ': exactly the receipt(s) of the new operation id(s), the product keeps a refused operation\'s receipt for replay'], [], []
+    # a kill of a process before the later observation: an admission it tore leaves a slot without its
+    # receipt (the next sequence skips it) or an orphan receipt, anywhere earlier in the volume's history
+    kills = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') == 'kill' and r['seq'] < after['seq']]
+    if kills and moved:
+        return [], [], ['NOT explained: %s, %s: a kill of a process at seq %s may have torn an admission (a slot without its receipt, or an orphan receipt a later repair sweeps)'
+                        % (line, want, ', '.join(map(str, kills)))], []
+    return [], [], [], ['a VIOLATION: %s, %s' % (line, want)]
 
 
 def explain_background(before, after, sa, sb, diff, effect_part, alone):
@@ -249,11 +523,13 @@ def account_head_writes(before, after, d, retired, alone):
     """Rule (b)'s accounting of a HEAD generation change of d (retired: the
     scheduled snapshots it removed) by the holder's counters, the
     observation's holder field (/status/durable HeadWrites and
-    UnknownOutcome, ProcessID). Returns (kind, why):
-      'explained'  the same process's acknowledged counters moved by exactly
-                   d, only in BACKGROUND_HEAD_CAUSES, snapshot-retire by at
-                   least `retired`, unknown_outcome unmoved: the master wrote
-                   nothing;
+    UnknownOutcome, ProcessID). Returns (kind, why). Since review round 4 it
+    never returns 'explained': the counters are a necessary condition only
+    (the holder applies a HEAD write before it counts it), so where the
+    same process's acknowledged counters moved by at least d, only in
+    BACKGROUND_HEAD_CAUSES, snapshot-retire by at least `retired`,
+    unknown_outcome unmoved, it answers 'unknown' with
+    consistent_not_bound's line (the NOT_BOUND phrase), never a credit:
       'violation'  counters present and valid (non-negative integers), the
                    same process, unknown_outcome unmoved, only background
                    causes moved (checked before the total), no other
@@ -320,9 +596,17 @@ def account_head_writes(before, after, d, retired, alone):
     other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
     if other:
         return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
-    if total > d:
-        return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
     raced = before_raced(before)
+    if total > d:
+        if writes.get(RETIRE_CAUSE, 0) < retired:
+            return 'unknown', '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        # The later observation's race first, as for an equal count (review round 5 P2-1): a
+        # missing, malformed or moving read before its HEAD keeps its own cause.
+        raced_after = after_raced(after)
+        if raced_after:
+            return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
+                pa, total, counted, d, span, after['seq'], raced_after)
+        return 'unknown', consistent_not_bound(pa, total, counted, d, span)
     if total < d:
         why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
         if alone and raced:
@@ -338,10 +622,28 @@ def account_head_writes(before, after, d, retired, alone):
     raced_after = after_raced(after)
     if raced_after:
         # A write counted after the after observation's HEAD read could make
-        # up for a foreign write the count misses: equal counts prove nothing.
+        # up for a foreign write the count misses: another cause, named.
         return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
             pa, total, counted, d, span, after['seq'], raced_after)
-    return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+    # Counted >= the rise: consistent with the holder, never a credit (review round 4).
+    return 'unknown', consistent_not_bound(pa, total, counted, d, span)
+
+
+# The one cause phrase of an UNKNOWN whose only reason is that nothing binds a
+# HEAD generation to its writer (C5's rule (b) and its baseline attribution).
+NOT_BOUND = 'not bound: the product does not bind a HEAD generation to its writer'
+
+
+def consistent_not_bound(pa, total, counted, d, span):
+    """Rule (b)'s line for counted >= the rise: consistent with the holder, not
+    bound. The holder applies a HEAD write before it counts its
+    acknowledgement (seaweed-block core/frontend/chunkstore/
+    layout_store.go:117-130: the filer update, then headWrites.record;
+    counters snapshotted on their own lock, layout_head_counts.go:44-60),
+    so a write applied before the earlier HEAD read can be counted later and
+    stand in for another writer's: the count is a necessary condition only."""
+    return ('consistent with the holder (%d counted HEAD writes: %s); %s: the holder process %s counts a HEAD write after it applies it, '
+            'so %d counted for a generation change of %d in %s names no writer of a generation' % (total, counted, NOT_BOUND, pa, total, d, span))
 
 
 def after_raced(after):
@@ -427,12 +729,26 @@ def _raced(obs, head_gen, require_pre):
 # identity, toggled by the holder itself): it neither relaunches nor changes
 # the process. heap_profile is a GET of the holder's lab heap profile route
 # on its status listener: a read of the process, which it does not replace.
+# retain and retain_policy are the operator surface's retention pass and
+# policy write (filer and master, sw-block ops chunk retain): like release,
+# they never reach the holder's process.
 # Any other operation on the volume (a stop, a move, a delete, a
 # fault, a kill or restart reaching it) leaves the build unknown until the
 # next launch completes ok.
 HOLDER_KEPT = ('write', 'read', 'flush', 'cut', 'snapshot', 'snapshot_delete', 'restore', 'release', 'create',
-               'verify', 'verify_orphans', 'maintenance', 'observe', 'cpu_profile', 'heap_profile')
+               'verify', 'verify_orphans', 'maintenance', 'observe', 'cpu_profile', 'heap_profile', 'retain', 'retain_policy')
 _cleaning = None
+# C5's maintenance form (r0, 2026-12-10; checks.json observation.maintenance_pass):
+# a difference between two observations is maintenance-shaped when only HEAD
+# and the listing changed, HEAD's generation rose with every field of
+# MAINTENANCE_EQUAL equal, no name was added and names were removed only
+# under the row's prefixes, one holder process ran with maintenance proven,
+# and the count covers the rise with every counted write in the row's
+# causes. Such a difference is no change of the judged state.
+MAINTENANCE_KEYS = {'product', 'equal_fields', 'fields_cite', 'causes', 'causes_cite', 'removes_prefixes', 'removes_cite',
+                    'count_cite', 'limit', 'why'}
+MAINTENANCE_EQUAL = ('epoch', 'holder', 'state', 'claim_id', 'position', 'current', 'snapshots')   # head_diag's keys but activity
+_maintenance = None
 
 
 _DECIMAL = re.compile(r'[1-9][0-9]*|0')
@@ -569,32 +885,39 @@ def _root(v):
     return isinstance(v, dict) and set(v) == {'Hash'} and _bytes(v['Hash'], 32)
 
 
-def _meta(m):
+def _keys(d, want, later):
+    """d's keys are exactly `want` (v1.0.0), or include them (later=True: a
+    later product adds fields, e.g. Gen, ManifestBytes, Meta.Operation at
+    the maintenance row's product; the added ones are compared by value)."""
+    return set(d) >= want if later else set(d) == want
+
+
+def _meta(m, later=False):
     """A SnapshotMeta as decoded (layout/head.go:82-87 at v1.0.0, no
     omitempty): CreatedNs and ExpiresNs ints, Class a string (empty is a
     class), Labels an object of strings or null."""
-    return (isinstance(m, dict) and set(m) == {'CreatedNs', 'Class', 'ExpiresNs', 'Labels'}
+    return (isinstance(m, dict) and _keys(m, {'CreatedNs', 'Class', 'ExpiresNs', 'Labels'}, later)
             and _int(m['CreatedNs']) is not None and _int(m['ExpiresNs']) is not None and isinstance(m['Class'], str)
             and (m['Labels'] is None or (isinstance(m['Labels'], dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in m['Labels'].items()))))
 
 
-def _dependent(d):
+def _dependent(d, later=False):
     """A Dependent as decoded (layout/head.go:38-42 at v1.0.0, no
     omitempty): Target a non-empty string, TargetID a VolumeID (16 bytes,
     layout/volume.go:24), Root a root."""
-    return (isinstance(d, dict) and set(d) == {'Target', 'TargetID', 'Root'} and isinstance(d['Target'], str) and d['Target'] != ''
+    return (isinstance(d, dict) and _keys(d, {'Target', 'TargetID', 'Root'}, later) and isinstance(d['Target'], str) and d['Target'] != ''
             and _bytes(d['TargetID'], 16) and _root(d['Root']))
 
 
-def _snapshot(sn):
+def _snapshot(sn, later=False):
     """A Snapshot as decoded (layout/head.go:47-52 at v1.0.0): Root, Position
     (an int), Meta, Dependents (a list of dependents, or null)."""
-    return (isinstance(sn, dict) and set(sn) == {'Root', 'Position', 'Meta', 'Dependents'} and _root(sn['Root'])
-            and _int(sn['Position']) is not None and _meta(sn['Meta'])
-            and (sn['Dependents'] is None or (isinstance(sn['Dependents'], list) and all(_dependent(d) for d in sn['Dependents']))))
+    return (isinstance(sn, dict) and _keys(sn, {'Root', 'Position', 'Meta', 'Dependents'}, later) and _root(sn['Root'])
+            and _int(sn['Position']) is not None and _meta(sn['Meta'], later)
+            and (sn['Dependents'] is None or (isinstance(sn['Dependents'], list) and all(_dependent(d, later) for d in sn['Dependents']))))
 
 
-def _head_recorded(res):
+def _head_recorded(res, later=False):
     """Why the raw HEAD an observation records is not complete enough for
     the cleaning signature, or None. Every compared field must be PRESENT
     and of its type: head gen, epoch (ints), holder (a non-empty string),
@@ -607,7 +930,9 @@ def _head_recorded(res):
     Labels, null allowed; Dependents null, [] or each with Target, TargetID
     and Root: none of them omitempty at v1.0.0); and the snapshot names the
     observation records equal to head_diag's. A missing field is missing
-    evidence, never equal to another missing one."""
+    evidence, never equal to another missing one. later=True (the
+    maintenance form, its row's product is past v1.0.0): a snapshot may
+    carry fields beyond v1.0.0's, every v1.0.0 field still required."""
     head, diag = res.get('head'), res.get('head_diag')
     if not isinstance(head, dict):
         return 'no HEAD'
@@ -628,11 +953,248 @@ def _head_recorded(res):
     if snaps is not None and not isinstance(snaps, dict):
         return 'head_diag snapshots is %r' % (snaps,)
     for name, sn in (snaps or {}).items():
-        if not _snapshot(sn):
+        if not _snapshot(sn, later):
             return 'head_diag snapshot %s not recorded whole (Root, Position, Meta: CreatedNs, Class, ExpiresNs, Labels; Dependents: Target, TargetID, Root): %r' % (name, sn)
     if not isinstance(res.get('snapshots'), list) or sorted(res['snapshots']) != sorted(snaps or {}):
         return 'the snapshot names %r are not head_diag\'s %r' % (res.get('snapshots'), sorted(snaps or {}))
     return None
+
+
+def stable_head_read(obs):
+    """Whether the observation's HEAD read was stable: its head_read records
+    the attempts of its stable read (declared stable_read: the holder's
+    counters read right before HEAD and right after it agreed on process
+    identity and HEAD-write counts), a positive int, and not unstable."""
+    hr = (obs.get('result') or {}).get('head_read')
+    return isinstance(hr, dict) and _int(hr.get('attempts')) is not None and hr['attempts'] >= 1 and hr.get('unstable') is not True
+
+
+def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_causes):
+    """Why the difference between two observations is not maintenance-shaped
+    (checks.json observation.maintenance_pass), or None when it is, past the
+    checks background_attribution makes first (one holder process, the
+    generation risen with epoch, holder and state equal, unknown_outcome
+    unmoved, the count covered). maintenance: a pass proven between them;
+    counted_causes: every cause a counter moved in, inner and outer."""
+    if _maintenance is None:
+        return 'no maintenance_pass row'
+    if 'head' not in diff or set(diff) - {'head', 'files'}:
+        return 'changed parts %s, not HEAD and the listing alone' % ', '.join(diff)
+    if not maintenance:
+        return 'no maintenance pass proven'
+    other = sorted(set(counted_causes) - set(_maintenance['causes']))
+    if other:
+        return 'HEAD writes counted in %s, not a maintenance cause (%s)' % (', '.join(other), ', '.join(_maintenance['causes']))
+    for side, obs in (('earlier', before), ('later', after)):
+        why = _head_recorded(obs.get('result') or {}, later=True)
+        if why is not None:
+            return 'the %s observation (seq %d): %s' % (side, obs['seq'], why)
+    db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
+    changed = sorted(k for k in HEAD_DIAG_KEYS if k != 'activity' and db.get(k) != da.get(k))
+    if changed:
+        return 'HEAD %s changed' % ', '.join(changed)
+    if 'files' in diff:
+        fb, fa = sa.get('files'), sb.get('files')
+        if not (isinstance(fb, tuple) and isinstance(fa, tuple)):
+            return 'the listing not recorded in both'
+        added = sorted(set(fa) - set(fb))
+        if added:
+            return 'the listing gained %s' % ', '.join(added)
+        outside = sorted(n for n in set(fb) - set(fa) if not n.startswith(tuple(_maintenance['removes_prefixes'])))
+        if outside:
+            return 'the listing lost %s, outside %s' % (', '.join(outside), ', '.join(_maintenance['removes_prefixes']))
+    return None
+
+
+# The C5 background form's rule 3 (r0.3): a show that failed resolving its
+# volume at the master never reached the volume (seaweed-block
+# cmd/sw-block/chunk_b.go:333 through :149-161, the phrase from :114; the
+# class runner #378 declares "not sent"). Such an observation recorded no
+# state of HEAD or the snapshot names. Any other show error (another code,
+# or remote_unavailable without the phrase) is an answer and compared.
+UNREAD_CODE = 'remote_unavailable'
+UNREAD_PHRASE = 'at the master: '
+UNREAD_WHY = 'master unreachable'
+UNREAD_LIMIT = ('while a show fails at the master a change of the volume is not seen then: it is seen at the next readable '
+                'observation when no operation lies between, and not at all when one does')
+
+
+def unread(obs):
+    """Whether an observation recorded no state (rule 3): its show_error is
+    code UNREAD_CODE with UNREAD_PHRASE in its message."""
+    se = (obs.get('result') or {}).get('show_error')
+    return isinstance(se, dict) and se.get('code') == UNREAD_CODE and UNREAD_PHRASE in str(se.get('message') or '')
+
+
+def maintenance_limit():
+    """The limit printed whenever C5 lays a difference to maintenance."""
+    return _maintenance['limit'] if _maintenance else ''
+
+
+def background_attribution(before, after, sa, sb, diff):
+    """C5's baseline: whether the change between two observations of a volume
+    with no runner operation on it between them (before, after; compared
+    parts sa, sb; changed parts diff) is the holder's own background work,
+    proven by the observations. Returns (line, None) when attributed, else
+    (None, why). TODAY IT NEVER ATTRIBUTES: the conditions below are
+    necessary, not sufficient. The holder counts a HEAD write after it
+    applies it, so no counter read places a write on either side of a HEAD
+    read (a stable read included), and nothing the observation records ties
+    a generation to its writer: without such publication-bound evidence a
+    covered rise is named ("no publication-bound evidence credits it"),
+    never credited. The product's fields, at seaweed-block 98849ed7: the
+    holder's GET /status/durable (core/host/volume/status_server.go:857,
+    ProcessID; core/frontend/durable/provider.go:440-441, HeadWrites and
+    UnknownOutcome by cause since the holder's catalog start), its chunk
+    layer's CutSeq (core/storage/chunk_seam.go:573, successful cuts, in
+    process) and its maintenance status (core/frontend/durable/
+    maintenance_status.go:13-17: passesOk, inProgress, currentStartNs,
+    lastPass.atNs set when a pass ends, :64, :77, :82), recorded by the
+    observation as holder (read after HEAD), holder_pre (read before HEAD)
+    and chunk_stats. All of:
+      the parts: only HEAD, the file listing and the snapshot names
+        changed, HEAD's epoch, holder and state equal (a background actor
+        moves neither);
+      the counters: one holder process (process_id) from the earlier
+        observation's read before its HEAD (holder_pre; its read after HEAD
+        when that is absent) to the later one's read after its HEAD
+        (holder), its head_writes and unknown_outcome maps of non-negative
+        integers, unknown_outcome unmoved;
+      an actor proven between them: maintenance (passes_ok rose, lastPass
+        ended again, or a pass in progress at either observation), a
+        holder cut (chunk_stats.CutSeq rose), or a scheduled snapshot (a
+        name added whose class, head_diag.snapshots.<name>.Meta.Class, is
+        scheduled, layout/head.go:68);
+      coverage, on the INNER bracket: the HEAD writes counted from the
+        earlier observation's read after its HEAD (holder; its read before
+        HEAD, holder_pre, when its HEAD read was stable: stable_head_read)
+        to the later one's read before its HEAD (holder_pre); the rise must
+        be that count or one more (a write in flight at a boundary), and
+        even then it is not credited (above). The outer bracket (the actors' one above) can count
+        writes the earlier HEAD already showed, a whole pass of slack in
+        which another writer's write could hide: with an inner read missing
+        it only says "covered at least", UNKNOWN, never credit. Every added
+        snapshot name scheduled; every removed one counted by
+        snapshot-retire (retention) with maintenance proven."""
+    if set(diff) - {'head', 'files', 'snapshots'}:
+        return None, 'changed parts %s: not only HEAD, the listing and the snapshot names' % ', '.join(diff)
+    hb, ha = sa.get('head'), sb.get('head')
+    d = 0
+    if 'head' in diff:
+        if not (isinstance(hb, tuple) and isinstance(ha, tuple) and len(hb) == len(ha) == 5 and hb[0] == ha[0] == 'head'):
+            return None, 'HEAD not recorded in both'
+        if hb[2:] != ha[2:]:
+            return None, 'HEAD epoch, holder or state changed (%r -> %r)' % (hb[2:], ha[2:])
+        if _int(hb[1]) is None or _int(ha[1]) is None or ha[1] < hb[1]:
+            return None, 'HEAD generation %r -> %r' % (hb[1], ha[1])
+        d = ha[1] - hb[1]
+    rb, ra = before.get('result') or {}, after.get('result') or {}
+    early = rb.get('holder_pre') if _untyped_counters(rb.get('holder_pre')) is None else rb.get('holder')
+    late = ra.get('holder')
+    for side, h in (('earlier', early), ('later', late)):
+        why = _untyped_counters(h)
+        if why is not None:
+            return None, "the holder's counters are not recorded in the %s observation (%s)" % (side, why)
+    if early['process_id'] != late['process_id']:
+        return None, 'another holder process (%s, then %s): its counters restarted' % (early['process_id'], late['process_id'])
+    moved = {}
+    for key in ('head_writes', 'unknown_outcome'):
+        cb, ca = early[key], late[key]
+        for c in sorted(set(cb) | set(ca)):
+            n = ca.get(c, 0) - cb.get(c, 0)
+            if n:
+                moved[(key, c)] = n
+    if any(n < 0 for n in moved.values()):
+        return None, 'a holder counter went down: %s' % moved
+    unknown = sorted(c for k, c in moved if k == 'unknown_outcome')
+    if unknown:
+        return None, 'unknown-outcome HEAD writes moved (%s): whether they persisted is not known' % ', '.join(unknown)
+    writes = {c: n for (k, c), n in moved.items() if k == 'head_writes'}
+    total = sum(writes.values())
+    counted = ', '.join('%s +%d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
+
+    actors = []
+    pb, pa = _int(early.get('passes_ok')), _int(late.get('passes_ok'))
+    atb = _int((early.get('last_pass') or {}).get('atNs')) if isinstance(early.get('last_pass'), dict) else None
+    ata = _int((late.get('last_pass') or {}).get('atNs')) if isinstance(late.get('last_pass'), dict) else None
+    running = [h for h in (rb.get('holder'), ra.get('holder_pre'), late) if isinstance(h, dict) and isinstance(h.get('running'), dict)
+               and h['running'].get('inProgress') is True]
+    maintenance = (pb is not None and pa is not None and pa > pb) or (ata is not None and ata != atb) or bool(running)
+    if maintenance:
+        actors.append('maintenance (passes_ok %s -> %s%s)' % (pb, pa, ', a pass in progress' if running else ''))
+    cb_, ca_ = _int((rb.get('chunk_stats') or {}).get('CutSeq')), _int((ra.get('chunk_stats') or {}).get('CutSeq'))
+    if cb_ is not None and ca_ is not None and ca_ > cb_:
+        actors.append('a holder cut (CutSeq %d -> %d)' % (cb_, ca_))
+    nb, na = sa.get('snapshots'), sb.get('snapshots')
+    added = sorted(set(na) - set(nb)) if isinstance(nb, tuple) and isinstance(na, tuple) else []
+    removed = sorted(set(nb) - set(na)) if isinstance(nb, tuple) and isinstance(na, tuple) else []
+    if 'snapshots' in diff and not (isinstance(nb, tuple) and isinstance(na, tuple)):
+        return None, 'snapshot names not recorded in both'
+    classes = snapshot_classes(after) or {}
+    unscheduled = [n for n in added if classes.get(n) != SCHEDULED_CLASS]
+    if added and not unscheduled:
+        actors.append('a scheduled snapshot (%s)' % ', '.join(added))
+    if not actors:
+        return None, 'no background actor proven between them (passes_ok %s -> %s, CutSeq %s -> %s, no pass in progress, no scheduled snapshot added; the holder counted %s)' % (
+            pb, pa, cb_, ca_, counted)
+    if unscheduled:
+        return None, 'snapshot(s) %s added, not of class scheduled' % ', '.join(unscheduled)
+    if removed and (not maintenance or writes.get(RETIRE_CAUSE, 0) < len(removed)):
+        return None, 'snapshot(s) %s removed, with snapshot-retire +%d%s' % (', '.join(removed), writes.get(RETIRE_CAUSE, 0), '' if maintenance else ' and no maintenance pass proven')
+    # Coverage on the INNER bracket: from the earlier observation's counters read after its HEAD (holder)
+    # to the later one's read before its HEAD (holder_pre). A HEAD write is counted after it applies, so
+    # every write the inner bracket counts applied after the earlier HEAD read and before the later one:
+    # the inner count is at most the holder's writes inside the rise, short by at most an in-flight write
+    # at a boundary. The rise is credited when it is the inner count or one more; the outer count (the
+    # actors' bracket above) can include writes the earlier HEAD already showed, a whole pass of slack in
+    # which another writer's write could hide, so it never credits a rise on its own.
+    # A stable earlier observation (head_read: its counters read before HEAD agreed with a read right
+    # after it, so no write was counted across its HEAD read) starts the inner bracket at its read before
+    # HEAD, the count at its HEAD read; otherwise at its read after HEAD (the listings run in between).
+    stable = stable_head_read(before)
+    ie, il = (rb.get('holder_pre') if stable else rb.get('holder')), ra.get('holder_pre')
+    start = 'seq %d at its HEAD (a stable read)' % before['seq'] if stable else 'seq %d after its HEAD' % before['seq']
+    outer = 'the outer bracket (seq %d before its HEAD to seq %d after it) counts %d HEAD write(s) (%s)' % (before['seq'], after['seq'], total, counted)
+    missing = [w for w, h in ((start, ie), ('seq %d before its HEAD' % after['seq'], il)) if _untyped_counters(h) is not None]
+    if missing or ie['process_id'] != il['process_id']:
+        why = ('the inner read %s is not recorded' % ' and '.join(missing)) if missing else 'the inner reads are of two holder processes'
+        return None, '%s: %s proven; %s, so for a generation rise of %d it is covered at least%s, not credited' % (
+            why, '; '.join(actors), outer, d, '' if total >= d else ' (not even that: fewer counted)')
+    inner_w = {}
+    for c in sorted(set(ie['head_writes']) | set(il['head_writes'])):
+        n = il['head_writes'].get(c, 0) - ie['head_writes'].get(c, 0)
+        if n:
+            inner_w[c] = n
+    if any(n < 0 for n in inner_w.values()):
+        return None, 'a holder counter went down inside the inner bracket: %s' % inner_w
+    inner = sum(inner_w.values())
+    inner_txt = 'the inner bracket (%s to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
+        start, after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
+    if d == 0:
+        # The listing changed with HEAD's generation unchanged (review round 5 P2-2): no HEAD write to
+        # bind, so the binding is not the cause; the listing change is unexplained.
+        return None, 'unexplained listing change: HEAD generation unchanged (%d), the listing changed; %s proven; %s and %s' % (
+            ha[1] if isinstance(ha, tuple) else (hb[1] if isinstance(hb, tuple) else -1), '; '.join(actors), inner_txt, outer)
+    if not inner <= d <= inner + 1:
+        return None, ('not covered: %s proven; %s and %s, for a generation rise of %d (and no publication-bound evidence credits it either)'
+                      % ('; '.join(actors), inner_txt, outer, d))
+    # Even a count that covers the rise credits nothing: the holder applies a HEAD write before it counts
+    # its acknowledgement (seaweed-block 7ed8bc38 core/frontend/chunkstore/layout_store.go:117-130: the
+    # filer update, then headWrites.record; the counters snapshotted on their own lock,
+    # layout_head_counts.go:44-60), so a write applied before the earlier HEAD read can be counted after
+    # it, a stable read included, and stand in for a foreign write; and neither HEAD (layout/head.go:
+    # 181-214, no writer of a generation) nor the observation records which writer made a generation.
+    # The maintenance form (r0): a covered rise whose whole difference is
+    # maintenance-shaped is no change of the judged state; which writer made
+    # each generation stays unrecorded (the row's limit, printed).
+    unshaped = maintenance_unshaped(before, after, sa, sb, diff, maintenance, set(writes) | set(inner_w))
+    if unshaped is None:
+        removed = len(set(sa.get('files') or ()) - set(sb.get('files') or ())) if 'files' in diff else 0
+        return ('observations seq %d, %d: HEAD generation +%d, %d name(s) removed; %s; %s' % (
+            before['seq'], after['seq'], d, removed, '; '.join(actors), inner_txt)), None
+    return None, ('%s (no publication-bound evidence credits it): %s proven; %s and %s, for a generation rise of %d; the holder counts a HEAD '
+                  'write after it applies, and nothing records which writer made a generation; not maintenance-shaped: %s'
+                  % (NOT_BOUND, '; '.join(actors), inner_txt, outer, d, unshaped))
 
 
 def cleaning_pass(before, after, sa, sb, diff, builds):
@@ -721,6 +1283,13 @@ def cleaning_pass(before, after, sa, sb, diff, builds):
             % (before['seq'], after['seq'], d, aa.get('kind'), len(removed), _cleaning['removes_prefix'], bb, _cleaning['builds'][bb])), None
 
 
+def background_note(vol, lines):
+    """C5's note for one volume's baseline pairs laid to the holder's
+    maintenance (background_attribution, the maintenance form): the count,
+    each pair, and the row's limit."""
+    return 'baseline: %s: maintenance between observations: %d (%s); %s' % (vol, len(lines), '; '.join(lines), maintenance_limit())
+
+
 def cleaning_note(vol, lines):
     """C5's note for one volume's baseline pairs explained as cleaning passes:
     the count, each pair, and what C5 did not check."""
@@ -728,18 +1297,13 @@ def cleaning_note(vol, lines):
         vol, len(lines), '; '.join(lines), _cleaning['not_judged'] if _cleaning else '')
 
 
-def no_such_volume(res, vol):
-    """The show answered that the master has no record of vol."""
-    se = res.get('show_error')
-    return (isinstance(se, dict) and se.get('code') == 'bad_request'
-            and se.get('message') == NO_SUCH_VOLUME % vol)
 # The master's answer to a create of a deleted name (v1: the name's deletion
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
 
-_PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore')
-_NEEDS_BASELINE = ('snapshot',)
-_NOTED = ('snapshot',)   # the note names which rule (names or roots) judged it
+_PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore', 'snapshot_delete')
+_NEEDS_BASELINE = ('snapshot', 'snapshot_delete')
+_NOTED = ('snapshot', 'snapshot_delete')   # the note names which rule (names or roots) judged it
 # bind() adds each verb of a head_commit placement row (a cut) to the three,
 # and sets PLACED_RIGHT_AFTER to them: placed against the observation right
 # before it, from the next observations after it (history_check).
@@ -765,9 +1329,18 @@ PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what', 'sup
 # compared while the lease does not renew: it may move later, never earlier,
 # within a ceiling (the row's ttl, slack, factor and skew, in ns).
 _restart_allow = {}
-RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why',
-                      'no_restart_ttl_factor', 'no_restart_cite', 'validity', 'expired_state', 'skew_seconds', 'skew_cite'}
+RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why', 'restart_steps',
+                      'no_restart_by_format_level', 'validity', 'expired_state', 'skew_seconds', 'skew_cite'}
+RESTART_LEVEL_KEYS = {'ttl_factor', 'cite'}
+# The cluster's format levels a pin-build master runs (a v1.0.x master runs
+# level 0's rules); a row keyed on the level names each.
+FORMAT_LEVELS = (0, 1)
+# checks.json format_level: how a history shows the cluster's format level.
+_format_level = None
+FORMAT_LEVEL_KEYS = {'verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'finalize_verbs', 'cite', 'why'}
 RESTART_STATE_KEYS = {'state', 'renews', 'cite'}
+# a lease-state step a master restart makes (across_master_restart restart_steps)
+RESTART_STEP_KEYS = {'from', 'to', 'cite', 'why'}
 # checks.json observation.release_on_delete: the row, or None. A delete of
 # a restore target releases it from its source's dependents, which moves the
 # source's HEAD generation and nothing it observes.
@@ -818,7 +1391,7 @@ def placement_rows(checks):
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
+    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, _maintenance, _format_level, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
@@ -864,17 +1437,47 @@ def bind(checks):
             raise ValueError('cleaning_pass: keys %s; builds a non-empty list of {%s} (a 40-hex commit, once each); removes_prefix a directory ("<name>/"); '
                              'the cites, not_judged and why non-empty' % (sorted(CLEANING_KEYS), ', '.join(sorted(CLEANING_BUILD_KEYS))))
         _cleaning = dict(cl, builds={b['build']: b['release'] for b in builds})
+    _maintenance = None
+    mp = (checks.get('observation') or {}).get('maintenance_pass')
+    if mp is not None:
+        if (not isinstance(mp, dict) or set(mp) != MAINTENANCE_KEYS or not re.fullmatch(r'[0-9a-f]{8,40}', str(mp['product']))
+                or mp['equal_fields'] != list(MAINTENANCE_EQUAL)
+                or not isinstance(mp['causes'], list) or not mp['causes'] or not set(mp['causes']) <= set(BACKGROUND_HEAD_CAUSES) - {RETIRE_CAUSE}
+                or not isinstance(mp['removes_prefixes'], list) or not mp['removes_prefixes']
+                or not all(isinstance(x, str) and len(x) >= 2 and x.endswith('/') for x in mp['removes_prefixes'])
+                or not all(isinstance(mp[k], str) and mp[k] for k in ('fields_cite', 'causes_cite', 'removes_cite', 'count_cite', 'limit', 'why'))):
+            raise ValueError('maintenance_pass: keys %s; product a hex commit; equal_fields exactly %s; causes a non-empty subset of %s; '
+                             'removes_prefixes directories ("<name>/"); the cites, limit and why non-empty'
+                             % (sorted(MAINTENANCE_KEYS), list(MAINTENANCE_EQUAL), sorted(set(BACKGROUND_HEAD_CAUSES) - {RETIRE_CAUSE})))
+        _maintenance = dict(mp)
+    _format_level = None
+    fl = checks.get('format_level')
+    if fl is not None:
+        fins = fl.get('finalize_verbs') if isinstance(fl, dict) else None
+        if (not isinstance(fl, dict) or set(fl) != FORMAT_LEVEL_KEYS
+                or not all(isinstance(fl[k], str) and fl[k] for k in ('verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'cite', 'why'))
+                or not isinstance(fins, list) or not fins or not all(isinstance(v, str) and v for v in fins)):
+            raise ValueError('format_level: keys %s; verb, part, the two fields, master_verb, master_part, cite and why non-empty strings; finalize_verbs a non-empty list of verbs'
+                             % sorted(FORMAT_LEVEL_KEYS))
+        _format_level = dict(fl, finalize_verbs=frozenset(fins))
     _restart_allow = {}
     for r in (checks.get('observation') or {}).get('across_master_restart') or []:
         extra = set(r) - RESTART_ALLOW_KEYS
         if extra or not isinstance(r.get('ttl_seconds'), int) or not isinstance(r.get('slack_seconds'), int) or r['ttl_seconds'] <= 0 or r['slack_seconds'] < 0:
             raise ValueError('across_master_restart row %r: keys %s outside %s, or a ttl/slack that is not a non-negative int' % (r.get('fact'), sorted(extra), sorted(RESTART_ALLOW_KEYS)))
-        factor, skew = r.get('no_restart_ttl_factor'), r.get('skew_seconds')
-        if (not isinstance(factor, (int, float)) or isinstance(factor, bool) or factor <= 0 or not r.get('no_restart_cite')
+        by, skew = r.get('no_restart_by_format_level'), r.get('skew_seconds')
+        factors = {}
+        if isinstance(by, dict) and set(by) == {str(lv) for lv in FORMAT_LEVELS}:
+            for lv in FORMAT_LEVELS:
+                e = by[str(lv)]
+                f = e.get('ttl_factor') if isinstance(e, dict) else None
+                if isinstance(e, dict) and set(e) == RESTART_LEVEL_KEYS and isinstance(f, (int, float)) and not isinstance(f, bool) and f > 0 and e['cite']:
+                    factors[lv] = f
+        if (len(factors) != len(FORMAT_LEVELS)
                 or not isinstance(skew, int) or isinstance(skew, bool) or skew <= 0 or not r.get('skew_cite')
                 or not r.get('validity') or not r.get('expired_state')):
-            raise ValueError('across_master_restart row %r: its no_restart_ttl_factor (a positive number) and no_restart_cite, '
-                             'its validity field, its expired_state, its skew_seconds (a positive int) and skew_cite' % r.get('fact'))
+            raise ValueError('across_master_restart row %r: its no_restart_by_format_level (each of the levels %s: {ttl_factor: a positive number, cite}), '
+                             'its validity field, its expired_state, its skew_seconds (a positive int) and skew_cite' % (r.get('fact'), ', '.join(map(str, FORMAT_LEVELS))))
         states = r.get('states')
         if not r.get('state_field') or not isinstance(states, list) or not states:
             raise ValueError('across_master_restart row %r: its state_field and its states' % r.get('fact'))
@@ -885,10 +1488,17 @@ def bind(checks):
             renews[st['state']] = st['renews']
         if r['expired_state'] not in renews or renews[r['expired_state']]:
             raise ValueError('across_master_restart row %r: expired_state %r is not one of its states that does not renew' % (r.get('fact'), r['expired_state']))
+        rsteps = set()
+        for st in r.get('restart_steps') or []:
+            if (not isinstance(st, dict) or set(st) != RESTART_STEP_KEYS or not st['cite'] or not st['why'] or st['from'] not in renews
+                    or st['to'] not in renews or renews[st['from']] or (renews[st['to']] and st['from'] != r['expired_state']) or st['from'] == st['to']):
+                raise ValueError('across_master_restart row %r: restart step %r: {from, to, cite, why}, two different states, the first one that does '
+                                 'not renew, the second one too unless the first is the expired state (a run-out lease the restart re-arms)' % (r.get('fact'), st))
+            rsteps.add((st['from'], st['to']))
         _restart_allow[r['fact']] = {
             'ttl': r['ttl_seconds'] * 10**9, 'slack': r['slack_seconds'] * 10**9, 'field': r['state_field'], 'renews': renews,
-            'extend': int(round(factor * r['ttl_seconds'] * 10**9)), 'validity': r['validity'],
-            'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite']}
+            'extend': {lv: int(round(f * r['ttl_seconds'] * 10**9)) for lv, f in factors.items()}, 'validity': r['validity'],
+            'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite'], 'restart_steps': rsteps}
 
 
 # The description's actions (product/actions.json): {action: (verb, each,
@@ -901,18 +1511,24 @@ ITEM = object()
 def bind_product_dir(product_dir):
     """Read the actions of the description next to checks.json. The block
     reader needs them (followup_calls): a missing actions.json is an error,
-    never an empty set. Also the text of restore's refused not_admitted
-    (outcomes.json, the row's message_contains: one definition), which
+    never an empty set. Also the code of restore's refused foreign-source
+    row (outcomes.json, restore_source_not_own: one definition), which
     replay_refusals reads."""
-    global _actions, _restore_refusal_text
+    global _actions, _restore_refusal_code
     _actions = {}
-    _restore_refusal_text = None
+    _restore_refusal_code = None
+    _first_observation.clear()
+    del _not_sent[:]
     po = os.path.join(product_dir, 'outcomes.json')
     if os.path.exists(po):
         with open(po, encoding='utf-8') as fh:
             for r in json.load(fh).get('rows', []):
-                if r.get('action') == 'restore' and r.get('code') == 'not_admitted' and r.get('outcome') == 'refused':
-                    _restore_refusal_text = r.get('message_contains')
+                if r.get('action') == 'restore' and r.get('code') == 'restore_source_not_own' and r.get('outcome') == 'refused':
+                    _restore_refusal_code = r['code']
+                if r.get('placement') == 'first_observation' and r.get('outcome') == 'unknown':
+                    _first_observation.add((r['action'], r['code']))
+                if r.get('placement') == 'not_sent' and r.get('outcome') == 'unknown' and r.get('message_contains'):
+                    _not_sent.append((r['action'], r['code'], r['message_contains'], r.get('path', '')))
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
         raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)
@@ -1001,24 +1617,40 @@ def verify_result(obs):
 
 # --- write pause (WP) -------------------------------------------------------
 
-# W, the write-pause budget: the guest write pause of one cut's barrier
-# (the cut's stats.barrierPauseNs), judged as the maximum over a run, for an
-# idle cut and for a cut under load, must be at most 4 ms (lead ruling
-# The v1.1 cost table's write-pause budget; lab red: at the largest supported size's shape, the max over
-# the run's cuts <= 4 ms). A constant of the reviewed reader, never a
+# W, the write-pause budget: 4 ms plus one device flush of the dirty tail
+# since the pre-barrier sync. Per cut, the guest write pause of its barrier
+# (stats.barrierPauseNs) less the device sync inside that pause
+# (stats.syncNs) must be at most WRITE_PAUSE_BUDGET_NS, for an idle cut and
+# for a cut under load (the v1.1 cost table's write-pause budget, ruled
+# before the release-gate run). A constant of the reviewed reader, never a
 # checks.json row or a scenario parameter: no run can loosen it.
 WRITE_PAUSE_BUDGET_NS = 4000000
-WRITE_PAUSE_RULE = 'v1.1 cost table: the write-pause budget'
+WRITE_PAUSE_RULE = 'v1.1 cost table: the write-pause budget, 4 ms plus the in-pause device sync'
 
 # The operations whose ok answer carries the barrier's pause: the cut
 # (actions.json v3_op_cut: result_ok stats, the holder's ChunkCutStatsBody
-# with barrierPauseNs). A snapshot's or a detach's answer records no stats.
+# with barrierPauseNs, syncNs and, in later product builds,
+# pauseCandidateOps). A snapshot's or a detach's answer records no stats.
 WRITE_PAUSE_VERBS = ('cut',)
 
 # The guest I/O operations: a cut with one of these in flight on its volume
 # is a cut under load (actions.json: the kind device actions, the guest's
 # writes, reads and flushes through the attached device).
 GUEST_LOAD_VERBS = ('write', 'fill', 'read', 'flush')
+
+# The fields of one cut's measurements: (the cut answer's stats key, the
+# holder status LastCut field). The status struct (core/storage
+# chunk_seam.go chunkCutStats) has no JSON tags; the answer's body
+# (core/host/volume chunk_control.go ChunkCutStatsBody) mirrors it.
+#   pause: the guest pause, from the capture barrier's Lock request to its
+#          release
+#   sync:  the device sync inside the pause, from the barrier lock to after
+#          the sync (never the pre-barrier sync, preSyncNs, outside it)
+#   ops:   per-candidate operations done while the guest was paused (0 when
+#          the pause does O(1) work); absent in builds before it was added
+WRITE_PAUSE_FIELDS = {'pause': ('barrierPauseNs', 'BarrierPauseNs'),
+                      'sync': ('syncNs', 'SyncNs'),
+                      'ops': ('pauseCandidateOps', 'PauseCandidateOps')}
 
 
 def _pause(v, where):
@@ -1027,28 +1659,56 @@ def _pause(v, where):
     return v, ''
 
 
+def _cut_reading(src, form, where):
+    """{pause, pause_why, sync, sync_why, ops, ops_why} of one cut's
+    measurements src (form 0: the answer's stats keys, 1: the status
+    LastCut fields): each value as the product sent it, None with its why
+    when src lacks the field or it is not a count."""
+    out = {}
+    for k, names in WRITE_PAUSE_FIELDS.items():
+        name = names[form]
+        if name not in src:
+            out[k], out[k + '_why'] = None, '%s lacks %s' % (where, name)
+            continue
+        v, why = _pause(src[name], '%s.%s' % (where, name))
+        if why and k == 'ops':
+            why = why.replace('nanoseconds', 'operations')
+        out[k], out[k + '_why'] = v, why
+    return out
+
+
+def _no_reading(why):
+    return {'pause': None, 'pause_why': why, 'sync': None, 'sync_why': why, 'ops': None, 'ops_why': why}
+
+
 def answer_pause(comp):
-    """(ns, why) of an ok WRITE_PAUSE_VERBS answer: its stats.barrierPauseNs
-    as the product sent it (a noop cut's 0 too); ns None and why when the
-    answer lacks stats or the field, or the field is not a count."""
+    """The barrier measurements of an ok WRITE_PAUSE_VERBS answer, as the
+    product sent them (a noop cut's 0 too): {pause: stats.barrierPauseNs,
+    sync: stats.syncNs, ops: stats.pauseCandidateOps}, each with its why
+    (<name>_why, 'noop' for a noop cut's pause); a value is None, with why,
+    when the answer lacks stats or the field, or the field is not a
+    count."""
     res = comp.get('result') or {}
     stats = res.get('stats')
     if not isinstance(stats, dict):
-        return None, 'the ok answer carries no stats'
-    if 'barrierPauseNs' not in stats:
-        return None, 'the ok answer\'s stats lack barrierPauseNs'
-    ns, why = _pause(stats['barrierPauseNs'], 'stats.barrierPauseNs')
-    return ns, why or ('noop' if res.get('noop') is True else '')
+        return _no_reading('the ok answer carries no stats')
+    r = _cut_reading(stats, 0, 'stats')
+    if r['pause'] is None and 'lacks' in r['pause_why']:
+        r['pause_why'] = 'the ok answer\'s stats lack barrierPauseNs'
+    elif r['pause'] is not None and res.get('noop') is True:
+        r['pause_why'] = 'noop'
+    return r
 
 
 def observed_cut(obs):
-    """The last cut an observation shows: (process, cut_seq, ns, why) from
-    the holder's Chunk.Stats (chunk_stats: CutSeq, LastCut.BarrierPauseNs)
-    and the holder's process_id (None when the holder part is missing). ns
-    None and why when a cut was counted (CutSeq > 0) but LastCut or its
-    BarrierPauseNs is missing or not a count; cut_seq 0 (and ns None) when
-    the holder counted no cut yet. None when the observation holds no
-    Chunk.Stats or no CutSeq."""
+    """The last cut an observation shows: (process, cut_seq, reading) from
+    the holder's Chunk.Stats (chunk_stats: CutSeq, and LastCut's
+    BarrierPauseNs, SyncNs and PauseCandidateOps as answer_pause reads the
+    answer's) and the holder's process_id (None when the holder part is
+    missing). A reading's value is None with its why when a cut was counted
+    (CutSeq > 0) but LastCut or the field is missing or not a count; cut_seq
+    0 (and no values) when the holder counted no cut yet. None when the
+    observation holds no Chunk.Stats or no CutSeq."""
     res = obs.get('result') or {}
     st = res.get('chunk_stats')
     if not isinstance(st, dict):
@@ -1060,14 +1720,184 @@ def observed_cut(obs):
     proc = h.get('process_id') if isinstance(h, dict) else None
     proc = proc if isinstance(proc, str) and proc else None
     if seq == 0:
-        return proc, 0, None, 'no cut yet'
+        return proc, 0, _no_reading('no cut yet')
     last = st.get('LastCut')
     if not isinstance(last, dict):
-        return proc, seq, None, 'CutSeq %d with no LastCut' % seq
-    if 'BarrierPauseNs' not in last:
-        return proc, seq, None, 'LastCut lacks BarrierPauseNs'
-    ns, why = _pause(last['BarrierPauseNs'], 'LastCut.BarrierPauseNs')
-    return proc, seq, ns, why
+        return proc, seq, _no_reading('CutSeq %d with no LastCut' % seq)
+    return proc, seq, _cut_reading(last, 1, 'LastCut')
+# --- resource growth (RG) ---------------------------------------------------
+
+# The v3_sample_resources step (packs/v3block/sample_resources.go) records,
+# every interval of a soak, one observe resource_sample per holder (kind
+# holder: rss_bytes, heap_inuse_bytes, heap_sys_bytes from its status; fds
+# and threads from /proc of its recorded pid; wal_retained_lsns, HeadLSN + 1 -
+# RetainedLSN from its durable status (0 for an empty window): the WAL's occupancy, which the product
+# exposes as LSNs, its ring a fixed region of the store file; and its store
+# file's store_apparent_bytes and store_allocated_bytes) and one per volume
+# (kind volume: objects under its store directory). A value not read is null,
+# its why in the record's absent map: never a sample.
+RESOURCE_SAMPLE_VERB = 'resource_sample'
+_MiB = 1 << 20
+# RG's series: (record kind, the field naming the series' owner, the series'
+# name, the record field, the rule, its bound, the unit). Rule slope: the
+# least-squares slope after the warm-up, per hour, above the bound together
+# with a last 4 h window above every earlier one is UNBOUNDED. Rule drain: in
+# every 4 h window the series comes back within the bound (a fraction of its
+# range above its floor) at least once. The bounds are the soak's predicted
+# slopes, twice over: RSS and heap in use 2 MiB/h, open FDs 2/h, OS threads
+# 1/h, objects per volume 20/h (a slope rule FAILs only while the last 8 h
+# still grow at half the bound); the WAL's span drains to within 10% of its
+# range above its floor in every 4 h window.
+RESOURCE_SERIES = (
+    ('holder', 'holder', 'rss', 'rss_bytes', 'slope', 2 * _MiB, 'bytes'),
+    ('holder', 'holder', 'heap_inuse', 'heap_inuse_bytes', 'slope', 2 * _MiB, 'bytes'),
+    ('holder', 'holder', 'fds', 'fds', 'slope', 2, 'FDs'),
+    ('holder', 'holder', 'threads', 'threads', 'slope', 1, 'threads'),
+    ('holder', 'holder', 'wal', 'wal_retained_lsns', 'drain', 0.10, 'LSNs'),
+    ('volume', 'volume', 'objects', 'objects', 'slope', 20, 'objects'),
+)
+# RG's conservation rule for a volume whose maintenance pass is off (derived
+# from the code, 2026-12-09). The attach records the pass's interval
+# (actions.json v3_op_attach record args chunk_maintenance_interval); "0" runs
+# no pass, so no cleaning (seaweed-block provider_chunk.go:467-469) and the
+# object store keeps every object it ever wrote: its objects grow by design
+# and the objects slope does not judge it. Its listing is judged per sample
+# window instead:
+#   - LEAK: growth above what the holder logged as written (its cut-phase
+#     lines' uploaded + root_writes + segment_writes, chunk_layer.go:1664;
+#     upper bounds: EnsureObject counts a reused content-named entry too,
+#     layout/objects.go:51-56), plus one operation receipt per snapshot or
+#     snapshot_delete request invoked (snapshot_operation_index.go:60-68; a
+#     retain is a HEAD transition and writes none, retain_b.go:163), plus the
+#     fixed records' constant over the run;
+#   - REMOVAL: the count below the window's start (nothing removes an object
+#     with the pass off);
+#   - SHORTFALL: growth below one per snapshot request answered ok inside the
+#     window (its receipt is never a reused name; a delete on the older name
+#     route writes none, chunk_control.go:1155-1158).
+# The product deletes an old receipt once it holds receipt_trim of them
+# (core/host/volume/snapshot_operation.go:17 snapshotOperationQueueLimit):
+# from the volume's receipt_trim-th receipt request on, a fall or a
+# shortfall is no evidence, and REMOVAL and SHORTFALL are not judged.
+# A window holding a completed delete is not judged on the leak side: its
+# intent pages are logged nowhere.
+RESOURCE_CONSERVED = {
+    'series': 'objects',
+    'attach_verb': 'attach', 'attach_arg': 'chunk_maintenance_interval', 'attach_off': '0',
+    'receipt_verbs': ('snapshot', 'snapshot_delete'),
+    'floor_verbs': ('snapshot',),
+    'receipt_trim': 4096,
+    # A snapshot delete writes its receipt only on a version-1 HEAD; on a
+    # version-0 HEAD it is v1.0's name-only delete and writes none
+    # (core/host/volume/chunk_control.go:1155-1158, core/frontend/chunkstore/
+    # snapshot_delete_target.go:10-17). The pass-on objects rule subtracts a
+    # delete only when the volume's latest observation before its invoke shows
+    # that head version; a snapshot writes one changed image or not.
+    'receipt_min_version': {'snapshot_delete': 1},
+    'version_field': 'head_version',
+    'intent_verbs': ('snapshot_delete',),
+    'log_line': r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? .*storage: cut phases .*\bvolume="([^"]*)"',
+    'log_counts': ('uploaded', 'root_writes', 'segment_writes'),
+    # The fixed records written after the sampler's first sample, over the
+    # whole run: VOLUME and HEAD precede it (the create), RETENTION is
+    # rewritten in place; 2 is the stated slack for a first RETENTION and a
+    # first delete list page.
+    'fixed': 2,
+}
+# A holder's store file is never allocated beyond its apparent size and one
+# filesystem block (a size not block-aligned allocates its last block whole):
+# (record kind, the owner field, the allocated field, the apparent field, the
+# field of the filesystem's block size, the block size assumed when the sample
+# records none).
+RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_bytes', 'store_block_bytes', 4096)
+# A holder's series is ONE process lifetime: its name and the identity the
+# sampler verified (pid and start time). A restart starts a new series, with
+# its own warm-up: a growth one restart resets is judged per lifetime.
+RESOURCE_LIFETIME = {'holder': ('pid', 'start'), 'master': ('pid', 'start')}
+# The owners' evidence: a sample's state says what the sampler saw (a holder
+# active, stopped or unread; a volume active, absent or unread), and unread
+# lists an active sample's values null because a read failed. Every active
+# lifetime owes each of its kind's series and cap values; a positively
+# stopped or absent owner owes nothing. A sample without a state (an older
+# record) is active when it names its lifetime (holder) or holds its value
+# (volume), and its nulls are unread.
+RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
+# The sampler's end record: how it stopped (until: every activity it waited
+# for wrote its end record; duration or context: a cap ended it first) and
+# the verbs it waited for. A cap that ends the soak leaves RG unable to vouch
+# for the window: RG says capped and never PASSes. An activity's end record
+# whose stopped_by is one of RESOURCE_CAPPED_STOPS was ended by its own hard
+# bound (v3_op_session: "the session bound"). Every such record from the
+# sampler's start record (RESOURCE_START_VERB) on is one it waited for, and
+# any one of them stopped by a hard bound caps the soak, whatever record of
+# the same verb follows; a history without a start record is judged whole.
+RESOURCE_END_VERB = 'resource_sampling_end'
+RESOURCE_START_VERB = 'resource_sampling_start'
+# The sampler's enumeration of the holders (the run's ownership ledger): a
+# sample of this kind records a sweep whose enumeration failed. A run whose
+# enumeration went unread in more than RG's tolerated fraction of its sweeps
+# is not covered (the holders it could not name are owed too).
+RESOURCE_ENUMERATION_KIND = 'ledger'
+RESOURCE_CAPPED_STOPS = ('the session bound',)
+# What the sampler does not sample, each with why: a growth there goes
+# unseen, and RG names it "not covered by this run".
+# The run's load, read beside RG's series (a flat series is evidence of a
+# plateau only under load comparable to its early hours): per hour, by
+# kind, (kind, record kind, verb): the generator's operations (every
+# product operation invoked, but on a session's volume: the session's own
+# checkpoints are its cycles), the session's steps and its checkpoint
+# cycles. A record names its volume; one without counts run-wide only.
+RESOURCE_LOAD_KINDS = (
+    ('gen_ops', 'invoke', None),
+    ('session_steps', 'observe', 'session_step'),
+    ('checkpoint_cycles', 'observe', 'checkpoint_cycle'),
+)
+# A session on a volume: the observe verbs of its records there (their
+# span, first to last, is its activity on that volume). Its invokes there
+# are told by what the records carry, never by the volume alone: a
+# RESOURCE_SESSION_NAMED_OPS invoke is the session's when its args name a
+# checkpoint one of its checkpoint_cycle records names; a retain invoke is
+# the session's when a later retention record of its claims it
+# (RESOURCE_SESSION_RETAIN: the retain verb, the record's verb, field and
+# value). Every other invoke is the generator's (gen_ops), but a named op
+# without a name, or an unclaimed retain, during the session's span: whose
+# it is cannot be told, and that load is ambiguous (a series held to it is
+# UNKNOWN).
+RESOURCE_SESSION_VERBS = ('session_isolation', 'session_inputs', 'session_step', 'checkpoint_cycle', 'checkpoint_skipped',
+                          'checkpoint_retire', 'session_tree', 'session_end')
+RESOURCE_SESSION_NAMED_OPS = ('snapshot', 'snapshot_delete')
+RESOURCE_SESSION_RETAIN = ('retain', 'checkpoint_retire', 'retirement_path', 'retention')
+# A session's checkpoint cycle binds its own invokes: it runs from its
+# guest sync (RESOURCE_SESSION_SYNC: the session_step whose field names
+# the checkpoint) to its checkpoint_cycle record naming it
+# (RESOURCE_SESSION_CYCLE: the verb, the name field, the outcome field and
+# the outcome of a cycle that invoked no snapshot). Within it, on its
+# volume, the cycle claims its snapshot (the first snapshot invoke named
+# for its checkpoint), each retention record of its claims the latest
+# retain invoke before it, and each delete-fallback record of its
+# (RESOURCE_SESSION_DELETE: the delete verb, the retirement path, the field
+# naming the deleted checkpoint) the latest snapshot_delete of that name.
+RESOURCE_SESSION_SYNC = ('session_step', 'checkpoint')
+RESOURCE_SESSION_CYCLE = ('checkpoint_cycle', 'name', 'outcome', 'incomplete')
+RESOURCE_SESSION_DELETE = ('snapshot_delete', 'delete-fallback', 'name')
+RESOURCE_NOT_SAMPLED = (
+    ('blockmaster', 'its RSS and its authority store\'s bytes are sampled and reported with their slopes, never judged: in a run '
+                    'with master outages it restarts every few minutes, so no incarnation could be judged'),
+)
+# Reported, never judged: series RG records with their slope (the whole
+# span after the warm-up, and the last RG_LATE_H) in coverage.reported, and
+# never turns into a verdict. (record kind, the owner field, [(series
+# name, record field, unit, per process lifetime)]): the blockmaster's RSS
+# (one series per lifetime: pid and start) and its durable stores' bytes on
+# disk, apparent and allocated (one series across its restarts: the stores
+# outlive the process).
+RESOURCE_REPORTED = (
+    ('master', 'name', (('rss', 'rss_bytes', 'bytes', True),
+                        ('authority_apparent', 'authority_apparent_bytes', 'bytes', False),
+                        ('authority_allocated', 'authority_allocated_bytes', 'bytes', False))),
+)
+
+
 # --- named product tests (GT) ----------------------------------------------
 
 # The v3_go_test step (packs/v3block/gotest.go) runs each named test of a
@@ -1374,6 +2204,119 @@ def attach_writes(obs, attach, census):
     return 'counted', sum(writes.values()), ', '.join('%s %d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
 
 
+MASTER_LEVEL_LINE = re.compile(r'format level ([01])')
+
+
+def master_format_level(obs):
+    """The cluster's format level the master answered (0 or 1), or None: an
+    observation of checks.json format_level's master_verb whose master_part
+    is {exit 0, text: exactly one line "format level N"}, the whole answer
+    of `sw-block cluster format-level` (cmd/sw-block/cluster_format.go:64-84:
+    that line and exit 0, else exit 1 or 2 with nothing on stdout). Any other
+    shape, exit or line is no evidence."""
+    fl = _format_level
+    if fl is None or obs.get('kind') not in (None, 'observe') or obs.get('verb') != fl['master_verb']:
+        return None
+    a = (obs.get('result') or {}).get(fl['master_part'])
+    if not isinstance(a, dict) or a.get('exit') != 0 or isinstance(a.get('exit'), bool):
+        return None
+    text = a.get('text')
+    if not isinstance(text, list) or len([x for x in text if x != '']) != 1 or not isinstance(text[0], str):
+        return None
+    m = MASTER_LEVEL_LINE.fullmatch(text[0])
+    return int(m.group(1)) if m else None
+
+
+def format_levels(recs):
+    """seq -> (the cluster's format level at that record, or None, why).
+
+    The level only rises, and only by a finalize (checks.json format_level
+    cite); a finalize's span is its invocation to its completion (to the
+    end when it never completed), and a refused one changes nothing. The
+    evidence: the master's own answer (master_format_level), the level at
+    some moment of its reading, which began after the last record stamped
+    before its from_mono_ns (its record comes when the read ends; with no
+    from_mono_ns it counts as a holder's); a holder's attach level (attach_level, on an
+    observation of format_level's verb) and
+    its latest assignment's level (assigned_level), each the master's level
+    at some moment at or before its record. Then:
+      - level 1 shown at record S holds at every T >= S, and at T < S when
+        no finalize's span reaches into (T, S];
+      - the master's level 0 read after record B (the last record before
+        its reading began) holds at every T <= B, and at T > B when no
+        finalize's span reaches into (B, T]: a finalize overlapping the
+        reading may have raised the level before the answer was recorded;
+      - a holder's level 0 at S holds at T when no finalize began at or
+        before T (its moment is unknown, at or before S);
+    both levels holding at T is no level (they contradict), neither is no
+    level.
+
+    The rows keyed on the level read it here, and with no level they keep a
+    verdict only where both levels give the same one (restart_expiry; the
+    checker's level_terms for master_barrier): within the bound at both
+    levels holds, past it at both is a violation, between the two is never
+    a PASS (not compared, UNKNOWN or not judged)."""
+    fl = _format_level
+    if fl is None:
+        return lambda seq: (None, 'the description states no format_level')
+    ev = []   # (seq, level, began, why): began, the last record before a master read began (None: not known)
+    for r in recs:
+        if r.get('kind') != 'observe':
+            continue
+        lv = master_format_level(r)
+        if lv is not None:
+            # The answer is recorded after the read ends: the level held at a
+            # moment of the reading (from_mono_ns to mono_ns), so it is
+            # placed after the last record stamped before the reading began.
+            start = _int(r.get('from_mono_ns'))
+            began = None
+            if start is not None:
+                began = max((x['seq'] for x in recs if x['seq'] < r['seq'] and _int(x.get('mono_ns')) is not None and x['mono_ns'] < start), default=0)
+            ev.append((r['seq'], lv, began, 'the master answered level %d in its reading recorded at seq %d' % (lv, r['seq'])))
+            continue
+        got = attach_level(r) if r.get('verb') == fl['verb'] else None
+        if got is not None:
+            a = got[0]
+            ev.append((r['seq'], a, None, 'a holder attached at level %d by seq %d' % (a, r['seq'])))
+        g = assigned_level(r) if r.get('verb') == fl['verb'] else None
+        if g is not None and g in (0, 1):
+            ev.append((r['seq'], g, None, "a holder's latest assignment carried level %d by seq %d" % (g, r['seq'])))
+    comp = {r['of']: r for r in recs if r.get('kind') == 'complete'}
+    spans = []
+    for r in recs:
+        if r.get('kind') == 'invoke' and r.get('verb') in fl['finalize_verbs']:
+            c = comp.get(r['seq'])
+            if c is not None and c.get('outcome') == 'refused':
+                continue
+            spans.append((r['seq'], c['seq'] if c is not None else float('inf')))
+    if not ev:
+        return lambda seq: (None, "no record shows the format level (no master answer, no holder's %s and %s, no assignment level)"
+                            % (fl['v11_field'], fl['behind_field']))
+
+    def changed(a, b):
+        """A finalize's span reaches into (a, b]."""
+        return any(i <= b and c > a for i, c in spans)
+
+    def at(t):
+        says = {}
+        for s, lv, began, why in ev:
+            if lv == 1:
+                ok = s <= t or not changed(t, s)
+            elif began is not None:
+                ok = t <= began or not changed(began, t)
+            else:
+                ok = not any(i <= t for i, _ in spans)
+            if ok:
+                says.setdefault(lv, why)
+        if len(says) == 2:
+            return None, 'both levels are shown for seq %d: %s; %s' % (t, says[0], says[1])
+        if says:
+            lv, why = next(iter(says.items()))
+            return lv, 'level %d: %s' % (lv, why)
+        return None, 'no evidence holds at seq %d across the finalize(s) at seq %s' % (t, ', '.join(str(i) for i, _ in spans))
+    return at
+
+
 def observed_gen(obs):
     """The HEAD generation an observation shows, or None."""
     head = (obs.get('result') or {}).get('head')
@@ -1408,12 +2351,14 @@ def wall_fit(observations):
     return statistics.median_low(offs) if offs else None
 
 
-def observed_state(obs, parts, wall_fit=None):
+def observed_state(obs, parts, wall_fit=None, level=None):
     """The comparable state of an observation: {part: value} for each part it
     records, and {part: why} for each part it records but cannot compare.
     `parts` is checks.json's observation.compared; a part this module cannot
     read is a KeyError (caught at load). wall_fit: the history's fitted wall
-    offset (wall_fit()), used only when the record has no from_wall_ns."""
+    offset (wall_fit()), used only when the record has no from_wall_ns.
+    level: (the cluster's format level at this record or None, why), from
+    format_levels; None: not known."""
     res = obs.get('result') or {}
     state, bad = {}, {}
     for part in parts:
@@ -1421,8 +2366,9 @@ def observed_state(obs, parts, wall_fit=None):
         if got is None:
             continue
         if isinstance(got[1], Workspace):
+            lv, lwhy = level if level is not None else (None, 'no format level read')
             got[1].clock = dict(got[1].clock, from_ns=_int(obs.get('from_mono_ns')), at_ns=_int(obs.get('mono_ns')),
-                                end_wall_ns=reading_end_wall(obs, wall_fit))
+                                end_wall_ns=reading_end_wall(obs, wall_fit), level=lv, level_why=lwhy)
         (state if got[0] == 'ok' else bad)[part] = got[1]
     return state, bad
 
@@ -1465,29 +2411,70 @@ def restart_expiry(before, after, restart_wall_ns):
     the restart's wall time + ttl + slack (a lease the restart left never
     expiring is one that never takes its step). Across no restart (or a
     restart that records no wall time in a history that has the field) it
-    is at most the later reading's end in wall time + no_restart_ttl_factor
-    x ttl + slack (the extender's horizon); with no end in wall time (no
-    from_wall_ns and no fit) that ceiling is not checked, the order still
-    is. None when it is not compared: no row, a renewing state at either
-    observation (granted), a state the row does not list, a value not
-    recorded, or a master restart between in a history that records no
-    restart's wall time at all (restart_wall_ns 'unrecorded': a history
-    from before the field)."""
+    is at most the later reading's end in wall time + the ttl factor of the
+    cluster's format level at the later observation x ttl + slack (level 0:
+    the extender's horizon, 1.5; level 1: the last grant's deadline, 1); with
+    no end in wall time (no from_wall_ns and no fit) that ceiling is not
+    checked, the order still is. With no format level known the ceiling
+    holds when it holds at every level, fails when it fails at every level,
+    and is UNDECIDED otherwise (never a pass on a level not shown). None
+    when it is not compared: no row, a renewing state at either observation
+    (granted), a state the row does not list, a value not recorded, or a
+    master restart between in a history that records no restart's wall
+    time at all (restart_wall_ns 'unrecorded': a history from before the
+    field). Two pairs with a renewing state are compared (the C5 background
+    form r0.1, rule 2): the expired state -> a renewing one listed in the
+    row's restart_steps, across a master restart with its wall time
+    recorded (the restart re-arms a run-out lease to its start + ttl), as
+    above: monotone and at most the restart's wall time + ttl + slack;
+    and a renewing state -> the expired state across such a restart, the
+    later expiry not earlier and within the restart's window [wall time,
+    wall time + ttl + slack] (2c: it only accepts; anything else is None,
+    left to the rules above and the outage rule, unchanged)."""
     if not isinstance(before, Workspace) or not isinstance(after, Workspace) or restart_wall_ns == 'unrecorded':
         return None
     for fact, row in _restart_allow.items():
         bs, as_ = dict(before[1]).get(row['field']), dict(after[1]).get(row['field'])
-        if row['renews'].get(bs, True) or row['renews'].get(as_, True):
+        rearm = (bs == row['expired'] and row['renews'].get(as_) is True and (bs, as_) in row['restart_steps']
+                 and isinstance(restart_wall_ns, int) and not isinstance(restart_wall_ns, bool))
+        ran_out = (row['renews'].get(bs) is True and as_ == row['expired']
+                   and isinstance(restart_wall_ns, int) and not isinstance(restart_wall_ns, bool))
+        if not (rearm or ran_out) and (row['renews'].get(bs, True) or row['renews'].get(as_, True)):
             return None
         b, a = (before.clock or {}).get(fact), (after.clock or {}).get(fact)
         if b is None or a is None:
             return None
+        if ran_out:
+            return True if a >= b and restart_wall_ns <= a <= restart_wall_ns + row['ttl'] + row['slack'] else None
         if a < b:
             return False
         if restart_wall_ns is not None:
             return a <= restart_wall_ns + row['ttl'] + row['slack']
         end = (after.clock or {}).get('end_wall_ns')
-        return end is None or a <= end + row['extend'] + row['slack']
+        if end is None:
+            return True
+        lv = (after.clock or {}).get('level')
+        if lv in row['extend']:
+            return a <= end + row['extend'][lv] + row['slack']
+        held = {a <= end + x + row['slack'] for x in row['extend'].values()}
+        return held.pop() if len(held) == 1 else UNDECIDED
+    return None
+
+
+# restart_expiry's answer when the format level decides it and none is known.
+UNDECIDED = 'undecided'
+
+
+def undecided_why(part, before, after, restart_wall_ns=None):
+    """Why same_part could not decide this pair (it returned None), or None."""
+    if part != 'workspace' or restart_expiry(before, after, restart_wall_ns) != UNDECIDED:
+        return None
+    for fact, row in _restart_allow.items():
+        c = after.clock or {}
+        return ('its lease expiry %s across no master restart lies within the ceiling of one format level and above the other\'s '
+                '(the reading end + %s), and the history shows no format level (%s)'
+                % (c.get(fact), ', '.join('level %d: %g s' % (lv, (x + row['slack']) / 1e9) for lv, x in sorted(row['extend'].items())),
+                   c.get('level_why')))
     return None
 
 
@@ -1506,7 +2493,7 @@ def expiry_rule(part, before, after, restart_wall_ns=None):
         return None
     if not all(dict(v[1]).get(row['field']) is not None for v in (before, after) for row in _restart_allow.values()):
         return None
-    if restart_expiry(before, after, restart_wall_ns) is None:
+    if restart_expiry(before, after, restart_wall_ns) in (None, UNDECIDED):
         return NOT_COMPARED
     return EXPIRY_RULES[0] if restart_wall_ns is not None else EXPIRY_RULES[1]
 
@@ -1634,12 +2621,47 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
     reader's master_outage_between), or None: across them a listed lease
     state step is explained by arithmetic (outage_explains); the time
     fields are not kept facts, and every other kept fact (holder, epoch,
-    replica, host, moves, bindings, ACK) must still be equal."""
+    replica, host, moves, bindings, ACK) must still be equal. None when it
+    cannot be decided: the expiry's ceiling depends on a format level the
+    history does not show (undecided_why)."""
     if part == (_release or {}).get('part') and before != after:
         return released_head(before, after, released)
     across = restart_expiry(before, after, restart_wall_ns) if part == 'workspace' else None
     if across is False:
         return False
+    if across == UNDECIDED:
+        # Only the expiry's ceiling waits on the level. A kept fact that
+        # differs even if the expiry holds (the most it can explain) is a
+        # change at either level; otherwise the pair is undecided.
+        return False if kept_same(part, before, after, True, outage) is False else None
+    return kept_same(part, before, after, across is True, outage, restart_wall_ns)
+
+
+def restart_explains(key, bv, av, before, after, restart_wall_ns, fact_compared):
+    """Whether a master restart between the two observations steps the lease
+    state from bv to av (across_master_restart restart_steps: expired ->
+    revoking, the restart re-arming a revoking record's lease): a listed
+    step, a restart with its wall time recorded (restart_wall_ns an int),
+    the expiry already compared across it and within its ceiling
+    (fact_compared: monotone, at most the wall time + ttl + slack), and the
+    later expiry after the restart's wall time (the restart's own lease, not
+    an older one)."""
+    if not isinstance(restart_wall_ns, int) or isinstance(restart_wall_ns, bool) or not fact_compared:
+        return False
+    for fact, row in _restart_allow.items():
+        if key != row['field'] or (bv, av) not in row['restart_steps']:
+            continue
+        a = (after.clock or {}).get(fact)
+        if isinstance(a, int) and a > restart_wall_ns:
+            return True
+    return False
+
+
+def kept_same(part, before, after, fact_compared, outage=None, restart_wall_ns=None):
+    """same_part past the expiry: equal values, or a workspace answer whose
+    only difference is one time_derived step that time or a recorded outage
+    explains (fact_compared: the expiry already compared and within its
+    bound), every other kept fact equal."""
     if before == after:
         return True
     if part != 'workspace' or not isinstance(before, Workspace) or not isinstance(after, Workspace):
@@ -1651,7 +2673,8 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, after, outage)):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)
+                                         or restart_explains(bk, bv, av, before, after, restart_wall_ns, fact_compared)):
             stepped = True
             continue
         return False
@@ -2011,6 +3034,123 @@ def newer_version_refusal(obs):
     return int(m.group(1)) if m else None
 
 
+# The format gate (product #933, read at the pin e974f966): the cluster's
+# format level (0 until the operator's finalize, then 1, never lower), the
+# level each assignment carries, and the level a holder's layer attached at.
+# The layer decides once at attach (core/storage/chunk_v11_format.go:10-38,
+# chunk_layer.go:378-405): at level 1 it runs the v1.1 format; at level 0 it
+# runs v1.0, unless HEAD is already version 1, when it runs v1.1 "behind"
+# the volume; /status/durable Chunk.Stats says which (chunk_seam.go:550-555:
+# FormatV11, FormatLevelBehindVolume), recorded in the observation's
+# chunk_stats. /status FormatLevel is the latest assignment's level
+# (frontend/types.go:39-42), recorded as format_level.
+FINALIZE_VERB = 'finalize_format'
+RETIRE_VERB = 'retire_host'
+GATE_CELLS = ('rolling', 'finalize')
+# The format gate's typed reasons (product #939, core/rpc/lifecycleclient
+# reason.go): BINARY_TOO_OLD on a move or placement refused because the
+# target reported a read level below the cluster's (only for a host that
+# reported: an unreported host is placeable, #942), FORMAT_HOSTS_TOO_OLD on
+# the finalize's hosts refusal. The runner records the answer's typed
+# reason as typed_reason (the finalize's --json reason, a force-move --json
+# reason); nothing reads a message text.
+BINARY_TOO_OLD = 'BINARY_TOO_OLD'
+# How long a process's read-level report stays fresh after its last
+# heartbeat: blockmaster --freshness-window, default 30 s
+# (cmd/blockmaster/main.go:113 at seaweed-block main 00916176; the
+# observation store's own fallback, 10 s, applies only to a zero value). The
+# v11-upgrade scenario starts blockmaster without the flag.
+FRESHNESS_WINDOW_NS = 30 * 1000000000
+FORMAT_HOSTS_TOO_OLD = 'FORMAT_HOSTS_TOO_OLD'
+
+
+def attach_level(obs):
+    """(level, behind) of the observed holder's layer, from its two typed
+    flags (chunk_stats FormatV11 and FormatLevelBehindVolume, both always
+    sent by a build with the gate): level 1 when it runs v1.1 and is not
+    behind (attached at level 1); (0, True) behind (attached at level 0 over
+    a version-1 HEAD, also running v1.1); (0, False) on v1.0. Both must be
+    booleans and consistent (behind runs v1.1): a missing, null or
+    non-boolean flag, or behind without v1.1, is no evidence (None), so
+    FormatV11 alone never proves level 1."""
+    st = (obs.get('result') or {}).get('chunk_stats')
+    if not isinstance(st, dict):
+        return None
+    v11, behind = st.get('FormatV11'), st.get('FormatLevelBehindVolume')
+    if not isinstance(v11, bool) or not isinstance(behind, bool) or (behind and not v11):
+        return None
+    return (1 if v11 and not behind else 0), behind
+
+
+# The upgrade compare pass (product UpgradePass, read at the pin e974f966): a store upgraded at an attach at format level 1 runs it unless
+# the start proves a clean stop (seeded) or nothing is unknown (none); at
+# level 0 the store is not upgraded and no pass runs. The holder's
+# /status/durable Chunk.Stats.UpgradePass (core/storage/chunk_seam.go:549,
+# chunk_upgrade_wire.go:23-36: State none, seeded, running, done or failed;
+# Compared, Total, Outcome), recorded whole in chunk_stats; a layer that
+# never prepared a pass (level 0) reports the zero State "". While the pass
+# has not ended every cut, snapshot, backup or sealing detach is answered at
+# once with code in_progress (HTTP 409, retryable; chunk_control.go:276-280,
+# :316-318; chunk_upgrade_pass.go:25-37), before anything is written
+# (chunk_layer.go:1532-1536, admitUpgradePass before the cut starts).
+UPGRADE_PASS_RUNNING = 'running'
+UPGRADE_PASS_NONE = ('', 'none')
+UPGRADE_PASS_SEEDED = 'seeded'
+UPGRADE_PASS_COMPARED = ('running', 'done')
+UPGRADE_PASS_ENDED = ('', 'none', 'seeded', 'done')
+UPGRADE_PASS_FAILED = 'failed'
+UPGRADE_PASS_HELD_CODE = 'in_progress'
+
+
+def upgrade_pass(obs):
+    """The state of the observed holder's upgrade compare pass
+    (chunk_stats UpgradePass.State), or None when the observation records
+    none (a build before the pass, or no holder answer)."""
+    st = (obs.get('result') or {}).get('chunk_stats')
+    p = st.get('UpgradePass') if isinstance(st, dict) else None
+    if not isinstance(p, dict) or not isinstance(p.get('State'), str):
+        return None
+    return p['State']
+
+
+def upgrade_pass_held(comp):
+    """Whether a commit's answer is the compare pass's typed hold: the
+    product's error body with code in_progress, as the declared executor
+    records it, the result's typed code (result.code, declared.DecodeErrorBody)
+    and never the "<code>: <message>" detail beside it. The outcome table has
+    no row for the code, so the answer decodes unknown; an ok answer is
+    never a hold."""
+    if comp is None or comp.get('outcome') == 'ok':
+        return False
+    return (comp.get('result') or {}).get('code') == UPGRADE_PASS_HELD_CODE
+
+
+def assigned_level(obs):
+    """The format level of the observed holder's latest assignment (its
+    /status FormatLevel, format_level), or None when not recorded."""
+    v = (obs.get('result') or {}).get('format_level')
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        return None
+    return v
+
+
+def typed_reason(comp):
+    """The product's typed reason an answer carried (result typed_reason),
+    or None."""
+    v = ((comp or {}).get('result') or {}).get('typed_reason')
+    return v if isinstance(v, str) and v else None
+
+
+def finalize_refused_hosts(comp):
+    """The hosts a finalize refused with the typed hosts refusal
+    (FORMAT_HOSTS_TOO_OLD) names (result hosts_too_old, from the answer's
+    typed hosts), or None when the answer is not that refusal."""
+    if comp is None or comp.get('outcome') != 'refused' or typed_reason(comp) != FORMAT_HOSTS_TOO_OLD:
+        return None
+    h = (comp.get('result') or {}).get('hosts_too_old')
+    return list(h) if isinstance(h, list) and all(isinstance(x, str) for x in h) else None
+
+
 # The head_commit cases on which the checker reads the next observation.
 READ_ON = ('session_open',)
 
@@ -2034,6 +3174,103 @@ def place_by_next(verb, base, obs, recs=()):
     return case, (None if case is None else place_case(verb, case)), why
 
 
+def not_sent_by_description(inv, comp):
+    """Why an unknown answer was not sent, when a row of the description
+    declares it (placement not_sent: its verb, its typed code, and its
+    message carrying the row's phrase; outcomes.json cites where the call
+    answers before it opens or writes anything), else None. Such an answer
+    is resolved 'did not' with no observation: the call never reached the
+    product's state."""
+    if comp is None or comp.get('outcome') != 'unknown':
+        return None
+    res = comp.get('result') or {}
+    code, detail = res.get('code'), str(res.get('detail') or res.get('error') or '')
+    for verb, c, phrase, path in _not_sent:
+        if inv.get('verb') == verb and code == c and phrase in detail:
+            return 'not sent: %s answered %s with %r before it opened or wrote anything (outcomes.json not_sent row)' % (path, c, phrase)
+    return None
+
+
+def placed_by_first_observation(inv, comp):
+    """Whether an unknown answer is placed by the first observation of its
+    volume after it, healthy point or not: its verb and typed code are a
+    first_observation row of the description (outcomes.json: a snapshot
+    delete answered layout_busy; the row's cite, at its product commit,
+    shows the operation's id is fresh, never sent again, and nothing else
+    runs a stalled delete, so it takes no effect after its answer), and its
+    invoke carries no request id (one the runner could send again). There
+    the placement can only be 'did not'."""
+    if comp is None or comp.get('outcome') != 'unknown':
+        return False
+    code = (comp.get('result') or {}).get('code')
+    args = inv.get('args') or {}
+    if any(k in args for k in ('request', 'request_id')):
+        return False
+    return (inv.get('verb'), code) in _first_observation
+
+
+def first_observation_readable(obs):
+    """The declared first-observation row places a delete by its snapshot listing."""
+    names = (obs.get('result') or {}).get('snapshots')
+    return isinstance(names, list) and all(isinstance(name, str) for name in names)
+
+
+def place_snapshot_delete(name, base, obs):
+    """An unknown snapshot_delete, placed by HEAD's snapshot names (the
+    observation's snapshots field) after it against the observation before
+    it. Its answer can be unknown after the request was admitted: at the
+    v1.1.1 release candidate (seaweed-block 98849ed7) the holder's route
+    admits a delete operation (core/host/volume/chunk_control.go:1150,
+    AdmitSnapshotDeleteOperation, which writes the operation's receipt:
+    core/frontend/chunkstore/snapshot_delete_operation.go:27-60,
+    snapshot_operation.go:151-263, :353), runs it and resumes it while it
+    answers layout.ErrBusy ("layout: another transaction is open",
+    core/frontend/chunkstore/layout/head.go:575) for up to 30 s
+    (chunk_control.go:1145-1183, holderDeleteResume :1206), then answers
+    that error as layout_busy (:463-464). A run may have staged its intent
+    pages before the busy answer (catalog_snapshot_delete_intent.go:23-60),
+    and the operation stays resumable (stalled), so the product does not
+    prove that nothing was written: the answer stays unknown, and its effect
+    is what HEAD's names show. The name was there before it (else not
+    placed); another name lost is a third state; the name still there: it
+    did not take effect. Gone: it took effect only when retention could not
+    have retired it, for the holder's maintenance retains on every pass
+    without a history invoke (cmd/blockvolume/chunk_maintenance.go:37,
+    BCatalog.Retain, core/frontend/chunkstore/retain_b.go:110-170). The
+    evidence that excludes it: no RETENTION entry in either listing (the
+    default policy, retain_b.go:23-27; retain/retain.go:43-46: keep the
+    newest 10 unpinned non-scheduled snapshots, :126-133) and the name's
+    class recorded before it (head_diag) and not scheduled, in a HEAD that
+    holds at most 10 snapshots (layout/head.go:26): the default policy
+    keeps it. Without that evidence a gone name is not placed. Returns
+    (outcome, why)."""
+    bnames, names = (base.get('result') or {}).get('snapshots'), (obs.get('result') or {}).get('snapshots')
+    if not isinstance(bnames, list) or not isinstance(names, list):
+        return None, 'snapshot names not recorded before and after it (observations seq %d, %d)' % (base['seq'], obs['seq'])
+    if name not in bnames:
+        return None, 'by snapshot names: %r absent before it (observation seq %d): a delete of it cannot be placed' % (name, base['seq'])
+    lost = sorted(set(bnames) - set(names) - {name})
+    if lost:
+        return 'third', 'by snapshot names: other snapshots lost: %s' % ', '.join(lost[:4])
+    if name in names:
+        return 'did not', 'by snapshot names: %r still present' % name
+    classes = snapshot_classes(base)
+    cls = classes.get(name) if classes else None
+    # head_diag.snapshots.<name>.Meta.ExpiresNs: 0 is no expiry; any other value is an expiry that may be past
+    # by the time retention plans (the plan reads ExpiresNs, retain_b.go:132), so it does not exclude retention
+    meta = ((((base.get('result') or {}).get('head_diag') or {}).get('snapshots') or {}).get(name) or {})
+    expires = (meta.get('Meta') or {}).get('ExpiresNs') if isinstance(meta, dict) and isinstance(meta.get('Meta'), dict) else None
+    no_expiry = isinstance(expires, int) and not isinstance(expires, bool) and expires == 0
+    policy = retention_policy(base, obs)
+    if policy != 'unset' or not isinstance(cls, str) or cls == SCHEDULED_CLASS or not no_expiry:
+        why = ('a RETENTION entry is listed' if policy == 'set' else 'whether a RETENTION entry exists is not recorded' if policy is None else
+               'its class is not recorded (observation seq %d)' % base['seq'] if not isinstance(cls, str) else 'it is a scheduled snapshot'
+               if cls == SCHEDULED_CLASS else 'its expiry %r is not recorded as none (ExpiresNs 0)' % expires)
+        return None, ('by snapshot names: %r gone, but the holder\'s retention may have retired it (%s): not attributable to this request'
+                      % (name, why))
+    return 'took effect', 'by snapshot names: %r gone; retention excluded (no RETENTION entry, class %r, the default policy keeps it)' % (name, cls)
+
+
 def place_by_status(inv, obs, base):
     """Placement of a snapshot, delete, move or restore from the observation
     after it (and, for a snapshot, the one before it): (outcome, why), the
@@ -2042,6 +3279,8 @@ def place_by_status(inv, obs, base):
     res = obs.get('result') or {}
     head, files = res.get('head'), res.get('files')
     err = (res.get('show_error') or {}).get('code') if isinstance(res.get('show_error'), dict) else None
+    if verb == 'snapshot_delete':
+        return place_snapshot_delete(args.get('name'), base, obs)
     if verb == 'snapshot':
         # By HEAD's snapshot names when both observations record them (the
         # checks.json placement row: the one definition); by the root/
@@ -2068,21 +3307,28 @@ def place_by_status(inv, obs, base):
                 return None, 'no listing (%s)' % res.get('listing_error', 'none recorded')
             missing = sorted(LIVE - set(files))
             return ('third', 'HEAD answers but %s missing' % ', '.join(missing)) if missing else ('took effect', 'HEAD and VOLUME present')
-        unknown_name = no_such_volume(res, inv.get('volume'))
-        if err == 'volume_not_found' or unknown_name:
+        if err == NOT_FOUND:
+            # The code alone: the name unknown to the master, or its HEAD
+            # absent (NOT_FOUND). Objects under the name are a third state
+            # either way; no directory of the name at all is "did not" either
+            # way; a directory with no file listed under it is "did not" for
+            # an empty directory of a known name and a third state for a name
+            # the master has no record of: not placed.
             if res.get('listing_error'):
                 return None, 'no listing (%s)' % res['listing_error']
-            # A name the master does not know has no layout id, so no file
-            # listing: its directories (any <name>-<id>) are the evidence.
-            if unknown_name and (res.get('dirs_error') or not isinstance(res.get('dirs'), list)):
-                return None, 'no directory listing (%s)' % res.get('dirs_error', 'none recorded')
-            left = sorted(files or []) + (sorted(res['dirs']) if unknown_name else [])
-            if left:
-                return 'third', 'no HEAD but objects present: %s' % ', '.join(left[:4])
-            return 'did not', ('the master has no record of it, and no directory' if unknown_name else 'no such volume')
+            if isinstance(files, list) and files:
+                return 'third', 'no HEAD but objects present: %s' % ', '.join(sorted(files)[:4])
+            dirs = res.get('dirs')
+            if res.get('dirs_error') or not isinstance(dirs, list):
+                return None, ('no directory listing (%s): %s answers both a name the master has no record of and an absent HEAD, '
+                              'so only the directories can show nothing is left' % (res.get('dirs_error', 'none recorded'), NOT_FOUND))
+            if not dirs:
+                return 'did not', '%s and no directory of the name' % NOT_FOUND
+            return None, ('%s with directories %s and no file listed under them: the code cannot tell an empty directory of a name the master knows '
+                          '(did not) from a directory left by a name it has no record of (third)' % (NOT_FOUND, ', '.join(sorted(dirs)[:4])))
         return None, 'no status (%r)' % (head if head is not None else res.get('show_error'))
     if not isinstance(head, dict):
-        if verb == 'delete' and err == 'volume_not_found':
+        if verb == 'delete' and err == NOT_FOUND:   # either case: absent instead of its tombstone
             return 'third', 'the volume is absent instead of its tombstone'
         return None, 'no status (%r)' % (head if head is not None else res.get('show_error'))
     if not isinstance(files, list):

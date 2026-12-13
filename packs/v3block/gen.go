@@ -22,7 +22,9 @@ import (
 	_ "embed"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,8 +64,49 @@ import (
 // as C3 does; a direction not exercised (an unknown write, a failed read, a
 // masking write) is forced again, a killed, fenced or unsettled side is
 // waited for instead of dropping the pair, and the source-to-target
-// direction runs as soon as both sides serve.
-const GenVersion = "m1-gen/10"
+// direction runs as soon as both sides serve. m1-gen/11: every
+// snapshot_delete's volume is observed right before it (ObserveBefore), so
+// an unknown delete has a clean observation before it to be placed by.
+// m1-gen/12: fresh names (GenConfig.Spares): whenever a name leaves the run
+// for good (deleted, reserved, bound or unknown) the next spare comes in,
+// so the names in play stay at the pool's size while a spare is left;
+// with spares, "create a deleted name" is offered on the pool's size of
+// names deleted last; the header records the spares. A run without spares
+// proposes what m1-gen/11 did. m1-gen/13: restore dependents (the
+// RestoreTarget model's AddDep, OpTomb, OpRelease): a restore target's
+// delete leaves its source's dependent pending, the release of the target
+// from the source is owed at once (forced "release"), and until it
+// answers ok neither the source nor that snapshot is deleted (and the
+// source is not moved). m1-gen/14: every proposal carries its expected
+// outcome row (expect_row, product/expectations.json; expect_rows.go), the
+// expect param derived from it. m1-gen/15: the snapshot delete proposed
+// right after an ok snapshot delete on the same volume carries the
+// pending-intent row (snapdel.intent_pending), and its busy answer
+// (unknown) on the operation path (a version-1 HEAD seen) is re-issued
+// forced ("intent-retry") at once, up to the row's bound, instead of
+// taking the volume out. m1-gen/16: a snapshot delete answered with a
+// typed busy code (layout_busy, queue_full) on the operation path keeps its
+// volume in the run, the name live, ordinary or pending-intent (after the
+// pending-intent bound, no more re-issues), instead of taking it out.
+// m1-gen/17: a seen lease lapse counts only from an observation after the
+// latest master restart (master_answering clears every sighting: the restart
+// re-arms the lease) and once the run's clock-skew margin has passed since
+// it on the runner's monotonic clock (leaseSettle).
+// m1-gen/18: the coverage tail owes a restore from a kept snapshot and a stop
+// when the run answered none ok, and waits out the skew margin before its
+// delete of a stopped volume (tailCover, tailLeaseLooks).
+// m1-gen/19: a typed busy snapshot delete that keeps its volume owes an
+// observation of it first (forced "busy-observe"), before any other operation
+// on that volume (observeAfterBusy, awaiting).
+// m1-gen/20: the lease-lapse margin comes from the config
+// (WorkspaceMaxClockSkew); the tail reads a volume's written blocks before its
+// coverage stop.
+// m1-gen/21: a lease lapse counts 1.5 x skew + 2 s after its first expired
+// sighting.
+// m1-gen/22: a move resets the volume's lapse as a stop does: a moved
+// volume's delete waits for its lease seen expired by the same rule, and Due
+// observes it.
+const GenVersion = "m1-gen/22"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -77,8 +120,17 @@ const GenVersion = "m1-gen/10"
 // fault_store, the in-operation faults (randomrun inop.go): a holder kill
 // timed into a write and into a snapshot, a store pause around a snapshot,
 // each with its target operation forced (TargetOp), and the follow-ups of
-// the store pause (AfterStorePause). m2-gen/11: as m1-gen/10.
-const GenVersionFaults = "m2-gen/11"
+// the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
+// m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
+// before: a spare draws nothing). m2-gen/14: as m1-gen/13. m2-gen/15: as
+// m1-gen/14. m2-gen/16: as m1-gen/15. m2-gen/17: as m1-gen/16. m2-gen/18:
+// as m1-gen/17.
+// m2-gen/19: as m1-gen/18.
+// m2-gen/20: as m1-gen/19.
+// m2-gen/21: as m1-gen/20.
+// m2-gen/22: as m1-gen/21.
+// m2-gen/23: as m1-gen/22.
+const GenVersionFaults = "m2-gen/23"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -112,10 +164,12 @@ var DefaultWeights = genTable.DefaultWeights()
 var OpCost = genTable.Costs()
 
 // MaxSnapshots is the per-volume snapshot limit (the "eleventh snapshot"
-// limit's value). No operator page states it: it is a design invariant. An
-// eleventh is still a negative operation; what the product answers to it
-// (not a typed refusal, and HEAD advances) is a product result, not the
-// generator's to settle.
+// limit's value: HEAD names at most this many snapshots). Without a
+// retention policy an eleventh is refused, snapshot_limit, and nothing
+// changes (outcomes.json; row neg.eleventh_snapshot); with retention an
+// eleventh can succeed by pruning the oldest. The generator's pool volumes
+// have no retention policy, so for every volume it proposes an eleventh on,
+// the refusal is the rule.
 var MaxSnapshots = genLimit("eleventh_snapshot").Value
 
 // Volume lifecycle states of the generator's shadow.
@@ -151,7 +205,7 @@ var (
 	limDeleteSnapDep   = genLimit("delete_snapshot_dependent").Name // SD:692
 	limEleventhSnap    = genLimit("eleventh_snapshot").Name         // design page only: docs/design/invariants.md:1092
 	limRestoreExisting = genLimit("restore_existing").Name          // VL:88-90, SD:672
-	limRestoreTarget   = genLimit("restore_from_target").Name       // SD:688, SD:693 (side effect: the target name stays bound)
+	limRestoreTarget   = genLimit("restore_from_target").Name       // SD:965, SD:973 (refused: nothing changes, the target name stays free)
 	limReleaseLive     = genLimit("release_live").Name              // SD:696
 )
 
@@ -159,6 +213,28 @@ var (
 // placed on: its first host (the spec's placements name v.Hosts[0]; ops.go,
 // volset.go). A move takes a volume to the other one.
 const placementHost = 0
+
+// free says no restore target depends on v: none live (targets), none
+// whose delete may have left its dependent (pending). The product refuses
+// a volume's delete while a snapshot of it has a dependent
+// (snapshot_has_dependents; RestoreTarget.AddDep).
+func (m *blockModel) free(v *genVol) bool {
+	return len(v.targets) == 0 && len(m.depPending[v.name]) == 0
+}
+
+// snapFree says no restore target depends on snapshot s of v, live or
+// pending its release.
+func (m *blockModel) snapFree(v *genVol, s string) bool {
+	if v.targets[s] != "" {
+		return false
+	}
+	for _, sn := range m.depPending[v.name] {
+		if sn == s {
+			return false
+		}
+	}
+	return true
+}
 
 // burnt says a name can never be created or restored into again.
 func burnt(state string) bool {
@@ -231,11 +307,65 @@ type genVol struct {
 	// count at its last lease observation (Due observes a stopped volume
 	// every leaseObserveEvery drawn operations until it lapses).
 	leaseLapsed bool
-	leaseObsAt  int
+	// lapseSeenMono: the runner's monotonic clock (the record's mono_ns) of
+	// the first observation, since the latest master restart and since the
+	// lease was last seen live, that shows the lease expired (0: none). The
+	// lapse counts (leaseLapsed) only once the run's clock-skew margin has
+	// passed since it (leaseSettle).
+	lapseSeenMono int64
+	leaseObsAt    int
 	// obsServing: its latest observation shows it still serving (a granted
 	// lease, HEAD neither detached nor deleted).
 	obsServing bool
+	// The pending delete intent (row snapdel.intent_pending): intentAt is
+	// the drawn count when a snapshot delete on it last answered ok (that
+	// delete left a delete intent cleaning settles later, in the volume's
+	// one pending list slot); intentBusy counts the busy answers (unknown)
+	// of the pending-intent delete of snapshot intentName, re-issued forced
+	// ("intent-retry") until it answers ok or reaches intentBusyBound.
+	intentAt   int
+	intentBusy int
+	intentName string
+	// awaitObs: a typed busy snapshot delete kept this volume and its
+	// observation (forced "busy-observe", first in the owed queue) has not
+	// been learnt yet: no other operation on it is offered until then.
+	awaitObs bool
+	// headV1: its latest observation shows a version-1 HEAD (head_version
+	// 1 or more): a snapshot delete takes the operation path, whose busy
+	// answer comes after the holder's own resume (Learn, intent-retry).
+	headV1 bool
 }
+
+// leaseSettle makes a seen lapse count (leaseLapsed) once lapseMarginNs has
+// passed on the runner's monotonic clock since the first "lease state:
+// expired" sighting of the current run of sightings. At faf420c1 the status
+// prints "expired" from D - skew/2 on (the host validity is D - skew/2 - now,
+// core/authority/workspace_lease_view.go:174-181; cmd/sw-block/
+// workspace_show.go:55-61), and a delete is admitted from D + skew on
+// (core/authority/workspace.go:485-503, format level 1), D the master's
+// granted deadline: so "expired" may show 1.5 skews before the delete is
+// admitted. No sighting comes before D - skew/2, so 1.5 skews later, plus a
+// fixed slack for a slewed wall clock (the status computes "expired" from
+// the deadline's wall value), is never before D + skew. No expiry_ns and no
+// wall time are read. With no skew configured the lapse counts at its
+// sighting. A master restart re-arms every lease (its start
+// sets each deadline to now + TTL, core/authority/authority.go:330-336), so
+// master_answering clears every sighting (Observed).
+func (m *blockModel) leaseSettle() {
+	for _, v := range m.vols {
+		if !v.leaseLapsed && v.lapseSeenMono > 0 && (m.skewNs == 0 || m.lastMono-v.lapseSeenMono >= lapseMarginNs(m.skewNs)) {
+			v.leaseLapsed = true
+		}
+	}
+}
+
+// lapseSlackNs: the fixed slack on top of 1.5 skews (a slewed wall clock can
+// show "expired" a little early).
+const lapseSlackNs = int64(2 * time.Second)
+
+// lapseMarginNs: how long after the first expired sighting a lapse counts,
+// 1.5 x skew + lapseSlackNs.
+func lapseMarginNs(skewNs int64) int64 { return skewNs + skewNs/2 + lapseSlackNs }
 
 // leaseObserveEvery is how many drawn operations apart a stopped volume
 // whose lease is not seen expired is observed (Due).
@@ -244,8 +374,15 @@ const leaseObserveEvery = 10
 // blockModel is the block product's randomrun.Model. Its zero value is a
 // Driver (replay needs no state).
 type blockModel struct {
-	blocks int // lbas 0..blocks-1 are used for writes and reads
-	faulty bool
+	// coverRestored, coverStopped: an ordinary restore, an ordinary stop
+	// answered ok in this run (the tail owes one of each otherwise).
+	coverRestored, coverStopped bool
+	// lastMono: the latest record's mono_ns the model read; skewNs: the run
+	// header's workspace_max_clock_skew_ns (0 until read: no margin, a sighting
+	// counts at once, as before the rule).
+	lastMono, skewNs int64
+	blocks           int // lbas 0..blocks-1 are used for writes and reads
+	faulty           bool
 	// cutVols are the volumes on the cut host (the run plan's cut_volumes);
 	// cutOpen: a network cut of that host is open now (FaultRan). While it
 	// is, those volumes take only writes (fence probes): no read, no other
@@ -277,6 +414,44 @@ type blockModel struct {
 	hold  holdCost
 	// asideChosen: the run's pair for the release probe is chosen (setAside).
 	asideChosen bool
+	// Fresh names (GenConfig.Spares; refill): the spares in the order they
+	// are taken, how many are taken, the pool's size (the names in play
+	// never fall below it while a spare is left), and the names out of the
+	// run for good (gone) and those deleted, each in the order the model
+	// learnt it. slots[k] is pool slot k's occupant: pool name k at the
+	// start, then each spare that took the slot; announced holds the
+	// gen_slot records owed (Announce).
+	spares    []string
+	nextSpare int
+	poolSize  int
+	gone      map[string]bool
+	deleted   []string
+	slots     []string
+	announced []randomrun.Announcement
+
+	// depPending: the restore dependents a deleted target may have left on its
+	// source (source -> target -> snapshot), until the release answers ok
+	// (RestoreTarget.OpRelease). The product's delete of a target
+	// (RestoreTarget.OpTomb) releases a source only while the target's
+	// roots still name its chunks (chunkstore DeleteVolume: foreignOwners),
+	// which the shadow cannot be sure of: the source's delete, and the
+	// delete of that snapshot, wait for the release.
+	depPending map[string]map[string]string
+
+	// The store's capacity (storeCapacity): the floor of its filesystem's
+	// free GiB, and the reason the run stops ("" while it goes on).
+	storeFloor      float64
+	storeStop       string
+	storeUnread     int // store samples not read in a row
+	storeUnreadStop int // that many stop the run (0: never)
+	// storeMaster, storeDir: the run's store, which a sample must name.
+	storeMaster, storeDir string
+
+	// answerCode is the typed code (result.code) of operation opno's own
+	// answer, verb on volume, in the run's history ("" when none, or no
+	// history): set by v3_gen_run (lastAnswerCode). Learn reads it only for
+	// a pending-intent snapshot delete answered unknown.
+	answerCode func(opno int, verb, volume string) string
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -289,6 +464,13 @@ type tailState struct {
 	observe  []string // volumes to observe next
 	deleted  []string // volumes the tail deleted
 	stoppedC string   // the stopped candidate observed for its lease
+	// looks: the tail's lease observations of stoppedC while its sighting
+	// waits out the skew margin (tailLeaseLooks at most).
+	looks int
+	// cover: the coverage steps (one restore, one stop) the run still owes
+	// C2/C3 and C7, once each: 0 to do, 1 snapshot taken for the restore, 2 done.
+	coverRestore, coverStop int
+	coverStopVol            string // the volume the coverage stop reads, then stops
 	// The volumes out of the run (unknown) with acknowledged content: each
 	// observed, and read when that observation shows it still serving.
 	outInit  bool
@@ -307,15 +489,127 @@ func (m *blockModel) Begin(pool []string, faults bool) error {
 	}
 	m.faulty, m.vols, m.order, m.pairReady = faults, map[string]*genVol{}, nil, map[string]int{}
 	m.clock, m.lastW, m.c3, m.wins = 0, map[string]map[int]wrote{}, map[string]*c3Pair{}, nil
-	for _, n := range pool {
-		m.vols[n] = &genVol{name: n, state: stUnborn, targets: map[string]string{}, lbas: map[int]bool{}, snapLBAs: map[string][]int{},
-			snapRewrote: map[string]bool{}, dirty: map[int]bool{}, pairDone: map[string]bool{}}
-		m.order = append(m.order, n)
+	m.nextSpare, m.poolSize, m.gone, m.deleted = 0, len(pool), map[string]bool{}, nil
+	m.depPending = map[string]map[string]string{}
+	m.slots, m.announced = slices.Clone(pool), nil
+	for k, n := range pool {
+		m.addName(n)
+		if len(m.spares) > 0 {
+			m.announced = append(m.announced, slotRecord(k, n, "", ""))
+		}
+	}
+	seen := map[string]bool{}
+	for _, n := range m.spares {
+		if !spareRe.MatchString(n) || m.vols[n] != nil || seen[n] {
+			return fmt.Errorf("spare %q: not a volume name, repeated, or a pool name", n)
+		}
+		seen[n] = true
 	}
 	return nil
 }
 
-func (m *blockModel) Header(h map[string]any) { h["blocks"] = m.blocks }
+// spareRe is a volume name as the cluster spec takes it (specVolumes).
+var spareRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+
+// addName brings name n into play, unborn, last in the order.
+func (m *blockModel) addName(n string) {
+	m.vols[n] = &genVol{name: n, state: stUnborn, targets: map[string]string{}, lbas: map[int]bool{}, snapLBAs: map[string][]int{},
+		snapRewrote: map[string]bool{}, dirty: map[int]bool{}, pairDone: map[string]bool{}}
+	m.order = append(m.order, n)
+}
+
+// outForGood: a name the run will never offer an operation again: burnt
+// (a committed delete is a permanent tombstone in the product,
+// core/lifecycle/deletion_reservations.go:22-23; a reserved or bound name
+// is never created either) or unknown (the shadow cannot say what it is).
+func outForGood(state string) bool { return burnt(state) || state == stUnknown }
+
+// refill keeps the names in play at the pool's size with fresh names: each
+// name newly out of the run for good is noted (and, deleted, kept in the
+// deleted order), and each pool slot whose occupant is out of the run for
+// good takes the next spare, in slot order, while one is left: the spare
+// comes in unborn, last in the order (so a spare's place in the order is
+// its place in the cluster spec, which lists the pool, then the spares),
+// and a gen_slot record is owed. It runs after every learning (Learn,
+// Observed, FaultRan); it draws nothing from the run's random stream, so
+// the fault schedule and every proposal before the first name leaves are
+// those of a run without spares. Without spares it does nothing: such a
+// run is the run as before.
+func (m *blockModel) refill() {
+	if len(m.spares) == 0 {
+		return
+	}
+	for _, n := range m.order {
+		if v := m.vols[n]; outForGood(v.state) && !m.gone[n] {
+			m.gone[n] = true
+			if v.state == stDeleted {
+				m.deleted = append(m.deleted, n)
+			}
+		}
+	}
+	for k, occ := range m.slots {
+		if m.nextSpare >= len(m.spares) {
+			break
+		}
+		if v := m.vols[occ]; outForGood(v.state) {
+			n := m.spares[m.nextSpare]
+			m.nextSpare++
+			m.addName(n)
+			m.slots[k] = n
+			m.announced = append(m.announced, slotRecord(k, n, occ, v.state))
+		}
+	}
+}
+
+// slotRecord is a gen_slot record: pool slot k is held by name from this
+// record on; replaces and its state name the occupant it took over from
+// (none at the run's start, when each pool name holds its own slot). The
+// resource sampler follows each slot's occupant by these records.
+func slotRecord(k int, name, replaces, state string) randomrun.Announcement {
+	r := map[string]any{"slot": k, "name": name}
+	if replaces != "" {
+		r["replaces"], r["replaced_state"] = replaces, state
+	}
+	return randomrun.Announcement{Verb: "gen_slot", Result: r}
+}
+
+// Announce drains the gen_slot records owed (randomrun.Announcer): one per
+// pool name at the start of a run with spares, then one each time a spare
+// takes a slot.
+func (m *blockModel) Announce() []randomrun.Announcement {
+	out := m.announced
+	m.announced = nil
+	return out
+}
+
+var _ randomrun.Announcer = (*blockModel)(nil)
+
+// probeDeleted: "create a deleted name" is offered on deleted name n. With
+// spares, only on the pool's size of names deleted last: the names deleted
+// grow with the run, and one negative per deleted name would crowd out the
+// other limits; without spares (at most the pool deleted), on every one.
+func (m *blockModel) probeDeleted(n string) bool {
+	if len(m.spares) == 0 {
+		return true
+	}
+	return slices.Contains(m.deleted[max(0, len(m.deleted)-m.poolSize):], n)
+}
+
+func (m *blockModel) Header(h map[string]any) {
+	h["blocks"] = m.blocks
+	if m.storeFloor > 0 {
+		h["store_floor_disk_gib"] = m.storeFloor
+	}
+	if m.storeMaster != "" {
+		h["store"] = map[string]any{"weed_master": m.storeMaster, "store_dir": m.storeDir}
+	}
+	if m.storeUnreadStop > 0 {
+		h["store_unread_stop"] = m.storeUnreadStop
+	}
+	if len(m.spares) > 0 {
+		h["spares"] = slices.Clone(m.spares)
+	}
+}
 
 func (m *blockModel) State(vol string) string { return m.vols[vol].state }
 
@@ -398,7 +692,8 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	withheld := 0
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
-		if m.cutBlocks(o) || m.endsLastCutVolume(o) {
+		o = m.row(o, m.ordinaryRow(o))
+		if m.cutBlocks(o) || m.endsLastCutVolume(o) || m.awaiting(o) {
 			withheld++
 			return
 		}
@@ -424,7 +719,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			if !v.held[v.host] {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
-			if len(v.targets) == 0 {
+			if m.free(v) {
 				add(op("v3_op_delete", n))
 			}
 		case stStopped, stReserved:
@@ -436,17 +731,21 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			// After a stop the lease horizon refuses a delete first
 			// (VL:409-411): it is proposed once an observation shows the
 			// lease expired (a reserved volume is past it).
-			if len(v.targets) == 0 && (v.state == stReserved || v.leaseLapsed) {
+			if m.free(v) && (v.state == stReserved || v.leaseLapsed) {
 				add(op("v3_op_delete", n))
 			}
 		case stMoved:
 			// Attach only where no earlier local root lies (VL:190-192). A
 			// clean move to a host that never started is deleted without a
-			// seal (VL:486-494).
+			// seal (VL:486-494), once the lease the move issued has lapsed:
+			// the master refuses it "live until" before, as after a stop
+			// (core/authority/workspace.go:485-498).
 			if !v.held[v.host] {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
-			add(op("v3_op_delete", n))
+			if m.free(v) && v.leaseLapsed {
+				add(op("v3_op_delete", n))
+			}
 		case stServing:
 			if !v.fenced {
 				// The set-aside target stays unwritten until its release
@@ -476,7 +775,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				add(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)))
 			}
 			for _, s := range v.snaps {
-				if v.targets[s] == "" {
+				if m.snapFree(v, s) && !(v.intentBusy > 0 && s == v.intentName) {
 					add(op("v3_op_snapshot_delete", n, "name", s))
 					// A snapshot of a restore target names its source's chunks
 					// and cannot be restored (SD:688, SD:693).
@@ -496,7 +795,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				break // stays where its unknown writes left it until they are resolved
 			}
 			add(op("v3_op_stop", n))
-			if v.source == "" && len(v.targets) == 0 {
+			if v.source == "" && m.free(v) {
 				add(op("v3_op_move", n))
 			}
 		}
@@ -541,7 +840,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 }
 
 // Negatives lists operations that must be refused now, each tagged with the
-// limit it probes; they carry expect=refused. Each is proposed only where no
+// limit it probes; they carry their row, and expect=refused from it. Each is proposed only where no
 // other documented refusal would answer first, so the limit names the cause.
 func (m *blockModel) Negatives() []GenOp {
 	if m.probesOnly() || m.cutOpening() {
@@ -551,9 +850,9 @@ func (m *blockModel) Negatives() []GenOp {
 	withheld := 0 // held candidates, counted once per enumeration
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp, limit string) {
-		o.Params["expect"] = "refused"
+		o = m.row(o, negativeRow(limit))
 		o.Negative = limit
-		if m.cutBlocks(o) {
+		if m.cutBlocks(o) || m.awaiting(o) {
 			withheld++
 			return
 		}
@@ -567,7 +866,9 @@ func (m *blockModel) Negatives() []GenOp {
 		}
 		switch v.state {
 		case stDeleted:
-			add(op("v3_op_create", n), limCreateDeleted)
+			if m.probeDeleted(n) {
+				add(op("v3_op_create", n), limCreateDeleted)
+			}
 		case stServing:
 			add(op("v3_op_delete", n), limDeleteAttached)
 			// Answered unknown (the actions cannot prove it changed
@@ -650,9 +951,10 @@ func (m *blockModel) Negatives() []GenOp {
 //     answered unknown) has committed its reservation first: the volume is
 //     reserved (OG:193-195). Answered refused (not_admitted before
 //     persistence: the lease horizon has not passed) it reserved nothing.
-//   - a restore from a snapshot of a restore target (not_admitted, answered
-//     unknown or refused) leaves the target name bound (SD:693); the source
-//     is unchanged.
+//   - a restore from a snapshot of a restore target answered unknown may
+//     have left the target's pending record: the name bound; the source is
+//     unchanged. Answered refused (restore_source_not_own) it changed nothing:
+//     the target name stays free (SD:973 at the pin).
 //
 // Any other unknown outcome, and a negative answered ok, take the volumes out
 // of the run: the shadow cannot say what changed.
@@ -662,6 +964,7 @@ func (m *blockModel) Negatives() []GenOp {
 // content (a read may name them), and the write is counted unresolved until a
 // read at a healthy point resolves it.
 func (m *blockModel) Learn(o GenOp, outcome string) {
+	defer m.refill()
 	v := m.vols[o.Volume]
 	if o.Action == "v3_op_attach" && m.cutVols[o.Volume] {
 		m.cutOpened = true // the opening's attach answered, whatever its outcome (cutOpening)
@@ -678,6 +981,9 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	}
 	if o.Forced == "" {
 		m.drawn++
+	}
+	if o.Action == "v3_op_observe" && v != nil {
+		v.awaitObs = false
 	}
 	if o.Forced == "lease" && v != nil {
 		v.leaseObsAt = m.drawn
@@ -728,10 +1034,22 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 			}
 			return
 		case limRestoreTarget:
-			t := m.vols[o.Params["target_volume"]]
-			t.state, t.source, t.fromSnap = stBound, o.Volume, o.Params["snapshot"]
+			if outcome == tr.OutcomeUnknown {
+				t := m.vols[o.Params["target_volume"]]
+				t.state, t.source, t.fromSnap = stBound, o.Volume, o.Params["snapshot"]
+			}
 			return
 		}
+	}
+	if o.Action == "v3_op_release" && o.Negative == "" {
+		// The release of a deleted target from its source's dependents
+		// (RestoreTarget.OpRelease) changes only those dependents: answered
+		// ok the dependent is gone; any other answer leaves it pending (the
+		// source's delete waits for it, over-protecting).
+		if outcome == tr.OutcomeOK {
+			delete(m.depPending[o.Volume], o.Params["target_volume"])
+		}
+		return
 	}
 	if outcome == tr.OutcomeRefusedEffect {
 		// A refusal with an effect the shadow does not model: it cannot say
@@ -746,6 +1064,53 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	// unsettled until a settled record places it (Observed).
 	if outcome == "unknown" && o.Negative == "" && (o.Action == "v3_op_attach" || o.Action == "v3_op_stop") {
 		v.state = stUnsettled
+		return
+	}
+	if outcome == "unknown" && o.Negative == "" && o.Params[declared.ExpectRowParam] == "snapdel.intent_pending" && v.headV1 && m.busyAnswer(o) {
+		// The second delete while the first one's intent may be pending: a
+		// busy answer (the completion's typed code layout_busy or
+		// queue_full: retryable, nothing dropped) is re-issued forced, the
+		// same delete, at once, until it answers ok, within the runner's
+		// retry budget (intentBusyBound); after the budget's last busy
+		// answer nothing more is re-issued and the volume stays in the run
+		// (a typed busy answer took no effect: below). No
+		// wait between: on the operation path (a version-1 HEAD,
+		// core/host/volume/chunk_control.go:1133-1137) the holder resumes
+		// the same operation for holderDeleteResume, 30 s (:1213), kicking
+		// maintenance every 100 ms (:1150-1185), and the re-issue is itself
+		// the next kick. On a version-0 HEAD (the
+		// v10 path: delete by name, no resumed operation) or with no HEAD
+		// version seen, a busy answer spans no such cleaning: the volume
+		// leaves the run. Any other unknown (a fault hit, a transport
+		// failure) may have interrupted the delete, whose resume is not
+		// modelled: the volume leaves the run.
+		v.intentBusy++
+		v.intentName = o.Params["name"]
+		if v.intentBusy < intentBusyBound {
+			m.due = append(m.due, forced(op("v3_op_snapshot_delete", o.Volume, "name", o.Params["name"]), "intent-retry"))
+			return
+		}
+		v.intentBusy, v.intentName = 0, ""
+		// The bound ends the re-issues; the volume stays when the answer's
+		// rows declare it took no effect, as below.
+		if m.busyPlaced(o) {
+			m.observeAfterBusy(v)
+			return
+		}
+	}
+	if outcome == "unknown" && o.Negative == "" && o.Action == "v3_op_snapshot_delete" && v.headV1 && m.busyPlaced(o) {
+		// An ordinary snapshot delete answered busy with a code whose
+		// outcome rows declare placement first_observation (layout_busy;
+		// queue_full declares none) on the operation path took no effect:
+		// its operation id is fresh and never sent again, nothing else runs
+		// it (outcomes.json's first_observation rows; C6 places it 'did
+		// not' by the next observation), and after a holder restart the
+		// product keeps deletes busy for up to one maintenance interval,
+		// retryable, no loss (core/frontend/durable/provider_chunk.go
+		// :1196-1198, :1422-1437 at product faf420c1). The volume stays in
+		// the run with the name live, so a later proposal deletes it again;
+		// taking it out left the name never deleted (V2's stuck intent).
+		m.observeAfterBusy(v)
 		return
 	}
 	if outcome == "unknown" || (outcome == "ok" && o.Negative != "") {
@@ -765,7 +1130,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	case "v3_op_create":
 		v.state = stCreated
 	case "v3_op_attach":
-		v.state, v.fenced, v.leaseLapsed = stServing, false, false // a new holder and lease
+		v.state, v.fenced, v.leaseLapsed, v.lapseSeenMono = stServing, false, false, 0 // a new holder and lease
 		v.held[v.host] = true
 		if v.source != "" && !v.attached && len(v.inheritedLBAs) > 0 {
 			// C2: a restore target's first reads are its inherited lbas,
@@ -796,6 +1161,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		v.snaps = slices.DeleteFunc(v.snaps, func(s string) bool { return s == o.Params["name"] })
 		delete(v.snapLBAs, o.Params["name"])
 		delete(v.snapRewrote, o.Params["name"])
+		v.intentAt, v.intentBusy, v.intentName = m.drawn, 0, ""
 	case "v3_op_restore":
 		// The target's content is the source's at the snapshot.
 		t := m.vols[o.Params["target_volume"]]
@@ -808,21 +1174,35 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		t.inherited, t.rewrote = len(v.snapLBAs[o.Params["snapshot"]]) > 0, false
 		t.inheritedLBAs = slices.Clone(v.snapLBAs[o.Params["snapshot"]])
 		// The target's first attach, forced soon, while the source serves.
-		at := op("v3_op_attach", t.name, "host", strconv.Itoa(placementHost))
-		at.Forced = "pair-attach"
-		m.due = append(m.due, at)
+		m.due = append(m.due, forced(op("v3_op_attach", t.name, "host", strconv.Itoa(placementHost)), "pair-attach"))
 		v.targets[o.Params["snapshot"]] = t.name
+		m.coverRestored = true
 	case "v3_op_stop":
-		v.state, v.leaseLapsed, v.leaseObsAt = stStopped, false, m.drawn
+		v.state, v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = stStopped, false, 0, m.drawn
+		m.coverStopped = true
 	case "v3_op_move":
+		// The move issues the new holder's lease (core/authority/
+		// workspace.go:504): a lapse seen before it was the old lease's.
 		v.state, v.host, v.moved = stMoved, 1-v.host, true
+		v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = false, 0, m.drawn
 	case "v3_op_delete":
 		v.state = stDeleted
 		if v.source != "" {
+			// RestoreTarget.OpTomb: the target is gone, but its source's
+			// dependent may stay (the delete releases only a source the
+			// target's roots still name chunks of): it is pending, and the
+			// release (RestoreTarget.OpRelease) is owed now, as the
+			// scenario's own sequence runs it (delete the target, then
+			// release it from its source).
 			src := m.vols[v.source]
 			for s, t := range src.targets {
 				if t == v.name {
 					delete(src.targets, s)
+					if m.depPending[src.name] == nil {
+						m.depPending[src.name] = map[string]string{}
+					}
+					m.depPending[src.name][v.name] = s
+					m.due = append(m.due, forced(op("v3_op_release", src.name, "target_volume", v.name), "release"))
 				}
 			}
 		}
@@ -854,18 +1234,14 @@ func (m *blockModel) readsOf(v *genVol, lbas []int, reason string) []GenOp {
 		for _, b := range lbas[i:min(i+sweepReadSize, len(lbas))] {
 			f = append(f, strconv.Itoa(b))
 		}
-		o := op("v3_op_read", v.name, "lbas", strings.Join(f, " "))
-		o.Forced = reason
-		out = append(out, o)
+		out = append(out, forced(op("v3_op_read", v.name, "lbas", strings.Join(f, " ")), reason))
 	}
 	return out
 }
 
 // pairWrite is the pair window's forced write of one lba on v.
 func (m *blockModel) pairWrite(v *genVol, lba int, round string) GenOp {
-	o := op("v3_op_write", v.name, "lbas", strconv.Itoa(lba), "round", "p-"+strings.ReplaceAll(round, "|", "-"))
-	o.Forced = "pair"
-	return o
+	return forced(op("v3_op_write", v.name, "lbas", strconv.Itoa(lba), "round", "p-"+strings.ReplaceAll(round, "|", "-")), "pair")
 }
 
 // sameOp says two proposals are the same operation (number aside).
@@ -917,6 +1293,19 @@ func (m *blockModel) dueState(o GenOp) string {
 		return "wait" // its volume is on the cut host: after the uncut's heal
 	}
 	v := m.vols[o.Volume]
+	if o.Action == "v3_op_release" {
+		// The release writes the source's HEAD, not through its holder: it
+		// runs whatever the holder's state, waits while the source is not
+		// settled, and is dropped when the source left the run (its
+		// dependent then stays pending: nothing deletes the source).
+		switch {
+		case v == nil || v.state == stUnknown || v.state == stDeleted || m.depPending[v.name][o.Params["target_volume"]] == "":
+			return "drop"
+		case v.state == stUnsettled:
+			return "wait"
+		}
+		return "go"
+	}
 	if o.Action == "v3_op_attach" {
 		src := m.vols[v.source]
 		switch {
@@ -962,21 +1351,28 @@ func (m *blockModel) Due() []GenOp {
 		return []GenOp{o}
 	}
 	// The lease horizon is learnt from observations, never from the clock: a
-	// stopped volume whose lease is not seen expired is observed every
-	// leaseObserveEvery drawn operations.
+	// stopped or moved volume whose lease is not seen expired is observed
+	// every leaseObserveEvery drawn operations.
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
-			o := m.Observe(n)
-			o.Forced = "lease"
-			return []GenOp{o}
+		if (v.state == stStopped || v.state == stMoved) && !v.leaseLapsed && v.lapseSeenMono == 0 && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
+			return []GenOp{forced(m.Observe(n), "lease")}
 		}
 	}
 	return nil
 }
 
 // Notes are the model's coverage notes: the pairs not exercised, and why.
-func (m *blockModel) Notes() []string { return slices.Clone(m.notes) }
+func (m *blockModel) Notes() []string {
+	out := slices.Clone(m.notes)
+	if m.skewNs > 0 {
+		out = append(out, fmt.Sprintf("lease margin applied: %s after a lapse sighting (workspace_max_clock_skew)", time.Duration(m.skewNs)))
+	}
+	if len(m.spares) > 0 {
+		out = append(out, fmt.Sprintf("fresh names: %d of %d spares taken, for names out of the run for good", m.nextSpare, len(m.spares)))
+	}
+	return out
+}
 
 // Sweep is the end-of-run sweep (C1, C2/C3, C7 need it): for every serving
 // volume, reads of every lba with acknowledged content (written, or inherited
@@ -991,7 +1387,7 @@ func (m *blockModel) Sweep() []GenOp {
 		switch v.state {
 		case stServing:
 			if v.fenced || v.killed {
-				out = append(out, m.Observe(n))
+				out = append(out, withRow(m.Observe(n), "observe.sweep"))
 				continue
 			}
 			have := sortedLBAs(v.lbas)
@@ -1000,13 +1396,13 @@ func (m *blockModel) Sweep() []GenOp {
 				for _, b := range have[i:min(i+sweepReadSize, len(have))] {
 					f = append(f, strconv.Itoa(b))
 				}
-				out = append(out, op("v3_op_read", n, "lbas", strings.Join(f, " ")))
+				out = append(out, withRow(op("v3_op_read", n, "lbas", strings.Join(f, " ")), "forced.read_check"))
 			}
-			out = append(out, m.Observe(n))
+			out = append(out, withRow(m.Observe(n), "observe.sweep"))
 		case stCreated, stStopped, stMoved, stReserved, stDeleted, stUnsettled, stUnknown:
 			// A volume out of the run is observed too (always safe): it lets
 			// C6 place its unknown.
-			out = append(out, m.Observe(n))
+			out = append(out, withRow(m.Observe(n), "observe.sweep"))
 		}
 	}
 	return out
@@ -1023,7 +1419,30 @@ func (m *blockModel) Sweep() []GenOp {
 //     (no reads or writes) until a later healthy record leaves it out;
 //     result.third_state [{volume, why}] takes the volume out of the run.
 func (m *blockModel) Observed(r tr.HistoryRecord) {
+	defer m.refill()
+	if r.MonoNs > m.lastMono {
+		m.lastMono = r.MonoNs
+	}
+	defer m.leaseSettle()
 	switch r.Verb {
+	case "resource_sample":
+		m.storeCapacity(r)
+	case "master_answering":
+		// The master answers again after a restart: it re-arms every
+		// workspace lease from its own state (a stopped volume's delete is
+		// then refused "live until <expiry>: workspace forced move lease
+		// expiry plus clock-skew margin has not elapsed", not_admitted, before
+		// persistence), so a lapse seen before the restart is stale. Every
+		// volume forgets it; a delete after a stop waits again for an
+		// observation that shows the lease expired (Due observes a stopped
+		// volume every leaseObserveEvery drawn operations).
+		for _, v := range m.vols {
+			v.leaseLapsed, v.lapseSeenMono = false, 0
+		}
+	case "run_header":
+		if n, ok := r.Result["workspace_max_clock_skew_ns"].(float64); ok && n > 0 {
+			m.skewNs = int64(n)
+		}
 	case "observe":
 		// The workspace part of a volume's observation: its lease state.
 		if v := m.vols[r.Volume]; v != nil {
@@ -1034,12 +1453,22 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 				lapsed = lapsed || l == "lease state: expired"
 				granted = granted || l == "lease state: granted"
 			}
-			v.leaseLapsed = lapsed
+			// The first sighting of the lapse since it was last seen live (or
+			// since the latest master restart) dates it; a later sighting
+			// keeps that date. Seen live: no lapse.
+			if !lapsed {
+				v.leaseLapsed, v.lapseSeenMono = false, 0
+			} else if v.lapseSeenMono == 0 {
+				v.lapseSeenMono = max(r.MonoNs, 1)
+			}
 			// Still serving, as far as an observation tells: a granted lease,
 			// and a HEAD neither detached nor deleted.
 			head, _ := r.Result["head"].(map[string]any)
 			hs, _ := head["state"].(string)
 			v.obsServing = granted && hs != "detached" && hs != "deleted"
+			if hv, ok := r.Result["head_version"].(float64); ok {
+				v.headV1 = hv >= 1
+			}
 		}
 	case "settled":
 		vol, _ := r.Result["volume"].(string)
@@ -1092,6 +1521,116 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 	}
 }
 
+// observeAfterBusy owes an observation of v first, before any other
+// operation on it (awaitObs): C6 places a typed busy snapshot delete by the
+// first readable observation after it with nothing changing the volume
+// between, and a drawn stop, move, delete or attach first would leave it
+// unplaceable for good.
+func (m *blockModel) observeAfterBusy(v *genVol) {
+	v.awaitObs = true
+	m.due = append([]GenOp{forced(m.Observe(v.name), "busy-observe")}, m.due...)
+}
+
+// awaiting says o touches a volume whose post-busy observation is owed
+// (its subject, or a restore's or release's target).
+func (m *blockModel) awaiting(o GenOp) bool {
+	for _, n := range []string{o.Volume, o.Params["target_volume"]} {
+		if v := m.vols[n]; v != nil && v.awaitObs {
+			return true
+		}
+	}
+	return false
+}
+
+// tailLeaseLooks bounds the tail's lease observations of its stopped
+// candidate while its expired sighting waits out the run's skew margin.
+const tailLeaseLooks = 60
+
+// tailCover is the tail's coverage steps, before its deletes: when the run
+// answered no ordinary restore ok, one restore from a kept snapshot (a
+// snapshot taken first when the source has none free) into an unborn name,
+// its pair windows then run as any restore's (C2, C3); when the run
+// answered no ordinary stop ok, one stop of a free serving volume, which the
+// tail's delete stages then delete once its lease lapse counts (C7). Each
+// once; a step with no candidate is skipped (the coverage note names it).
+func (m *blockModel) tailCover() (GenOp, bool) {
+	t := &m.tail
+	serving := func(v *genVol) bool {
+		return v.state == stServing && !v.fenced && !v.killed && v.unresolved == 0 && !m.held(v)
+	}
+	if !m.coverRestored && t.coverRestore < 2 {
+		// A snapshot with at least one block, over every free serving
+		// source (C2 judges nothing when no restored block is read); the
+		// tail's own snapshot only of a volume with acknowledged blocks.
+		unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
+		isSrc := func(v *genVol) bool { return serving(v) && v.source == "" && !m.probeSource(v) }
+		if unborn == "" {
+			t.coverRestore = 2
+			m.notes = append(m.notes, "tail coverage: no restore (no unborn name)")
+		} else {
+			for _, name := range m.order {
+				v := m.vols[name]
+				if !isSrc(v) {
+					continue
+				}
+				for _, s := range v.snaps {
+					if m.snapFree(v, s) && len(v.snapLBAs[s]) > 0 {
+						t.coverRestore = 2
+						o := op("v3_op_restore", name, "snapshot", s, "target_volume", unborn)
+						o = m.row(o, m.ordinaryRow(o))
+						o.Forced = "tail"
+						return o, true
+					}
+				}
+			}
+			if t.coverRestore == 0 {
+				if src := m.firstName(func(v *genVol) bool { return isSrc(v) && len(v.lbas) > 0 && len(v.snaps) < MaxSnapshots }); src != "" {
+					t.coverRestore = 1
+					v := m.vols[src]
+					o := op("v3_op_snapshot", src, "name", fmt.Sprintf("%s-s%d", src, v.snapSeq+1))
+					o = m.row(o, m.ordinaryRow(o))
+					o.Forced = "tail"
+					return o, true
+				}
+			}
+			t.coverRestore = 2
+			m.notes = append(m.notes, "tail coverage: no restore (no free snapshot with a block on a free serving source)")
+		}
+	}
+	if !m.coverStopped && t.coverStop == 0 {
+		// The volume's dirty blocks are read back first, as a drawn stop's
+		// are (Before), queued as the tail's reads, which it runs before
+		// anything else: the end sweep reads only serving volumes, so a
+		// volume stopped with unread writes would leave C1 "written, never
+		// read afterwards".
+		t.coverStop = 1
+		if n := m.firstName(func(v *genVol) bool { return serving(v) && m.free(v) && v.source == "" && !m.probeSource(v) }); n != "" {
+			t.coverStopVol = n
+			if v := m.vols[n]; len(v.dirty) > 0 {
+				// As a drawn stop gets (Before): its dirty lbas read back.
+				t.outReads = append(t.outReads, m.readsOf(v, sortedLBAs(v.dirty), "readback")...)
+				o := t.outReads[0]
+				t.outReads = t.outReads[1:]
+				return o, true
+			}
+		} else {
+			t.coverStop = 2
+			m.notes = append(m.notes, "tail coverage: no stop (no free serving volume)")
+		}
+	}
+	if !m.coverStopped && t.coverStop == 1 {
+		t.coverStop = 2
+		if v := m.vols[t.coverStopVol]; v != nil && serving(v) && m.free(v) {
+			o := op("v3_op_stop", v.name)
+			o = m.row(o, m.ordinaryRow(o))
+			o.Forced = "tail"
+			return o, true
+		}
+		m.notes = append(m.notes, "tail coverage: no stop ("+t.coverStopVol+" no longer free and serving after its reads)")
+	}
+	return GenOp{}, false
+}
+
 // VerbHealthyRecord is the healthy record's verb (randomrun's contract).
 const VerbHealthyRecord = randomrun.VerbHealthy
 
@@ -1138,9 +1677,7 @@ func (m *blockModel) Tail() (GenOp, bool) {
 		n := t.outVols[0]
 		t.outVols, t.outCheck = t.outVols[1:], n
 		m.vols[n].obsServing = false
-		o := m.Observe(n)
-		o.Forced = "tail"
-		return o, true
+		return forced(m.Observe(n), "tail"), true
 	}
 	for i := 0; i < len(m.due); i++ {
 		switch m.dueState(m.due[i]) {
@@ -1166,33 +1703,44 @@ func (m *blockModel) Tail() (GenOp, bool) {
 	if o, ok := m.probeLeaseLook(); ok {
 		return o, true
 	}
+	if o, ok := m.tailCover(); ok {
+		return o, true
+	}
 	for {
 		switch t.stage {
 		case 0:
 			t.stage = 1
 			if n := m.firstName(func(v *genVol) bool {
-				return v.state == stCreated && !v.held[0] && !v.held[1] && len(v.targets) == 0 && v.source == ""
+				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == ""
 			}); n != "" {
 				t.deleted = append(t.deleted, n)
-				return op("v3_op_delete", n), true
+				return withRow(op("v3_op_delete", n), "tail.delete"), true
 			}
 		case 1:
-			stopped := func(v *genVol) bool { return v.state == stStopped && len(v.targets) == 0 }
+			stopped := func(v *genVol) bool { return v.state == stStopped && m.free(v) }
 			if n := m.firstName(func(v *genVol) bool { return stopped(v) && v.leaseLapsed }); n != "" {
 				t.stage = 3
 				t.deleted = append(t.deleted, n)
-				return op("v3_op_delete", n), true
+				return withRow(op("v3_op_delete", n), "tail.delete"), true
 			}
 			t.stage = 3
 			if n := m.firstName(stopped); n != "" {
 				t.stage, t.stoppedC = 2, n
-				return m.Observe(n), true
+				return withRow(m.Observe(n), "observe.tail"), true
 			}
 		case 2:
+			// The sighting counts only once the skew margin has passed since
+			// it (leaseSettle): observe again until it does, at most
+			// tailLeaseLooks times, then delete.
+			v := m.vols[t.stoppedC]
+			if v.state == stStopped && !v.leaseLapsed && t.looks < tailLeaseLooks {
+				t.looks++
+				return withRow(m.Observe(v.name), "observe.tail"), true
+			}
 			t.stage = 3
-			if v := m.vols[t.stoppedC]; v.state == stStopped && v.leaseLapsed {
+			if v.state == stStopped && v.leaseLapsed {
 				t.deleted = append(t.deleted, v.name)
-				return op("v3_op_delete", v.name), true
+				return withRow(op("v3_op_delete", v.name), "tail.delete"), true
 			}
 		case 3:
 			t.stage, t.observe = 4, nil
@@ -1205,12 +1753,12 @@ func (m *blockModel) Tail() (GenOp, bool) {
 			if len(t.observe) > 0 {
 				n := t.observe[0]
 				t.observe = t.observe[1:]
-				return m.Observe(n), true
+				return withRow(m.Observe(n), "observe.tail"), true
 			}
 			t.stage = 5
 			if n := m.firstName(func(v *genVol) bool { return v.state == stDeleted }); n != "" {
-				o := op("v3_op_create", n)
-				o.Params["expect"], o.Negative = "refused", limCreateDeleted
+				o := withRow(op("v3_op_create", n), "tail.create_deleted")
+				o.Negative = limCreateDeleted
 				return o, true
 			}
 		default:
@@ -1240,6 +1788,22 @@ func (m *blockModel) ObserveSubjects(o GenOp) []string {
 
 var _ randomrun.SubjectNamer = (*blockModel)(nil)
 
+// ObserveBefore: a snapshot_delete's volume is observed right before it
+// (randomrun.BeforeObserver). The holder's route can answer it unknown
+// (layout_busy after its bounded resume), and the checkers place such a
+// delete by HEAD's snapshot names after it against a clean observation
+// before it (nothing between): without this one, a delete right after
+// another operation on its volume has none.
+func (m *blockModel) ObserveBefore(o GenOp) bool {
+	return observeBeforeDelete && o.Action == "v3_op_snapshot_delete"
+}
+
+// observeBeforeDelete is ObserveBefore's switch, on in every run: a test turns it off to prove the
+// observation adds records only (no random draw, no other operation, no change of the fault schedule).
+var observeBeforeDelete = true
+
+var _ randomrun.BeforeObserver = (*blockModel)(nil)
+
 // Calls issues a write over several lbas one lba per call (the handler
 // records one operation per lba either way), so that every lba's outcome
 // counts.
@@ -1261,7 +1825,7 @@ func (m *blockModel) Calls(o GenOp) []map[string]string {
 
 // Observe is v3_op_observe of one volume (it answers "observed", no outcome).
 func (m *blockModel) Observe(vol string) GenOp {
-	return GenOp{Action: "v3_op_observe", Volume: vol, Params: map[string]string{"volume": vol}}
+	return withRow(GenOp{Action: "v3_op_observe", Volume: vol, Params: map[string]string{"volume": vol}}, "observe.volume")
 }
 
 // Resolution (kb C6): an unknown write is resolved by reading its lbas, any
@@ -1272,7 +1836,8 @@ func (m *blockModel) Resolution(o GenOp) (*GenOp, []string) {
 	case "v3_op_read":
 		return nil, nil
 	case "v3_op_write":
-		return &GenOp{Action: "v3_op_read", Volume: o.Volume, Params: map[string]string{"volume": o.Volume, "lbas": o.Params["lbas"]}}, nil
+		r := withRow(GenOp{Action: "v3_op_read", Volume: o.Volume, Params: map[string]string{"volume": o.Volume, "lbas": o.Params["lbas"]}}, "forced.read_check")
+		return &r, nil
 	}
 	return nil, []string{o.Volume, o.Params["target_volume"]}
 }
@@ -1304,7 +1869,7 @@ func (m *blockModel) Healthy(wait string) GenOp {
 	if wait != "" {
 		p["wait_seconds"] = wait
 	}
-	return GenOp{Action: "v3_op_healthy", Params: p}
+	return withRow(GenOp{Action: "v3_op_healthy", Params: p}, "observe.healthy")
 }
 
 func (m *blockModel) ValidProcess(p string) bool { return ValidFaultProcess(p) }
@@ -1317,7 +1882,7 @@ func (m *blockModel) MasterOutage() (string, int, bool) {
 
 // Look is v3_op_healthy look=single: one look, no wait.
 func (m *blockModel) Look() GenOp {
-	return GenOp{Action: "v3_op_healthy", Params: map[string]string{"look": "single"}}
+	return withRow(GenOp{Action: "v3_op_healthy", Params: map[string]string{"look": "single"}}, "observe.healthy")
 }
 
 // cutLookSeconds bounds the look inside a cut's fence hold (CutLook): a
@@ -1332,7 +1897,7 @@ const cutLookSeconds = 10
 // continuity through the cut is observed (NH V2), and the cut-off
 // volumes asked of those hosts, so a second holder is observed (NH V3).
 func (m *blockModel) CutLook(host string) (GenOp, time.Duration) {
-	return GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, cutLookSeconds * time.Second
+	return withRow(GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, "observe.cut_look"), cutLookSeconds * time.Second
 }
 
 // OutageRestart is v3_op_restart of the master, ready within the outage bound.
@@ -1345,6 +1910,7 @@ func (m *blockModel) OutageRestart() GenOp {
 // its restart answered ok waits for a healthy record showing it serving,
 // any other answer takes the volume out (a third state is C6's).
 func (m *blockModel) FaultRan(action, process, outcome string) {
+	defer m.refill()
 	switch action {
 	case randomrun.FaultNetCut:
 		m.cutOpen = outcome != tr.OutcomeRefused // a refused cut cut nothing
@@ -1382,9 +1948,10 @@ func (m *blockModel) FaultRan(action, process, outcome string) {
 }
 
 // KillTarget resolves a scheduled holder kill "blockvolume:<i>" at kill
-// time: among the volumes that hold now (serving and not fenced, in pool
-// order) the (i mod n)-th, named by its place in the spec ("blockvolume:<k>",
-// the spec's volumes being the pool in order). None holding: ok false.
+// time: among the volumes that hold now (serving and not fenced, in the
+// model's order) the (i mod n)-th, named by its place in the spec
+// ("blockvolume:<k>", the spec's volumes being the pool, then the spares,
+// in order, as the model's: v3_gen_run checks it). None holding: ok false.
 // Another process name is its own target.
 func (m *blockModel) KillTarget(scheduled string) (string, bool) {
 	rest, isHolder := strings.CutPrefix(scheduled, "blockvolume:")
@@ -1410,7 +1977,7 @@ func (m *blockModel) OutageWrites(after int) []GenOp {
 	var out []GenOp
 	for _, n := range m.order {
 		if v := m.vols[n]; v.state == stServing && !v.killed && !m.probeTarget(v) {
-			out = append(out, op("v3_op_write", n, "lbas", strconv.Itoa(after%m.blocks), "round", fmt.Sprintf("o%d", after)))
+			out = append(out, withRow(op("v3_op_write", n, "lbas", strconv.Itoa(after%m.blocks), "round", fmt.Sprintf("o%d", after)), "fault.outage_write"))
 		}
 	}
 	return out
@@ -1424,6 +1991,33 @@ type GenConfig struct {
 	Blocks   int            // lbas 0..Blocks-1 are used for writes and reads
 	Negative float64        // share of operations that must be refused (default 0.1)
 	Weights  map[string]int // relative share of TIME per operation; default DefaultWeights
+
+	// Spares: fresh volume names, each used once, taken in order whenever a
+	// name leaves the run for good, so the names in play stay at the pool's
+	// size while a spare is left (refill). The cluster spec declares them up
+	// front, after the pool (a name the spec does not hold cannot be
+	// created): their number bounds the names the run can burn, which the
+	// run plan's port block bounds (v3_run_plan spares).
+	Spares []string
+	// PlanSeconds: the planned duration (randomrun.Config.PlanSeconds).
+	PlanSeconds int
+	// StoreFloorDiskGiB: the store's filesystem's free bytes below this
+	// many GiB in a capacity sample end the run "store capacity"
+	// (storeCapacity; 0: no floor; out of writable volumes ends it always).
+	StoreFloorDiskGiB float64
+	// StoreUnreadStop: that many store samples in a row not read end the
+	// run "store capacity unknown" (0: never).
+	StoreUnreadStop int
+	// StoreMaster and StoreDir: the run's store (its weed master's host:port
+	// and the store's directory), the only one whose samples stop it.
+	StoreMaster, StoreDir string
+	// WorkspaceMaxClockSkew: the master's --workspace-max-clock-skew (the
+	// scenario's workspace_max_clock_skew, a v3_gen_run param or var): a seen
+	// lease lapse counts only once this much has passed since its sighting
+	// (leaseSettle). 0: no margin. Read from the config, not from the
+	// run_header record: the generator reads past every record before its
+	// own gen_header, and run_header precedes it.
+	WorkspaceMaxClockSkew time.Duration
 
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -1452,7 +2046,11 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	if cfg.Blocks <= 0 {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
-	m := &blockModel{blocks: cfg.Blocks}
+	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop,
+		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, skewNs: cfg.WorkspaceMaxClockSkew.Nanoseconds()}
+	if math.IsNaN(cfg.StoreFloorDiskGiB) || math.IsInf(cfg.StoreFloorDiskGiB, 0) || cfg.StoreFloorDiskGiB < 0 {
+		return nil, fmt.Errorf("generator: store floor %v GiB is not a finite number of 0 or more", cfg.StoreFloorDiskGiB)
+	}
 	if cfg.NetCut != 0 {
 		if len(cfg.NetCutVolumes) == 0 {
 			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
@@ -1465,7 +2063,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 			m.cutVols[v] = true
 		}
 	}
-	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights,
+	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights, PlanSeconds: cfg.PlanSeconds,
 		Faults: cfg.Faults, FaultProcesses: cfg.FaultProcesses, RestartWithin: cfg.RestartWithin, MasterOutage: cfg.MasterOutage,
 		NetCut: cfg.NetCut, NetCutHost: cfg.NetCutHost,
 		InOp: cfg.InOp, StoreBound: cfg.StoreBound}, m)
@@ -1487,6 +2085,11 @@ const cutProbeIOSeconds = 10
 // device action's each list) and its attempts (a declared rerun's, with
 // their pauses). An action or a list it cannot bound states none.
 func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
+	if reconnectBoundWrite(o.Action, o.Params) {
+		// The static cut admission budget cannot know the run's reconnect
+		// window. The runner heals an open cut before issuing this write.
+		return 0, false
+	}
 	var a *declared.Action
 	for i := range blockActions.File.Actions {
 		if blockActions.File.Actions[i].Action == o.Action {
@@ -1510,7 +2113,19 @@ func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
 			n := time.Duration(a.Retry.MaxAttempts)
 			d = d*n + time.Duration(a.Retry.EverySeconds)*time.Second*(n-1)
 		}
+		if a != nil && a.Retry != nil && a.Retry.Replay != nil {
+			d += time.Duration(a.Retry.Replay.WithinSeconds) * time.Second
+		}
 		total += d
+	}
+	if o.Action == "v3_op_delete" || o.Action == "v3_op_snapshot_delete" {
+		// Budget one preflight read even if stepBound already budgets a
+		// pre-delete observation: that read can have an unusable listing.
+		observe, err := runnerDeadline("v3_op_observe", nil)
+		if err != nil || observe <= 0 {
+			return 0, false
+		}
+		total += observe
 	}
 	return total, total > 0
 }
@@ -1661,3 +2276,58 @@ func candidates(cs []randomrun.Candidate) []candidate {
 // choose from now (ordinary ones draw from the run's random stream).
 func (g *Generator) ordinary() []candidate  { return candidates(g.Candidates(false)) }
 func (g *Generator) negatives() []candidate { return candidates(g.Candidates(true)) }
+
+// storeCapacity learns from a capacity sample of this run's store: a
+// resource_sample of kind store naming the run's weed master and store
+// directory (StoreMaster, StoreDir; a run that names none, or a sample of
+// another store, stops nothing). The feed starts at the run's header, so a
+// sample an earlier run left is not this run's. Each value the sample read
+// is judged on its own: out of writable volumes (no writable volume and no
+// free volume slot, both read), or the filesystem's free bytes below the
+// floor (StoreFloorDiskGiB; df of the store's directory, read even when the
+// weed master was not), stops the run "store capacity" (StopReason), the
+// coverage noting the sample's numbers. A sample whose capacity values
+// (the free and writable volumes, the free bytes) were not all read leaves
+// the capacity unknown: StoreUnreadStop of them in a row stop the run
+// "store capacity unknown"; one that read them resets the count (a used
+// bytes not read is not a capacity unknown).
+func (m *blockModel) storeCapacity(r tr.HistoryRecord) {
+	if m.storeStop != "" || r.Result["kind"] != "store" || m.storeMaster == "" || m.storeDir == "" ||
+		r.Result["weed_master"] != m.storeMaster || r.Result["store_dir"] != m.storeDir {
+		return
+	}
+	n := func(k string) (float64, bool) { v, ok := r.Result[k].(float64); return v, ok }
+	free, okFree := n("free_volumes")
+	writable, okWritable := n("writable_volumes")
+	disk, okDisk := n("disk_free_bytes")
+	max, _ := n("max_volumes")
+	used, _ := n("used_bytes")
+	why := ""
+	switch {
+	case okFree && okWritable && writable == 0 && free == 0:
+		why = "out of writable volumes"
+	case okDisk && m.storeFloor > 0 && disk < m.storeFloor*(1<<30):
+		why = fmt.Sprintf("its filesystem below the floor of %g GiB", m.storeFloor)
+	}
+	if why != "" {
+		m.storeStop = "store capacity"
+		m.notes = append(m.notes, fmt.Sprintf("store capacity: %s (sample seq %d, sweep %v, %v): %v of %v volume slots free, %v writable volumes, %v bytes used, %v bytes free on its filesystem",
+			why, r.Seq, r.Result["tick"], r.Result["state"], r.Result["free_volumes"], max, r.Result["writable_volumes"], used, r.Result["disk_free_bytes"]))
+		return
+	}
+	if okFree && okWritable && okDisk {
+		m.storeUnread = 0
+		return
+	}
+	m.storeUnread++
+	if m.storeUnreadStop > 0 && m.storeUnread >= m.storeUnreadStop {
+		m.storeStop = "store capacity unknown"
+		m.notes = append(m.notes, fmt.Sprintf("store capacity unknown: %d store samples in a row without their capacity values, the last seq %d, sweep %v: %v",
+			m.storeUnread, r.Seq, r.Result["tick"], r.Result["absent"]))
+	}
+}
+
+// StopReason is the run's stop from the store's capacity (randomrun.Stopper).
+func (m *blockModel) StopReason() string { return m.storeStop }
+
+var _ randomrun.Stopper = (*blockModel)(nil)

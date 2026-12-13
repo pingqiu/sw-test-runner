@@ -103,13 +103,17 @@ type oracle struct {
 	inherited map[string]bool
 	wrote     map[string]bool
 	snapWrote map[string]bool
+	// pending: a deleted target's dependent on its source (source -> target
+	// -> snapshot), the product's until the release (RestoreTarget.OpRelease):
+	// its delete releases a source only while its roots name its chunks.
+	pending map[string]map[string]string
 }
 
 func newOracle() *oracle {
 	return &oracle{state: map[string]string{}, snaps: map[string]map[string]bool{},
 		targets: map[string]map[string]bool{}, target: map[string]string{}, fromSn: map[string]string{}, host: map[string]int{},
 		held: map[string]map[int]bool{}, content: map[string]map[string]bool{}, snapCont: map[string]map[string]bool{},
-		inherited: map[string]bool{}, wrote: map[string]bool{}, snapWrote: map[string]bool{}}
+		inherited: map[string]bool{}, wrote: map[string]bool{}, snapWrote: map[string]bool{}, pending: map[string]map[string]string{}}
 }
 
 func (o *oracle) init(v string) {
@@ -162,14 +166,25 @@ func (o *oracle) allowed(op GenOp) bool {
 	case "v3_op_snapshot":
 		return st == "serving" && len(o.snaps[v]) < MaxSnapshots
 	case "v3_op_snapshot_delete":
+		for _, sn := range o.pending[v] {
+			if sn == op.Params["name"] {
+				return false // a deleted target's dependent, until its release
+			}
+		}
 		return st == "serving" && o.snaps[v][op.Params["name"]] && !o.targets[v][op.Params["name"]]
 	case "v3_op_restore":
 		return st == "serving" && o.target[v] == "" && o.snaps[v][op.Params["snapshot"]] && o.state[op.Params["target_volume"]] == ""
 	case "v3_op_move":
-		return st == "serving" && o.target[v] == "" && len(o.targets[v]) == 0
+		return st == "serving" && o.target[v] == "" && len(o.targets[v]) == 0 && len(o.pending[v]) == 0
 	case "v3_op_delete":
-		// Never a serving volume: the product refuses it while the lease lives.
-		return (st == "created" || st == "stopped" || st == "reserved" || st == "moved") && len(o.targets[v]) == 0
+		// Never a serving volume: the product refuses it while the lease lives;
+		// never while a restore target depends on it, live or deleted and not
+		// yet released (snapshot_has_dependents).
+		return (st == "created" || st == "stopped" || st == "reserved" || st == "moved") && len(o.targets[v]) == 0 && len(o.pending[v]) == 0
+	case "v3_op_release":
+		// Forced after a target's delete: its source's dependent released.
+		t := op.Params["target_volume"]
+		return op.Forced == "release" && o.state[t] == "deleted" && o.target[t] == v && o.pending[v][t] != ""
 	}
 	return false
 }
@@ -270,9 +285,16 @@ func (o *oracle) apply(op GenOp) {
 		o.state[v], o.host[v] = "moved", 1-o.host[v]
 	case "v3_op_delete":
 		o.state[v] = "deleted"
-		if src := o.target[v]; src != "" {
-			delete(o.targets[src], o.fromSn[v]) // only this target's snapshot is freed
+		if src := o.target[v]; src != "" && o.targets[src][o.fromSn[v]] {
+			// Only this target's snapshot: its dependent stays until the release.
+			delete(o.targets[src], o.fromSn[v])
+			if o.pending[src] == nil {
+				o.pending[src] = map[string]string{}
+			}
+			o.pending[src][v] = o.fromSn[v]
 		}
+	case "v3_op_release":
+		delete(o.pending[v], op.Params["target_volume"])
 	}
 }
 
@@ -503,6 +525,14 @@ func TestGeneratorRefusesABadConfig(t *testing.T) {
 }
 
 // seq numbers a hand-built run.
+// released is the release owed after a target's delete: target released
+// from source's dependents (RestoreTarget.OpRelease), forced.
+func released(source, target string) GenOp {
+	o := op("v3_op_release", source, "target_volume", target)
+	o.Forced = "release"
+	return o
+}
+
 func seq(ops ...GenOp) []GenOp {
 	for i := range ops {
 		ops[i].No = i + 1
@@ -556,8 +586,10 @@ func TestGeneratorOracleRedControls(t *testing.T) {
 		"a source delete answered unknown does not reserve": {
 			// Not reserved, the volume would still be "stopped with a target"
 			// and the same negative proposed again.
-			red:   append(row3(), neg(op("v3_op_delete", "g1"), "delete a source whose snapshot has a restore target")),
-			green: append(row3(), op("v3_op_delete", "g2"), op("v3_op_delete", "g1")),
+			red: append(row3(), neg(op("v3_op_delete", "g1"), "delete a source whose snapshot has a restore target")),
+			// The target's delete, its release from the source (the
+			// dependent may outlive the delete), then the source's delete.
+			green: append(row3(), op("v3_op_delete", "g2"), released("g1", "g2"), op("v3_op_delete", "g1")),
 		},
 		"a reserved volume attached": {
 			red:   append(row3(), op("v3_op_attach", "g1", "host", "0")),
@@ -768,6 +800,12 @@ func TestGeneratorShadowFollowsTheDocumentedRefusals(t *testing.T) {
 	if !has(g.negatives(), "v3_op_restore", "g2", limRestoreTarget, "target_volume", "g3") {
 		t.Error("no negative restore from a restore target's snapshot")
 	}
+	// Refused (restore_source_not_own): nothing changed, the name stays free.
+	before := g.vols["g3"].state
+	g.Learn(neg(op("v3_op_restore", "g2", "snapshot", "g2-s1", "target_volume", "g3"), limRestoreTarget), tr.OutcomeRefused)
+	if g.vols["g3"].state != before || before == stBound {
+		t.Errorf("a refused restore from a target's snapshot bound the name: %q (was %q)", g.vols["g3"].state, before)
+	}
 	drive(g, neg(op("v3_op_restore", "g2", "snapshot", "g2-s1", "target_volume", "g3"), limRestoreTarget))
 	if g.vols["g3"].state != stBound || g.vols["g2"].state != stServing || has(g.ordinary(), "v3_op_create", "g3", "") {
 		t.Errorf("a restore from a target's snapshot answered unknown: target %q (want bound), source %q (want serving)",
@@ -802,8 +840,16 @@ func TestGeneratorShadowFollowsTheDocumentedRefusals(t *testing.T) {
 		t.Error("no negative release of the live target")
 	}
 	drive(g, op("v3_op_delete", "g2"))
+	if has(g.ordinary(), "v3_op_delete", "g1", "") {
+		t.Error("a reserved volume deleted again before its deleted target's release")
+	}
+	due := g.m.Due()
+	if len(due) == 0 || due[0].Action != "v3_op_release" || due[0].Volume != "g1" || due[0].Params["target_volume"] != "g2" || due[0].Forced != "release" {
+		t.Fatalf("after the target's delete the release is not owed: %v", due)
+	}
+	drive(g, due[0])
 	if !has(g.ordinary(), "v3_op_delete", "g1", "") {
-		t.Error("a reserved volume is not deleted again once its target is gone")
+		t.Error("a reserved volume is not deleted again once its target is gone and released")
 	}
 
 	// No attach negatives: the typed attach cannot answer refused.
@@ -822,8 +868,14 @@ func TestGeneratorShadowFollowsTheDocumentedRefusals(t *testing.T) {
 	if has(g.ordinary(), "v3_op_attach", "g1", "") {
 		t.Error("moved back: an attach proposed on the earlier root")
 	}
+	// Its delete waits for the lease the move issued to lapse
+	// (TestMovedVolumeDeleteWaitsForTheLeaseLapse).
+	if has(g.ordinary(), "v3_op_delete", "g1", "") {
+		t.Error("a moved volume is deleted before its lease is seen expired")
+	}
+	g.m.Observed(leaseRec("g1", "expired"))
 	if !has(g.ordinary(), "v3_op_delete", "g1", "") {
-		t.Error("a moved volume is not deleted")
+		t.Error("a moved volume with its lease seen expired is not deleted")
 	}
 	for _, c := range append(g.negatives(), g.ordinary()...) {
 		if c.op.Action == "v3_op_attach" {
@@ -1325,12 +1377,12 @@ func horizonGaps(ops []GenOp) []string {
 	var bad []string
 	for _, o := range ops {
 		switch {
-		case o.Action == "v3_op_stop" && o.Negative == "" && answer(o) == "ok":
+		case (o.Action == "v3_op_stop" || o.Action == "v3_op_move") && o.Negative == "" && answer(o) == "ok":
 			stoppedUnseen[o.Volume] = true
 		case o.Action == "v3_op_observe":
 			delete(stoppedUnseen, o.Volume)
 		case o.Action == "v3_op_delete" && (o.Negative == "" || o.Negative == "delete a source whose snapshot has a restore target") && stoppedUnseen[o.Volume]:
-			bad = append(bad, fmt.Sprintf("op %d delete %s (%q) with no observation since its stop", o.No, o.Volume, o.Negative))
+			bad = append(bad, fmt.Sprintf("op %d delete %s (%q) with no observation since its stop or move", o.No, o.Volume, o.Negative))
 		}
 	}
 	return bad
@@ -1371,6 +1423,9 @@ func TestCoverageTailDeletesObservesAndProbesADeletedName(t *testing.T) {
 	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(5), Blocks: 8})
 	drive(g, op("v3_op_create", "g1"), op("v3_op_create", "g2"), op("v3_op_attach", "g2", "host", "0"), op("v3_op_stop", "g2"),
 		op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"))
+	// The run answered no restore: the tail's coverage steps (tailCover,
+	// TestTailCoversRestoreStopAndDelete) are not this test's subject.
+	g.m.coverRestored = true
 	var got []string
 	for {
 		o, ok := g.Tail()
@@ -1393,6 +1448,7 @@ func TestCoverageTailDeletesObservesAndProbesADeletedName(t *testing.T) {
 	// not deleted; nothing deleted, no create probe.
 	g, _ = NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(2), Blocks: 8})
 	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_stop", "g1"))
+	g.m.coverRestored = true
 	got = nil
 	for {
 		o, ok := g.Tail()
@@ -1405,7 +1461,10 @@ func TestCoverageTailDeletesObservesAndProbesADeletedName(t *testing.T) {
 			g.m.Observed(leaseRec(o.Volume, "revoking"))
 		}
 	}
-	if !slices.Equal(got, []string{"v3_op_observe g1"}) {
+	// The tail observes the stopped volume until its lease lapse counts, at
+	// most tailLeaseLooks + 1 times; the lease stays live here, so it deletes
+	// nothing and probes no create.
+	if len(got) != tailLeaseLooks+1 || slices.ContainsFunc(got, func(s string) bool { return s != "v3_op_observe g1" }) {
 		t.Fatalf("tail with the lease live: %q", got)
 	}
 	// Coverage names the ordinary actions that never ran.
@@ -1801,14 +1860,38 @@ func TestGeneratedPlansNeverDeclareNotOK(t *testing.T) {
 	g.Next()
 }
 
+// expect recovering is the probe series' only: a model that proposes it is
+// refused at the proposal like expect not_ok (red control).
+func TestGeneratedPlansNeverDeclareRecovering(t *testing.T) {
+	m := &notOKModel{blockModel: &blockModel{blocks: 8}, expect: randomrun.ProbeSeriesOnlyExpect}
+	g, err := randomrun.New(randomrun.Config{Seed: 1, Ops: 10, Pool: pool(2)}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), `expect "recovering"`) || !strings.Contains(fmt.Sprint(r), "never a generated plan's") {
+			t.Fatalf("a model proposing expect recovering was not refused: %v", r)
+		}
+	}()
+	g.Next()
+}
+
 // notOKModel is the block model with expect not_ok added to every
 // ordinary operation it proposes (a broken model, for the red control).
-type notOKModel struct{ *blockModel }
+// (expect: another refused value, for the recovering control).
+type notOKModel struct {
+	*blockModel
+	expect string
+}
 
 func (m *notOKModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	ops := m.blockModel.Ordinary(r, next)
+	e := m.expect
+	if e == "" {
+		e = randomrun.ScenarioOnlyExpect
+	}
 	for i := range ops {
-		ops[i].Params["expect"] = randomrun.ScenarioOnlyExpect
+		ops[i].Params["expect"] = e
 	}
 	return ops
 }

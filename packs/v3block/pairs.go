@@ -168,8 +168,11 @@ type pairWin struct {
 }
 
 // probeLeaseLooks bounds the tail's lease observations for one release
-// probe; past it the probe is dropped and its direction stays owed.
-const probeLeaseLooks = 20
+// probe; past it the probe is dropped and its direction stays owed. The tail
+// delete's bound: a source the probe itself just stopped may take the TTL
+// plus the skew margin (up to 50 s) before its lapse counts, past 20 looks
+// at about 2 s a look.
+const probeLeaseLooks = tailLeaseLooks
 
 // probeLeaseLook is the tail's observation of a release probe's source
 // whose lease is not yet seen expired (the reserve probe waits for it).
@@ -192,9 +195,7 @@ func (m *blockModel) probeLeaseLook() (GenOp, bool) {
 			return GenOp{}, false
 		}
 		w.looks++
-		o := m.Observe(v.name)
-		o.Forced = "lease"
-		return o, true
+		return forced(m.Observe(v.name), "lease"), true
 	}
 	return GenOp{}, false
 }
@@ -466,16 +467,14 @@ func (m *blockModel) setAside(c *c3Pair, src, tgt *genVol) bool {
 		return true
 	}
 	ops := m.readsOf(src, sortedLBAs(src.dirty), "probe")
-	stop := op("v3_op_stop", src.name)
-	stop.Forced = "probe"
-	ops = append(ops, stop)
+	ops = append(ops, forced(op("v3_op_stop", src.name), "probe"))
 	if c.probe == 2 {
-		del := op("v3_op_delete", src.name, "retry_horizon", "true", "expect", "refused")
-		del.Negative, del.Forced = limDeleteSource, "probe"
+		del := forced(op("v3_op_delete", src.name, "retry_horizon", "true"), "probe")
+		del.Negative = limDeleteSource
 		ops = append(ops, del)
 	}
-	rel := op("v3_op_release", src.name, "target_volume", tgt.name, "expect", "refused")
-	rel.Negative, rel.Forced = limReleaseLive, "probe"
+	rel := forced(op("v3_op_release", src.name, "target_volume", tgt.name), "probe")
+	rel.Negative = limReleaseLive
 	ops = append(ops, rel)
 	m.wins = append(m.wins, &pairWin{key: pairKey(src, tgt), dir: 1, ops: ops, probe: true})
 	c.tries[1]++

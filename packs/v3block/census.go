@@ -233,7 +233,7 @@ func netCutNeedsCensus(s *tr.Scenario) []error {
 func censusUngated(ph tr.Phase, act tr.Action) string {
 	switch {
 	case act.When != nil:
-		return fmt.Sprintf("carries when (%s = %q): the engine may skip it", act.When.Var, act.When.Equals)
+		return fmt.Sprintf("carries when (%s): the engine may skip it", act.When.String())
 	case act.IgnoreError:
 		return "carries ignore_error: its failure would not stop the run"
 	case ph.Parallel:

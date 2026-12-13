@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -66,13 +67,15 @@ var digits = regexp.MustCompile(`^[0-9]+$`)
 
 // faultProc is one daemon the runner may fault.
 type faultProc struct {
-	Name      string   `json:"name"`
-	PID       string   `json:"pid,omitempty"`
-	Start     string   `json:"start,omitempty"`
-	KilledPID string   `json:"killed_pid,omitempty"` // the pid the runner killed, while it is still the recorded one
-	Argv      []string `json:"argv,omitempty"`       // that process's command line, read before the kill
-	Build     string   `json:"build,omitempty"`      // the build it runs: product.sha of the build directory its executable matched
-	vol       *opVolume
+	Name       string   `json:"name"`
+	PID        string   `json:"pid,omitempty"`
+	Start      string   `json:"start,omitempty"`
+	KilledPID  string   `json:"killed_pid,omitempty"` // the pid the runner killed, while it is still the recorded one
+	Argv       []string `json:"argv,omitempty"`       // that process's command line, read before the kill
+	KillSeq    uint64   `json:"kill_seq,omitempty"`
+	KillMonoNs int64    `json:"kill_mono_ns,omitempty"`
+	Build      string   `json:"build,omitempty"` // the build it runs: product.sha of the build directory its executable matched
+	vol        *opVolume
 }
 
 // ledgerEntry is one line of the ownership script's ledger.
@@ -211,7 +214,16 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		check = checkDir[0]
 		args["check_bin_dir"] = check
 	}
-	out, err := recordBounded(ctx, actx, e, "restart", "", args, func(ctx context.Context) (string, map[string]any) {
+	out, err := recordBounded(ctx, actx, e, "restart", "", args, func(ctx context.Context) (outcome string, result map[string]any) {
+		var witness masterAnswer
+		if p != nil {
+			killSeq, killMonoNs := p.KillSeq, p.KillMonoNs
+			defer func() {
+				if err := recordMasterOutage(ctx, actx.History, killSeq, killMonoNs, witness, outcome, result); err != nil {
+					outcome, result = tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
+				}
+			}()
+		}
 		switch {
 		case why != "":
 			return tr.OutcomeRefused, map[string]any{"detail": why}
@@ -228,7 +240,9 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		case procUnreadable:
 			return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 		}
-		return e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, check)
+		return e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, func(answer masterAnswer) {
+			witness = answer
+		}, check)
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)
@@ -249,7 +263,7 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 // carries every goroutine's stack (the log stays in the run's bundle). A
 // stall file makes the restart unknown, the stall named and recorded as an
 // observation (verb stall), whatever spawn answered.
-func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, checkDir ...string) (string, map[string]any) {
+func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, onAnswer func(masterAnswer), checkDir ...string) (string, map[string]any) {
 	if e.ownScript == "" || e.work == "" || e.owner == "" {
 		return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
 	}
@@ -295,6 +309,7 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	started, found := latest(after, func(s string) bool { return s == name })
 	if found {
 		p.PID, p.Start, p.KilledPID, p.Argv = started.pid, started.start, "", nil
+		p.KillSeq, p.KillMonoNs = 0, 0
 		p.save(actx)
 		res["pid"], res["pid_start"] = started.pid, started.start
 	}
@@ -351,24 +366,15 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 		p.save(actx)
 	}
 	vol := firstOf(strings.Fields(actx.Vars[specOrderVar]))
-	end := time.Now().Add(bound)
-	for {
-		if !alive(ctx, node, p.PID, p.Start) {
-			res["detail"] = "the restarted blockmaster is not running"
-			return tr.OutcomeUnknown, res
-		}
-		if masterAnswers(ctx, node, e, vol) {
-			return tr.OutcomeOK, res
-		}
-		if time.Now().After(end) {
-			res["detail"] = fmt.Sprintf("the master does not answer within %s", bound)
-			return tr.OutcomeUnknown, res
-		}
-		if !pause(ctx, 500*time.Millisecond) {
-			res["detail"] = "the master does not answer by the runner deadline"
-			return tr.OutcomeUnknown, res
-		}
+	answer, why := waitMasterServing(ctx, node, e, p, vol, bound, actx.History.Now)
+	if why != "" {
+		res["detail"], res["code"] = why, "master_answering_unconfirmed"
+		return tr.OutcomeUnknown, res
 	}
+	if onAnswer != nil {
+		onAnswer(answer)
+	}
+	return tr.OutcomeOK, res
 }
 
 // stallSeen reads WORK/log/NAME.PID.stall, the stall spawn's watch wrote:
@@ -489,10 +495,18 @@ func firstOf(s []string) string {
 // makes) with an answer naming vol, ok or refused. No answer, or one that
 // does not confirm the request, is not an answer.
 func masterAnswers(ctx context.Context, node runner, e opEnv, vol string) bool {
+	return masterResolveAnswers(ctx, node, e, vol, 0)
+}
+
+func masterResolveAnswers(ctx context.Context, node runner, e opEnv, vol string, timeout time.Duration) bool {
 	if vol == "" {
 		return false
 	}
-	stdout, _, code, err := node.Run(ctx, e.cliEnv()+fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(e.v3ctl()), shellQuote(e.master), shellQuote(vol)))
+	command := e.cliEnv() + fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(e.v3ctl()), shellQuote(e.master), shellQuote(vol))
+	if timeout > 0 {
+		command += " --timeout " + shellQuote(timeout.String())
+	}
+	stdout, _, code, err := node.Run(ctx, command)
 	if err != nil {
 		return false
 	}
@@ -524,7 +538,7 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			return nil, nil, false, err
 		}
 		if v.Extra["intent"] == intentUnsettled {
-			state, ev, why := e.settle(ctx, node, v)
+			state, ev, why := e.settle(ctx, actx, node, v)
 			if state == "" {
 				// Neither consistent state: pending until the recovery
 				// deadline, the third state after it.
@@ -557,18 +571,18 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			if label := hostLabel(actx, v); label != "" {
 				// The status read bracketed by its listener's owner (servingLook).
 				from := actx.History.Now()
-				st, ok, after, res := servingLook(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
+				st, ok, after, res := servingLook(ctx, hostNode(actx, node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
 				if !ok || !st.serving(n) {
 					notServing = append(notServing, n)
 				}
 				live = after
 				looks = append(looks, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from, Result: res})
-			} else if st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
+			} else if st, ok := readStatus(ctx, hostNode(actx, node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
 				notServing = append(notServing, n)
 			}
 		case intentNotHeld:
 			for _, h := range v.Hosts {
-				if st, ok := readStatus(ctx, hostNode(node, h), h.Status, n); ok && st.serving(n) {
+				if st, ok := readStatus(ctx, hostNode(actx, node, h), h.Status, n); ok && st.serving(n) {
 					servedNotHeld = append(servedNotHeld, n)
 					break
 				}
@@ -576,7 +590,7 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 		}
 		if v.PID != "" {
 			if live == nil {
-				live = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
+				live = liveHolder(ctx, hostNode(actx, node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
 			}
 			holders[n] = live
 		}
@@ -761,7 +775,7 @@ func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut strin
 	}
 	look := func(v *opVolume, h vsHost, label string) error {
 		from := actx.History.Now()
-		_, _, _, res := servingLook(ctx, hostNode(node, h), h.Status, v.Name, label)
+		_, _, _, res := servingLook(ctx, hostNode(actx, node, h), h.Status, v.Name, label)
 		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: v.Name, FromNs: from, Result: res})
 	}
 	for _, v := range vols {
@@ -941,25 +955,30 @@ func setLaunch(v *opVolume, argv []string, logPath string) {
 // readExit reads a holder's exit file: its wait status and how long ago it
 // exited, by the host's clock. why is set when there is no status (yet).
 func readExit(ctx context.Context, node runner, file string) (status int, ago time.Duration, why string) {
+	status, ago, _, why = readExitStatus(ctx, node, file)
+	return
+}
+
+func readExitStatus(ctx context.Context, node runner, file string) (status int, ago time.Duration, wall int64, why string) {
 	stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf(`if [ -e %[1]s ]; then cat %[1]s || exit 3; else echo none; fi; date +%%s%%N`, shellQuote(file)))
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	if err != nil || code != 0 || len(lines) != 2 {
-		return 0, 0, fmt.Sprintf("exit file unreadable (exit %d): %s", code, firstLine(stderr))
+		return 0, 0, 0, fmt.Sprintf("exit file unreadable (exit %d): %s", code, firstLine(stderr))
 	}
 	if lines[0] == "none" {
-		return 0, 0, "no exit status written"
+		return 0, 0, 0, "no exit status written"
 	}
 	f := strings.Fields(lines[0])
 	now, err1 := strconv.ParseInt(strings.TrimSpace(lines[1]), 10, 64)
 	if len(f) != 2 || err1 != nil {
-		return 0, 0, "exit file malformed: " + firstLine(lines[0])
+		return 0, 0, 0, "exit file malformed: " + firstLine(lines[0])
 	}
 	s, err2 := strconv.Atoi(f[0])
 	at, err3 := strconv.ParseInt(f[1], 10, 64)
-	if err2 != nil || err3 != nil {
-		return 0, 0, "exit file malformed: " + firstLine(lines[0])
+	if err2 != nil || err3 != nil || at <= 0 || now < at {
+		return 0, 0, 0, "exit file malformed: " + firstLine(lines[0])
 	}
-	return s, time.Duration(now - at), ""
+	return s, time.Duration(now - at), at, ""
 }
 
 // A volume's intended state has three values, set by the answer of the last
@@ -1083,13 +1102,16 @@ func wsLeaseState(out string) (lease, ack string) {
 // not take effect): HELD; the holder is gone and the master's workspace
 // shows the lease revoked, acknowledged or lapsed: NOT HELD. Anything else
 // is the third state, and why says which.
-func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state string, evidence map[string]any, why string) {
+func (e opEnv) settle(ctx context.Context, actx *tr.ActionContext, node runner, v *opVolume) (state string, evidence map[string]any, why string) {
 	h := v.Hosts[v.Cur]
+	// The holder's pid and its status are read on its host (one node); the
+	// workspace show below is the master's and stays on node.
+	hn := hostNode(actx, node, h)
 	if v.PID != "" {
-		switch procState(ctx, node, v.PID, v.PIDStart) {
+		switch procState(ctx, hn, v.PID, v.PIDStart) {
 		case procRunning:
-			st, ok := readStatus(ctx, hostNode(node, h), h.Status, v.Name)
-			live := liveHolder(ctx, hostNode(node, h), h.Status)
+			st, ok := readStatus(ctx, hn, h.Status, v.Name)
+			live := liveHolder(ctx, hn, h.Status)
 			if ok && st.serving(v.Name) && fmt.Sprint(live["pid"]) == v.PID && live["start"] == v.PIDStart {
 				return intentHeld, map[string]any{"pid": v.PID, "start": v.PIDStart, "epoch": st.Epoch, "serving": true}, ""
 			}
@@ -1115,57 +1137,234 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 
 // supervise is the unit: every held volume whose holder (not one the runner
 // killed) exited by itself with a restartable status is launched again with
-// its recorded command line, RestartSec after the exit. Each relaunch is an
-// observe record "unit_restart". A holder whose status is not written yet is
-// looked at again at the next step.
+// its recorded command line, RestartSec after the exit. As the unit does,
+// each due holder is relaunched at its own exit + RestartSec, concurrently
+// with the others: a serial relaunch would make the last of N holders that
+// exited together late by N launch times, and that lateness would be the
+// runner's, not the product's. Each relaunch is an observe record
+// "unit_restart" carrying, on the history's clock (ns), exit_ts (the exit:
+// the look's time minus the exit's age on the host's clock, an upper-bound
+// estimate from one remote age sample, not an exact event time across the
+// two clocks). A separate exit bound uses the last verified live
+// non-zombie observation and the later gone observation of the same
+// PID/start pair; with no live observation, it is explicitly unbounded.
+// due_ts is exit_ts + RestartSec and launch_ts is when the launch
+// command was dispatched: after its session permit and the launch's
+// preparation, so a delay there is the runner's and shows as launch_ts -
+// due_ts. The optional product reason is read from its last-exit file,
+// bound to the old incarnation, before the relaunch. Every volume of the
+// spec is read before any holder is relaunched: a bad volume state stops the
+// step with no launch made, never with a launch left unrecorded. The records
+// are written in spec order once every launch returned. A holder whose
+// status is not written yet is looked at again at the next step.
 func (e opEnv) supervise(ctx context.Context, actx *tr.ActionContext, node runner) error {
+	if opParamVars(actx, "holder_unit") != "" {
+		// The units are read on the step's node; with holders on slot
+		// nodes they would be another host's.
+		for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
+			if v, err := loadVolume(actx, n); err == nil {
+				for _, h := range v.Hosts {
+					if h.Node != "" {
+						return fmt.Errorf("holder units are not read with slot_nodes (volume %s host %s is on node %s)", v.Name, h.Server, h.Node)
+					}
+				}
+			}
+		}
+		// The holders are units: systemd starts them again; the runner reads it (units.go).
+		_, err := e.readUnits(ctx, actx, node)
+		return err
+	}
 	pol, err := loadUnitPolicy(ctx, actx, node, e)
 	if err != nil {
 		return err
 	}
+	lim := newSessionLimit(node, superviseSessions)
+	// A holder's exit, its identity and its relaunch are read and run on the
+	// node it is on: its slot's node (each with its own session limit),
+	// else the step's.
+	slotLims := map[string]runner{}
+	limOf := func(h vsHost) runner {
+		if h.Node == "" {
+			return lim
+		}
+		if l, ok := slotLims[h.Node]; ok {
+			return l
+		}
+		l := newSessionLimit(slotRunner(actx, node, h), superviseSessions)
+		slotLims[h.Node] = l
+		return l
+	}
+	var build recordedProductBuild
+	var holderSHA string
+	// The unit commit identifies the old holder only for a single-build run.
+	// In an upgrade it identifies the relaunch binary, so its registry cannot
+	// certify the exited holder.
+	if opParamVars(actx, "builds") == "" && json.Unmarshal([]byte(actx.Vars[productBuildState]), &build) == nil &&
+		build.Commit == pol.Commit && build.GoEnv == pinnedProductGoEnv && executableSHA256.MatchString(build.SHA256[unitHolderBinary]) {
+		holderSHA = build.SHA256[unitHolderBinary]
+	}
+	registry := sync.OnceValue(func() map[string]int {
+		return readHolderExitRegistry(ctx, lim, actx.Vars["product_src"], pol.Commit)
+	})
+	type relaunch struct {
+		v                     *opVolume
+		status                int
+		ago                   time.Duration
+		argv                  []string
+		exitTS, dueTS         int64
+		exitWall, goneBy      int64
+		goneBoot              string
+		witness               *holderExitWitness
+		lastExit              map[string]any
+		launchTS              int64
+		oldPID, oldStart, out string
+		res                   map[string]any
+		launched              bool
+	}
+	var vols []*opVolume
 	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
 		v, err := loadVolume(actx, n)
 		if err != nil {
 			return err
 		}
+		vols = append(vols, v)
+	}
+	var due []*relaunch
+	var wg sync.WaitGroup
+	for _, v := range vols {
 		if !held(v) || v.PID == "" || v.Extra["exit_file"] == "" || v.Extra["killed_pid"] == v.PID {
-			continue
-		}
-		if procState(ctx, node, v.PID, v.PIDStart) != procGone {
-			continue
-		}
-		status, ago, why := readExit(ctx, node, v.Extra["exit_file"])
-		if why != "" || !pol.restartable(status) {
 			continue
 		}
 		var argv []string
 		if json.Unmarshal([]byte(v.Extra["launch_argv"]), &argv) != nil || len(argv) == 0 {
 			continue
 		}
-		if wait := pol.restartSec() - ago; wait > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
-			}
+		vlim := limOf(v.Hosts[v.Cur])
+		state, goneBoot := observeHolderExitIdentity(ctx, vlim, v, argv, actx.History.Now)
+		goneBy := actx.History.Now()
+		if state == procRunning {
+			saveVolume(actx, v)
 		}
-		oldPID, oldStart := v.PID, v.PIDStart
-		out, res := e.launchHolder(ctx, node, v, v.Hosts[v.Cur], argv, 0, true)
+		if state != procGone {
+			continue
+		}
+		status, ago, exitWall, why := readExitStatus(ctx, vlim, v.Extra["exit_file"])
+		// This estimate comes from the wrapper's post-wait clock sample.
+		// It schedules the relaunch but cannot prove when the holder died.
+		now := actx.History.Now()
+		if why != "" || !pol.restartable(status) {
+			continue
+		}
+		r := &relaunch{v: v, status: status, ago: ago, argv: argv, exitTS: now - ago.Nanoseconds(),
+			exitWall: exitWall, goneBy: goneBy, goneBoot: goneBoot, witness: v.ExitWitness, oldPID: v.PID, oldStart: v.PIDStart}
+		r.dueTS = r.exitTS + pol.restartSec().Nanoseconds()
+		due = append(due, r)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.lastExit = readIncarnationLastExit(ctx, vlim, r.v, r.argv, r.status, r.exitWall, r.goneBoot, holderSHA, registry)
+			if wait := time.Duration(r.dueTS - actx.History.Now()); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
+			stamp := func() { r.launchTS = actx.History.Now() }
+			r.out, r.res = e.launchHolder(ctx, vlim, r.v, r.v.Hosts[r.v.Cur], r.argv, 0, true, stamp)
+			r.launched = true
+		}()
+	}
+	wg.Wait()
+	for _, x := range due {
+		if !x.launched {
+			continue
+		}
+		v := x.v
 		saveVolume(actx, v)
-		r := map[string]any{"volume": n, "exit_status": status, "exited_ms_before": ago.Milliseconds(), "restart_sec": pol.RestartSec,
-			"old_pid": oldPID, "old_start": oldStart, "launch": out}
-		if v.PID != oldPID {
+		r := map[string]any{"volume": v.Name, "exit_status": x.status, "exited_ms_before": x.ago.Milliseconds(), "restart_sec": pol.RestartSec,
+			"old_pid": x.oldPID, "old_start": x.oldStart, "launch": x.out, "exit_ts": x.exitTS, "due_ts": x.dueTS, "launch_ts": x.launchTS}
+		if v.PID != x.oldPID {
 			r["new_pid"], r["new_start"] = v.PID, v.PIDStart
 		}
-		if d, ok := res["detail"]; ok {
+		if d, ok := x.res["detail"]; ok {
 			r["detail"] = d
+		}
+		r["exit_time_bounded"] = false
+		if w := x.witness; w != nil && x.goneBoot != "" && w.Boot == x.goneBoot &&
+			w.PID == x.oldPID && w.PIDStart == x.oldStart && w.LiveFrom <= x.goneBy {
+			r["exit_time_bounded"] = true
+			r["exit_ts_lower_ns"], r["exit_ts_upper_ns"] = w.LiveFrom, x.goneBy
+		}
+		for k, value := range x.lastExit {
+			r[k] = value
 		}
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "unit_restart", Result: r}); err != nil {
 			return err
 		}
-		actx.Log("  unit_restart(%s): exit %d, pid %s -> %s (%s)", n, status, oldPID, v.PID, out)
+		actx.Log("  unit_restart(%s): exit %d, pid %s -> %s (%s), launched %.3f s after due", v.Name, x.status, x.oldPID, v.PID, x.out,
+			float64(x.launchTS-x.dueTS)/1e9)
 	}
-	return nil
+	return ctx.Err()
+}
+
+// superviseSessions bounds the remote commands the concurrent relaunches
+// run at once over the node's one connection: sshd allows 10 sessions per
+// connection by default (MaxSessions), and the run's other work shares it.
+const superviseSessions = 6
+
+// sessionLimit is a runner that runs at most cap commands at once.
+type sessionLimit struct {
+	inner runner
+	sem   chan struct{}
+}
+
+func newSessionLimit(inner runner, n int) sessionLimit {
+	return sessionLimit{inner: inner, sem: make(chan struct{}, n)}
+}
+
+func (s sessionLimit) acquire(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s sessionLimit) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if err := s.acquire(ctx); err != nil {
+		return "", "", -1, err
+	}
+	defer func() { <-s.sem }()
+	dispatching(ctx)
+	return s.inner.Run(ctx, cmd)
+}
+
+func (s sessionLimit) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	if err := s.acquire(ctx); err != nil {
+		return "", "", -1, err
+	}
+	defer func() { <-s.sem }()
+	dispatching(ctx)
+	return s.inner.RunRoot(ctx, cmd)
+}
+
+// dispatchKey carries, for one command, the function a runner that holds a
+// command back (sessionLimit) calls when it lets the command go: the caller's
+// own stamp before the call is then moved past the wait.
+type dispatchKey struct{}
+
+// atDispatch is ctx carrying f for the command run with it.
+func atDispatch(ctx context.Context, f func()) context.Context {
+	return context.WithValue(ctx, dispatchKey{}, f)
+}
+
+// dispatching calls the function ctx carries, if any.
+func dispatching(ctx context.Context) {
+	if f, ok := ctx.Value(dispatchKey{}).(func()); ok {
+		f()
+	}
 }
 
 // v3OpRestart starts a killed daemon again (product/actions.json lists it
@@ -1177,7 +1376,7 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		if act.Action == "" {
 			act.Action = "v3_op_restart"
 		}
-		return blockActions.Handler("v3_op_restart_holder")(ctx, actx, act)
+		return onSlotNode("v3_op_restart_holder", blockActions.Handler("v3_op_restart_holder"))(ctx, actx, act)
 	}
 	node, e, err := opConfig(actx, act, "v3_op_restart")
 	if err != nil {
@@ -1197,7 +1396,49 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 // with no status recorded; refused when nothing was sent (not running, or
 // another process holds the pid). It is recorded as the kill it is (verb
 // kill, Env.Kill, args signal TERM): to every checker the master is down.
+//
+// restart "true" (the master restart at scale) starts the stopped master
+// again in the same step, right after the stop answered: v3_op_restart of
+// the blockmaster (its own operation, verb restart, with ready_seconds
+// restart_ready_seconds and stall_seconds restart_stall_seconds), so a
+// parallel phase can hold the stop and the restart in one of its steps (the
+// engine gives each step its own copy of the run's vars: a restart in
+// another step would not see the stop). The step answers the stop's
+// outcome as value and the restart's as restart; a stop that was refused
+// (nothing sent) starts nothing (restart "not run").
 func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	restart := false
+	switch optionalParam(act, "restart") {
+	case "", "false":
+	case "true":
+		restart = true
+	default:
+		return nil, fmt.Errorf("v3_op_stop_master: restart %q is not true or false", optionalParam(act, "restart"))
+	}
+	out, err := stopMaster(ctx, actx, act)
+	if err != nil || !restart {
+		return out, err
+	}
+	if out["value"] == tr.OutcomeRefused {
+		out["restart"] = "not run"
+		return out, nil
+	}
+	params := map[string]string{"process": "blockmaster"}
+	for k, to := range map[string]string{"restart_ready_seconds": "ready_seconds", "restart_stall_seconds": "stall_seconds"} {
+		if v := optionalParam(act, k); v != "" {
+			params[to] = v
+		}
+	}
+	r, err := v3OpRestart(ctx, actx, tr.Action{Action: "v3_op_restart", Node: act.Node, Params: params})
+	if err != nil {
+		return nil, err
+	}
+	out["restart"] = r["value"]
+	return out, nil
+}
+
+// stopMaster is the graceful stop itself.
+func stopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, e, err := opConfig(actx, act, "v3_op_stop_master")
 	if err != nil {
 		return nil, err
@@ -1244,6 +1485,7 @@ func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 			return tr.OutcomeUnknown, res
 		}
 		p.KilledPID, p.Argv = p.PID, argv
+		p.markMasterKill(ctx)
 		p.save(actx)
 		if why := waitGone(ctx, node, p.PID, p.Start, bound); why != "" {
 			res["detail"] = why

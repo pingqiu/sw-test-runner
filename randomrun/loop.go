@@ -152,8 +152,8 @@ func (l Loop) Check(known func(string) bool) error {
 			if k == "" {
 				return fmt.Errorf("%s: an empty param name", where)
 			}
-			if k == "expect" && v == ScenarioOnlyExpect {
-				return fmt.Errorf("%s: expect %q is a written scenario step's only, never a loop's", where, ScenarioOnlyExpect)
+			if why := refusedExpect(v); k == "expect" && why != "" {
+				return fmt.Errorf("%s: expect %q is %s, never a loop's", where, v, why)
 			}
 			rest := templateField.ReplaceAllString(v, "")
 			if strings.ContainsAny(rest, "{}") {

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -38,13 +39,17 @@ type eqRule struct {
 // eqNode answers a command by the first rule whose substring it holds, each
 // rule's answers in turn (the last repeats); no rule is exit 127.
 type eqNode struct {
-	rules []eqRule
-	n     []int
-	calls []string
+	rules        []eqRule
+	n            []int
+	calls        []string
+	afterCommand func(context.Context, string)
 }
 
-func (f *eqNode) Run(_ context.Context, cmd string) (string, string, int, error) {
+func (f *eqNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
 	f.calls = append(f.calls, cmd)
+	if f.afterCommand != nil {
+		defer f.afterCommand(ctx, cmd)
+	}
 	for i, r := range f.rules {
 		if strings.Contains(cmd, r.match) {
 			a := r.answers[min(f.n[i], len(r.answers)-1)]
@@ -60,12 +65,13 @@ func (f *eqNode) RunRoot(ctx context.Context, cmd string) (string, string, int, 
 }
 
 type eqCase struct {
-	name      string
-	params    map[string]string
-	vars      map[string]string // set (or, with "", removed) over the base vars
-	rules     []eqRule
-	vols      []*opVolume
-	noHistory bool
+	name         string
+	params       map[string]string
+	vars         map[string]string // set (or, with "", removed) over the base vars
+	rules        []eqRule
+	vols         []*opVolume
+	noHistory    bool
+	afterCommand func(context.Context, string)
 }
 
 type eqRun struct {
@@ -95,7 +101,7 @@ func eqBaseVars() map[string]string {
 // scripted one, which sees exactly the commands a direct run issues.
 func runEq(t *testing.T, h tr.ActionHandlerFunc, c eqCase, detached bool) eqRun {
 	t.Helper()
-	node := &eqNode{rules: c.rules, n: make([]int, len(c.rules))}
+	node := &eqNode{rules: c.rules, n: make([]int, len(c.rules)), afterCommand: c.afterCommand}
 	old := opNode
 	opNode = func(*tr.ActionContext, string) (runner, error) {
 		if detached {
@@ -140,13 +146,39 @@ func runEq(t *testing.T, h tr.ActionHandlerFunc, c eqCase, detached bool) eqRun 
 		if err := actx.History.Close(); err != nil {
 			t.Fatal(err)
 		}
-		for _, rec := range records(t, p) {
+		history := records(t, p)
+		normalizeMasterKillClock(t, vars, history)
+		for _, rec := range history {
 			rec.MonoNs, rec.FromNs, rec.FromWallNs = 0, 0, 0 // the clock; the declared observation also stamps its start
 			r.records = append(r.records, rec)
 		}
 	}
 	r.calls, r.vars = node.calls, vars
 	return r
+}
+
+// Compare kill receipts on the same basis as history clocks. Verify each
+// saved timestamp against its own invocation before zeroing it.
+func normalizeMasterKillClock(t *testing.T, vars map[string]string, history []tr.HistoryRecord) {
+	t.Helper()
+	raw := vars[masterVar]
+	if raw == "" {
+		return
+	}
+	var p faultProc
+	if err := json.Unmarshal([]byte(raw), &p); err != nil || p.KillSeq == 0 {
+		return
+	}
+	for _, rec := range history {
+		if rec.Seq == p.KillSeq && rec.Kind == tr.HistoryInvoke && rec.Verb == "kill" &&
+			rec.Args["process"] == "blockmaster" && rec.MonoNs == p.KillMonoNs {
+			p.KillMonoNs = 0
+			b, _ := json.Marshal(p)
+			vars[masterVar] = string(b)
+			return
+		}
+	}
+	t.Fatalf("master kill receipt does not name its invocation and timestamp: %+v", p)
 }
 
 // checkEquivalent runs every case through the frozen handler and the
@@ -164,6 +196,7 @@ func checkEquivalentAs(t *testing.T, action string, frozen tr.ActionHandlerFunc,
 	h := blockActions.Handler(action)
 	for _, c := range cases {
 		want, got := runEq(t, frozen, c, false), runEq(t, h, c, true)
+		withErrorCode(c, &want)
 		if expect != nil {
 			expect(c, &want)
 		}
@@ -186,6 +219,33 @@ func checkEquivalentAs(t *testing.T, action string, frozen tr.ActionHandlerFunc,
 		}
 		if len(want.calls) == 0 && want.err == nil {
 			t.Errorf("%s %s: the case issued no command", action, c.name)
+		}
+	}
+}
+
+// withErrorCode is the deliberate change every declared error_body action
+// makes since the frozen handlers: a failed answer's complete also records
+// the error body's typed code as code, beside its "code: message" detail.
+// The code is one an answer of the case sent in its JSON body (an exit
+// code's body, or the body before an HTTP status line).
+func withErrorCode(c eqCase, r *eqRun) {
+	sent := map[string]bool{}
+	for _, rule := range c.rules {
+		for _, a := range rule.answers {
+			line, _, _ := strings.Cut(strings.TrimSpace(a.out), "\n")
+			var body struct {
+				Code string `json:"code"`
+			}
+			if json.Unmarshal([]byte(line), &body) == nil && body.Code != "" {
+				sent[body.Code] = true
+			}
+		}
+	}
+	for i := range r.records {
+		rec := &r.records[i]
+		d, _ := rec.Result["detail"].(string)
+		if code, _, ok := strings.Cut(d, ": "); rec.Kind == tr.HistoryComplete && ok && sent[code] {
+			rec.Result["code"] = code
 		}
 	}
 }
@@ -250,7 +310,64 @@ func TestDeclaredCreateEquivalent(t *testing.T) {
 		{name: "volume from vars", vars: map[string]string{"volume": "tgt"}, rules: tgt(`,"layout_id":"`+eqLayout+`"`, "ok", 0)},
 	}
 	cases = append(cases, commonErrorCases(p, tgt(`,"layout_id":"`+eqLayout+`"`, "ok", 0))...)
-	checkEquivalent(t, "v3_op_create", v3OpCreateFrozen, cases)
+	checkEquivalentAs(t, "v3_op_create", v3OpCreateFrozen, cases, withCreateCode)
+}
+
+// withCreateCode is the deliberate change since the frozen create: the
+// declared create records the code v3ctl prints in its result whenever
+// v3ctl ran (a self_reported result field is recorded always, "" when the
+// answer has none; TestDeclaredCreateRecordsCode).
+func withCreateCode(c eqCase, r *eqRun) {
+	code, ran := "", false
+	for _, rule := range c.rules {
+		for _, a := range rule.answers {
+			if a.err != nil {
+				continue
+			}
+			ran = true
+			var body map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(a.out)), &body) == nil {
+				for k, v := range body {
+					if s, ok := v.(string); ok && strings.EqualFold(k, "code") {
+						code = s
+					}
+				}
+			}
+		}
+	}
+	for i := range r.records {
+		if r.records[i].Kind == tr.HistoryComplete && ran {
+			r.records[i].Result["code"] = code
+		}
+	}
+}
+
+// TestDeclaredCreateRecordsCode: a create that is not ok records the code
+// v3ctl prints (the gRPC status code, v3ctl/main.go: a.Code) in its result,
+// so a refused create is typed in the history.
+func TestDeclaredCreateRecordsCode(t *testing.T) {
+	h := blockActions.Handler("v3_op_create")
+	for _, c := range []struct {
+		out  string
+		exit int
+		want string
+	}{
+		{`{"outcome":"refused","volume":"tgt","code":"FailedPrecondition","error":"x","call_ns":7}`, 1, "FailedPrecondition"},
+		{`{"outcome":"unknown","volume":"tgt","code":"DeadlineExceeded","error":"x","call_ns":7}`, 3, "DeadlineExceeded"},
+	} {
+		run := runEq(t, h, eqCase{name: c.want, params: map[string]string{"volume": "tgt"},
+			rules: []eqRule{{"v3ctl", []eqAnswer{{out: c.out, code: c.exit}}}}}, true)
+		var got any
+		n := 0
+		for _, r := range run.records {
+			if r.Kind == tr.HistoryComplete {
+				got, n = r.Result["code"], n+1
+			}
+		}
+		if n != 1 || got != c.want {
+			t.Errorf("%s: %d completions, result.code %v; want one with %s", c.want, n, got, c.want)
+		}
+	}
 }
 
 func TestDeclaredSnapshotEquivalent(t *testing.T) {
@@ -272,7 +389,7 @@ func TestDeclaredSnapshotEquivalent(t *testing.T) {
 	}
 	cases = append(cases, commonErrorCases(p, on(eqAnswer{}))...)
 	// The deliberate change since the frozen handler: the snapshot is a
-	// retried action (docs/operator-guide.md:220-225), so its invocation
+	// retried action (docs/operator-guide.md:411-416), so its invocation
 	// names its request and its attempt, and its log line the attempt.
 	checkEquivalentAs(t, "v3_op_snapshot", v3OpSnapshotFrozen, cases, asSnapshotAttempt)
 }
@@ -413,6 +530,18 @@ func asSnapshotAttempt(c eqCase, r *eqRun) {
 	}
 }
 
+// withDeleteSweepTimeout is the deliberate change since the frozen delete:
+// the declared delete passes its --timeout explicitly (sweep_timeout_seconds,
+// 25 s by default), below its runner deadline
+// (TestDeleteSweepTimeoutBelowDeadline).
+func withDeleteSweepTimeout(r *eqRun) {
+	for i, c := range r.calls {
+		if strings.Contains(c, " ops chunk volume-delete ") {
+			r.calls[i] = c + " --timeout 25s"
+		}
+	}
+}
+
 func asOneAttempt(_ eqCase, r *eqRun) {
 	for i := range r.records {
 		switch r.records[i].Kind {
@@ -457,7 +586,10 @@ func TestDeclaredDeleteEquivalent(t *testing.T) {
 		{name: "a volume without a layout id", params: map[string]string{"volume": "tgt"}, rules: on(deleted)},
 	}
 	cases = append(cases, commonErrorCases(p, on(deleted))...)
-	checkEquivalentAs(t, "v3_op_delete", v3OpDeleteFrozen, cases, asOneAttempt)
+	checkEquivalentAs(t, "v3_op_delete", v3OpDeleteFrozen, cases, func(c eqCase, r *eqRun) {
+		asOneAttempt(c, r)
+		withDeleteSweepTimeout(r)
+	})
 }
 
 // The declared delete reruns ONLY for the answer the page tells the
@@ -528,7 +660,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// The holder's memory and chunk-layer counters (the "metrics" step) and
 	// HEAD's size in the filer listing (the "head_bytes" step), V0: one
 	// answer each for every case; the frozen handler has neither step.
-	metricsAns := eqAnswer{out: `{"Memory":{"HeapAllocBytes":1,"RSSBytes":2},"ChunkStats":{"CutSeq":3},"Unread":{}}`}
+	metricsAns := eqAnswer{out: `{"Memory":{"HeapAllocBytes":1,"RSSBytes":2},"ChunkStats":{"CutSeq":3},"FormatLevel":1,"Unread":{}}`}
 	headAns := eqAnswer{out: `{"entry":{"bytes":321}}`}
 	obs := func(show, wsA, dirs, files eqAnswer) []eqRule {
 		return []eqRule{{"ChunkStats", []eqAnswer{metricsAns}}, {"FileSize", []eqAnswer{headAns}},
@@ -580,8 +712,13 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// holder's memory and chunk-layer counters (memory, chunk_stats,
 	// metrics_unread) and HEAD's size in the filer listing (head_bytes; a
 	// filer whose listing address cannot be computed: head_bytes_error, as
-	// the file listing's error); every other field, and the head the frozen
-	// handler records, is unchanged.
+	// the file listing's error), and (the format gate) the format level of
+	// the holder's latest assignment, its /status FormatLevel (format_level,
+	// null when the holder does not send it), and (the stable read) the
+	// holder's counters read again right after HEAD (holder_check, not
+	// recorded) with head_read {"attempts": 1} when they agree with
+	// holder_pre; every other field, and the head the frozen handler
+	// records, is unchanged.
 	script := func(name string) string {
 		b, err := os.ReadFile("scripts/" + name)
 		if err != nil {
@@ -593,7 +730,14 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	checkEquivalentAs(t, "v3_op_observe", v3OpObserveFrozen, cases, func(c eqCase, r *eqRun) {
 		noListing := c.vars["filer"] != ""              // the cases whose filer has no listing address
 		if c.params["volume"] == "v1" && r.err == nil { // the holder steps run for a volume with a layout id
-			// The holder's counters are read before HEAD (holder_pre) and after it (holder).
+			// The holder's counters are read before HEAD (holder_pre), right after it (holder_check, the
+			// stable read's check: equal here, one attempt) and after the listings (holder).
+			for i, c := range r.calls {
+				if strings.Contains(c, "ops chunk show") {
+					r.calls = append(r.calls[:i+1], append([]string{"python3 -I -c " + holderScript + " 127.0.0.1:20012 v1"}, r.calls[i+1:]...)...)
+					break
+				}
+			}
 			r.calls = append([]string{"python3 -I -c " + holderScript + " 127.0.0.1:20012 v1"}, r.calls...)
 			r.calls = append(r.calls, "python3 -I -c "+holderScript+" 127.0.0.1:20012 v1", "python3 -I -c "+metricsScript+" 127.0.0.1:20012 v1")
 			if !noListing {
@@ -606,8 +750,9 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3,"running":null}`), &want)
 				rec.Result["holder"] = want
 				rec.Result["holder_pre"] = want
+				rec.Result["head_read"] = map[string]any{"attempts": float64(1)} // stable at once
 				var m map[string]any
-				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"metrics_unread":{}}`), &m)
+				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"format_level":1,"metrics_unread":{}}`), &m)
 				for k, v := range m {
 					rec.Result[k] = v
 				}
@@ -652,7 +797,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	if len(r.records) != 2 {
 		t.Fatalf("records %v", r.records)
 	}
-	for _, k := range []string{"head", "head_diag", "head_version", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "head_bytes"} {
+	for _, k := range []string{"head", "head_diag", "head_version", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "format_level", "head_bytes"} {
 		if _, ok := r.records[0].Result[k]; !ok {
 			t.Errorf("no %s in %v", k, r.records[0].Result)
 		}
@@ -673,6 +818,97 @@ func wantHeadVersion(t *testing.T, out string) any {
 		t.Fatalf("show answer %q: %v", out, err)
 	}
 	return float64(b.Head.Version)
+}
+
+// writeParts are the timed parts the declared write records on an ok
+// answer (actions.json v3_op_write io.parts).
+var writeParts = append([]string{"resolve_ns", "status_before_ns", "write_ns", "write_wait_ns", "status_after_ns"}, waitParts("write_wait")...)
+
+// asWriteParts is the deliberate change of v3_op_write since the frozen
+// handler: an ok write's result also holds its timed parts (writeParts),
+// each a count of ns measured by the runner around its part (write_ns, the
+// I/O's own run time, by the node's waiter around the command; with the
+// node not reporting it, write_ns_unread says why). write_ns is the node's
+// wall clock, the others the runner's monotonic clock, so write_ns within
+// write_wait_ns is not a property of a real node (the sim host derives both
+// from one monotonic clock); this check asserts no ordering between them.
+// They are checked, then dropped: a measured time cannot be predicted. Any
+// other completion holds none of them.
+// readParts are v3_op_read's timed parts (its io.parts): the lookup's time,
+// its slowest scan, the read's run on the node and the runner's wait for it.
+var readParts = append([]string{"resolve_ns", "resolve_slowest_ns", "read_ns", "read_wait_ns"}, waitParts("read_wait")...)
+
+// waitParts are an ok I/O's io_wait parts (declared.RunTime): the launch
+// call, the polls and the slowest poll call, and the node-clock start and
+// seen delays; each a count (ns, or polls).
+func waitParts(b string) []string {
+	return []string{b + "_launch_ns", b + "_polls", b + "_slowest_poll_ns", b + "_start_delay_ns", b + "_seen_delay_ns"}
+}
+
+// scanSummaryRe is a lookup's run-length scan states ending in one device.
+var scanSummaryRe = regexp.MustCompile(`^((absent|incomplete)(\*[0-9]+)?,)*one(\*[0-9]+)?$`)
+
+// asReadParts is the deliberate change of v3_op_read since the frozen
+// reference: an ok read records its parts (why its device lookup waited,
+// and its times). They are checked, then dropped; any other completion
+// holds none of them.
+func asReadParts(rep reporter, name string, r *eqRun) {
+	for i := range r.records {
+		rec := &r.records[i]
+		if rec.Kind != tr.HistoryComplete {
+			continue
+		}
+		all := append(append([]string{}, readParts...), "resolve_scans", "read_ns_unread")
+		if rec.Outcome != tr.OutcomeOK {
+			for _, k := range all {
+				if _, has := rec.Result[k]; has {
+					rep.Errorf("v3_op_read %s: a %s completion records %s: %v", name, rec.Outcome, k, rec.Result)
+				}
+			}
+			continue
+		}
+		for _, k := range readParts {
+			v, ok := rec.Result[k].(float64)
+			if !ok || v < 0 || v != float64(int64(v)) {
+				rep.Errorf("v3_op_read %s: %s is not a count of ns: %#v", name, k, rec.Result[k])
+			}
+			delete(rec.Result, k)
+		}
+		if s, _ := rec.Result["resolve_scans"].(string); !scanSummaryRe.MatchString(s) {
+			rep.Errorf("v3_op_read %s: resolve_scans %#v is not a scan summary ending in one device", name, rec.Result["resolve_scans"])
+		}
+		delete(rec.Result, "resolve_scans")
+		if len(rec.Result) == 0 {
+			rec.Result = nil
+		}
+	}
+}
+
+func asWriteParts(rep reporter, name string, r *eqRun) {
+	for i := range r.records {
+		rec := &r.records[i]
+		if rec.Kind != tr.HistoryComplete {
+			continue
+		}
+		if rec.Outcome != tr.OutcomeOK {
+			for _, k := range append(writeParts, "write_ns_unread") {
+				if _, has := rec.Result[k]; has {
+					rep.Errorf("v3_op_write %s: a %s completion records %s: %v", name, rec.Outcome, k, rec.Result)
+				}
+			}
+			continue
+		}
+		for _, k := range writeParts {
+			v, ok := rec.Result[k].(float64)
+			if !ok || v < 0 || v != float64(int64(v)) {
+				rep.Errorf("v3_op_write %s: %s is not a count of ns: %#v", name, k, rec.Result[k])
+			}
+			delete(rec.Result, k)
+		}
+		if len(rec.Result) == 0 {
+			rec.Result = nil
+		}
+	}
 }
 
 // toAny is a []string as a history record read back holds it.
@@ -703,6 +939,7 @@ func TestDeclaredDeleteRefusedEffect(t *testing.T) {
 	}
 	checkEquivalentAs(t, "v3_op_delete", v3OpDeleteFrozen, cases, func(c eqCase, r *eqRun) {
 		asOneAttempt(c, r)
+		withDeleteSweepTimeout(r)
 		r.ret["value"] = tr.OutcomeRefusedEffect
 		for i := range r.records {
 			if r.records[i].Kind == tr.HistoryComplete {

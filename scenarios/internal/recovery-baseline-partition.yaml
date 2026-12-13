@@ -88,7 +88,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       # Force primary to m02 for deterministic port targeting.
       - action: block_promote
@@ -102,7 +103,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   - name: connect-and-write
     actions:
@@ -194,7 +196,8 @@ phases:
 
       - action: measure_recovery
         name: "{{ volume_name }}"
-        timeout: 120s
+        within: 120s
+        timeout: 3m
         poll_interval: 2s
         fault_type: partition
         save_as: rp

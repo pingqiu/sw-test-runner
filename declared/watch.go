@@ -41,6 +41,10 @@ type OpRef struct {
 	History *tr.History
 	Seq     uint64
 	Volume  string
+	// Node is the node the operation's commands run on, when known: its
+	// abandoned children are looked at there, whichever node a later
+	// operation runs on (a volume's hosts may be two machines).
+	Node Runner
 }
 
 type opKey struct{}
@@ -60,6 +64,19 @@ type watchedChild struct {
 	ref  OpRef
 	proc Proc
 	dir  string
+}
+
+// on is the node to look at c with: the one its operation ran on, else
+// the caller's. A caller without a node (the run's end with no node to
+// look with) looks at no child.
+func (c watchedChild) on(node Runner) Runner {
+	if node == nil {
+		return nil
+	}
+	if c.ref.Node != nil {
+		return c.ref.Node
+	}
+	return node
 }
 
 type watchList struct {
@@ -123,16 +140,38 @@ func Check(ctx context.Context, node Runner, h *tr.History, final bool) error {
 	if len(l.items) == 0 {
 		return nil
 	}
-	answers := map[string][]string{}
-	looked := false
-	if node != nil {
+	// Each child is looked at on its own node: one command per node, in
+	// the order the children were abandoned. A pid answers only for the
+	// children of the node it was read on.
+	type look struct {
+		answers map[string][]string
+		looked  bool
+	}
+	looks := make([]*look, len(l.items))
+	for i, c := range l.items {
+		if looks[i] != nil {
+			continue
+		}
+		n := c.on(node)
+		if n == nil {
+			looks[i] = &look{}
+			continue
+		}
+		group := []int{i}
+		for k := i + 1; k < len(l.items); k++ {
+			if looks[k] == nil && sameRunner(l.items[k].on(node), n) {
+				group = append(group, k)
+			}
+		}
+		lk := &look{answers: map[string][]string{}}
 		var pids []string
 		var b strings.Builder
-		for _, c := range l.items {
-			pids = append(pids, c.proc.PID)
+		for _, k := range group {
+			pids = append(pids, l.items[k].proc.PID)
 		}
 		fmt.Fprintf(&b, ": runner-io watch %s;", strings.Join(pids, " "))
-		for _, c := range l.items {
+		for _, k := range group {
+			c := l.items[k]
 			if !digitsOnly.MatchString(c.proc.PID) || (c.proc.Start != "" && !digitsOnly.MatchString(c.proc.Start)) {
 				continue
 			}
@@ -140,20 +179,24 @@ func Check(ctx context.Context, node Runner, h *tr.History, final bool) error {
 				c.proc.PID, c.proc.Start, ShellQuote(c.dir+"/rc"), ShellQuote(c.dir+"/cpid"))
 		}
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ProtocolCallBound)
-		out, _, code, err := Call(cctx, node.Run, b.String())
+		out, _, code, err := Call(cctx, n.Run, b.String())
 		cancel()
 		if err == nil && code == 0 {
-			looked = true
+			lk.looked = true
 			for _, line := range strings.Split(out, "\n") {
 				if f := strings.Fields(line); len(f) >= 2 {
-					answers[f[1]] = f
+					lk.answers[f[1]] = f
 				}
 			}
+		}
+		for _, k := range group {
+			looks[k] = lk
 		}
 	}
 	var keep []watchedChild
 	for i, c := range l.items {
-		f, seen := answers[c.proc.PID]
+		f, seen := looks[i].answers[c.proc.PID]
+		looked := looks[i].looked
 		var res map[string]any
 		switch {
 		case seen && f[0] == "gone":
@@ -179,6 +222,18 @@ func Check(ctx context.Context, node Runner, h *tr.History, final bool) error {
 		watchers.Delete(h)
 	}
 	return nil
+}
+
+// sameRunner: a and b are the same node. Nodes whose values cannot be
+// compared are taken as different: each child on one is looked at by a
+// command of its own.
+func sameRunner(a, b Runner) (same bool) {
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
 }
 
 func childResult(c watchedChild, exit any, outcome string) map[string]any {

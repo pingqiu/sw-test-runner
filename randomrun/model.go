@@ -29,11 +29,29 @@ import (
 // it could hide a product failure behind a declaration.
 const ScenarioOnlyExpect = "not_ok"
 
+// ProbeSeriesOnlyExpect is the expect value only the probe series declares
+// (packs/v3block/probeseries.go, a cut volume's probes after the heal) and
+// a generated, random, loop or replayed plan never may: expect
+// "recovering" excuses a refusal or no answer in C0 as well.
+const ProbeSeriesOnlyExpect = "recovering"
+
+// refusedExpect is why a generated plan may not declare expect v; "" when
+// it may.
+func refusedExpect(v string) string {
+	switch v {
+	case ScenarioOnlyExpect:
+		return "a written scenario step's only"
+	case ProbeSeriesOnlyExpect:
+		return "the probe series' only"
+	}
+	return ""
+}
+
 // CheckGenerated refuses an operation of a generated or random plan that
-// declares the scenario-only expect.
+// declares the scenario-only or the probe-series-only expect.
 func CheckGenerated(o Op) error {
-	if o.Params["expect"] == ScenarioOnlyExpect {
-		return fmt.Errorf("generated operation %s %s declares expect %q: that declaration is a written scenario step's only, never a generated plan's", o.Action, o.Volume, ScenarioOnlyExpect)
+	if why := refusedExpect(o.Params["expect"]); why != "" {
+		return fmt.Errorf("generated operation %s %s declares expect %q: that declaration is %s, never a generated plan's", o.Action, o.Volume, o.Params["expect"], why)
 	}
 	return nil
 }
@@ -106,6 +124,33 @@ type Withholder interface {
 	Withhold(o Op) bool
 }
 
+// Stopper is an optional part of a Model: a reason the run must propose
+// nothing more, from what the model learnt (the block model's "store
+// capacity": a capacity sample showing the store full). Asked where a new
+// operation would be drawn, like the planned duration; non-empty ends the
+// run with that reason (Generator.Ended), the coverage tail and the sweep
+// running as at any end.
+type Stopper interface {
+	StopReason() string
+}
+
+// Announcer is an optional part of a Driver: records the model owes the
+// history about its own state, each an observe record of client gen with
+// its verb and result (the block model's gen_slot: which name holds which
+// pool slot). The run drains them after the header, before each
+// operation's gen_step and before the coverage, so a record lands before
+// the first operation that could follow from it. Announcing draws nothing
+// and changes no proposal.
+type Announcer interface {
+	Announce() []Announcement
+}
+
+// Announcement is one record an Announcer owes.
+type Announcement struct {
+	Verb   string
+	Result map[string]any
+}
+
 // OpBounder is an optional part of a Driver: the longest an operation may
 // take (its declared deadlines, every call and attempt of it), so a cut
 // holds its span bound through it; false when none is stated.
@@ -166,6 +211,15 @@ type SubjectNamer interface {
 	ObserveSubjects(o Op) []string
 }
 
+// BeforeObserver is an optional part of a Driver: an operation whose
+// subjects are observed once each right before it (an ordinary one; a
+// negative has its two before already), so a checker that places its
+// unknown answer has a clean observation before it with nothing between.
+// The cut's step bound counts that observation.
+type BeforeObserver interface {
+	ObserveBefore(o Op) bool
+}
+
 // AttemptParam is the step param that carries the attempt number to the
 // handler of an action with a declared rerun; the handler writes it into
 // its record's args. Only the driver sets it.
@@ -194,6 +248,12 @@ type Rerunner interface {
 	// PlacedDidNot, PlacedThird, PlacedNotPlaced, and why; ok false when it
 	// cannot be placed (the names not recorded by both).
 	Place(action string, params map[string]string, before, after map[string]any) (outcome, why string, ok bool)
+}
+
+// ReplayRerunner is the optional timed replay of a typed answer for an
+// admitted request. The whole replay uses one budget from the first such answer.
+type ReplayRerunner interface {
+	Replay(action string, params, out map[string]string) (budget, spacing time.Duration)
 }
 
 // Model is the product's side of proposing: its state, preconditions and

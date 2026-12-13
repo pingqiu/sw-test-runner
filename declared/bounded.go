@@ -31,7 +31,12 @@ func (x *Executor) opDeadline(s *scope, a *Action) time.Duration {
 		}
 		d += time.Duration(max(n, 0)) * time.Second
 	}
-	d -= a.ioShortening(s.params)
+	shortened := a.ioShortening(s.params)
+	d -= shortened
+	if a.IO != nil {
+		io := time.Duration(a.IO.RunnerDeadlineSeconds)*time.Second - shortened
+		d += max(s.reconnectWindow-io, 0)
+	}
 	if x.OpDeadline != nil {
 		d = x.OpDeadline(d)
 	}
@@ -142,6 +147,9 @@ func (x *Executor) recordOf(s *scope, a *Action, expect string) (string, map[str
 	if expect != "" {
 		args["expect"] = expect
 	}
+	if row := s.params[ExpectRowParam]; row != "" {
+		args[ExpectRowParam] = row
+	}
 	return vol, args, nil
 }
 
@@ -156,7 +164,7 @@ func (x *Executor) bounded(s *scope, actx *tr.ActionContext, act tr.Action, a *A
 		return nil, err
 	}
 	deadline := x.opDeadline(s, a)
-	octx, cancel := context.WithTimeout(WithOp(s.ctx, OpRef{History: actx.History, Seq: seq, Volume: vol}), deadline)
+	octx, cancel := context.WithTimeout(WithOp(s.ctx, OpRef{History: actx.History, Seq: seq, Volume: vol, Node: s.node}), deadline)
 	outcome, result := do(octx)
 	timedOut := octx.Err() == context.DeadlineExceeded && s.ctx.Err() == nil
 	cancel()

@@ -52,8 +52,8 @@ func TestVolumeSetChunkOutcome(t *testing.T) {
 	}{
 		{"ok", `{"name":"s1"}`, 0, "ok"},
 		// Refused only where the product states nothing was applied.
-		{"detach aborted, retryable, applied nothing", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "refused"},
-		{"usage, before the request", `{"code":"bad_request","message":"x","retryable":false}`, 2, "refused"},
+		{"detach aborted after execution started", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "unknown"},
+		{"bad request can follow a remote write", `{"code":"bad_request","message":"x","retryable":false}`, 2, "unknown"},
 		// The product's own unknown stays unknown whatever its flag says.
 		{"outcome unknown, retryable", `{"code":"outcome_unknown","message":"x","retryable":true}`, 1, "unknown"},
 		{"outcome unknown, not retryable", `{"code":"outcome_unknown","message":"x","retryable":false}`, 1, "unknown"},
@@ -395,5 +395,38 @@ builtins.open=fakeopen
 				t.Fatalf("clean=%v result=%v %s", c.clean, e, b)
 			}
 		})
+	}
+}
+
+// holder_extra_args: appended to every holder's command line; a token that
+// is not --flag[=value], a flag the set passes itself, or a repeated flag is
+// refused.
+func TestHolderExtraArgs(t *testing.T) {
+	s := &vsSet{Root: "/w/vs", Master: "m", Filer: "f", ChunkPath: "/c", Blocks: 4}
+	got, err := holderExtraArgs(s, "  --chunk-snapshot-attachments --chunk-snapshot-attachment-dir=/w/att ")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("valid: %v %v", got, err)
+	}
+	s.HolderExtraArgs = got
+	v := vsVolume{Name: "v001", NQN: "nqn.x:v001", Hosts: vsSpecHosts(20000, 1, "v001")}
+	args := s.volumeArgs(&v, v.Hosts[0])
+	if n := len(args); n < 2 || args[n-2] != "--chunk-snapshot-attachments" || args[n-1] != "--chunk-snapshot-attachment-dir=/w/att" {
+		t.Fatalf("holder args end %v; want the extra flags last", args[max(0, len(args)-3):])
+	}
+	if none, err := holderExtraArgs(s, ""); err != nil || none != nil {
+		t.Fatalf("empty: %v %v", none, err)
+	}
+	for _, bad := range []string{
+		"chunk-snapshot-attachments",     // not a flag
+		"--chunk-path=/other",            // the set's own flag
+		"--chunk-control-endpoint",       // the set's own flag
+		"--volume-lock-dir-test-only=/x", // the set's own (lock dirs)
+		"--a --a",                        // twice
+		"--Upper",                        // not lower-case
+		"--x=",                           // empty value
+	} {
+		if _, err := holderExtraArgs(s, bad); err == nil {
+			t.Errorf("%q: accepted; want refused", bad)
+		}
 	}
 }

@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // RunManifest records the identity and provenance of a single test run.
@@ -374,7 +375,7 @@ func hostname() string {
 }
 
 func gitSHA() string {
-	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	out, err := childcg.Command("git", "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
@@ -385,7 +386,7 @@ func gitSHA() string {
 // Returns false on any error (no git, not a repo, etc.) — clean state
 // is the conservative default for the dirty flag.
 func gitDirty() bool {
-	out, err := exec.Command("git", "status", "--porcelain").Output()
+	out, err := childcg.Command("git", "status", "--porcelain").Output()
 	if err != nil {
 		return false
 	}
@@ -398,7 +399,7 @@ func kernelRelease() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	out, err := exec.Command("uname", "-r").Output()
+	out, err := childcg.Command("uname", "-r").Output()
 	if err != nil {
 		return ""
 	}

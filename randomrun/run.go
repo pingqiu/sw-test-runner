@@ -11,12 +11,17 @@ package randomrun
 //     "fault_schedule", and the schedule's kills, restarts, healthy points and
 //     resolving observations between the operations (faultRun below); the
 //     header then names the model's fault-run version;
+//   - the records the driver owes about its own state (Announcer: the block
+//     model's "gen_slot", which name holds which pool slot), after the
+//     header, before each gen_step and before the coverage;
 //   - before each operation, an observe record "gen_step": its number,
 //     action, params and the limit a negative probes. That is the replay
 //     script, and it ties every operation record to its proposal;
 //   - two observations of the subject before every negative operation (the
-//     first pair is the baseline: equal, with nothing between them) and one
-//     after every negative operation and every refusal, so "a refused
+//     first pair is the baseline: equal, with nothing between them), one
+//     right before an ordinary operation the driver asks for
+//     (BeforeObserver), and one after every negative operation and every
+//     refusal, so "a refused
 //     operation changed nothing" is judged from the observations around it;
 //     an action with a declared rerun is re-issued by the driver, each
 //     attempt its own operation; a refused attempt that is re-issued is
@@ -232,6 +237,20 @@ func (r Runner) Step(ctx context.Context, actx *tr.ActionContext, o Op) (string,
 }
 
 // step is Step, also answering the attempts made (exec).
+// announce writes the records the driver owes (Announcer), if any.
+func (r Runner) announce(actx *tr.ActionContext) error {
+	a, ok := r.Driver.(Announcer)
+	if !ok {
+		return nil
+	}
+	for _, x := range a.Announce() {
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: x.Verb, Result: x.Result}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r Runner) step(ctx context.Context, actx *tr.ActionContext, o Op) (string, int, error) {
 	got, n, _, err := r.stepWith(ctx, actx, o, nil)
 	return got, n, err
@@ -251,6 +270,9 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 	if o.Forced != "" {
 		step["forced"] = o.Forced
 	}
+	if err := r.announce(actx); err != nil {
+		return "", 0, 0, err
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_step", Volume: o.Volume, Result: step}); err != nil {
 		return "", 0, 0, err
 	}
@@ -265,6 +287,14 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 				if err := r.observeOne(ctx, actx, s); err != nil {
 					return "", 0, 0, err
 				}
+			}
+		}
+	} else if r.observesBefore(o) {
+		// One observation of each subject right before an operation the
+		// driver asks for: its clean "before", nothing between.
+		for _, s := range subjects {
+			if err := r.observeOne(ctx, actx, s); err != nil {
+				return "", 0, 0, err
 			}
 		}
 	}
@@ -283,8 +313,16 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 	return outcome, attempts, hk.Took, nil
 }
 
+// observesBefore says whether the driver asks for an observation of o's
+// subjects right before it (BeforeObserver); a negative has its own two.
+func (r Runner) observesBefore(o Op) bool {
+	bo, ok := r.Driver.(BeforeObserver)
+	return ok && o.Negative == "" && bo.ObserveBefore(o)
+}
+
 // ParseConfig reads a run's generic parameters through get: seed, ops, pool,
-// negative, weights ("action=integer ..."), and the fault schedule (faults:
+// negative, weights ("action=integer ..."), gen_seconds (the planned
+// duration, Config.PlanSeconds), and the fault schedule (faults:
 // a rate above 0, or off; fault_processes; fault_restart_within;
 // fault_master_outage: the rate of short master outages, or off;
 // fault_net_cut: the rate of heal cuts of the host fault_net_cut_host, or
@@ -299,6 +337,11 @@ func ParseConfig(name string, get func(string) string) (Config, error) {
 		return c, fmt.Errorf("%s: ops: %w", name, err)
 	}
 	c.Pool = strings.Fields(get("pool"))
+	if s := get("gen_seconds"); s != "" {
+		if c.PlanSeconds, err = strconv.Atoi(s); err != nil || c.PlanSeconds < 0 {
+			return c, fmt.Errorf("%s: gen_seconds %q: a whole number of seconds, 0 or more", name, s)
+		}
+	}
 	if s := get("negative"); s != "" {
 		if c.Negative, err = strconv.ParseFloat(s, 64); err != nil {
 			return c, fmt.Errorf("%s: negative: %w", name, err)
@@ -401,6 +444,15 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 			header[k] = v
 		}
 	}
+	// The model learns from this run's records only: the feed starts at
+	// the run's header, not at records an earlier run left in the history.
+	if st, err := os.Stat(actx.History.Path()); err == nil {
+		g.fed = st.Size()
+	}
+	g.gated = true // and from that offset, only after the header itself
+	if HeaderGapHook != nil {
+		HeaderGapHook()
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: header}); err != nil {
 		return nil, err
 	}
@@ -412,6 +464,33 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		}
 		fr = newFaultRun(r, s.Events, g, header, nil)
 		fr.stopOnUnhealthy = true
+	}
+	if err := r.announce(actx); err != nil {
+		return nil, err
+	}
+	// The planned duration runs from here, the run's start (its header).
+	if g.cfg.PlanSeconds > 0 {
+		now := r.Now
+		if now == nil {
+			now = time.Now
+		}
+		start, plan := now(), time.Duration(g.cfg.PlanSeconds)*time.Second
+		g.planOver = func() bool { return now().Sub(start) >= plan }
+	}
+	// latch ends the run on the model's own reason once it knows one
+	// (modelStop), recording it once (gen_stop) after operation after.
+	recorded := false
+	latch := func(after int) (bool, error) {
+		if !g.modelStop() {
+			return false, nil
+		}
+		if !recorded {
+			recorded = true
+			if err := stopRunWhy(actx, after, g.Ended()); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
 	}
 	for {
 		if ctx.Err() != nil {
@@ -429,22 +508,40 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		if err := g.feed(actx.History); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Name, err)
 		}
+		// A reason the model learnt ends the run here: no healthy point, no
+		// fault event, nothing queued after it (the end below still restarts
+		// what the run killed and sweeps).
+		if stop, err := latch(o.No); err != nil {
+			return nil, err
+		} else if stop {
+			break
+		}
 		if fr != nil {
 			fr.note(o, outcome)
-			if err := fr.afterStep(ctx, actx); errors.Is(err, errUnhealthy) {
+			// The resolutions' healthy points: what they recorded is fed, and
+			// a reason the model learnt there ends the run before a false
+			// healthy verdict is read (an execution error surfaces first).
+			err := fr.afterStep(ctx, actx)
+			if err != nil && !errors.Is(err, errUnhealthy) {
+				return nil, fmt.Errorf("%s: operation %d: %w", r.Name, o.No, err)
+			}
+			if ferr := g.feed(actx.History); ferr != nil {
+				return nil, fmt.Errorf("%s: %w", r.Name, ferr)
+			}
+			if stop, lerr := latch(o.No); lerr != nil {
+				return nil, lerr
+			} else if stop {
+				break
+			}
+			if errors.Is(err, errUnhealthy) {
 				if err := stopRun(actx, o.No); err != nil {
 					return nil, err
 				}
 				g.stop("unhealthy")
 				break
-			} else if err != nil {
-				return nil, fmt.Errorf("%s: operation %d: %w", r.Name, o.No, err)
-			}
-			if err := g.feed(actx.History); err != nil {
-				return nil, fmt.Errorf("%s: %w", r.Name, err)
 			}
 			before := fr.next
-			err := fr.afterOp(ctx, actx, o.No)
+			err = fr.afterOp(ctx, actx, o.No)
 			if fr.next != before {
 				// A fault event ran: what was queued before it was decided on a
 				// state the event may have changed (a holder fenced, a volume
@@ -455,6 +552,16 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 			fr.forceTargets(g)
 			if ferr := g.feed(actx.History); ferr != nil {
 				return nil, fmt.Errorf("%s: %w", r.Name, ferr)
+			}
+			// The fault events' healthy points: as above, an execution error
+			// first, then the model's reason, then a false healthy verdict.
+			if err != nil && !errors.Is(err, errUnhealthy) {
+				return nil, fmt.Errorf("%s: %w", r.Name, err)
+			}
+			if stop, lerr := latch(o.No); lerr != nil {
+				return nil, lerr
+			} else if stop {
+				break
 			}
 			if errors.Is(err, errUnhealthy) {
 				// No more operations against dead subjects: record it, then
@@ -479,8 +586,16 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 	}
 	// The coverage tail: forced operations decided from the state, each
 	// recorded as a gen_step ("forced": "tail") and learnt. Not after a run
-	// stopped at a false healthy point: nothing more against dead volumes.
+	// stopped at a false healthy point: nothing more against dead volumes;
+	// nor once the model knows its own stop (Stopper), learnt before the end
+	// of the run, in the end of a fault run or in a tail operation: no new
+	// work (the sweep's reads and observations still run).
 	for g.Ended() != "unhealthy" {
+		if stop, err := latch(g.no); err != nil {
+			return nil, err
+		} else if stop {
+			break
+		}
 		o, ok := g.Tail()
 		if !ok {
 			break
@@ -494,8 +609,14 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 			return nil, fmt.Errorf("%s: %w", r.Name, err)
 		}
 	}
+	if _, err := latch(g.no); err != nil {
+		return nil, err
+	}
 	if err := r.sweep(ctx, actx, g.m.Sweep()); err != nil {
 		return nil, fmt.Errorf("%s: end-of-run sweep: %w", r.Name, err)
+	}
+	if err := r.announce(actx); err != nil {
+		return nil, err
 	}
 	cov := g.Coverage()
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage", Result: cov}); err != nil {
@@ -693,11 +814,26 @@ func (f *faultRun) stepOpN(ctx context.Context, actx *tr.ActionContext, r Runner
 // errUnhealthy is a healthy point still false after its full wait.
 var errUnhealthy = errors.New("a healthy point still false after its full wait")
 
+// FinishHook, when set (a test seam; nil in a run), runs at the entry of a
+// fault run's end (its restart of what is down, or its last healthy point).
+var FinishHook func()
+
+// HeaderGapHook, when set (a test seam; nil in a run), runs between the
+// feed's start snapshot and the append of the run's header: a record
+// another writer appends there is not this run's. It holds no History (the
+// package keeps no registry of one): a test's hook writes through its own.
+var HeaderGapHook func()
+
 // stopRun records that the run stops proposing after operation opno because
 // a healthy point stayed false, and why.
 func stopRun(actx *tr.ActionContext, opno int) error {
+	return stopRunWhy(actx, opno, errUnhealthy.Error())
+}
+
+// stopRunWhy records that the run stops proposing after operation opno, and why.
+func stopRunWhy(actx *tr.ActionContext, opno int, why string) error {
 	return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_stop",
-		Result: map[string]any{"after_op": opno, "why": errUnhealthy.Error()}})
+		Result: map[string]any{"after_op": opno, "why": why}})
 }
 
 // KillDecision is one recorded "fault_kill" record: the scheduled process
@@ -822,6 +958,17 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 			return err
 		}
 		f.next++
+		// The event that ran may have brought the model its own stop
+		// (Stopper): the next event at this boundary does not start (the
+		// run loop then latches the reason).
+		if f.gen != nil && f.next < len(f.events) && f.events[f.next].AfterOp <= opno {
+			if err := f.gen.feed(actx.History); err != nil {
+				return err
+			}
+			if st, ok := f.gen.m.(Stopper); ok && st.StopReason() != "" {
+				return nil
+			}
+		}
 	}
 	return nil
 }
@@ -829,6 +976,9 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 // finish ends the run: a process still down is restarted (with its healthy
 // point); otherwise one last healthy point.
 func (f *faultRun) finish(ctx context.Context, actx *tr.ActionContext) error {
+	if FinishHook != nil {
+		FinishHook()
+	}
 	f.next = len(f.events)      // kills scheduled after the last operation do not run
 	for _, a := range f.armed { // in-operation faults that never found their operation
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "fault_during", Result: map[string]any{
@@ -1070,7 +1220,8 @@ func (f *faultRun) spanBound() (bound, reserve time.Duration, reserveOK, ok bool
 // stepBound is the longest the step of operation o may take inside a cut:
 // the operation's own deadline (OpBound: every call and attempt of it) plus
 // every observation the step itself runs: two of each subject before a
-// negative and one after (and one after a refusal, unless the action never
+// negative, one before an operation the driver asks for (BeforeObserver),
+// and one after (and one after a refusal, unless the action never
 // answers refused: Unrefusable), and two between each re-issue of a
 // declared rerun (AttemptCounter), each at the observation's own deadline.
 // false when any of these states none.
@@ -1093,6 +1244,9 @@ func (f *faultRun) stepBound(o Op) (time.Duration, bool) {
 	}
 	if o.Negative != "" {
 		perSubject += 2
+	}
+	if f.r.observesBefore(o) {
+		perSubject++ // the observation right before it (BeforeObserver)
 	}
 	perSubject += len(f.r.Driver.Calls(o)) * 2 * (attempts - 1)
 	for _, s := range f.r.subjects(o) {

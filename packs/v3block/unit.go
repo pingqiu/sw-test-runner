@@ -163,7 +163,8 @@ func unitFile() (string, error) {
 }
 
 // readUnitPolicy reads the unit file from the product checkout src at the
-// commit WORK/product.sha names.
+// commit WORK/product.sha names. src may be a subdirectory of its repository:
+// the unit path is relative to src ("<sha>:./<path>"), not to the root.
 func readUnitPolicy(ctx context.Context, node runner, src, work string) (unitPolicy, error) {
 	path, err := unitFile()
 	if err != nil {
@@ -177,7 +178,7 @@ func readUnitPolicy(ctx context.Context, node runner, src, work string) (unitPol
 	if rerr != nil || code != 0 || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(sha) {
 		return unitPolicy{}, fmt.Errorf("the product commit (%s/product.sha) is unreadable: %s", work, firstLine(stderr))
 	}
-	text, stderr, code, rerr := node.Run(ctx, fmt.Sprintf("git -C %s show %s", shellQuote(src), shellQuote(sha+":"+path)))
+	text, stderr, code, rerr := node.Run(ctx, fmt.Sprintf("git -C %s show %s", shellQuote(src), shellQuote(sha+":./"+path)))
 	if rerr != nil || code != 0 {
 		return unitPolicy{}, fmt.Errorf("the unit file %s at %s is unreadable: %s", path, sha, firstLine(stderr))
 	}

@@ -22,6 +22,13 @@ package v3block
 // AT STAGE S, what is written into the history record's result at that
 // stage (package declared states the stages), never a decision.
 //
+// A device I/O's "parts" (declared.IOParts) names the result fields of its
+// timed parts, written into an ok result only and never a decision: resolve
+// (the device lookup), before and after (the after_ok reads), io (the I/O's
+// own run time on the node, the detached waiter's wall clock) and io_wait
+// (the runner's wait for the I/O from its launch to the poll that saw it
+// end); each a count of ns, the others on the runner's monotonic clock.
+//
 // Done: the "retry" of the delete and of the snapshot moved to the driver.
 // Its declaration stays here (which answer, how many, how often, the page
 // line), read by the driver (randomrun.Attempts); the executor runs one
@@ -68,8 +75,11 @@ var vocabulary = map[string][]string{
 	".exceptions[].plus_param": {"name", "default"},
 	".actions[]": {"action", "verb", "op", "kind", "runs_on", "as_root", "params", "record", "variants", "retry", "on_ok_set",
 		"steps", "derived", "note", "runner_deadline_seconds", "plus_param", "each", "input", "device", "io",
-		"on_invoke_set", "process", "on_outcome_set", "sequence", "not_ok_when"},
+		"on_invoke_set", "process", "on_outcome_set", "sequence", "not_ok_when", "stable_read"},
 	".actions[].not_ok_when": when,
+	// An observation's stable read (declared.StableRead): the same reads repeated, at most 3 times, until the
+	// counters read around the bracketed read agree; no write, no decision beyond the record's head_read.
+	".actions[].stable_read":   {"before", "read", "after", "before_field", "after_field", "compare", "max_attempts", "into", "cite", "why"},
 	".actions[].params[]":      {"name", "kind", "vars", "required", "default", "pattern", "values", "item_pattern", "aliases", "non_empty", "min", "max"},
 	".actions[].record":        {"volume", "args"},
 	".actions[].record.args.*": typed,
@@ -77,7 +87,8 @@ var vocabulary = map[string][]string{
 	".actions[].derived.*":     {"kind", "from", "error", "map"},
 	// Done: the driver re-issues (randomrun.Attempts) and reads this.
 	".actions[].retry": {"while_code", "while_message_contains", "answers", "max_attempts", "every_seconds", "within_param",
-		"request_arg", "page_cite", "expected_refusal", "note"},
+		"request_arg", "page_cite", "expected_refusal", "note", "replay"},
+	".actions[].retry.replay":              {"code", "exit", "retryable", "within_seconds", "every_seconds", "page_cite"},
 	".actions[].retry.answers[]":           {"code", "message_contains"},
 	".actions[].retry.expected_refusal":    {"param", "why"},
 	".actions[].variants[]":                {"name", "when", "netns", "command", "runner_deadline_seconds", "plus_param", "decode", "cite"},
@@ -106,8 +117,9 @@ var vocabulary = map[string][]string{
 	".actions[].input.command[]":                    word,
 	".actions[].device":                             {"resolver", "subsystem", "within_seconds", "cite"},
 	".actions[].io": {"command", "as_root", "runner_deadline_seconds", "within_param", "cite", "ok_stdout", "failure", "result",
-		"result_unanswered", "after_ok"},
+		"result_unanswered", "after_ok", "parts"},
 	".actions[].io.command[]":          word,
+	".actions[].io.parts":              {"resolve", "resolve_scans", "resolve_slowest", "before", "io", "io_wait", "after"},
 	".actions[].io.after_ok":           {"netns", "command", "pick", "volume", "result", "before", "runner_deadline_seconds", "cite"},
 	".actions[].io.after_ok.command[]": word,
 	".actions[].process": {"op", "subject", "name", "cite", "argv", "log", "before", "owned", "ready", "after",
@@ -117,6 +129,7 @@ var vocabulary = map[string][]string{
 	".actions[].process.launcher":                 {"when", "netns", "command", "exit_file", "cite"},
 	".actions[].process.launcher.when":            {"field", "equals", "not_equals"},
 	".actions[].process.launcher.command[]":       word,
+	".actions[].process.launcher.command[].when":  when,
 	".actions[].process.argv[]":                   word,
 	".actions[].process.argv[].when":              when,
 	".actions[].process.before[]":                 probe,

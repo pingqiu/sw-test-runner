@@ -38,7 +38,8 @@ phases:
         name: sw-blockmaster
         namespace: kube-system
         condition: available
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   - name: apply_csi
     actions:
@@ -60,13 +61,15 @@ phases:
         name: sw-block-csi-controller
         namespace: kube-system
         condition: available
-        timeout: 90s
+        within: 90s
+        timeout: 135s
       - action: kubectl_rollout_status
         node: m02
         kind: daemonset
         name: sw-block-csi-node
         namespace: kube-system
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   - name: dynamic_pvc
     actions:
@@ -79,7 +82,8 @@ phases:
         name: sw-block-dynamic-smoke
         namespace: "{{.env.namespace}}"
         condition: succeeded
-        timeout: 240s
+        within: 240s
+        timeout: 6m
       - action: kubectl_logs
         node: m02
         kind: pod

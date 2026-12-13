@@ -9,15 +9,30 @@ package v3block
 // Params:
 //   port_base    the first port of this run's block (required)
 //   volumes      the name pool the cluster spec declares (sizes the block)
+//   spares       a count (default 0): that many spare volume names, set as
+//                var spare_volumes (f001, f002, ... three digits), which the
+//                cluster spec declares too (after the generator's pool) and
+//                the generator takes as fresh names (v3_gen_run spares); the
+//                block and the listeners hold volumes and spares together,
+//                so volumes + spares is at most 999
+//   listen_volumes  the volumes of volumes whose holders will listen (default:
+//                all of them): listeners holds the daemons' rows and these
+//                volumes' only, each at its index in volumes. A declared-only
+//                volume never starts a holder and its ports lie in the claimed
+//                slots, so it needs no bind test; and the rows of 999 volumes
+//                (about 144 KB) are above the kernel's 128 KiB bound on one
+//                argument or environment string (MAX_ARG_STRLEN), so a
+//                preflight given them could not start
 //   run_tag      the run's tag, [a-z0-9]{1,32}; empty: the run id with its
 //                dashes removed
 //   work_prefix  the work directory is work_prefix + tag (default /root/m1-run-)
 //   nqn_base     the NQN prefix is nqn_base + tag + "-"
 //                (default nqn.2026-11.io.seaweedfs:op-)
 //
-// Ports, P = port_base, n = len(volumes):
+// Ports, P = port_base, n = len(volumes) + spares:
 //   P+0 weed master    P+1 weed volume    P+2 weed filer    P+3 blockmaster
 //   P+4 (cut_volumes only) the TCP relay to blockmaster on the veth's root end
+//   P+5 (cut_groups 2 only) group B's relay (groupPlan)
 //   P+10 .. P+10n+7    the holders (v3_op_spec with base_port P)
 //   P+10000 .. P+10002 the weed master, volume and filer gRPC ports
 //                      (SeaweedFS's port+10000; the typed ops find the filer's
@@ -53,6 +68,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -110,9 +126,30 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	if nb == "" {
 		nb = "nqn.2026-11.io.seaweedfs:op-"
 	}
-	vars, err := runPlan(pb, len(strings.Fields(act.Params["volumes"])), tag, wp, nb)
+	spares, err := spareVolumes(strings.Fields(act.Params["volumes"]), act.Params["spares"])
 	if err != nil {
 		return nil, fmt.Errorf("v3_run_plan: %w", err)
+	}
+	n := len(strings.Fields(act.Params["volumes"])) + len(spares)
+	vars, err := runPlan(pb, n, tag, wp, nb)
+	if err != nil {
+		return nil, fmt.Errorf("v3_run_plan: %w", err)
+	}
+	if len(spares) > 0 {
+		vars["spare_volumes"] = strings.Join(spares, " ")
+	}
+	if listen, ok := act.Params["listen_volumes"]; ok {
+		if len(strings.Fields(act.Params["cut_volumes"])) > 0 {
+			return nil, fmt.Errorf("v3_run_plan: listen_volumes with cut_volumes: the cut topology lists its own listeners")
+		}
+		if len(spares) > 0 {
+			return nil, fmt.Errorf("v3_run_plan: listen_volumes with spares: a spare's holder starts during the run and listens too")
+		}
+		rows, err := listenRows(pb, strings.Fields(act.Params["volumes"]), strings.Fields(listen))
+		if err != nil {
+			return nil, fmt.Errorf("v3_run_plan: %w", err)
+		}
+		vars["listeners"] = strings.Join(rows, " ")
 	}
 	if cut := strings.Fields(act.Params["cut_volumes"]); len(cut) > 0 {
 		if err := cutPlan(vars, pb, strings.Fields(act.Params["volumes"]), cut); err != nil {
@@ -125,6 +162,19 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 		if off {
 			noRelayPlan(vars, pb)
 		}
+		switch g := act.Params["cut_groups"]; {
+		case g == "":
+		case g != "2":
+			return nil, fmt.Errorf("v3_run_plan: cut_groups %q: 2 (groups A and B) or empty", g)
+		case off:
+			return nil, fmt.Errorf("v3_run_plan: cut_groups with cut_relay false: each group dials blockmaster through its own relay")
+		default:
+			if err := groupPlan(vars, pb, strings.Fields(act.Params["volumes"]), cut); err != nil {
+				return nil, fmt.Errorf("v3_run_plan: %w", err)
+			}
+		}
+	} else if act.Params["cut_groups"] != "" {
+		return nil, fmt.Errorf("v3_run_plan: cut_groups without cut_volumes: the groups split host 0's volumes")
 	}
 	for k := range vars {
 		if actx.Vars[k] != "" && actx.Vars[k] != vars[k] {
@@ -135,8 +185,33 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 		actx.Vars[k] = v
 	}
 	actx.Log("  v3_run_plan: tag %s, work %s, ports %s..%d and %s..%s", tag, vars["work"], vars["weed_master_port"],
-		pb+10*len(strings.Fields(act.Params["volumes"]))+7, vars["weed_master_grpc_port"], vars["weed_filer_grpc_port"])
+		pb+10*n+7, vars["weed_master_grpc_port"], vars["weed_filer_grpc_port"])
 	return map[string]string{"value": tag}, nil
+}
+
+// maxVolumes is the most volumes a run's block holds (10n+8 <= 10000).
+const maxVolumes = 999
+
+// spareVolumes names the run's spares: count (empty: none) names f001..,
+// none of them one of volumes, and volumes and spares together at most
+// maxVolumes.
+func spareVolumes(volumes []string, count string) ([]string, error) {
+	if strings.TrimSpace(count) == "" {
+		return nil, nil
+	}
+	k, err := strconv.Atoi(strings.TrimSpace(count))
+	if err != nil || k < 0 || len(volumes)+k > maxVolumes {
+		return nil, fmt.Errorf("spares %q: a count from 0 to %d (with %d volumes, at most %d in all)", count, maxVolumes-len(volumes), len(volumes), maxVolumes)
+	}
+	var out []string
+	for i := 1; i <= k; i++ {
+		n := fmt.Sprintf("f%03d", i)
+		if slices.Contains(volumes, n) {
+			return nil, fmt.Errorf("spare %s is one of volumes", n)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // cutPlan adds the T8 topology to a run's vars (param cut_volumes: the
@@ -236,6 +311,71 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 	return nil
 }
 
+// groupPlan splits the T8 topology into two groups for the failover cell
+// (L-6; v3_run_plan cut_groups 2, opt-in: without it the plan is cutPlan's
+// alone). Host 0's holders (cut_volumes, in order) halve into group A (the
+// first K) and group B (the last K), K = N/4 of the N volumes, so the other
+// N/2 are bystanders on the root. Each group dials blockmaster through its
+// own relay on the veth's root end: group A the run's relay (P+4), group B
+// a second one (P+5, a free port of the slot). Per group G (a, b):
+//
+//	cut_group_G         its volumes
+//	cut_master_G        cut_root_addr:its relay port (v3_op_spec)
+//	cut_server_ports_G  its relay port only: the group's cut drops its link
+//	                    to blockmaster and nothing else (weed and the filer
+//	                    stay reachable: the declared DEVIATION)
+//	cut_host_ports_G    its holders' data and ctrl ports
+//	cut_probe_port_G    its relay port (the probe that proves its cut)
+//
+// and cut_relay_port_b, group B's relay port (group A's is cut_relay_port).
+// Relay B's listener joins cut_listeners and its port cut_server_ports (a
+// whole-host cut drops both relays). Refused unless cut_volumes is half of
+// volumes, an even count, each volume and each cut volume named once and
+// every cut volume one of volumes (the groups never overlap: a holder in
+// both would dial relay B and be cut with group A).
+func groupPlan(vars map[string]string, portBase int, pool, cut []string) error {
+	if len(cut)%2 != 0 || 2*len(cut) != len(pool) {
+		return fmt.Errorf("cut_groups 2 with %d cut volumes of %d: two groups of K = N/4 need cut_volumes to be half of volumes, an even count", len(cut), len(pool))
+	}
+	index := map[string]int{}
+	for i, n := range pool {
+		if _, dup := index[n]; dup {
+			return fmt.Errorf("cut_groups 2: volume %q is named twice in volumes", n)
+		}
+		index[n] = i
+	}
+	inCut := map[string]bool{}
+	for _, n := range cut {
+		if _, ok := index[n]; !ok {
+			return fmt.Errorf("cut_groups 2: cut volume %q is not in volumes", n)
+		}
+		if inCut[n] {
+			return fmt.Errorf("cut_groups 2: cut volume %q is named twice in cut_volumes: groups A and B must not overlap", n)
+		}
+		inCut[n] = true
+	}
+	root, k := vars["cut_root_addr"], len(cut)/2
+	for _, g := range []struct {
+		name  string
+		vols  []string
+		relay int
+	}{{"a", cut[:k], portBase + 4}, {"b", cut[k:], portBase + 5}} {
+		var host []string
+		for _, n := range g.vols {
+			i := index[n]
+			host = append(host, strconv.Itoa(portBase+(i+1)*10), strconv.Itoa(portBase+(i+1)*10+1))
+		}
+		r := strconv.Itoa(g.relay)
+		vars["cut_group_"+g.name], vars["cut_master_"+g.name] = strings.Join(g.vols, " "), root+":"+r
+		vars["cut_server_ports_"+g.name], vars["cut_host_ports_"+g.name], vars["cut_probe_port_"+g.name] = r, strings.Join(host, ","), r
+	}
+	b := strconv.Itoa(portBase + 5)
+	vars["cut_relay_port_b"] = b
+	vars["cut_listeners"] += " -/" + root + "/" + b
+	vars["cut_server_ports"] += "," + b
+	return nil
+}
+
 // noRelayPlan is the T8 topology without the relay (v3_run_plan cut_relay
 // false): blockmaster under mutual TLS listens on the veth's root end
 // itself, port P+3 (with the four TLS flags it may listen off loopback:
@@ -287,6 +427,31 @@ func runSlots(portBase, block int) []string {
 		}
 	}
 	return out
+}
+
+// listenRows is runListeners of the daemons and of the listen volumes
+// only, each volume's rows at its index in volumes; a listen volume that is
+// not one of volumes, or named twice, is refused.
+func listenRows(portBase int, volumes, listen []string) ([]string, error) {
+	if len(listen) == 0 {
+		return nil, fmt.Errorf("listen_volumes is empty")
+	}
+	index := map[string]int{}
+	for i, n := range volumes {
+		index[n] = i
+	}
+	all := runListeners(portBase, len(volumes))
+	rows := append([]string{}, all[:7]...)
+	seen := map[string]bool{}
+	for _, n := range listen {
+		i, ok := index[n]
+		if !ok || seen[n] {
+			return nil, fmt.Errorf("listen volume %q is not one of volumes, or named twice", n)
+		}
+		seen[n] = true
+		rows = append(rows, all[7+8*i:7+8*i+8]...)
+	}
+	return rows, nil
 }
 
 // runListeners lists every listener of the run as NAMESPACE/ADDRESS/PORT

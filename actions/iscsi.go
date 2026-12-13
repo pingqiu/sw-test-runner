@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/childcg"
 	"github.com/pingqiu/sw-test-runner/infra"
 )
 
@@ -174,7 +175,7 @@ func iqnSubstrSuffix(s string) string {
 // code is non-zero, so callers must inspect output, not just code.
 func iscsiadmRun(ctx context.Context, actx *tr.ActionContext, nodeName, cmd string) (string, string, int, error) {
 	if nodeName == "" {
-		c := exec.CommandContext(ctx, "sh", "-c", cmd)
+		c := childcg.CommandContext(ctx, "sh", "-c", cmd)
 		out, err := c.Output()
 		stdout := string(out)
 		stderr := ""

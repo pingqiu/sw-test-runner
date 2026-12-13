@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +47,11 @@ var opIDs = map[string]string{
 	"move":            "MoveAdmission.IssueClean",
 	"delete":          "MoveAdmission.DelMark",
 	"cut":             "HolderInterface.Commit", // a holder's cut (.github/model-code-trace.tsv: core/storage/chunk_layer.go)
+	// a retention pass deletes each expired snapshot by the automatic snapshot delete (Head.RetireSnapshot,
+	// .github/model-code-trace.tsv: core/frontend/chunkstore/layout/snapshots.go)
+	"retain": "SnapshotRemoval.DeleteSnap",
+	// the volume's retention policy (its RETENTION entry); no model has an action for it
+	"retain_policy": "Retention.SetPolicy",
 }
 
 // opEnv is the configuration every operation shares, from params or vars.
@@ -61,6 +67,9 @@ type opEnv struct {
 	// Per step, never per verb: any other refusal still fails the run.
 	expect   string
 	lockDirs bool
+	// expectRow is the generated operation's rule row (expect_row),
+	// recorded in its invocation as it is.
+	expectRow string
 	// The action's runner deadline (actions.json) and the guest's NVMe
 	// connect options.
 	deadline time.Duration
@@ -79,7 +88,7 @@ func (e opEnv) v3ctl() string { return e.bin + "/v3ctl" }
 
 // cliEnv is the shell prefix that gives sw-block and v3ctl the runner's
 // client certificate for blockmaster's mutual TLS (SW_BLOCK_TLS_CERT, _KEY,
-// _CA: cmd/sw-block/failover.go:28, docs/operator-guide.md:95-96
+// _CA: cmd/sw-block/failover.go:28, docs/operator-guide.md:222-223
 // at the pin; v3ctl dials as the CLI does), from tls_dir's runner.crt,
 // runner.key and ca.crt; "" when tls_dir is unset (a plaintext master).
 func (e opEnv) cliEnv() string {
@@ -92,16 +101,17 @@ func (e opEnv) cliEnv() string {
 // opVolume is the runner's own state of one volume between operations: where
 // it may be served and by which process. It is not a judgment of anything.
 type opVolume struct {
-	Name     string            `json:"name"`
-	NQN      string            `json:"nqn"`
-	LayoutID string            `json:"layout_id,omitempty"`
-	Hosts    []vsHost          `json:"hosts"`
-	Cur      int               `json:"cur"`
-	PID      string            `json:"pid,omitempty"`
-	PIDStart string            `json:"pid_start,omitempty"` // with PID, the holder's identity
-	Epoch    uint64            `json:"epoch,omitempty"`
-	Written  map[string]bool   `json:"written,omitempty"` // lbas a write was attempted on
-	Extra    map[string]string `json:"extra,omitempty"`
+	Name        string             `json:"name"`
+	NQN         string             `json:"nqn"`
+	LayoutID    string             `json:"layout_id,omitempty"`
+	Hosts       []vsHost           `json:"hosts"`
+	Cur         int                `json:"cur"`
+	PID         string             `json:"pid,omitempty"`
+	PIDStart    string             `json:"pid_start,omitempty"` // with PID, the holder's identity
+	ExitWitness *holderExitWitness `json:"exit_witness,omitempty"`
+	Epoch       uint64             `json:"epoch,omitempty"`
+	Written     map[string]bool    `json:"written,omitempty"` // lbas a write was attempted on
+	Extra       map[string]string  `json:"extra,omitempty"`
 }
 
 // vsHost is one simulated host of a volume: its server id and endpoints.
@@ -129,17 +139,56 @@ type vsHost struct {
 	// the registry's data, ctrl and plain addresses) admits host 0's calls;
 	// that check is therefore not exercised in such a run.
 	Peer string `json:"peer,omitempty"`
+	// Node, when set, is the scenario node this host is (v3_op_spec
+	// slot_nodes): the actions on the volume while this host holds it (or,
+	// for an attach, will hold it) run on that node, and its data and ctrl
+	// endpoints are on that node's address (slot_addrs). Empty: the action's own node.
+	Node string `json:"node,omitempty"`
 }
 
-// hostNode is node inside h's network namespace, when h lives in one: the
+// hostNode is the node host h is on (its slot's node with slot_nodes,
+// else node), inside h's network namespace when h lives in one: the
 // commands that address h's own endpoints (its status and NVMe listeners,
-// its listener table, its launch) must not cross the namespace's link.
-func hostNode(node runner, h vsHost) runner {
+// its listener table, its launch) run on h's host and must not cross the
+// namespace's link.
+func hostNode(actx *tr.ActionContext, node runner, h vsHost) runner {
+	return inHostNetns(slotRunner(actx, node, h), h)
+}
+
+// inHostNetns is node inside h's namespace, if h has one: node is already
+// h's node.
+func inHostNetns(node runner, h vsHost) runner {
 	n, err := declared.InNetns(node, h.Netns)
 	if err != nil {
 		return node // a name v3_op_spec refused; never reached
 	}
 	return n
+}
+
+// slotRunner is the node host h is on: its slot's node (vsHost.Node, a
+// two-node spec), else node. A slot node the scenario cannot give answers
+// every command with that error, so a read never falls back to another
+// host's processes.
+func slotRunner(actx *tr.ActionContext, node runner, h vsHost) runner {
+	if h.Node == "" {
+		return node
+	}
+	n, err := opNode(actx, h.Node)
+	if err != nil {
+		return refusingRunner{fmt.Errorf("slot node %q: %w", h.Node, err)}
+	}
+	return n
+}
+
+// refusingRunner answers every command with err.
+type refusingRunner struct{ err error }
+
+func (r refusingRunner) Run(context.Context, string) (string, string, int, error) {
+	return "", "", 0, r.err
+}
+
+func (r refusingRunner) RunRoot(context.Context, string) (string, string, int, error) {
+	return "", "", 0, r.err
 }
 
 // cutSpecVar is set by v3_op_spec when it placed host 0 in a namespace:
@@ -174,6 +223,15 @@ func hostLabelOf(actx *tr.ActionContext, h vsHost) string {
 
 func volVar(name string) string { return "v3op_vol_" + name }
 
+// writtenVar holds a volume's written lbas apart from the rest of its
+// state: a guest write records the lbas it attempts, the unit's relaunch of
+// the holder records its new identity, and in one parallel phase (the
+// master restart at scale: writes beside the restart whose supervision
+// relaunches fenced holders) each step's copy of the run's vars must carry
+// only its own fact, so the two settle (the engine fails a phase on a var
+// two steps set to different values).
+func writtenVar(name string) string { return "v3op_written_" + name }
+
 func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
 	raw := actx.Vars[volVar(name)]
 	if raw == "" {
@@ -183,12 +241,36 @@ func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("volume %q state: %w", name, err)
 	}
+	if w := actx.Vars[writtenVar(name)]; w != "" {
+		var lbas []string
+		if err := json.Unmarshal([]byte(w), &lbas); err != nil {
+			return nil, fmt.Errorf("volume %q written lbas: %w", name, err)
+		}
+		if v.Written == nil {
+			v.Written = map[string]bool{}
+		}
+		for _, l := range lbas {
+			v.Written[l] = true
+		}
+	}
 	return &v, nil
 }
 
 func saveVolume(actx *tr.ActionContext, v *opVolume) {
-	b, _ := json.Marshal(v)
+	rest := *v
+	rest.Written = nil
+	b, _ := json.Marshal(rest)
 	actx.Vars[volVar(v.Name)] = string(b)
+	if len(v.Written) == 0 && actx.Vars[writtenVar(v.Name)] == "" {
+		return
+	}
+	lbas := make([]string, 0, len(v.Written))
+	for l := range v.Written {
+		lbas = append(lbas, l)
+	}
+	sort.Strings(lbas)
+	w, _ := json.Marshal(lbas)
+	actx.Vars[writtenVar(v.Name)] = string(w)
 }
 
 var varRef = regexp.MustCompile(`\{\{\s*(\w+)\s*\}\}`)
@@ -249,6 +331,7 @@ func opConfig(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv
 	e := opEnv{bin: opParam(act, actx, "bin_dir"), master: opParam(act, actx, "master"), filer: opParam(act, actx, "filer"),
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
+		expectRow: optionalParam(act, declared.ExpectRowParam),
 		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner"),
 		tlsDir: opParam(act, actx, "tls_dir")}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
@@ -283,6 +366,12 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 		}
 		args["expect"] = e.expect
 	}
+	if e.expectRow != "" {
+		if args == nil {
+			args = map[string]any{}
+		}
+		args[declared.ExpectRowParam] = e.expectRow
+	}
 	if err := declared.Check(ctx, e.node, actx.History, false); err != nil {
 		return nil, err
 	}
@@ -290,7 +379,7 @@ func recordBounded(ctx context.Context, actx *tr.ActionContext, e opEnv, verb, v
 	if err != nil {
 		return nil, err
 	}
-	octx, cancel := context.WithTimeout(declared.WithOp(ctx, declared.OpRef{History: actx.History, Seq: seq, Volume: vol}), e.deadline)
+	octx, cancel := context.WithTimeout(declared.WithOp(ctx, declared.OpRef{History: actx.History, Seq: seq, Volume: vol, Node: e.node}), e.deadline)
 	outcome, result := do(octx)
 	timedOut := octx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	cancel()
@@ -378,9 +467,11 @@ func v3HistoryEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // (a-<v> first, b-<v> a move target) and a placement on its first host, with
 // no size, so the volume is created later by a timed CreateVolume call (or a
 // restore). Params: volumes (space separated), spec_path, base_port (20000),
-// nqn_prefix. It records nothing: it is the run's setup.
+// nqn_prefix; slot_nodes and slot_addrs (two each: slot a, slot b) put the
+// two hosts on two scenario nodes (placeOnNodes). It records nothing: it is
+// the run's setup.
 func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-	node, err := actions.GetNode(actx, act.Node)
+	node, err := opNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
@@ -398,7 +489,21 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
+	slotNodes, slotAddrs := strings.Fields(optionalParam(act, "slot_nodes")), strings.Fields(optionalParam(act, "slot_addrs"))
+	if (len(slotNodes) > 0 || len(slotAddrs) > 0) && optionalParam(act, "cut_volumes") != "" {
+		return nil, errors.New("v3_op_spec: slot_nodes and cut_volumes do not combine (a slot on another node is not a namespace of this one)")
+	}
+	known := map[string]bool{}
+	for n := range actx.Nodes {
+		known[n] = true
+	}
+	if err := placeOnNodes(vs, slotNodes, slotAddrs, known); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	if err := groupMaster(vs, strings.Fields(optionalParam(act, "cut_volumes")), strings.Fields(optionalParam(act, "cut_volumes_b")), optionalParam(act, "cut_master_b")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
 	if off, err := cutRelayOff(optionalParam(act, "cut_relay")); err != nil {
@@ -414,11 +519,58 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	// The spec's order: blockvolume:<i> of the process faults is volume i here.
 	actx.Vars[specOrderVar] = strings.Join(names, " ")
-	cmd := fmt.Sprintf("mkdir -p %s && cat > %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", shellQuote(dirOf(path)), shellQuote(path), specText(vs))
-	if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
-		return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
+	text := specText(vs)
+	// L-3's synthetic holders (synthetic_count, synthetic_addr,
+	// synthetic_base_port), after the real volumes: renewal.go.
+	syn, err := syntheticParams(act)
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	if syn != nil {
+		if text, err = withSynthetic(text, syn); err != nil {
+			return nil, fmt.Errorf("v3_op_spec: %w", err)
+		}
+	}
+	for _, cmd := range specWriteCmds(path, text) {
+		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
+			return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
+		}
 	}
 	return map[string]string{"value": strconv.Itoa(len(names))}, nil
+}
+
+// specPiece is the most spec text one command carries: a command is one
+// argument of bash -c, which the kernel bounds at 128 KiB (MAX_ARG_STRLEN);
+// the spec of 999 volumes is about 270 KB.
+const specPiece = 64 << 10
+
+// specWriteCmds writes text to path in pieces of whole lines, each one
+// command under the kernel's bound on one argument: the first creates
+// path.part, the others append to it, and the last renames it over path,
+// so path is the whole spec or what it was before.
+func specWriteCmds(path, text string) []string {
+	part := path + ".part"
+	var cmds []string
+	for first := true; first || text != ""; first = false {
+		n := len(text)
+		if n > specPiece {
+			n = strings.LastIndexByte(text[:specPiece], '\n') + 1
+			if n <= 0 {
+				n = specPiece
+			}
+		}
+		op := ">>"
+		if first {
+			op = ">"
+		}
+		cmd := fmt.Sprintf("cat %s %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", op, shellQuote(part), text[:n])
+		if first {
+			cmd = fmt.Sprintf("mkdir -p %s && ", shellQuote(dirOf(path))) + cmd
+		}
+		cmds = append(cmds, cmd)
+		text = text[n:]
+	}
+	return append(cmds, fmt.Sprintf("mv -f %s %s", shellQuote(part), shellQuote(path)))
 }
 
 // specText is the cluster spec of vs: every host a node (data_addr,
@@ -482,6 +634,35 @@ func placeInNetns(vs []*opVolume, cut []string, ns, addr, master string) error {
 	return nil
 }
 
+// groupMaster points group B's holders at their own relay (v3_op_spec
+// cut_volumes_b, cut_master_b: v3_run_plan's cut_group_b and cut_master_b,
+// the failover cell's second group): host 0 of each volume of groupB, every
+// one of them a cut volume already placed in the namespace, dials master in
+// place of cut_master. Neither given: nothing changes; one without the
+// other is refused.
+func groupMaster(vs []*opVolume, cut, groupB []string, master string) error {
+	if len(groupB) == 0 && master == "" {
+		return nil
+	}
+	if len(groupB) == 0 || master == "" {
+		return fmt.Errorf("cut_volumes_b %q and cut_master_b %q: both or neither", strings.Join(groupB, " "), master)
+	}
+	if mh, mp, err := net.SplitHostPort(master); err != nil || mp == "" || net.ParseIP(mh) == nil || net.ParseIP(mh).To4() == nil || net.ParseIP(mh).IsLoopback() {
+		return fmt.Errorf("cut_master_b %q is not an IPv4 host:port outside loopback (group B's relay on the veth's root end)", master)
+	}
+	byName := map[string]*opVolume{}
+	for _, v := range vs {
+		byName[v.Name] = v
+	}
+	for _, n := range groupB {
+		if !slices.Contains(cut, n) || byName[n] == nil {
+			return fmt.Errorf("cut_volumes_b: %q is not one of cut_volumes", n)
+		}
+		byName[n].Hosts[0].Master = master
+	}
+	return nil
+}
+
 // cutRelayOff reads v3_op_spec's cut_relay: "" or "true" (the relay, the
 // default), "false" (none); anything else is refused.
 func cutRelayOff(v string) (bool, error) {
@@ -516,6 +697,46 @@ func registerByPeer(vs []*opVolume, master string) {
 			}
 		}
 	}
+}
+
+// placeOnNodes puts slot i (0: a-<v>, the first host; 1: b-<v>, the move
+// target) of every volume on scenario node nodes[i]: its data and ctrl
+// listeners on that node's address addrs[i] at their own ports, so a move or
+// a failover crosses two hosts. Status and NVMe stay on the node's loopback
+// (no external-bind flag; their readers run on the node). known is the scenario's node
+// set. No nodes: nothing changes (every endpoint stays on 127.0.0.1).
+// Params of v3_op_spec: slot_nodes, slot_addrs.
+func placeOnNodes(vs []*opVolume, nodes, addrs []string, known map[string]bool) error {
+	if len(nodes) == 0 && len(addrs) == 0 {
+		return nil
+	}
+	if len(nodes) != 2 || len(addrs) != 2 {
+		return fmt.Errorf("slot_nodes %q and slot_addrs %q must each name two slots (a, then b)", strings.Join(nodes, " "), strings.Join(addrs, " "))
+	}
+	for i := range nodes {
+		if !known[nodes[i]] {
+			return fmt.Errorf("slot_nodes: %q is not a node of the scenario", nodes[i])
+		}
+		if ip := net.ParseIP(addrs[i]); ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			return fmt.Errorf("slot_addrs: %q is not an IPv4 address another host can reach", addrs[i])
+		}
+	}
+	if nodes[0] == nodes[1] || addrs[0] == addrs[1] {
+		return fmt.Errorf("slot_nodes %q / slot_addrs %q: the two slots must be two hosts", strings.Join(nodes, " "), strings.Join(addrs, " "))
+	}
+	for _, v := range vs {
+		for i := range v.Hosts {
+			h := &v.Hosts[i]
+			a := addrs[i]
+			// Only the cross-host surfaces move. Status and NVMe stay on
+			// the slot node's loopback, which the holder binds without an
+			// external-bind flag: every action that reads them runs on
+			// that node (driven), the guest connect included.
+			h.Data, h.Ctrl = a+":"+portOf(h.Data), a+":"+portOf(h.Ctrl)
+			h.Node = nodes[i]
+		}
+	}
+	return nil
 }
 
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on
@@ -555,12 +776,14 @@ func portOf(addr string) string { return declared.PortOf(addr) }
 // restart: at it or above), AND the status and NVMe listeners are held by
 // it; a restart connects the kernel host only when no controller of the
 // volume's NQN is left.
-func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool) (string, map[string]any) {
+func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool, dispatched func()) (string, map[string]any) {
 	// A host in a namespace: its listeners, its launch and its status inside
 	// it; the guest (the scan, the connect, the device) stays in the root
 	// namespace and dials the host's NVMe address through the veth.
+	// node is h's node already (supervise passes the holder's own, under its
+	// session limit).
 	guest := node
-	node = hostNode(node, h)
+	node = inHostNetns(node, h)
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {
@@ -581,7 +804,15 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 	logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
 	// Through the unit wrapper (faults.go): the holder keeps its own pid, and
 	// its exit status lands in a per-launch file.
-	stdout, stderr, code, err := node.Run(ctx, holderLaunchCmd(argv, logPath))
+	// dispatched (if given) marks the launch's dispatch: called here, after
+	// the preparation, and again by a runner that holds the command for a
+	// session permit when it lets it go, so its last call is the dispatch.
+	lctx := ctx
+	if dispatched != nil {
+		dispatched()
+		lctx = atDispatch(ctx, dispatched)
+	}
+	stdout, stderr, code, err := node.Run(lctx, holderLaunchCmd(argv, logPath))
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
 		return fail("start: " + firstLine(stderr))

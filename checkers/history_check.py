@@ -142,8 +142,9 @@ code is 0 only when every checker passes.
       no judged refusal; PASS only if every limit that occurred was judged at
       least once and none changed anything; FAIL (not exercised) if there was
       no refusal at all, like the other checkers. A negative operation
-      answered ok is a FAIL ("negative not refused"); one answered unknown is
-      listed in a note (unknown is not ok).
+      answered ok or placed as taking effect is a FAIL ("negative not refused").
+      A placement that shows no effect counts as a refusal. Without a placement
+      that proves either, the negative remains UNKNOWN.
       REFUSED_EFFECT: a refusal with a definite, documented change, its
       complete carrying result.effect {part, to, cite}. The effect is a
       state that stays, judged on the same two observations as a refusal:
@@ -191,8 +192,16 @@ code is 0 only when every checker passes.
       JUDGED and listed. A holder the unit starts again after a master
       outage (a unit_restart record whose exit lies before the master's ok
       restart completed) is shown serving by max(its exit + regrant, that
-      restart's completion + master_barrier 50 s) + start wait, or it is a
-      violation (unit_restart_findings). An UPPER bound only: returning
+      restart's completion + master_barrier) + start wait, or it is a
+      violation (unit_restart_findings); master_barrier is the one of the
+      cluster's format level at that restart (level 1 50 s, level 0 65 s;
+      with no level shown a verdict both levels give, else UNKNOWN). A
+      unit_restart whose record shows its launch begun more than
+      UNIT_LAUNCH_ALLOWANCE_S after its due time (exit + RestartSec) is the
+      runner's lateness, coverage (unit_restart_runner_late), not timed; a
+      record whose launch timing is partial, mistyped or inconsistent is
+      invalid evidence, coverage (unit_restart_timing_invalid), not timed. An
+      UPPER bound only: returning
       earlier is never judged (a lease the master still holds is renewed at
       once). Unknowns: a resolution point is a `healthy`
       observation with healthy true and no operation in flight, or the end
@@ -310,28 +319,44 @@ code is 0 only when every checker passes.
       with no write or no look is UNKNOWN ("short master outage not exercised
       in window"). Reported: "short master outages judged: <n>". FAIL (not
       exercised) when the history holds no ok kill of the master.
-  WP  the guest write pause of one cut's barrier is within the product's
-      budget W (the reader's WRITE_PAUSE_BUDGET_NS, a constant no run can
-      loosen; block: 4 ms, the v1.1 cost table), as the maximum over the run.
+  WP  the guest write pause of one cut's barrier, less the device sync
+      inside that pause, is within the product's budget W (the reader's
+      WRITE_PAUSE_BUDGET_NS, a constant no run can loosen; block: 4 ms plus
+      one device flush of the dirty tail since the pre-barrier sync, the
+      v1.1 cost table). Per cut the judged value is pause - sync
+      (BarrierPauseNs - SyncNs; SyncNs runs from the barrier lock to after
+      the sync, inside the pause), idle and under load.
       Sources, typed only: every ok answer of the reader's
-      WRITE_PAUSE_VERBS (answer_pause), and every observation's last cut
-      (observed_cut: the holder process, its cut count and the cut's
-      pause). A reading of the same process and count as the reading
-      before it is the same cut, counted once; a reading whose count rose
-      by exactly the number of ok cut operations between it and the
-      reading before it is the last of those operations' cut, counted once
-      (the larger value judged, a difference noted); any other rise is a
-      cut of its own. A cut is under load when a guest I/O operation (the
-      reader's GUEST_LOAD_VERBS) of its volume was in flight over its
-      interval (an answered cut: its invoke to its completion; a cut seen
-      only in an observation: over the whole span since the reading
-      before), idle when none was, else not placed (measured, in neither
-      class). FAIL naming every cut over W with its value; otherwise
-      UNKNOWN (never PASS) when no ok cut carries its pause, when an ok cut
-      or a counted cut lacks it, when no idle cut is measured, or when the
-      history holds guest I/O and no cut under load is measured; else PASS.
-      The per-class maxima are reported. WP gates a run only where a
-      scenario names it in --checkers (NAMED_ONLY).
+      WRITE_PAUSE_VERBS (answer_pause: the pause, the in-pause sync and the
+      per-candidate operations in the pause), and every observation's last
+      cut (observed_cut: the holder process, its cut count and the same
+      three values of the cut). A reading of the same process and count as
+      the reading before it is the same cut, counted once; a reading whose
+      count rose by exactly the number of ok cut operations between it and
+      the reading before it is the last of those operations' cut, counted
+      once (the larger pause, the smaller sync and the larger operation
+      count judged, a difference noted); any other rise is a cut of its
+      own. A cut is under load when a guest I/O operation (the reader's
+      GUEST_LOAD_VERBS) of its volume was in flight over its interval (an
+      answered cut: its invoke to its completion; a cut seen only in an
+      observation: over the whole span since the reading before), idle
+      when none was, else not placed (measured, in neither class). FAIL
+      naming every cut whose pause - sync is over W with its pause, sync
+      and pause - sync, and every cut with per-candidate operations in the
+      pause (PauseCandidateOps > 0: the pause must do O(1) work); a total
+      over W whose excess is all in-pause sync is a named finding ("total
+      over W by the in-pause sync only: pause X, sync Y, pause-sync Z"),
+      not a FAIL. Otherwise UNKNOWN (never PASS) when no ok cut carries its
+      pause, when an ok cut or a counted cut lacks it, when a measured cut's
+      sync is not recorded (never a PASS by subtracting zero) or is longer
+      than its pause (the record contradicts itself), when no idle cut is
+      measured, or when the history holds guest I/O and no cut under load
+      is measured; else PASS. Reported: each cut's pause, sync and pause -
+      sync, and per class the maxima of pause - sync, of sync and of pause;
+      cuts whose answer or observation carries no PauseCandidateOps (a
+      product build that sends none) are noted, the value never invented.
+      WP gates a run only where a scenario names it in --checkers
+      (NAMED_ONLY).
   GT  named product tests, each run K times in its own process (the reader's
       GO_TEST_VERB summary of a v3_go_test step, and its GO_TEST_RUN_VERB
       record of each run): per test, FAIL when any run did not pass (a
@@ -360,6 +385,26 @@ code is 0 only when every checker passes.
       across a start with no commit, or with no commit at all, FAILS (HEAD
       turned version 1 at a start); one bracketing only an unknown commit,
       or a commit then a start, is UNKNOWN (not placed).
+      1b. A record the new build commits follows the level its holder
+      attached at (the format gate: attach_level, from the holder's
+      FormatV11 and FormatLevelBehindVolume as an observation between its
+      start and the reading records them): an ok commit that advanced the
+      record's gen leaves version 1 or more at level 1, version 0 at level
+      0; at level 0 behind a version-1 record it is noted. No level
+      recorded is UNKNOWN, never PASS.
+      1c. The store upgrade follows the attach level (upgrade_pass, the
+      holder's compare pass state as an observation records it): a holder
+      observed attached at level 0 (not behind) shows no pass (UPGRADE_PASS_NONE),
+      else FAIL; a failed pass FAILS. Per new-build start (until the
+      volume's next start): an ok commit whose next observation shows the
+      pass running FAILS (committed while it ran: the pass holds every
+      commit until it ends); a commit answered with the pass's typed hold
+      (upgrade_pass_held) by a holder attached at level 0, or after an
+      observation of that start showed the pass ended, FAILS; one with no
+      observation of the pass before or after it is UNKNOWN. Cells clean
+      and unclean (run_header upgrade_cell): no observation of a holder
+      attached at level 1 showing the seeded upgrade (clean), or the compare
+      pass running or done (unclean), is not exercised.
       2. Every observation by the old CLI of a volume whose last known
       head_version is 1 or more must answer the newer-version refusal
       (code internal and exactly the product's text, any version N >= 1):
@@ -372,18 +417,165 @@ code is 0 only when every checker passes.
       start of the volume; either observation missing is UNKNOWN for that
       volume.
       4. Each start of the old build on a volume with a HEAD of version 1
-      or more, or with a v1.1 local store (an ok start of the new build of
-      that volume on that server before), must answer a final refusal: an
-      exit status in FINAL_START_STATUSES (the unit's
-      RestartPreventExitStatus). Another status FAILS (the unit restarts
-      it: a restart loop), an ok start FAILS (the old holder served), no
-      exit status is UNKNOWN.
+      or more, or with a v1.1 local store, must never serve: an ok start
+      FAILS (the old holder served); a refused one passes; one that exited
+      (its exit status recorded) passes when the observations bracketing it
+      show HEAD's gen unchanged and no I/O served (start_effect), FAILS
+      when they show it took effect, and is UNKNOWN unbracketed (an exit
+      record alone shows no absence of effect); the status is noted:
+      by design a v1.0.x holder refuses the volume, writes nothing (item
+      3) and exits with a status its unit treats as retryable (75 at the
+      grant gate, 1 at the store marker; docs/releases/v1.1.md), not
+      v1.1's final FINAL_START_STATUSES. No exit status is UNKNOWN. A local store is v1.1 once an ok start of the
+      new build of that volume on that server attached it at format level 1
+      (the level is the master's and only rises): the level an observation
+      of that start records (attach_level, else assigned_level), else level
+      1 when an ok finalize (FINALIZE_VERB) answered before that start. A
+      new-build start at level 0 leaves a v1.0 store, so the old build's
+      start after it is a rollback (item 4r). An old start after a
+      new-build start whose level the history does not tell (no such
+      observation, no ok finalize before it) is UNKNOWN, never judged by
+      assumption.
+      4r. A rollback at level 0: an old-build start on a store the new
+      build attached at level 0 only (typed evidence as in item 4), the
+      record still version 0, must serve: the start ok (refused or failed
+      FAILS, unknown is UNKNOWN); every observation of that volume by the
+      old CLI after the old build came back reads the record (a
+      newer-version refusal or another error FAILS); every read of the
+      volume after the start returns an acknowledged content (C1's replay;
+      else FAIL). It is exercised by an ok start, a record the old CLI read
+      and a matching read after it; a rollback missing either is not
+      exercised. With a rollback judged and no newer record or v1.1 local
+      store, items 2, 3 and 4 are not applicable (noted), not unexercised;
+      with only untold levels they are UNKNOWN. Item 3 skips a volume whose
+      old starts are all rollbacks (a rollback serves, and may write).
+      4b. No version-1 record without the gate: on a volume whose first ok
+      holder start ran the old build, the first observation with
+      head_version 1 or more must follow an ok finalize; none before it
+      FAILS (the format moved without the gate); a finalize answered
+      unknown (or not at all) before it, and no ok one, is UNKNOWN; a
+      history in which no observation records a new-build holder's attach
+      level (a build before the gate) leaves it UNKNOWN.
       5. No back cell: items 2-4 not exercised (coverage), never PASS by
-      absence; so is an item a back cell gives nothing to judge. No
+      absence; so is an item a back cell gives nothing to judge. A run
+      whose header declares no back cell (run_header upgrade_back "", gate
+      row 2) and holds none: items 2-4 not applicable (noted). No
       observation with head_version: UNKNOWN.
+      Items 2-5 are the back cell's: a run whose header names a gate cell
+      (run_header upgrade_cell rolling or finalize, GATE_CELLS) is judged
+      by rows 5 and 6 instead.
+      Row 5 (cells rolling and finalize), before the first finalize that
+      answered ok or unknown: no observation reads a version-1 record; no
+      holder is observed attached at, or assigned, a level above 0; no
+      answer carries the format gate's typed refusal (typed_reason
+      BINARY_TOO_OLD); every start of the old build on a volume the new
+      build committed answers ok (no stranded volume: refused or failed
+      FAILS, unknown is UNKNOWN). The rolling cell with no such start, or
+      with no new-build commit judged at level 0, is not exercised.
+      Row 6 (cell finalize). Only typed fields decide (product #939). The
+      finalize blocks only on a fresh report below level 1 of a process
+      holding a volume (product finalizeCheck, INV-FMT-FINALIZE-001): a
+      held volume with no report or a stale one, a host with no report,
+      and an old process holding nothing are listed and do not block. By
+      the history (finalize_blockers): a host where an old-build holder
+      runs (an ok start not ended since, after the master's last start)
+      blocks; one whose running old holder started before a master
+      restart may (the new master holds no report until a heartbeat); one whose old holder
+      ended within the freshness window (FRESHNESS_WINDOW_NS) before the
+      finalize, or whose end or start answered unknown, may; one whose old
+      holder ended earlier, or before a master start, an idle host, and a
+      host retired since do not. A finalize refused with the typed hosts
+      refusal (finalize_refused_hosts, FORMAT_HOSTS_TOO_OLD) must name
+      every host that blocks (naming another is noted, a maybe one is not
+      judged); one answering ok with a blocking host FAILS, with only
+      maybe ones is UNKNOWN; the first ok must not say already. After it, a hosts refusal or
+      a fresh raise FAILS (the level dropped), and every holder the new
+      build starts must be observed attached and assigned at level 1 (no
+      observation of either level is UNKNOWN).
+      Placement reads only live reports: a host is refused as a placement
+      or move target while an old holder runs there, by the history (the
+      latest start of a volume on it ran the old build and answered ok,
+      after the master's last start, with no kill, stop, move or forced
+      move of that volume and no retire since); an emptied host's report
+      expires after the freshness window (blockmaster --freshness-window,
+      30 s by default) and one not reported to this master is placeable
+      (#942), so a move to such a host is noted, not judged. A move or
+      forced move to a host running an old holder after the ok finalize
+      must be refused with typed_reason BINARY_TOO_OLD: accepted FAILS,
+      refused without that typed reason FAILS, unknown is UNKNOWN; a dry
+      run's preview carries no typed reason (#939 types the move, not the
+      preview), so a refused dry run is noted, an admitted one FAILS. After
+      a refusal HEAD's epoch at the first observation after equals the last
+      before (else the volume did not stay: FAIL). A move to an old host
+      that has not reported to this master is not judged. Moves are judged
+      when the history holds them and are not required: a finalize cell
+      with none is not unexercised for them (the product's
+      TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate
+      refusing an old binary typed, and row 3's cell, an old binary on a
+      v1.1 store refused at the store marker with zero writes, cover it). A finalize answered unknown leaves the rows after it
+      UNKNOWN. Not exercised: no refused finalize naming an old host, no ok
+      finalize, no new-build start after it with its level, or no commit
+      judged at level 1.
       FAIL on any violation or coverage finding; else UNKNOWN on any
       unknown; else PASS. UP gates a run only where a scenario names it in
       --checkers (NAMED_ONLY).
+  RG  resource growth over a soak's samples (the product reader's
+      RESOURCE_SAMPLE_VERB records, RESOURCE_SERIES and RESOURCE_CAP): one
+      series per owner and name (a holder's rss, heap_inuse, fds, threads
+      and wal; a volume's objects), its points the samples' non-null values
+      on the history's clock (a null is not a sample). A holder's owner is
+      one process lifetime (RESOURCE_LIFETIME: its name, pid and start
+      time): a restart starts a new series with its own warm-up. The first hour of a
+      series is its warm-up and is not judged; a series is judged with at
+      least RG_MIN_POINTS points over RG_MIN_SPAN_H hours after it, else it
+      is noted not judged (too few samples). Rule slope: the least-squares
+      slope per hour over the judged span, the slope over its last 8 h (two
+      4 h windows) and the max are reported; UNBOUNDED (FAIL) when the
+      whole-span slope is above the bound AND the last 8 h's slope is still
+      above half of it (a series that levels off has a late slope near 0;
+      one early high window cannot excuse a steady leak). A volume's objects
+      with its maintenance pass on are judged less the operation receipts
+      the history accounts for (one per RESOURCE_CONSERVED receipt_verbs
+      request on it answered ok before the sample, capped at receipt_trim:
+      the product keeps receipts until it holds that many), printed as
+      "receipts subtracted: n". Rule drain: the
+      judged span is cut into 4 h windows counted back from its last point
+      (a part shorter than 4 h at its start is no window); the floor and top
+      are the span's min and max, and every window holds a point within the
+      bound (a fraction of top - floor) above the floor, else FAIL (never
+      drained in that window); a window without a point is not judged. The
+      cap: every sample's allocated bytes at most its apparent bytes plus
+      one filesystem block (the sample's block size, else the reader's
+      default for a legacy sample with no state, said), else FAIL; the cap
+      is judged on its own evidence (the samples holding both sizes and, for
+      a sample with a state, its measured block size: a null block size is
+      no evidence, and it is owed like the sizes), and a run with none is
+      UNKNOWN. The
+      result's coverage gives, per series
+      name, the judged series, their owners and the series too short to
+      judge (a note per name: n = 1 is a claim about one process), and
+      what the run does not sample at all (the reader's
+      RESOURCE_NOT_SAMPLED, named "not covered by this run"). FAIL on any
+      finding; else UNKNOWN when some series name has no judged series at
+      all (or no sample was recorded), or when an owner is not covered:
+      every holder lifetime the sampler saw active owes each holder series'
+      value and the cap's, unread (a read failed: the sample's unread list)
+      in at most RG_MAX_UNREAD_FRACTION of its active samples, and every
+      holder and volume owes its identity or listing read in at most that
+      fraction of its samples; a positively stopped holder or absent volume
+      owes nothing (the sample's state); a sweep whose enumeration of the
+      holders failed (RESOURCE_ENUMERATION_KIND) is owed beyond that
+      fraction of the sweeps too. coverage.unread reports, per
+      owner lifetime and value unread, the count and fraction over the
+      whole span and over its last 8 h (the late slope's window): report
+      only, the rule is the whole span's. A soak a cap ended is capped
+      (coverage.capped, findings "capped: ..."): no sampler end record, a
+      sampler stopped by its duration or context, or an activity it waited
+      for ended by its own hard bound (RESOURCE_END_VERB,
+      RESOURCE_CAPPED_STOPS); capped is UNKNOWN, never PASS, and a growth
+      found in it still FAILs. Never PASS on too few samples or on one
+      owner's evidence for another's; else PASS. judged counts the series judged. RG gates a run only where a
+      scenario names it in --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
 args fault_key, resource, vm_id), never a record kind of its own. A fault is
@@ -402,8 +594,12 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
+import re
+import statistics
 import sys
+import time
 
 ZERO = None       # sha256 of one block of zeros, the product's block_bytes: set by load_product
 KINDS = {'invoke', 'complete', 'observe', 'end'}   # a fault is an operation of module Runner, not a kind
@@ -466,7 +662,17 @@ def load_product(product_dir):
     BOUNDS.clear()
     BOUNDS.update({r['verb']: (r['seconds'], r['cite']) for r in checks.get('bounds', [])})
     RECOVERY.clear()
-    RECOVERY.update({r['term']: (r['seconds'], r['cite']) for r in checks.get('recovery', [])})
+    for r in checks.get('recovery', []):
+        if 'by_format_level' not in r:
+            RECOVERY[r['term']] = (r['seconds'], r['cite'])
+            continue
+        # A term keyed on the cluster's format level: {level: (seconds, cite)}.
+        by = r['by_format_level']
+        if 'seconds' in r or not isinstance(by, dict) or not by or not all(
+                k.isdigit() and isinstance(v, dict) and set(v) == {'seconds', 'cite'} and isinstance(v['seconds'], (int, float))
+                and not isinstance(v['seconds'], bool) and v['seconds'] > 0 and v['cite'] for k, v in by.items()):
+            raise ValueError('recovery %r: by_format_level is {level: {seconds, cite}}, with no seconds of its own' % r.get('term'))
+        RECOVERY[r['term']] = {int(k): (v['seconds'], v['cite']) for k, v in by.items()}
     roles = {}
     for t in checks.get('fault_targets', []):
         roles.setdefault(t.get('role'), t)
@@ -623,7 +829,7 @@ KIND_NAMES = ('violation', 'coverage', 'note')
 # The cases this module names; checks.json must give each its kind.
 CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
          'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history',
-         'stall_harness', 'stall_product', 'restart_harness_ended')
+         'stall_harness', 'stall_product', 'restart_harness_ended', 'unit_restart_runner_late', 'unit_restart_timing_invalid')
 FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
 
 
@@ -679,15 +885,52 @@ def c0(recs):
     (args.expect == "refused", one step of the scenario), never by verb.
     An I/O expected NOT to answer ok (args.expect == "not_ok", a device
     step of the scenario: a read or write to a holder past its fence) is
-    accepted only on a cut-off host: its args.host is the host of a
+    accepted only on a cut-off host (its args.host must name one: absent or
+    null is a finding, the step judged as undeclared): its args.host is the host of a
     net_cut fault (fault_key "net_cut:<host>") and its invocation lies
-    inside that fault's proven window (after the ok fault_apply's
-    completion, before the fault_restore's invocation); anywhere else the
-    declaration is the finding ("not_ok declared outside a cut-off host's
-    fence"). Inside, it is judged by that declaration: an ok answer is the
-    finding, an unknown or a refusal is the declared outcome (not an
-    unresolved one; a write's unknown is still placed by C6 and its data
-    judged by C1; NH and FM judge an ok past the fence too).
+    inside that fault's proven window, bound to the latest cut naming the
+    host and the step's volume invoked before it (after that cut's ok
+    fault_apply completion, before the ok completion of its own
+    fault_restore: the heal proven; an older cut's window never counts);
+    anywhere else the declaration is the finding ("not_ok declared
+    outside a cut-off host's fence"). Inside, it is judged by that
+    declaration: an ok answer is the finding, an unknown or a refusal is
+    the declared outcome (not an unresolved one; a write's unknown is still
+    placed by C6 and its data judged by C1; NH and FM judge an ok past the
+    fence too).
+    An I/O to a cut volume declared recovering (args.expect ==
+    "recovering", the probe series' after the heal) may answer anything:
+    an ok is its first ok; a refusal or an unknown is accepted only when the
+    history itself shows the volume still recovering: its invocation lies
+    inside [the heal proven, the heal proven + net_cut recovering_seconds]
+    (the heal: the ok completion of the fault_restore of the latest net_cut
+    naming the volume invoked before the step, proven or not: an older
+    cut's heal never counts) and no ok answer on that volume completed
+    between the heal and the invocation; otherwise the declaration is the finding
+    ("recovering declared outside a cut volume's recovery"). Accepting it
+    takes nothing from C1 or C6: an unknown write declared so may have been
+    applied (a new holder applies it and the answer is lost), so it stays in
+    C6's resolution and C1 admits its old and its new value (as for every
+    unknown write: neither reads args.expect). Either declaration excuses a
+    device read or write only; on any other step it is a finding and the
+    step is judged as undeclared.
+    An UNDECLARED probe (a device read or write, args.probe true, no
+    args.expect) of a cut volume is
+    judged by its whole interval, never by when the series planned it: from
+    its invocation to its completion (or the run's end when it has none).
+    Its cut is the latest net cut invoked before it naming its volume, or a
+    whole-host cut of its args.host; a newer whole-host cut with no
+    args.host on the probe is ambiguous and excuses nothing (no older cut's
+    band is borrowed). The band starts at that cut's
+    fault_apply invocation + net_cut serving_bound_seconds -
+    renewal_interval_seconds (the earliest the holder may fence) and ends at
+    the cut's proof + serving_bound_seconds. A refusal, an unknown or no
+    answer is C0's finding (as below) only when its interval ended before
+    the band start, or it was invoked at or after the band's end; an interval
+    that reaches the band (ends at or after its start, invoked before its
+    end) is "in band, undeclared": no finding, no product evidence either
+    way, its seqs listed under that name. C6's placement of an unknown write
+    and C1's judgment of its data are unchanged (it may have applied).
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
@@ -695,10 +938,13 @@ def c0(recs):
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
+    declared_recovering = []   # (invoke, complete) of the steps declared expect recovering
+    in_band = []   # seqs of the undeclared probes whose interval reaches their cut's band
     ops_ = operations(recs)
-    cut_windows = net_cut_windows(ops_)
+    cuts = net_cuts(ops_)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
+    run_end = max(r['mono_ns'] for r in recs)
     earlier = superseded(recs)
     points = healthy_points(recs)
     # C6 places nothing where it does not judge (an unknown environment, or
@@ -721,6 +967,12 @@ def c0(recs):
             if comp is None:
                 f.append('no completion: ' + name)
             continue
+        args_ = inv.get('args') or {}
+        if (inv['verb'] in DECLARED_IO_VERBS and args_.get('probe') is True and args_.get('expect') in (None, '')
+                and (comp is None or comp['outcome'] == 'unknown' or comp['outcome'] in REFUSALS)
+                and probe_in_band(inv, comp, cuts, run_end)):
+            in_band.append(inv['seq'])
+            continue
         if comp is not None and comp['outcome'] != 'unknown':
             judged += 1
         if inv['verb'] in FAULT_VERBS:
@@ -732,17 +984,32 @@ def c0(recs):
             continue
         expected = (inv.get('args') or {}).get('expect') == 'refused'
         not_ok = (inv.get('args') or {}).get('expect') == 'not_ok'
+        recovering = (inv.get('args') or {}).get('expect') == 'recovering'
+        if (not_ok or recovering) and inv['verb'] not in DECLARED_IO_VERBS:
+            f.append('expect %s declared on a step that is not a device read or write: %s' % ((inv.get('args') or {}).get('expect'), name))
+            not_ok = recovering = False   # judged as undeclared
+        if not_ok and not host_name((inv.get('args') or {}).get('host')):
+            f.append('expect not_ok declared with no host (args.host %r): %s' % ((inv.get('args') or {}).get('host'), name))
+            not_ok = False   # judged as undeclared: a cut's window is a host's, and no host names none
         if not_ok:
             declared_not_ok.append((inv, comp))
+        if recovering:
+            declared_recovering.append((inv, comp))
         if comp is None:
             f.append('no completion: ' + name)
-        elif not_ok and not in_cut_window(inv, cut_windows):
+        elif not_ok and not in_cut_window(inv, cuts):
             f.append("not_ok declared outside a cut-off host's fence: %s (host %r)" % (name, (inv.get('args') or {}).get('host')))
         elif not_ok:
             if comp['outcome'] == 'ok':
                 f.append('declared not ok (expect not_ok) answered ok: ' + name)
             elif comp['outcome'] == 'unknown':
                 judged += 1   # the declared outcome: no answer, not an unresolved one
+        elif recovering and comp['outcome'] != 'ok':
+            why = not_recovering(inv, ops_, cuts)
+            if why:
+                f.append("recovering declared outside a cut volume's recovery: %s: %s" % (name, why))
+            elif comp['outcome'] == 'unknown':
+                judged += 1   # the declared outcome: no answer yet; a write's stays C6's to place and C1's to judge
         elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') in ('start', 'cut') \
                 and (comp.get('result') or {}).get('not_exercised') is True:
             # An upgrade kill whose observation missed (start or cut):
@@ -779,7 +1046,7 @@ def c0(recs):
                     continue
             state, why = 'not placed: C6 does not judge this history', []
             if placing_for(inv):
-                _, state, why, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+                _, state, why, _, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
             if state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
             else:
@@ -801,6 +1068,13 @@ def c0(recs):
         excused = sum(1 for _, c in declared_not_ok if c is not None and c['outcome'] != 'ok')
         notok_notes.append(Note('declared not ok: %d (%s); answers excused: %d' % (
             len(declared_not_ok), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_not_ok), excused)))
+    if declared_recovering:
+        excused = sum(1 for i, c in declared_recovering if c is not None and c['outcome'] != 'ok' and not not_recovering(i, ops_, cuts))
+        notok_notes.append(Note('declared recovering: %d (%s); answers excused: %d' % (
+            len(declared_recovering), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_recovering), excused)))
+    if in_band:
+        notok_notes.append(Note('in band, undeclared: %d (seqs %s): not findings, no product evidence either way'
+                                % (len(in_band), ', '.join(str(x) for x in in_band))))
     if env and not f:
         return {'verdict': 'UNKNOWN', 'findings': env + notok_notes, 'judged': judged}
     # Beside other findings an unknown environment stays what it is: not a
@@ -810,28 +1084,165 @@ def c0(recs):
     return verdict(f + [Note(x) for x in env] + notok_notes, judged=judged)
 
 
-def net_cut_windows(ops_):
-    """The proven cut windows of the history: (host, start, end), start the
-    seq of an ok net_cut fault_apply's completion, end the seq of the
-    fault_restore's invocation of the same key (None while none came)."""
-    out, open_ = [], {}
+def c0s(recs):
+    """C0's structural subset, for a history C0's refusal rule does not fit
+    (a concurrent one: an open-loop load beside a probe series, whose
+    answers another judge types). Three of C0's rules, worded as C0 words
+    them: every invocation has its completion (a superseded attempt too);
+    a fault operation that did not answer ok is a RUNNER failure (the
+    environment is not known); every fault applied is proven restored ("fault
+    left applied"). It judges no answer of a non-fault operation: no
+    refusal, no unknown, no declaration."""
+    f, judged = [], 0
+    ops_ = operations(recs)
+    if not ops_:
+        return verdict([Coverage('no operation in the history: nothing was exercised')])
     for inv, comp in ops_:
-        key = str((inv.get('args') or {}).get('fault_key') or '')
+        if comp is not None:
+            judged += 1
+        if inv['verb'] in FAULT_VERBS:
+            if comp is None or comp['outcome'] != 'ok':
+                f.append('RUNNER failure, not a product result: %s %s seq %d %s: the environment is not known: %s' % (
+                    inv['verb'], (inv.get('args') or {}).get('fault_key', ''), inv['seq'],
+                    'never completed' if comp is None else 'outcome ' + comp['outcome'],
+                    '' if comp is None else (comp.get('result') or {}).get('detail', '')))
+        elif comp is None:
+            f.append('no completion: %s %s seq %d' % (inv['verb'], inv.get('volume', ''), inv['seq']))
+    for key, resource, start, end in fault_windows(recs):
+        if end is None:
+            f.append('fault left applied: %s on %s (applied at seq %d, no fault_restore completed ok after it)' % (key, resource, start))
+    return verdict(f, judged=judged)
+
+
+# The verbs an expect not_ok or recovering may excuse: the device I/O
+# (actions.json not_ok_when: v3_op_read and v3_op_write). On any other step
+# the declaration is a finding and the step is judged as undeclared (an
+# unknown restart takes the unknown and stall path).
+DECLARED_IO_VERBS = ('read', 'write')
+
+
+def net_cuts(ops_):
+    """Every net cut of the history, proven or not, in invocation order:
+    its key, host, volumes (args.cut_set, else args.volumes), the seq of
+    its fault_apply's invocation, of its ok completion (the proof; None
+    when pending or not ok), and its heal: the ok completion of a
+    fault_restore of its key invoked while it was the key's latest cut
+    (seq and mono_ns; None while none came)."""
+    out, latest = [], {}
+    for inv, comp in ops_:
+        args = inv.get('args') or {}
+        key = str(args.get('fault_key') or '')
         if not key.startswith('net_cut:'):
             continue
-        if inv['verb'] == 'fault_apply' and comp is not None and comp['outcome'] == 'ok':
-            open_[key] = len(out)
-            out.append([key[len('net_cut:'):], comp['seq'], None])
-        elif inv['verb'] == 'fault_restore' and key in open_:
-            out[open_.pop(key)][2] = inv['seq']
-    return [tuple(w) for w in out]
+        if inv['verb'] == 'fault_apply':
+            vols = str(args.get('cut_set') or '').split() or str(args.get('volumes') or '').split()
+            proven = comp is not None and comp['outcome'] == 'ok'
+            latest[key] = {'key': key, 'host': key[len('net_cut:'):], 'volumes': set(vols), 'inv_seq': inv['seq'], 'inv_ns': inv['mono_ns'],
+                           'proof_seq': comp['seq'] if proven else None, 'proof_ns': comp['mono_ns'] if proven else None,
+                           'heal_seq': None, 'heal_ns': None}
+            out.append(latest[key])
+        elif inv['verb'] == 'fault_restore' and key in latest and comp is not None and comp['outcome'] == 'ok' \
+                and latest[key]['heal_seq'] is None:
+            latest[key]['heal_seq'], latest[key]['heal_ns'] = comp['seq'], comp['mono_ns']
+    return out
 
 
-def in_cut_window(inv, windows):
-    """Whether a not_ok step is on a cut-off host: its args.host is a cut's
-    host and its invocation lies inside that cut's proven window."""
-    host = (inv.get('args') or {}).get('host')
-    return any(host == h and s < inv['seq'] and (e is None or inv['seq'] < e) for h, s, e in windows)
+def host_name(host):
+    """Whether args.host names a host: a non-empty string (absent or null
+    names none)."""
+    return isinstance(host, str) and host != ''
+
+
+def latest_cut(inv, cuts, host):
+    """The latest net cut of host whose fault_apply was invoked before inv
+    and that names inv's volume: proven or not, a cut whose proof is pending
+    may already be in effect. A cut naming no volumes (a whole-host cut)
+    names every volume of its host. None when there is none, or when host
+    names no host (fail closed: no host is no filter for nothing)."""
+    if not host_name(host):
+        return None
+    vol = inv.get('volume')
+    mine = [c for c in cuts if c['inv_seq'] < inv['seq'] and c['host'] == host and (not c['volumes'] or vol in c['volumes'])]
+    return mine[-1] if mine else None
+
+
+def probe_in_band(inv, comp, cuts, run_end):
+    """Whether an undeclared probe's interval [its invocation, its completion
+    or run_end] reaches its cut's band: it ends at or after the band's start
+    (the cut's fault_apply invocation + net_cut serving_bound_seconds -
+    renewal_interval_seconds) and was invoked before the band's end (the
+    cut's proof + serving_bound_seconds; no end while unproven). Its cut is
+    recovering_cut's: the latest net cut invoked before it that names its
+    volume (no host needed), or a whole-host cut of its args.host; a newer
+    whole-host cut with no args.host on the probe is an ambiguous scope and
+    binds nothing (no older cut's band is borrowed). False then, or when
+    checks.json states no such bounds."""
+    bound, interval = (NET_CUT or {}).get('serving_bound_seconds'), (NET_CUT or {}).get('renewal_interval_seconds')
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in (bound, interval)):
+        return False
+    c, _ = recovering_cut(inv, cuts)
+    if c is None:
+        return False
+    start = c['inv_ns'] + (bound - interval) * 1e9
+    end = None if c['proof_ns'] is None else c['proof_ns'] + bound * 1e9
+    last = comp['mono_ns'] if comp is not None else run_end
+    return last >= start and (end is None or inv['mono_ns'] < end)
+
+
+def recovering_cut(inv, cuts):
+    """The cut a step declared recovering binds to, and why there is none:
+    the latest net cut invoked before it that covers its volume. A cut
+    naming the volume covers it; a whole-host cut (no volume list) covers it
+    when the step's args.host is that cut's host, does not when it names
+    another host, and leaves the scope ambiguous when it names none (no
+    binding: fail closed, never an older cut's heal instead)."""
+    vol, host = inv.get('volume'), (inv.get('args') or {}).get('host')
+    for c in reversed([c for c in cuts if c['inv_seq'] < inv['seq']]):
+        if vol in c['volumes']:
+            return c, ''
+        if not c['volumes']:
+            if not host_name(host):
+                return None, ('the latest cut before it (fault_apply seq %d) names no volumes (the whole host %s) and the step names no host: '
+                              'its scope is ambiguous' % (c['inv_seq'], c['host']))
+            if host == c['host']:
+                return c, ''
+    return None, 'no cut naming %s before it' % vol
+
+
+def not_recovering(inv, ops_, cuts):
+    """Why a step declared recovering is not in its volume's recovery, from
+    the history alone; '' when it is. It binds to the latest cut naming its
+    volume invoked before it (recovering_cut, proven or not); that same cut's
+    heal must have completed ok before it, it must be invoked at most net_cut
+    recovering_seconds after that heal, and no ok answer on the volume may
+    have completed between them. An older cut's heal never counts."""
+    bound = (NET_CUT or {}).get('recovering_seconds')
+    if not isinstance(bound, (int, float)) or isinstance(bound, bool) or bound <= 0 or not (NET_CUT or {}).get('recovering_cite'):
+        return 'checks.json net_cut states no cited recovering_seconds'
+    vol = inv.get('volume')
+    c, why = recovering_cut(inv, cuts)
+    if c is None:
+        return why
+    if c['heal_seq'] is None or c['heal_seq'] > inv['seq']:
+        return 'no proven heal of the latest cut naming %s (fault_apply seq %d%s) before it' % (
+            vol, c['inv_seq'], '' if c['proof_seq'] is not None and c['proof_seq'] < inv['seq'] else ', not proven')
+    late = (inv['mono_ns'] - c['heal_ns']) / 1e9
+    if late > bound:
+        return 'invoked %.3f s after the heal seq %d, past recovering_seconds %g' % (late, c['heal_seq'], bound)
+    for i, x in ops_:
+        if i.get('volume') == vol and x is not None and x['outcome'] == 'ok' and c['heal_seq'] < x['seq'] < inv['seq']:
+            return 'an ok answer on %s (seq %d) completed after the heal seq %d and before it' % (vol, x['seq'], c['heal_seq'])
+    return ''
+
+
+def in_cut_window(inv, cuts):
+    """Whether a not_ok step is on a cut-off host: it binds to the latest
+    cut of its args.host (which must name a host) naming its volume invoked
+    before it (latest_cut),
+    and lies inside that cut's own window: after its proof, before its own
+    heal's ok completion. An older cut's window never counts."""
+    c = latest_cut(inv, cuts, host=(inv.get('args') or {}).get('host'))
+    return c is not None and c['proof_seq'] is not None and c['proof_seq'] < inv['seq'] and (c['heal_seq'] is None or inv['seq'] < c['heal_seq'])
 
 
 def stall_of(recs, inv, comp):
@@ -1017,6 +1428,27 @@ def lost_suffix_values(writes, lifted):
     return out
 
 
+def written_blocks(inv):
+    """(lba, sha256) of each block a write or fill operation writes, from its
+    recorded args only. A write: its lba and sha256. A fill: for k in
+    0..chunks-1, lba k*lba_stride holding the tag <volume>|<round>|<lba>|
+    repeated to block_bytes (the content its record states). The fill
+    fsyncs once after its last block and is ok only after that fsync, so
+    each block is judged as a flushed write with the fill's outcome."""
+    args = inv.get('args') or {}
+    if inv['verb'] == 'write':
+        return [(args['lba'], args['sha256'])]
+    out, n = [], args['block_bytes']
+    for k in range(args['chunks']):
+        lba = k * args['lba_stride']
+        t = ('%s|%s|%d|' % (inv['volume'], args['round'], lba)).encode()
+        out.append((lba, hashlib.sha256((t * (n // len(t) + 1))[:n]).hexdigest()))
+    return out
+
+
+WRITE_VERBS = ('write', 'fill')   # the operations C1 and DUR take as block writes
+
+
 def replay(recs, losses=None):
     """Walk the history once and hand each event to the checkers that need it.
 
@@ -1061,25 +1493,25 @@ def replay(recs, losses=None):
             continue
         vol, verb, out = inv['volume'], inv['verb'], r['outcome']
         args, res = inv.get('args') or {}, r.get('result') or {}
-        if verb == 'write':
-            lba = args['lba']
-            # A write completed while a snapshot of ITS volume was open may be
-            # in that snapshot; a refused write changed nothing.
-            if out in ('ok', 'unknown'):
+        if verb in WRITE_VERBS:
+            # A fill is one write per block it names (written_blocks).
+            for lba, sha in written_blocks(inv) if out in ('ok', 'unknown') else []:
+                # A write completed while a snapshot of ITS volume was open may be
+                # in that snapshot; a refused write changed nothing.
                 for svol, s in snap_open.values():
                     if svol == vol:
                         s.setdefault(lba, sh.may_hold(vol, lba))
-                        s[lba] = s[lba] | {args['sha256']}
-            before = sh.may_hold(vol, lba)
-            sh.write(vol, lba, args['sha256'], out)
-            if out == 'ok':
-                # An acknowledged write replaces the move's alternatives. An
-                # unknown one does not: its value is pending (it may land or
-                # not), apart from the recovered image a read still settles.
-                sh.moved.discard((vol, lba))
-            if at_move and out in ('ok', 'unknown'):
-                hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
-            events.append(('write', inv, r))
+                        s[lba] = s[lba] | {sha}
+                before = sh.may_hold(vol, lba)
+                sh.write(vol, lba, sha, out)
+                if out == 'ok':
+                    # An acknowledged write replaces the move's alternatives. An
+                    # unknown one does not: its value is pending (it may land or
+                    # not), apart from the recovered image a read still settles.
+                    sh.moved.discard((vol, lba))
+                if at_move:
+                    hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
+            events.append((verb, inv, r))
         elif verb == 'read':
             if out == 'ok':
                 key, got = (vol, args['lba']), res.get('sha256')
@@ -1122,8 +1554,9 @@ def c1(recs, losses=None):
     last_read = {}    # (vol, lba) -> index of the last ok read event
     for i, ev in enumerate(events):
         kind, inv = ev[0], ev[1]
-        if kind == 'write' and ev[2]['outcome'] in ('ok', 'unknown'):
-            last_write[(inv['volume'], inv['args']['lba'])] = i
+        if kind in WRITE_VERBS and ev[2]['outcome'] in ('ok', 'unknown'):
+            for lba, _ in written_blocks(inv):
+                last_write[(inv['volume'], lba)] = i
         elif kind == 'read':
             judged += 1
             key = (inv['volume'], inv['args']['lba'])
@@ -1395,12 +1828,38 @@ def touches(inv, vol):
     return vol in (inv.get('volume'), (inv.get('args') or {}).get('source') if inv['verb'] == 'restore' else None)
 
 
-def observed_state(obs, wall_fit=None):
+def observed_state(obs, wall_fit=None, levels=None):
     """The comparable state of an observation: {part: value} for each part it
     records, and {part: why} for each part it records but cannot compare. The
     parts are checks.json's observation.compared; the product reader reads them.
-    wall_fit: the history's fitted wall offset (history_wall_fit)."""
-    return PRODUCT.observed_state(obs, STATE_PARTS, wall_fit)
+    wall_fit: the history's fitted wall offset (history_wall_fit). levels:
+    the history's format levels (format_levels), or None."""
+    if levels is None:
+        return PRODUCT.observed_state(obs, STATE_PARTS, wall_fit)
+    return PRODUCT.observed_state(obs, STATE_PARTS, wall_fit, levels(obs['seq']))
+
+
+def format_levels(recs):
+    """seq -> (the cluster's format level at that record or None, why), from
+    the product reader (format_levels); a reader without one shows none."""
+    if hasattr(PRODUCT, 'format_levels'):
+        return PRODUCT.format_levels(recs)
+    return lambda seq: (None, 'the product reader shows no format level')
+
+
+def level_terms(term, level):
+    """[(level or None, seconds, cite)] of a recovery term at a known level
+    (one) or, with none known, at every level it names. A term not keyed on
+    the level is one entry with level None. The unknown-level reading: a
+    caller judges against every entry, and keeps a verdict only when all
+    give the same one (inside every bound: holds; past every bound: a
+    violation); otherwise the case is UNKNOWN or not judged, never a PASS."""
+    t = RECOVERY[term]
+    if isinstance(t, tuple):
+        return [(None, t[0], t[1])]
+    if level in t:
+        return [(level, t[level][0], t[level][1])]
+    return [(lv, t[lv][0], t[lv][1]) for lv in sorted(t)]
 
 
 def history_wall_fit(recs):
@@ -1532,10 +1991,14 @@ def released_between(rel, vol, lo, hi):
     return sum(1 for i, c, s, t in rel if s == vol and lo < i and c < hi)
 
 
-def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
+def state_diff(a, b, restart_wall_ns=None, released=0, outage=None, undecided=None):
     """The parts in which two comparable states differ, and the parts not
     compared because neither records them, or (None, why) when they cannot be
-    compared."""
+    compared. undecided: a list that receives why each part the product
+    reader could not decide was not (a lease expiry the format level would
+    decide), also when a definite difference is returned beside it: a
+    caller that explains the definite differences away must not count the
+    pair as judged."""
     (sa, ba), (sb, bb) = a, b
     if ba or bb:
         return None, 'records %s' % '; '.join('%s: %s' % kv for kv in sorted({**ba, **bb}.items()))
@@ -1543,8 +2006,27 @@ def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
     if one:
         return None, 'records %s in one observation only' % ', '.join(one)
     # `a` is the earlier observation: the product reader decides whether the
-    # later value is the same state (it may allow a step that time alone makes).
-    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)], [p for p in STATE_PARTS if p not in sa]
+    # later value is the same state (it may allow a step that time alone
+    # makes), or that it cannot decide (None: the pair is not compared).
+    # A definite change in any part stands, whatever another part leaves
+    # undecided; only a pair with no definite change and an undecided part
+    # is not compared.
+    undecided_ = undecided
+    diff, undecided = [], []
+    for p in STATE_PARTS:
+        if p not in sa:
+            continue
+        same = PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)
+        if same is None:
+            why = PRODUCT.undecided_why(p, sa[p], sb[p], restart_wall_ns) if hasattr(PRODUCT, 'undecided_why') else None
+            undecided.append('%s: %s' % (p, why or 'the product reader cannot decide it'))
+        elif not same:
+            diff.append(p)
+    if undecided_ is not None:
+        undecided_ += undecided
+    if undecided and not diff:
+        return None, '; '.join(undecided)
+    return diff, [p for p in STATE_PARTS if p not in sa]
 
 
 def show_part(state, part):
@@ -1577,18 +2059,31 @@ def limits_of(recs):
     return out
 
 
-def baseline(recs, compared=None, cleaned=None):
+def baseline(recs, compared=None, cleaned=None, attributed=None, unread=None):
     """(pairs checked, findings): every two consecutive observations of a
     volume with no operation touching it invoked between them. compared:
     filled as note_compared does. A changed pair the product reader explains
     as a holder's cleaning pass on a build that reports no maintenance
     (cleaning_pass, the architect's ruling) is no finding: it is counted in
     `cleaned` {volume: [line]}, which C5 reports per volume, never
-    silently."""
+    silently. A pair left open by a lease expiry only the cluster's format
+    level would decide (state_diff's undecided) is not established: not
+    counted, whether nothing else differs or the cleaning pass explains the
+    rest; a definite change no pass explains is still a finding. A change
+    the product reader attributes to the holder's own background work
+    (background_attribution) would be counted in `attributed` {volume:
+    [line]}, a note per volume; it attributes none today (no
+    publication-bound evidence ties a HEAD generation to its writer), so
+    every other change stays a finding, naming what the observations prove
+    and why it is not attributed. An observation the product reader says
+    recorded no state (unread: its read failed before reaching the
+    volume, the C5 background form's rule 3) is skipped: it neither forms
+    a pair nor breaks one, and is counted in `unread` {volume: n}."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
+    levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
     builds = PRODUCT.holder_builds(recs) if hasattr(PRODUCT, 'holder_builds') else {}
     for r in recs:
@@ -1598,21 +2093,38 @@ def baseline(recs, compared=None, cleaned=None):
                     del last[vol]
         elif r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
             vol = r['volume']
+            if hasattr(PRODUCT, 'unread') and PRODUCT.unread(r):
+                if unread is not None:
+                    unread[vol] = unread.get(vol, 0) + 1
+                continue
             if vol in last:
-                sa, sb, rw = observed_state(last[vol], fit), observed_state(r, fit), master_restart_between(restarts, last[vol]['seq'], r['seq'])
+                sa, sb, rw = observed_state(last[vol], fit, levels), observed_state(r, fit, levels), master_restart_between(restarts, last[vol]['seq'], r['seq'])
                 outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
-                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage)
+                und = []
+                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage, undecided=und)
                 if diff is not None:
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
-                    checked += 1
                     line = PRODUCT.cleaning_pass(last[vol], r, sa[0], sb[0], diff, builds)[0] if diff and hasattr(PRODUCT, 'cleaning_pass') else None
-                    if line is not None:
+                    bg, bg_why = (None, None)
+                    if line is None and diff and hasattr(PRODUCT, 'background_attribution'):
+                        bg, bg_why = PRODUCT.background_attribution(last[vol], r, sa[0], sb[0], diff)
+                    # The pass explains the other changes, but a lease expiry
+                    # only the format level would decide stays open: the pair
+                    # is not established, as an expiry-only pair (no
+                    # coverage, no finding, no cleaning count).
+                    if line is None or not und:
+                        checked += 1
+                    if line is not None and not und:
                         if cleaned is not None:
                             cleaned.setdefault(vol, []).append(line)
-                    elif diff:
-                        f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
-                                 % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq']))
+                    elif line is None and bg is not None and not und:
+                        if attributed is not None:
+                            attributed.setdefault(vol, []).append('observations seq %d, %d: %s' % (last[vol]['seq'], r['seq'], bg))
+                    elif line is None and diff:
+                        f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal%s'
+                                 % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq'],
+                                    ('; not attributed: %s' % bg_why) if bg_why else ''))
             last[vol] = r
     return checked, f
 
@@ -1641,7 +2153,12 @@ def c5(recs):
     its effect. Judged only when the operations never overlap
     (unknown_on_overlap): an operation open on the volume during the refusal
     could move HEAD between the two observations, and the observations could
-    no longer be laid to the refusal alone."""
+    no longer be laid to the refusal alone. A refusal whose pair is left open
+    by a lease expiry only the cluster's format level would decide (with no
+    other difference, or with every other difference explained as the
+    holder's background work) is not judged, adds no coverage, and makes C5
+    UNKNOWN, naming it: never a PASS on a level the history does not show;
+    a definite change beside such an expiry is still judged."""
     ops_ = operations(recs)
     # Every refused attempt is judged under its limit: an earlier attempt (a
     # rerun through, say, the lease horizon) is a refusal like any other,
@@ -1650,29 +2167,47 @@ def c5(recs):
     earlier = superseded(recs)
     refusals = [(inv, comp) for inv, comp in ops_ if comp is not None and comp['outcome'] in REFUSALS]
     restarts = master_restarts(recs)
+    maintained = 0   # the C5 background form: refusal pairs judged across maintenance
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
+    levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
     # An observation that contradicts itself (a lease printed expired while
     # still valid) is a product result, whatever the refusals show.
     of = [x for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' for x in PRODUCT.observation_findings(r)]
-    if not refusals:
-        return {'verdict': 'FAIL', 'findings': of + [Coverage('no refused operation in the history: C5 not exercised')]}
     inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}   # a completion carries no args
     limit = limits_of(recs)
     f, notes, gaps = [], [], set()
     unexplained = []   # rule (b): a HEAD generation change the holder's counters do not account for
+    undecided = []     # refusals left open by a lease expiry only the format level would decide
     per = {}   # limit -> [refusals, judged], every refused attempt
     compared = {}   # (earlier seq, later seq) -> the reader's rule that compared the pair (a note)
     attempts_judged = 0   # of those, attempts a later attempt of the same request replaced
+    points = healthy_points(recs)
+    negative_landed, negative_unplaced = [], []
     for inv, comp in ops_:
-        if inv['seq'] in earlier:
-            continue   # the request's answer is its last attempt's
-        if comp is not None and comp['outcome'] not in REFUSALS and (inv.get('args') or {}).get('expect') == 'refused':
-            # ok is a FAIL: the limit let the operation through; unknown is not
-            # ok and stays a note.
-            (f if comp['outcome'] == 'ok' else notes).append('negative not refused: seq %d %s %s (%s) answered %s'
-                                                            % (inv['seq'], inv['verb'], inv.get('volume'), limit[inv['seq']], comp['outcome']))
+        seq = inv['seq']
+        if seq in earlier or comp is None or (inv.get('args') or {}).get('expect') != 'refused':
+            continue
+        outcome = comp['outcome']
+        name = 'seq %d %s %s (%s)' % (seq, inv['verb'], inv.get('volume'), limit[seq])
+        if outcome == 'ok':
+            f.append('negative not refused: %s answered ok' % name)
+        elif outcome == 'unknown':
+            _, _, _, evidence, _, placement = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+            if placement == 'took effect':
+                negative_landed.append('negative not refused: %s answered unknown and took effect' % name)
+            elif placement == 'did not' and not (comp.get('result') or {}).get('reread_unknown'):
+                # A replay that removed an earlier record changed state even
+                # when the target is absent by the time of the observation.
+                tally = per.setdefault(limit[seq], [0, 0])
+                tally[0] += 1
+                tally[1] += 1
+            else:
+                negative_unplaced.append('negative not refused: %s answered unknown' % name)
+            notes.extend(evidence)
+    if not (refusals or f or negative_landed or negative_unplaced or per):
+        return {'verdict': 'FAIL', 'findings': of + [Coverage('no refused operation in the history: C5 not exercised')]}
     for inv, comp in refusals:
         vol = inv.get('volume')
         last = inv['seq'] not in earlier
@@ -1703,11 +2238,16 @@ def c5(recs):
         if before is None or after is None:
             notes.append('not judged: %s: no valid observation %s it' % (name, 'before' if before is None else 'after'))
             continue
-        b, a = observed_state(before, fit), observed_state(after, fit)
+        b, a = observed_state(before, fit, levels), observed_state(after, fit, levels)
         rw = master_restart_between(restarts, before['seq'], after['seq'])
-        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']))
+        und = []
+        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']), undecided=und)
         if diff is not None:
             note_compared(compared, before, after, b, a, rw)
+        if diff is None and und:
+            # Only what the format level would decide is open: never a PASS.
+            undecided.append('not judged: %s (%s): observations seq %d, %d: %s' % (name, lim, before['seq'], after['seq'], missing))
+            continue
         if diff is None:
             notes.append('not judged: %s: observations seq %d, %d: %s' % (name, before['seq'], after['seq'], missing))
             continue
@@ -1723,18 +2263,37 @@ def c5(recs):
             notes.append('not judged: %s: observations seq %d, %d record no %s (its effect)' % (name, before['seq'], after['seq'], effect['part']))
             continue
         span = '(observations seq %d, %d)' % (before['seq'], after['seq'])
+        # Maintenance by content (rule 1): with no other operation on the
+        # volume between, a maintenance-shaped difference is no change of
+        # the judged state: the refusal changed nothing, the limit printed.
+        if effect is None and diff and hasattr(PRODUCT, 'background_attribution') and not any(
+                r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs):
+            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff)
+            if bg is not None:
+                notes.append('%s (%s) %s: changed nothing: maintenance between observations: %s; %s' % (name, lim, comp['outcome'], bg, PRODUCT.maintenance_limit()))
+                maintained += 1
+                diff = []
         # The product reader may lay a part's change to the subject's own
         # background work it can account for (the architect's rule (b) on
         # #201): such a part leaves the diff, explained (a note) or not
         # explained (UNKNOWN, named), never a pass on what it cannot count.
         violations = []
+        if hasattr(PRODUCT, 'explain_refusal_records'):
+            # A refusal whose product keeps a record of it (the reader names
+            # which, with its citation): exactly that record judged, the
+            # listing leaves the diff, explained (a note), not explained
+            # (UNKNOWN, named) or a violation; any other change stays.
+            diff, kept, open_, bad = PRODUCT.explain_refusal_records(recs, inv, comp, before, after, b[0], a[0], diff)
+            notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in kept]
+            unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
+            violations += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
         if hasattr(PRODUCT, 'explain_background'):
             # alone: no operation but this one touched the volume between the two observations
             alone = not any(r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs)
             diff, done, open_, bad = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None, alone)
             notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in done]
             unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
-            violations = ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
+            violations += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
         found = ['%s (%s) %s but its %s changed: %s -> %s %s'
                  % (name, lim, comp['outcome'], part, show_part(b, part), show_part(a, part), span)
                  for part in diff if effect is None or part != effect['part']] + violations
@@ -1750,12 +2309,20 @@ def c5(recs):
             elif cannot and not found:
                 notes.append('not judged: %s: observation seq %d cannot show its effect: %s' % (name, after['seq'], '; '.join(cannot)))
                 continue
+        if und and not found:
+            # Every definite difference explained away (or none): the expiry
+            # the format level would decide is still open. The pair is not
+            # judged and adds no coverage, as an expiry-only pair.
+            undecided.append('not judged: %s (%s): observations seq %d, %d: %s' % (name, lim, before['seq'], after['seq'], '; '.join(und)))
+            continue
         gaps.update(missing)
         per[lim][1] += 1
         if not last:
             attempts_judged += 1
         f += found
     report = ['limit %s: %d of %d refusal(s) judged' % (lim, j, n) for lim, (n, j) in sorted(per.items())]
+    if maintained:
+        report.append('refusal pairs judged across maintenance: %d' % maintained)
     if gaps:
         notes.append('not compared (recorded by no observation): %s' % ', '.join(p for p in STATE_PARTS if p in gaps))
     replaced = sum(1 for inv, _ in refusals if inv['seq'] in earlier)
@@ -1765,22 +2332,27 @@ def c5(recs):
     judged = sum(j for _, j in per.values())   # judged: refused attempts judged
     guarded = guard_trips(recs, limit)
     report += [guarded[lim] for lim in sorted(guarded)]
-    cleaned = {}
-    checked, bf = baseline(recs, compared, cleaned)
+    cleaned, attributed = {}, {}
+    unread = {}
+    checked, bf = baseline(recs, compared, cleaned, attributed, unread)
+    if unread:
+        notes.append('baseline: observations not read (%s): %d (%s); %s' % (
+            PRODUCT.UNREAD_WHY, sum(unread.values()), ', '.join('%s %d' % (v, unread[v]) for v in sorted(unread)), PRODUCT.UNREAD_LIMIT))
     notes += [PRODUCT.cleaning_note(vol, cleaned[vol]) for vol in sorted(cleaned)]
+    notes += [PRODUCT.background_note(vol, attributed[vol]) for vol in sorted(attributed)]
     counts = {}
     for rule in compared.values():
         counts[rule] = counts.get(rule, 0) + 1
     if counts:   # the row had leases to look at: the line is printed, a zero as zero
         notes.append(PRODUCT.compared_note(counts))
-    if of:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': of + bf + f + notes_of(report + notes)}
+    if of or negative_landed:
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': of + negative_landed + bf + f + notes_of(report + notes + negative_unplaced)}
     if bf or not checked:   # a change at a refusal may be the background work: not laid to the refusal
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes}
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes + negative_unplaced}
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes)}
-    if unexplained:
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + report + notes}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes + negative_unplaced)}
+    if unexplained or undecided or negative_unplaced:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + undecided + negative_unplaced + report + notes}
     unjudged = [lim for lim, (n, j) in sorted(per.items()) if not j]
     if unjudged or guarded:
         first = ['limit(s) with no judged refusal: %s' % ', '.join(unjudged)] if unjudged else []
@@ -1982,28 +2554,30 @@ def dur(recs, losses=None):
                     b['moved'] = True
         inv = inv_of[r['of']]
         verb, out, vol, args = inv['verb'], r['outcome'], inv.get('volume'), inv.get('args') or {}
-        if verb == 'write' and out in ('ok', 'unknown'):
-            sha, fl = args['sha256'], flushed(args)
-            b = block(vol, args['lba'])
-            before = set(b['cur'])
-            drop_kill(b)
-            if out == 'ok':
-                # An acknowledged write replaces the move's alternatives; an
-                # unknown one stays open beside them (a read still settles them).
-                b['moved'] = False
-            b['settled'] = None
-            b['produced'].add(sha)
-            if out == 'ok':
-                b['cur'] = {sha}
-            else:
-                b['cur'].add(sha)
-                b['open'].add(sha)
-            if fl and out == 'ok':
-                b['durable'], b['volatile'] = {sha}, []
-            else:
-                b['volatile'].append((sha, out == 'ok'))   # ok here is acknowledged and NOT flushed
-            b['writes'].append((r['seq'], before, set(b['cur'])))
-            last_write[(vol, args['lba'])] = i
+        if verb in WRITE_VERBS and out in ('ok', 'unknown'):
+            for lba, sha in written_blocks(inv):
+                # A fill's blocks are flushed writes (its one fsync precedes its ok).
+                fl = flushed(args) if verb == 'write' else True
+                b = block(vol, lba)
+                before = set(b['cur'])
+                drop_kill(b)
+                if out == 'ok':
+                    # An acknowledged write replaces the move's alternatives; an
+                    # unknown one stays open beside them (a read still settles them).
+                    b['moved'] = False
+                b['settled'] = None
+                b['produced'].add(sha)
+                if out == 'ok':
+                    b['cur'] = {sha}
+                else:
+                    b['cur'].add(sha)
+                    b['open'].add(sha)
+                if fl and out == 'ok':
+                    b['durable'], b['volatile'] = {sha}, []
+                else:
+                    b['volatile'].append((sha, out == 'ok'))   # ok here is acknowledged and NOT flushed
+                b['writes'].append((r['seq'], before, set(b['cur'])))
+                last_write[(vol, lba)] = i
         elif verb == 'flush' and out == 'ok':
             for (v, _), b in st.items():
                 if v != vol or not b['volatile']:
@@ -2130,14 +2704,14 @@ def _volume_changed(recs, vol, lo, hi, lba=None):
     that block, a restore onto the volume or a delete. A refused one changed
     nothing."""
     for inv, comp in operations(recs):
-        if not lo < inv['seq'] < hi or inv.get('volume') != vol or inv['verb'] == 'read':
+        if not lo < inv['seq'] < hi or inv.get('volume') != vol:
             continue
         if comp is not None and comp['outcome'] == 'refused':
             continue
         if lba is not None and not ((inv['verb'] == 'write' and (inv.get('args') or {}).get('lba') == lba) or inv['verb'] in ('restore', 'delete')):
             continue
-        if lba is None and inv['verb'] == 'write':
-            continue   # a write moves no root, holder or state
+        if lba is None and inv['verb'] in CHECKS.get('volume_baseline', {}).get('nonchanging_verbs', ('read', 'write')):
+            continue
         return inv
     return None
 
@@ -2161,9 +2735,10 @@ def _place_write(recs, inv, done, after):
     return None, 'no ok read of %s lba %d after seq %d' % (vol, lba, after)
 
 
-def _observation(recs, vol, after):
+def _observation(recs, vol, after, readable=None):
     for r in recs:
-        if r['seq'] > after and r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
+        if (r['seq'] > after and r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol
+                and (readable is None or readable(r))):
             return r
     return None
 
@@ -2313,18 +2888,82 @@ def recovery_findings(recs, ops_, healthy):
     return f, notes, timed
 
 
-def unit_restart_findings(recs, healthy):
+# The runner's own allowance between a unit restart's due time (its exit +
+# RestartSec) and the start of its launch (unit_restart launch_ts - due_ts):
+# scheduling slack of the runner's unit emulation, not a product bound.
+UNIT_LAUNCH_ALLOWANCE_S = 2
+
+UNIT_TIMING_KEYS = ('exit_ts', 'due_ts', 'launch_ts')
+
+
+def unit_timing(r):
+    """A unit_restart record's launch timing: (None, None) with none of
+    UNIT_TIMING_KEYS (a legacy record, read from exited_ms_before alone);
+    ((exit_ts, due_ts, launch_ts), None) for a whole, consistent bundle;
+    (None, why) for anything else, the record's volume and
+    exited_ms_before included (a record carrying any of the three is
+    checked whole, never skipped). Whole and consistent: the three keys
+    integers (the history's clock, ns), restart_sec a non-negative number,
+    due_ts = exit_ts + restart_sec (as the runner computes it), exit_ts no
+    later than the record's stamp minus exited_ms_before (both read the
+    same exit age, the stamp later; exit_ts is itself an upper-bound
+    estimate of the exit from one remote age sample, not an exact event
+    time across the two clocks), and due_ts <= launch_ts <= the record's
+    stamp (the record is written once the launch returned)."""
+    res = r.get('result') or {}
+    present = [k for k in UNIT_TIMING_KEYS if k in res]
+    if not present:
+        return None, None
+    isint = lambda x: isinstance(x, int) and not isinstance(x, bool)
+    vol, ago = res.get('volume'), res.get('exited_ms_before')
+    if not isinstance(vol, str) or not vol:
+        return None, 'volume %r not a volume name' % (vol,)
+    if not isint(ago) or ago < 0:
+        return None, 'exited_ms_before %r not a non-negative integer' % (ago,)
+    if len(present) < len(UNIT_TIMING_KEYS):
+        return None, 'the launch timing is partial (%s without %s)' % (
+            ', '.join(present), ', '.join(k for k in UNIT_TIMING_KEYS if k not in res))
+    bad = [k for k in UNIT_TIMING_KEYS if not isint(res[k])]
+    if bad:
+        return None, '%s not an integer' % ', '.join(bad)
+    rs = res.get('restart_sec')
+    if not isinstance(rs, (int, float)) or isinstance(rs, bool) or not math.isfinite(rs) or rs < 0:
+        return None, 'restart_sec %r not a non-negative number' % (rs,)
+    ex, du, la = (res[k] for k in UNIT_TIMING_KEYS)
+    if du - ex != int(rs * 10**9):
+        return None, 'due_ts - exit_ts = %d ns, not restart_sec %g s' % (du - ex, rs)
+    if ex > r['mono_ns'] - ago * 10**6:
+        return None, 'exit_ts %d later than the record stamp minus exited_ms_before (%d)' % (ex, r['mono_ns'] - ago * 10**6)
+    if la < du:
+        return None, 'launch_ts %d before due_ts %d' % (la, du)
+    if la > r['mono_ns']:
+        return None, 'launch_ts %d after the record itself (%d)' % (la, r['mono_ns'])
+    return (ex, du, la), None
+
+
+def unit_restart_findings(recs, healthy, undecided=None):
     """A holder the unit started again after a master outage, on the
     history's one clock, in the page's own terms: a re-grant comes at most
     regrant after the holder's process stopped and, if blockmaster
-    restarted meanwhile, at most master_barrier after that restart (its
-    start deadline start + TTL plus the skew: core/authority/authority.go
-    :321, core/authority/workspace.go:477-490), whichever is later; then the
+    restarted meanwhile, at most master_barrier after that restart (the
+    restart deadline start + TTL plus the skew at format level 1, also the
+    horizon written before the restart plus the skew at level 0: checks.json
+    recovery master_barrier by_format_level), whichever is later; then the
     start wait. An UPPER bound only: a holder serving earlier is never
     judged, and this rule has no lower-bound check. A unit restart with no
     healthy record showing it serving and none past the bound is a
     coverage finding (kill_unrecovered_in_history): the recovery is not
-    observed, so C6 FAILs (coverage), never PASS. For each unit_restart record
+    observed, so C6 FAILs (coverage), never PASS. A record that carries
+    exit_ts, due_ts and launch_ts (the history's clock, ns) takes its exit
+    from exit_ts, and when its launch began more than
+    UNIT_LAUNCH_ALLOWANCE_S after due_ts (the exit + RestartSec) the
+    lateness is the runner's (its unit emulation), not the product's: a
+    coverage finding (unit_restart_runner_late), and that restart is not
+    timed; so C6 FAILs (coverage), never PASS on it. A record carrying any
+    of the three whose bundle is not whole and consistent (unit_timing) is
+    invalid evidence: a coverage finding (unit_restart_timing_invalid), with
+    or without a master outage, never timed and never read the legacy way.
+    For each unit_restart record
     after a recorded master outage (an ok kill of the master invoked before
     the record, and its next ok restart completed after the holder's exit),
     the bound is max(the exit + regrant, that restart's completion +
@@ -2334,13 +2973,17 @@ def unit_restart_findings(recs, healthy):
     exit is the record's stamp minus exited_ms_before (an upper bound on
     the exit: the bound is never tighter than the page's). A unit_restart
     with no master outage around its exit is left to the rules as they
-    were. Returns (findings, notes, timed)."""
+    were. master_barrier is keyed on the cluster's format level at that
+    restart (level_terms): with none shown, a recovery inside the bound at
+    every level passes, one past it at every level is a violation, and one
+    between is appended to `undecided` (C6 UNKNOWN), never judged on a level
+    not shown. Returns (findings, notes, timed)."""
     f, notes, timed = [], [], 0
     if 'master_barrier' not in RECOVERY:
         return f, notes, timed
     regrant, rwhere = RECOVERY['regrant']
     wait, wwhere = RECOVERY['start_wait']
-    barrier, bwhere = RECOVERY['master_barrier']
+    levels = format_levels(recs)
     s = 10**9
     windows = master_windows(recs)
     for r in recs:
@@ -2348,15 +2991,32 @@ def unit_restart_findings(recs, healthy):
             continue
         res = r.get('result') or {}
         vol, ago = res.get('volume'), res.get('exited_ms_before')
+        # A record carrying launch timing is validated whole first (its
+        # volume and exit age too): malformed is reported, never skipped.
+        times, invalid = unit_timing(r)
+        if invalid:
+            f.append(Finding('unit restart seq %d %s: %s: the record is not evidence of when the unit relaunched it, not judged'
+                             % (r['seq'], vol, invalid), 'unit_restart_timing_invalid'))
+            continue
         if not vol or not isinstance(ago, int) or isinstance(ago, bool) or ago < 0:
             continue
         exited = r['mono_ns'] - ago * 10**6
+        stamped = times is not None
+        if stamped:
+            exited = times[0]
         rest = [rc for ki, kc, ri, rc in windows if rc is not None and ki['seq'] < r['seq'] and rc['mono_ns'] > exited]
         if not rest:
             continue
-        restarted = max(rc['mono_ns'] for rc in rest)
-        deadline = max(exited + regrant * s, restarted + barrier * s) + wait * s
+        last_rc = max(rest, key=lambda rc: rc['mono_ns'])
+        restarted = last_rc['mono_ns']
+        lv, lwhy = levels(last_rc['seq'])
+        terms = level_terms('master_barrier', lv)
         name = 'unit restart seq %d %s' % (r['seq'], vol)
+        if stamped and times[2] - times[1] > UNIT_LAUNCH_ALLOWANCE_S * s:
+            f.append(Finding("%s: launched %.3f s after it was due (exit + RestartSec), past the launch allowance %g s: the runner's unit "
+                             "emulation was late, not judged as the product's" % (name, (times[2] - times[1]) / 1e9, UNIT_LAUNCH_ALLOWANCE_S),
+                             'unit_restart_runner_late'))
+            continue
         served = None
         for h in healthy:
             if h['seq'] <= r['seq']:
@@ -2367,23 +3027,42 @@ def unit_restart_findings(recs, healthy):
                 served = h
                 break
         late = lambda ns: (ns - exited) / 1e9
-        terms = 'max(exit + regrant %g s = %.3f s, master restart seq %d completion + master_barrier %g s = %.3f s) + start wait %g s (%s; %s; %s)' % (
-            regrant, late(exited + regrant * s), max(rest, key=lambda rc: rc['mono_ns'])['seq'], barrier, late(restarted + barrier * s), wait, rwhere, bwhere, wwhere)
+
+        def bound(t):
+            tl, barrier, bwhere = t
+            deadline = max(exited + regrant * s, restarted + barrier * s) + wait * s
+            at = '' if tl is None else (' (format level %d: %s)' % (tl, lwhy) if len(terms) == 1 else ' (at format level %d)' % tl)
+            return deadline, 'max(exit + regrant %g s = %.3f s, master restart seq %d completion + master_barrier %g s%s = %.3f s) + start wait %g s (%s; %s; %s)' % (
+                regrant, late(exited + regrant * s), last_rc['seq'], barrier, at, late(restarted + barrier * s), wait, rwhere, bwhere, wwhere)
+        lo, hi = min((bound(t) for t in terms), key=lambda b: b[0]), max((bound(t) for t in terms), key=lambda b: b[0])
+
+        def between(what):
+            undecided_ = '%s: %s, past the bound %.3f s at format level %s but within %.3f s at level %s; the history shows no format level (%s): not judged' % (
+                name, what, late(lo[0]), min(terms, key=lambda t: t[1])[0], late(hi[0]), max(terms, key=lambda t: t[1])[0], lwhy)
+            notes.append(undecided_)
+            if undecided is not None:
+                undecided.append(undecided_)
         if served is None:
-            if any(h['seq'] > r['seq'] and h['mono_ns'] > deadline for h in healthy):
-                f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(deadline), terms))
+            if any(h['seq'] > r['seq'] and h['mono_ns'] > hi[0] for h in healthy):
+                f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(hi[0]), hi[1]))
                 timed += 1
+            elif any(h['seq'] > r['seq'] and h['mono_ns'] > lo[0] for h in healthy):
+                between('not shown serving by the last healthy record')
             else:
                 # No evidence of the recovery either way: the history ends
                 # (or its healthy records stop) before the bound. Coverage,
                 # as C6 treats a kill the history never shows recovered: the
                 # run FAILs (coverage), never PASS on it.
                 f.append(Finding('%s: no healthy record after it shows it serving, and none lies past the bound %.3f s after its exit = %s: the recovery is not observed'
-                                 % (name, late(deadline), terms), 'kill_unrecovered_in_history'))
+                                 % (name, late(hi[0]), hi[1]), 'kill_unrecovered_in_history'))
             continue
-        timed += 1
-        if served['mono_ns'] > deadline:
-            f.append('%s: serving at %.3f s after its exit (healthy seq %d), past the bound %.3f s = %s' % (name, late(served['mono_ns']), served['seq'], late(deadline), terms))
+        if served['mono_ns'] > hi[0]:
+            timed += 1
+            f.append('%s: serving at %.3f s after its exit (healthy seq %d), past the bound %.3f s = %s' % (name, late(served['mono_ns']), served['seq'], late(hi[0]), hi[1]))
+        elif served['mono_ns'] > lo[0]:
+            between('serving at %.3f s after its exit (healthy seq %d)' % (late(served['mono_ns']), served['seq']))
+        else:
+            timed += 1
     return f, notes, timed
 
 
@@ -2499,40 +3178,109 @@ def after_store_fault(recs):
     return f, notes
 
 
+def start_effect(recs, ops_, inv, comp):
+    """(effect, why) of one holder start whose process exited, by the
+    observations bracketing it: an exit record alone shows no absence of
+    effect (the launcher polls readiness; a HEAD claim, a brief serve or a
+    fence can lie between its polls). The last observation of the volume
+    with a readable HEAD before the start and the first after its
+    completion: 'none' when HEAD's gen is unchanged between them and no
+    read or write of the volume answered ok between them; 'changed' when
+    the gen moved, or a read or write was served, and no other start of the
+    volume (any not refused: an unknown or unanswered one may have claimed
+    the record before timing out), commit or write lies between to explain
+    it; None when the start is not bracketed, or another operation could
+    explain the change."""
+    key = PRODUCT.launch_key(inv)
+    vol = key[0] if key is not None else None
+    if vol is None or comp is None:
+        return None, 'not a holder start with an answer'
+    gen_of, rec = PRODUCT.observed_gen, PRODUCT.UPGRADE_RECORD
+    seen = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol and gen_of(r) is not None]
+    before = next((r for r in reversed(seen) if r['seq'] < inv['seq']), None)
+    after = next((r for r in seen if r['seq'] > comp['seq']), None)
+    if before is None or after is None:
+        return None, 'no observation of %s with a readable %s %s it' % (vol, rec, 'before' if before is None else 'after')
+    io, others = [], []
+    for i2, c2 in ops_:
+        if not (before['seq'] < i2['seq'] < after['seq']) or i2 is inv:
+            continue
+        k2 = PRODUCT.launch_key(i2)
+        if i2['verb'] in ('read', 'write') and i2.get('volume') == vol and c2 is not None and c2['outcome'] == 'ok':
+            io.append(i2['seq'])
+        # A competing holder launch of the volume explains a change unless it
+        # is proven effect-free: one answered ok, unknown or never may have
+        # claimed the record before timing out; only a refused one did not.
+        if (k2 is not None and k2[0] == vol and k2[1] == PRODUCT.UPGRADE_HOLDER and not (c2 is not None and c2['outcome'] == 'refused')) \
+                or (i2['verb'] in tuple(PRODUCT.UPGRADE_COMMIT_VERBS) + ('write',) and i2.get('volume') == vol):
+            others.append(i2['seq'])
+    ga, gb = gen_of(before), gen_of(after)
+    span = 'observations seq %d and %d' % (before['seq'], after['seq'])
+    if ga == gb and not io:
+        return 'none', '%s gen %d unchanged and no I/O served (%s)' % (rec, ga, span)
+    if others:
+        return None, 'seq %s could explain the change between %s' % (', '.join(map(str, others)), span)
+    if ga != gb:
+        return 'changed', '%s gen %d -> %d (%s)' % (rec, ga, gb, span)
+    return 'changed', 'I/O served at seq %s (%s)' % (', '.join(map(str, io)), span)
+
+
 def resolve_unknown(recs, ops_, inv, comp, points, earlier):
-    """The resolution of one unknown operation: the ONE function C6 and C0
-    both call, so they cannot disagree. A lifecycle verb (NEEDS_SETTLED) by
+    """Resolve one unknown operation for C0, C5 and C6. A lifecycle verb (NEEDS_SETTLED) by
     its settled record; a write by reading its block; a verb the product
     places by status (PLACED_BY_OBSERVATION) by the observation after it
     (the one right after it for an attempt a later attempt replaced; else
     the first after the next healthy point, or after it at the end) against
     the one before it where the verb needs one, through the product
     reader's place_by_status (for a snapshot, the checks.json placement row
-    it reads). Returns (name, state, findings, notes, resolved): state is
+    it reads). Returns (name, state, findings, notes, resolved, placement): state is
     'resolved' (it took effect or it did not, or it settled), 'third',
     'unresolved', 'unsettled' or 'unruled' (no rule for its verb); resolved
-    the count of resolutions (0 or 1)."""
+    the count of resolutions (0 or 1). Placement is the observed effect
+    or None when there is only a settlement or no placement. A holder start (attach, restart)
+    whose completion records the launcher's exit status is resolved first
+    when its bracketing observations show nothing changed (start_effect):
+    it did not take effect; the exit record alone is no such evidence."""
     name = 'seq %d %s %s' % (inv['seq'], inv['verb'], inv.get('volume', ''))
     replaced = inv['seq'] in earlier
     if replaced:
         name += ' (attempt %s, replaced by a later attempt)' % (inv.get('args') or {}).get('attempt')
     notes = []
     settled_ok = False
+    # A holder start whose completion records the launcher's exit status
+    # (the process's own exit record, typed) and whose bracketing
+    # observations show nothing changed (start_effect): it did not take
+    # effect. The exit record alone is no such evidence: otherwise judged
+    # by its verb's rule below.
+    key = PRODUCT.launch_key(inv)
+    st = ((comp or {}).get('result') or {}).get('exit_status')
+    if comp is not None and key is not None and key[1] == PRODUCT.UPGRADE_HOLDER and isinstance(st, int) and not isinstance(st, bool):
+        effect, why = start_effect(recs, ops_, inv, comp)
+        if effect == 'none':
+            notes.append('%s placed: did not take effect: its process exited (exit status %d) and %s' % (name, st, why))
+            return name, 'resolved', [], notes, 1, 'did not'
+    # An answer the product's description declares not sent (an outcomes row
+    # with placement not_sent, narrowed by its phrase): it did not take effect,
+    # with no observation needed.
+    unsent = getattr(PRODUCT, 'not_sent_by_description', lambda i, c: None)(inv, comp)
+    if unsent:
+        notes.append('%s placed did not: %s' % (name, unsent))
+        return name, 'resolved', [], notes, 1, 'did not'
     if inv['verb'] in PRODUCT.NEEDS_SETTLED:
         # An unknown lifecycle operation is resolved by the settled record;
         # a verb with its own placement rule is still checked by it below
         # for a third state.
         how, why = _settle(recs, ops_, inv, comp)
         if how == 'fail':
-            return name, 'unsettled', ['unsettled: %s: %s' % (name, why)], notes, 0
+            return name, 'unsettled', ['unsettled: %s: %s' % (name, why)], notes, 0, None
         if how == 'resolved':
             settled_ok = True
             if inv['verb'] not in PLACED_BY_OBSERVATION:
-                return name, 'resolved', [], notes, 1
+                return name, 'resolved', [], notes, 1, None
         else:
             notes.append('not settled: %s: %s; placed by its own rule' % (name, why))
     if inv['verb'] not in PLACED_BY_OBSERVATION:
-        return name, 'unruled', [], notes, 0
+        return name, 'unruled', [], notes, 0, None
     done = inv['seq'] if comp is None else comp['seq']
     unseen = False   # no observation (or read) placed it: the history lacks what places it
     if inv['verb'] in getattr(PRODUCT, 'PLACED_RIGHT_AFTER', ()):
@@ -2542,14 +3290,19 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
         # the history (coverage); a third state stays a violation.
         unseen = how is None
     else:
-        due = None if replaced else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
+        # A typed answer the product's description places by the first
+        # observation after it (placed_by_first_observation: it cannot take
+        # effect later): that observation, healthy point or not.
+        first = not replaced and getattr(PRODUCT, 'placed_by_first_observation', lambda i, c: False)(inv, comp)
+        due = None if (replaced or first) else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
         after = done if due is None else due
-        at = ('its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
+        at = ('its typed %s answer' % (comp.get('result') or {}).get('code') if first else 'its re-issue' if replaced else 'the end')             if due is None else 'healthy point seq %d' % due
         if inv['verb'] == 'write':
             how, why = _place_write(recs, inv, done, after)
             unseen = how is None and why.startswith('no ok read of ')
         else:
-            obs = _observation(recs, inv['volume'], after)
+            readable = getattr(PRODUCT, 'first_observation_readable', None) if first else None
+            obs = _observation(recs, inv['volume'], after, readable)
             base = _baseline(recs, inv['volume'], inv['seq']) if inv['verb'] in PRODUCT.NEEDS_BASELINE else None
             if obs is None:
                 how, why, unseen = None, 'no observation of %s after %s' % (inv['volume'], at), True
@@ -2560,16 +3313,28 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                 how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
             else:
                 how, why = PRODUCT.place_by_status(inv, obs, base)
+            if first:
+                if how == 'took effect':
+                    how, why = 'third', ('placed took effect after a typed %s answer, which the product description says cannot '
+                                         'take effect later (outcomes.json first_observation row): %s'
+                                         % ((comp.get('result') or {}).get('code'), why))
+                again = next(((i, c) for i, c in ops_ if i['seq'] > done and i['verb'] == inv['verb'] and i.get('volume') == inv.get('volume')
+                              and (i.get('args') or {}).get('name') == (inv.get('args') or {}).get('name')), None)
+                if again is not None:
+                    ai, ac = again
+                    code = ((ac or {}).get('result') or {}).get('code')
+                    notes.append('%s: its re-issue seq %d answered %s%s (noted; it decides nothing)'
+                                 % (name, ai['seq'], (ac or {}).get('outcome', 'nothing'), ' ' + code if code else ''))
     if how is None:
         if settled_ok:   # the settled record already resolved it
-            return name, 'resolved', [], notes, 1
+            return name, 'resolved', [], notes, 1, None
         return name, 'unresolved', [Finding('unknown not resolved: %s (due at %s): %s' % (name, at, why),
-                                            'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0
+                                            'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0, None
     if how == 'third':
-        return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0)
+        return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0), None
     if not settled_ok and inv['verb'] in PRODUCT.NOTED:
         notes.append('%s placed %s: %s' % (name, how, why))   # names which rule judged it
-    return name, 'resolved', [], notes, 1
+    return name, 'resolved', [], notes, 1, how
 
 
 @unknown_on_overlap
@@ -2633,7 +3398,8 @@ def c6(recs):
     f_rec, n_rec, timed = recovery_findings(recs, ops_, healthy)
     f += f_rec
     notes += n_rec
-    f_unit, n_unit, t_unit = unit_restart_findings(recs, healthy)
+    unit_undecided = []
+    f_unit, n_unit, t_unit = unit_restart_findings(recs, healthy, unit_undecided)
     f += f_unit
     notes += n_unit
     timed += t_unit
@@ -2643,7 +3409,7 @@ def c6(recs):
             f.append('third state: %s at healthy seq %d: %s' % (vol, r['seq'], why))
     # None stays unknown.
     for inv, comp in unknowns:
-        name, state, ff, nn, r = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+        name, state, ff, nn, r, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
         f += ff
         notes += nn
         resolved += r
@@ -2655,8 +3421,9 @@ def c6(recs):
     judged = resolved + timed   # judged: unknowns resolved plus recoveries timed
     if f:
         return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(notes + [count])}
-    if unruled:
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': ['no resolution rule for an unknown: %s' % ', '.join(unruled)] + notes + [count]}
+    if unruled or unit_undecided:
+        first = ['no resolution rule for an unknown: %s' % ', '.join(unruled)] if unruled else []
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': first + unit_undecided + [x for x in notes if x not in unit_undecided] + [count]}
     if not judged:
         # Healthy points alone, with no unknown to resolve and no recovery
         # to time: nothing was judged, so no PASS.
@@ -3248,8 +4015,10 @@ def fm(recs):
     moved_reason. FAIL (not exercised) without a proven cut or a move.
 
     The architect's early read, applied: the floor is the PRINTED lease
-    expiry + the skew, which sits below the real barrier (the stored
-    horizon): a move admitted before it is certainly early, but FM's PASS
+    expiry + the skew, which sits at or below the real barrier at either
+    format level (level 1: the latest deadline + the skew; level 0: also
+    the stored horizon + the skew): a move admitted before it is certainly
+    early, but FM's PASS
     does not show the barrier exact (each judged move says so). The ceiling
     FAILS only a BARRIER refusal (result reason net_cut.barrier_reason, or
     net_cut.barrier_text in its detail); another refusal after it is not
@@ -3315,7 +4084,8 @@ def fm(recs):
     if not cuts:
         return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no proven network cut (%s): FM not exercised' % nc['fault_key'])]}
     regrant, rwhere = RECOVERY['regrant']
-    mbar = RECOVERY.get('master_barrier')
+    mbar = 'master_barrier' in RECOVERY
+    levels = format_levels(recs)
     f, notes, judged, env = [], [], 0, []
     obs = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe']
     for cinv, ccomp in cuts:
@@ -3337,13 +4107,27 @@ def fm(recs):
                 the cut + regrant, or, when a master restart after the cut
                 completed BEFORE that refusal (it re-arms every lease at its
                 start), the later of that and the restart + master_barrier
-                (checks.json). A restart after the refusal cannot excuse it."""
-                ceiling, cwhy = t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere)
+                (checks.json, keyed on the cluster's format level at that
+                restart). A restart after the refusal cannot excuse it.
+                Returns (lo, hi, why no level): the ceiling at the level
+                shown (lo = hi), or with none shown the ceilings at the
+                levels that give the earliest and the latest (each a
+                (ns, why) pair) and why no level is shown."""
+                base = (t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere))
+                lo, hi, nolevel = base, base, None
                 for ri, rc in ops_:
                     if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER and rc is not None and rc['outcome'] == 'ok' \
-                            and ccomp['seq'] < rc['seq'] < before and mbar is not None and rc['mono_ns'] + mbar[0] * 10**9 > ceiling:
-                        ceiling, cwhy = rc['mono_ns'] + mbar[0] * 10**9, 'the master restart seq %d + master_barrier %g s, %s' % (ri['seq'], mbar[0], mbar[1])
-                return ceiling, cwhy
+                            and ccomp['seq'] < rc['seq'] < before and mbar:
+                        lv, lwhy = levels(rc['seq'])
+                        terms = level_terms('master_barrier', lv)
+                        at = lambda tl: '' if tl is None else (' (format level %d: %s)' % (tl, lwhy) if len(terms) == 1 else ' (at format level %d)' % tl)
+                        cands = [(rc['mono_ns'] + sec * 10**9, 'the master restart seq %d + master_barrier %g s%s, %s'
+                                  % (ri['seq'], sec, at(tl), cite)) for tl, sec, cite in terms]
+                        if len(cands) > 1:
+                            nolevel = lwhy
+                        lo = max(lo, min(cands, key=lambda c: c[0]), key=lambda c: c[0])
+                        hi = max(hi, max(cands, key=lambda c: c[0]), key=lambda c: c[0])
+                return lo, hi, nolevel
 
             def restart_during(inv, comp):
                 """A master restart answered ok whose [invocation, completion]
@@ -3363,16 +4147,21 @@ def fm(recs):
                 if c['outcome'] == 'ok' and floor is not None and c['mono_ns'] < floor:
                     f.append('%s: forced move seq %d%s admitted %.3f s before the barrier\'s floor (the last lease expiry + skew, observation seq %d; %s)'
                              % (name, i['seq'], ' (dry run)' if dry else '', (floor - c['mono_ns']) / 1e9, pre[-1]['seq'], nc['barrier_cite']))
-                ceiling, cwhy = ceiling_at(i['seq'])
+                (ceiling, _), (ceiling_hi, cwhy), nolevel = ceiling_at(i['seq'])
                 during = restart_during(i, c) if c['outcome'] in REFUSALS and i['mono_ns'] > ceiling else None
                 if during is not None:
                     notes.append('%s: forced move seq %d refused after its ceiling (%s), but a master restart overlapped the call (restart seq %d): '
                                  'it may have re-armed the barrier, not judged' % (name, i['seq'], cwhy, during['seq']))
                 elif c['outcome'] in REFUSALS and i['mono_ns'] > ceiling:
                     cres = c.get('result') or {}
-                    if cres.get('reason') == nc['barrier_reason'] or nc['barrier_text'] in str(cres.get('detail') or ''):
+                    barrier_refusal = cres.get('reason') == nc['barrier_reason'] or nc['barrier_text'] in str(cres.get('detail') or '')
+                    if barrier_refusal and i['mono_ns'] > ceiling_hi:
                         f.append('%s: forced move seq %d refused by the barrier %.3f s after its ceiling (%s)'
-                                 % (name, i['seq'], (i['mono_ns'] - ceiling) / 1e9, cwhy))
+                                 % (name, i['seq'], (i['mono_ns'] - ceiling_hi) / 1e9, cwhy))
+                    elif barrier_refusal:
+                        env.append('%s: forced move seq %d refused by the barrier between its ceilings at the two format levels (%.3f s after the earlier, %.3f s before the later: '
+                                   'the restart + master_barrier); the history shows no format level (%s): not judged'
+                                   % (name, i['seq'], (i['mono_ns'] - ceiling) / 1e9, (ceiling_hi - i['mono_ns']) / 1e9, nolevel))
                     else:
                         notes.append('%s: forced move seq %d refused after the barrier\'s ceiling for another reason (%s): not judged'
                                      % (name, i['seq'], str(cres.get('reason') or cres.get('detail') or '')[:80]))
@@ -3397,7 +4186,7 @@ def fm(recs):
                 if L['move']['seq'] == minv['seq']:
                     notes.append('%s: FM counts move seq %d\'s loss: %d write(s) acknowledged on host 0 above or straddling the kept LSN %s (%s)'
                                  % (name, minv['seq'], len(L['cands']), L['kept'], ', '.join('seq %d' % i['seq'] for i, _, _ in L['cands']) or 'none'))
-            notes.append('%s: the barrier\'s floor is the printed lease expiry + skew, below the real barrier (the stored horizon): '
+            notes.append('%s: the barrier\'s floor is the printed lease expiry + skew, at or below the real barrier (the latest deadline + skew; at format level 0 also the stored horizon + skew): '
                          'this PASS does not show the barrier exact' % name)
             # (2) and (3): host 1's image, from the product's answers.
             writes = {}
@@ -4054,9 +4843,31 @@ def _work(inv, comp):
     return inv['mono_ns'], (comp['mono_ns'] if comp is not None else float('inf'))
 
 
+def _wp_cut(name, cls, rd):
+    """One measured cut of WP from a reading (answer_pause, observed_cut)."""
+    return {'name': name, 'cls': cls, 'ns': rd['pause'], 'sync': rd['sync'], 'sync_why': rd['sync_why'], 'ops': rd['ops']}
+
+
+def _wp_merge(c, rd, oname, notes):
+    """A second reading rd (an observation's, oname) of the same cut c: the
+    larger pause, the smaller in-pause sync and the larger count of
+    per-candidate operations are judged (never a looser reading than
+    either); a difference is noted."""
+    ns, sync, ops = rd['pause'], rd['sync'], rd['ops']
+    if ns != c['ns']:
+        notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
+        c['ns'] = max(c['ns'], ns)
+    if sync is not None and sync != c['sync']:
+        if c['sync'] is not None:
+            notes.append(Note('%s: its answer says sync %d ns, %s says sync %d ns: the smaller is judged' % (c['name'], c['sync'], oname, sync)))
+        c['sync'] = sync if c['sync'] is None else min(c['sync'], sync)
+    if ops is not None:
+        c['ops'] = ops if c['ops'] is None else max(c['ops'], ops)
+
+
 def wp(recs):
-    """WP, the guest write pause of one cut's barrier against the product's
-    budget W (see WP above)."""
+    """WP, the guest write pause of one cut's barrier less its in-pause
+    sync against the product's budget W (see WP above)."""
     budget = getattr(PRODUCT, 'WRITE_PAUSE_BUDGET_NS', None)
     if not isinstance(budget, int) or not all(hasattr(PRODUCT, n) for n in ('WRITE_PAUSE_VERBS', 'GUEST_LOAD_VERBS', 'answer_pause', 'observed_cut')):
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no write-pause budget or reader: WP not judged']}
@@ -4077,7 +4888,11 @@ def wp(recs):
     def loaded(seqs):
         return 'under load (guest I/O seq %s in flight)' % ', '.join(map(str, seqs))
 
-    cuts, unknown, not_ok = [], [], 0
+    def ops_over(name, cls, ops):
+        return ('%s: %s: %d per-candidate operation(s) in the pause (PauseCandidateOps): the pause must do O(1) work'
+                % (name, cls, ops))
+
+    cuts, unknown, not_ok, unmeasured_ops = [], [], 0, []
     answered = {}   # volume -> [{start, end, cut: index into cuts or None, cls, name}] of each ok cut operation
     for inv, comp in ops_:
         if inv['verb'] not in verbs:
@@ -4090,13 +4905,15 @@ def wp(recs):
         lo, hi = _work(inv, comp)
         ld = in_flight(vol, lo, hi)
         cls = loaded(ld) if ld else 'idle'
-        ns, why = PRODUCT.answer_pause(comp)
+        rd = PRODUCT.answer_pause(comp)
         entry = {'start': lo, 'end': hi, 'cut': None, 'cls': cls, 'name': name}
-        if ns is None:
-            unknown.append(Coverage('%s: ok, its write pause not measured: %s' % (name, why), 'unknown_unobserved'))
+        if rd['pause'] is None:
+            unknown.append(Coverage('%s: ok, its write pause not measured: %s' % (name, rd['pause_why']), 'unknown_unobserved'))
+            if rd['ops']:
+                unmeasured_ops.append(ops_over(name, cls, rd['ops']))
         else:
             entry['cut'] = len(cuts)
-            cuts.append({'name': name, 'ns': ns, 'cls': cls})
+            cuts.append(_wp_cut(name, cls, rd))
         answered.setdefault(vol, []).append(entry)
     notes, prev = [], {}   # prev: volume -> (observation, process, cut seq) of its last reading of the cut count
     for r in recs:
@@ -4106,7 +4923,8 @@ def wp(recs):
         if oc is None:
             continue
         vol = r['volume']
-        proc, seq, ns, why = oc
+        proc, seq, rd = oc
+        ns = rd['pause']
         p = prev.get(vol)
         prev[vol] = (r, proc, seq)
         if seq == 0 or (p is not None and p[1] == proc and p[2] == seq):
@@ -4124,12 +4942,9 @@ def wp(recs):
                 continue
             if e['cut'] is None:
                 e['cut'] = len(cuts)
-                cuts.append({'name': '%s (its pause read by %s)' % (e['name'], oname), 'ns': ns, 'cls': e['cls']})
+                cuts.append(_wp_cut('%s (its pause read by %s)' % (e['name'], oname), e['cls'], rd))
                 continue
-            c = cuts[e['cut']]
-            if ns != c['ns']:
-                notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
-                c['ns'] = max(c['ns'], ns)
+            _wp_merge(cuts[e['cut']], rd, oname, notes)
             continue
         # The count may have risen by more cuts than the answers between the
         # readings and this reading's last cut account for (a capture
@@ -4147,25 +4962,73 @@ def wp(recs):
                                     '%d cut(s) whose write pause nobody measured'
                                     % (oname, seq - base, 'observation seq %d' % p[0]['seq'] if base else 'the process start',
                                        measured, own, skipped), 'unknown_unobserved'))
-        if ns is None:
-            unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, why), 'unknown_unobserved'))
-            continue
         # A cut no answer measured: it fell between the reading before and
         # this one; under load only when a guest I/O operation was in flight
         # over that whole span, idle only when none touched it.
         ld, whole = in_flight(vol, lo, hi), throughout(vol, lo, hi)
         cls = 'idle' if not ld else (loaded(whole) if whole else 'not placed')
-        cuts.append({'name': '%s, a cut after seq %s' % (oname, p[0]['seq'] if p is not None else 'the start'), 'ns': ns, 'cls': cls})
+        cname = '%s, a cut after seq %s' % (oname, p[0]['seq'] if p is not None else 'the start')
+        if ns is None:
+            unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, rd['pause_why']), 'unknown_unobserved'))
+            if rd['ops']:
+                unmeasured_ops.append(ops_over(cname, cls, rd['ops']))
+            continue
+        cuts.append(_wp_cut(cname, cls, rd))
+    # Each cut judged: its pause less its in-pause sync (pause-sync) against
+    # W; a cut whose sync is not recorded, or longer than its pause, is not
+    # judged (never a PASS by subtracting zero).
+    over, ops_fail, per_cut, sync_only, no_ops = [], list(unmeasured_ops), [], [], []
+    for c in cuts:
+        if c['ops'] is None:
+            no_ops.append(c['name'])
+        elif c['ops'] > 0:
+            ops_fail.append(ops_over(c['name'], c['cls'], c['ops']))
+        ops_text = ', PauseCandidateOps %d' % c['ops'] if c['ops'] is not None else ''
+        if c['sync'] is None:
+            c['net'] = None
+            unknown.append(Coverage('%s: write pause %d ns, its in-pause sync not recorded (%s): not judged against W, never a PASS by subtracting 0'
+                                    % (c['name'], c['ns'], c['sync_why']), 'unknown_unobserved'))
+            per_cut.append(Note('%s: %s: pause %d ns, sync not recorded%s' % (c['name'], c['cls'], c['ns'], ops_text)))
+            continue
+        if c['sync'] > c['ns']:
+            c['net'] = None
+            unknown.append(Coverage('%s: in-pause sync %d ns longer than its write pause %d ns: the record contradicts itself, not judged'
+                                    % (c['name'], c['sync'], c['ns']), 'unknown_unobserved'))
+            per_cut.append(Note('%s: %s: pause %d ns, sync %d ns (longer than the pause)%s' % (c['name'], c['cls'], c['ns'], c['sync'], ops_text)))
+            continue
+        c['net'] = c['ns'] - c['sync']
+        per_cut.append(Note('%s: %s: pause %d ns, sync %d ns, pause-sync %d ns%s' % (c['name'], c['cls'], c['ns'], c['sync'], c['net'], ops_text)))
+        if c['net'] > budget:
+            over.append('%s: %s: write pause %d ns, in-pause sync %d ns, pause-sync %d ns over W = %d ns (%s)'
+                        % (c['name'], c['cls'], c['ns'], c['sync'], c['net'], budget, rule))
+        elif c['ns'] > budget:
+            sync_only.append(Note('%s: %s: total over W by the in-pause sync only: pause %d ns, sync %d ns, pause-sync %d ns (W = %d ns)'
+                                  % (c['name'], c['cls'], c['ns'], c['sync'], c['net'], budget)))
     groups = (('idle', [c for c in cuts if c['cls'] == 'idle']),
               ('under load', [c for c in cuts if c['cls'].startswith('under load')]),
               ('not placed (guest I/O in flight over part of the span the cut fell in)', [c for c in cuts if c['cls'] == 'not placed']))
     for label, cs in groups:
-        top = max(cs, key=lambda c: c['ns']) if cs else None
-        notes.append(Note('%s: %d cut(s)%s' % (label, len(cs), ', max %d ns (%s)' % (top['ns'], top['name']) if top else '')))
-    notes.append(Note('W = %d ns (%s); cuts measured: %d; cut operations not ok, not measured: %d' % (budget, rule, len(cuts), not_ok)))
-    over = ['%s: %s: write pause %d ns over W = %d ns (%s)' % (c['name'], c['cls'], c['ns'], budget, rule) for c in cuts if c['ns'] > budget]
-    if over:
-        return {'verdict': 'FAIL', 'judged': len(cuts), 'findings': over + unknown + notes}
+        judged_ = [c for c in cs if c['net'] is not None]
+        parts = []
+        if judged_:
+            top = max(judged_, key=lambda c: c['net'])
+            parts.append(', max %d ns pause-sync (%s)' % (top['net'], top['name']))
+            top = max(judged_, key=lambda c: c['sync'])
+            parts.append('; max sync %d ns (%s)' % (top['sync'], top['name']))
+        if cs:
+            top = max(cs, key=lambda c: c['ns'])
+            parts.append('; max pause %d ns (%s)' % (top['ns'], top['name']))
+            if len(judged_) < len(cs):
+                parts.append('; %d not judged (sync not recorded or longer than the pause)' % (len(cs) - len(judged_)))
+        notes.append(Note('%s: %d cut(s)%s' % (label, len(cs), ''.join(parts))))
+    if no_ops:
+        notes.append(Note('pauseCandidateOps not carried by %d of %d cut(s) (a product build that sends none): per-candidate work '
+                          'in the pause not judged for %s%s' % (len(no_ops), len(cuts), ', '.join(no_ops[:3]), ', ...' if len(no_ops) > 3 else '')))
+    notes.append(Note('W = %d ns (%s), judged per cut as write pause - in-pause sync; cuts measured: %d; cut operations not ok, not measured: %d'
+                      % (budget, rule, len(cuts), not_ok)))
+    notes = sync_only + per_cut + notes
+    if over or ops_fail:
+        return {'verdict': 'FAIL', 'judged': len(cuts), 'findings': over + ops_fail + unknown + notes}
     if not cuts and not unknown:
         return {'verdict': 'UNKNOWN', 'judged': 0,
                 'findings': [Coverage('no ok cut carries its write pause (%s): WP not exercised' % ', '.join(verbs))] + notes}
@@ -4265,7 +5128,35 @@ def gt(recs):
 
 UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VERBS', 'FINAL_START_STATUSES',
              'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key',
-             'RECORD_GEN_FIELD', 'RECORD_WRITER_VERBS')
+             'RECORD_GEN_FIELD', 'RECORD_WRITER_VERBS',
+             'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'typed_reason', 'BINARY_TOO_OLD',
+             'FORMAT_HOSTS_TOO_OLD', 'finalize_refused_hosts',
+             'observed_epoch', 'upgrade_pass', 'upgrade_pass_held', 'UPGRADE_PASS_RUNNING', 'UPGRADE_PASS_NONE',
+             'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED', 'FRESHNESS_WINDOW_NS')
+
+
+def upgrade_back(recs):
+    """The upgrade scenario's back cell the run header declares
+    (upgrade_back: "" for none, gate row 2), or None when not declared."""
+    back = None
+    for r in recs:
+        if r.get('kind') == 'observe' and r.get('verb') == 'run_header':
+            b = (r.get('result') or {}).get('upgrade_back')
+            if isinstance(b, str):
+                back = b
+    return back
+
+
+def upgrade_cell(recs):
+    """The upgrade scenario's cell the run header records (upgrade_cell),
+    or None."""
+    cell = None
+    for r in recs:
+        if r.get('kind') == 'observe' and r.get('verb') == 'run_header':
+            c = (r.get('result') or {}).get('upgrade_cell')
+            if isinstance(c, str) and c:
+                cell = c
+    return cell
 
 
 def up(recs):
@@ -4353,7 +5244,7 @@ def up(recs):
         k = PRODUCT.launch_key(inv)
         if k is not None and k[1] == holder:
             starts.append((k[0], inv, comp))
-    judged = [0, 0, 0, 0]
+    judged = [0, 0, 0, 0, 0]
 
     hg_field, hw_verbs = PRODUCT.RECORD_GEN_FIELD, tuple(PRODUCT.RECORD_WRITER_VERBS)
 
@@ -4458,22 +5349,33 @@ def up(recs):
             else:
                 notes.append(Note('%s, at commit seq %s' % (rise, ', '.join(map(str, okc)))))
 
-    # 1b. Every record the new build commits is the newer version: an ok
-    # commit of a volume whose serving holder is the new build, after which
-    # the record's gen advanced, leaves it at version 1 or later (the first
-    # changed commit on an upgraded volume included).
-    def serving_build(vol, seq):
-        b = None
+    # 1b. A record the new build commits follows the level its holder
+    # attached at: an ok commit of a volume whose serving holder is the new
+    # build, after which the record's gen advanced, leaves it at version 1
+    # or later when that holder attached at format level 1, and at version 0
+    # when it attached at level 0 (not behind a version-1 record). The level
+    # is the one an observation of that holder recorded (attach_level),
+    # between its start and the reading after the commit; none recorded is
+    # UNKNOWN, never PASS.
+    def serving_start(vol, seq):
+        s_ = None
         for v, i, c in starts:
             if v == vol and i['seq'] < seq and c is not None and c['outcome'] == 'ok':
-                b = start_build(i, c)
-        return b
+                s_ = (i, c)
+        return s_
+
+    def recorded_levels(vol, after, until):
+        """The attach levels observations of vol recorded in (after, until]."""
+        return [(o['seq'], PRODUCT.attach_level(o)) for o in obs
+                if o['volume'] == vol and after < o['seq'] <= until and PRODUCT.attach_level(o) is not None]
+    level_commits = [0, 0]   # commits judged at level 0, at level 1
     if new is not None:
         for inv, comp in ops_:
             vol = inv.get('volume')
             if inv['verb'] not in commits or not vol or comp is None or comp['outcome'] != 'ok':
                 continue
-            if serving_build(vol, inv['seq']) != new:
+            st = serving_start(vol, inv['seq'])
+            if st is None or start_build(*st) != new:
                 continue
             seq_ = by_vol.get(vol, [])
             a = next((o for o in reversed(seq_) if o['seq'] < inv['seq']), None)
@@ -4482,117 +5384,299 @@ def up(recs):
                 continue
             if any(v == vol and comp['seq'] < i['seq'] < b['seq'] for v, i, _ in starts):
                 continue   # a start between the commit and the reading: the reading is not the commit's alone
+            what = ('%s: %s seq %d by the new build advanced %s gen %d -> %d (observations seq %d, %d) and left %s %d'
+                    % (vol, inv['verb'], inv['seq'], rec, gen_of(a), gen_of(b), a['seq'], b['seq'], vf, hv(b)))
+            lv = recorded_levels(vol, st[1]['seq'], b['seq'])
+            if not lv:
+                unknown.append(Coverage('%s: no observation of its holder (started seq %d) records the format level it attached at: not judged'
+                                        % (what, st[0]['seq']), 'unknown_unobserved'))
+                continue
+            if len({x for _, x in lv}) > 1:
+                unknown.append(Coverage('%s: the observations of its holder record different attach levels (%s): not judged'
+                                        % (what, ', '.join('%s at seq %d' % (x, q) for q, x in lv)), 'unknown_unobserved'))
+                continue
             judged[0] += 1
-            if hv(b) < 1:
-                f.append('%s: %s seq %d by the new build advanced %s gen %d -> %d (observations seq %d, %d) and left %s %d: '
-                         'a %s the new build commits is not version 1'
-                         % (vol, inv['verb'], inv['seq'], rec, gen_of(a), gen_of(b), a['seq'], b['seq'], vf, hv(b), rec))
+            (lq, (level, behind)) = lv[0]
+            if behind:
+                notes.append(Note('%s: its holder attached at level 0 behind a version-1 %s (observation seq %d)' % (what, rec, lq)))
+            elif level >= 1:
+                level_commits[1] += 1
+                if hv(b) < 1:
+                    f.append('%s: its holder attached at format level %d (observation seq %d): a %s committed at level 1 is not version 1'
+                             % (what, level, lq, rec))
+            else:
+                level_commits[0] += 1
+                if hv(b) != 0:
+                    f.append('%s: its holder attached at format level 0 (observation seq %d): a %s committed at level 0 is not version 0'
+                             % (what, lq, rec))
 
-    # 2. The old CLI on a newer record: the typed newer-version refusal.
-    unclassified = 0
-    for o in obs:
-        last = version_before(o['volume'], o['seq'])
-        if last is None or last[1] < 1:
+    # 4b. No version-1 record without the gate: on a volume the old build
+    # started first, the first version-1 reading follows an ok finalize.
+    fins = [(i, c) for i, c in ops_ if i['verb'] == PRODUCT.FINALIZE_VERB]
+    gated = any(PRODUCT.attach_level(o) is not None for o in obs)
+    for vol, seq_ in sorted(by_vol.items()):
+        first_ok = next(((i, c) for v, i, c in starts if v == vol and c is not None and c['outcome'] == 'ok'), None)
+        if first_ok is None or old is None or start_build(*first_ok) != old:
             continue
-        if cli_at.get(o['seq']) is None:
-            unclassified += 1
+        rise = next((o for o in seq_ if hv(o) >= 1), None)
+        if rise is None:
             continue
-        if old is None or cli_at[o['seq']] != old:
-            continue
-        judged[1] += 1
-        vol, n = o['volume'], PRODUCT.newer_version_refusal(o)
-        where = '%s: observation seq %d by the old CLI (%s %s), %s version %d at observation seq %d' % (vol, o['seq'], cli, old, rec, last[1], last[0])
-        se = (o.get('result') or {}).get('show_error')
-        if n is not None:
-            if n != last[1]:
-                notes.append(Note('%s: refused as newer, naming version %d' % (where, n)))
-        elif gen_of(o) is not None:
-            f.append('%s: read %s gen %d: the old build read a newer %s' % (where, rec, gen_of(o), rec))
-        elif isinstance(se, dict):
-            f.append('%s: answered code %r message %r: not the newer-version refusal' % (where, se.get('code'), se.get('message')))
+        judged[0] += 1
+        before = [(i, c) for i, c in fins if i['seq'] < rise['seq']]
+        okf = [i['seq'] for i, c in before if c is not None and c['seq'] < rise['seq'] and c['outcome'] == 'ok']
+        what = '%s: %s %d at observation seq %d' % (vol, vf, hv(rise), rise['seq'])
+        if okf:
+            notes.append(Note('%s, after the ok finalize seq %d' % (what, okf[0])))
+        elif before:
+            unknown.append(Coverage('%s: no ok finalize before it, finalize seq %s answered %s: whether the format moved without the gate is not known'
+                                    % (what, ', '.join(str(i['seq']) for i, _ in before),
+                                       ', '.join((c['outcome'] if c is not None and c['seq'] < rise['seq'] else 'nothing') for _, c in before)),
+                                    'unknown_unobserved'))
+        elif not gated:
+            unknown.append(Coverage('%s: no finalize before it, and no observation records a new-build holder\'s attach level '
+                                    '(a build before the format gate): not judged' % what, 'unknown_unobserved'))
         else:
-            unknown.append(Coverage('%s: answered neither a %s nor an error' % (where, rec), 'unknown_unobserved'))
-    if unclassified:
-        notes.append(Note('observations of a version-1 %s by a CLI whose build no install names: %d, not judged' % (rec, unclassified)))
+            f.append('%s with no ok finalize before it: the format moved without the gate' % what)
 
-    # 3. Zero writes by the old build.
-    old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old})
-    reinstall = next((s for s, name, sha in installs if back_at is not None and s > back_at and name == cli and sha == new), None)
-    for vol in old_vols:
-        pre = None
+    cell = upgrade_cell(recs)
+    pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes)
+    gate = cell in PRODUCT.GATE_CELLS
+    if gate:
+        gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commits, f, unknown, cov, notes)
+
+    # Items 2-5 are the back cell's: a gate cell (rolling, finalize) puts
+    # no old build back after the new one, and is judged by its own rows.
+    if not gate:
+        # 2. The old CLI on a newer record: the typed newer-version refusal.
+        unclassified = 0
         for o in obs:
-            if o['volume'] == vol and o['seq'] < back_at and new is not None and cli_at.get(o['seq']) == new and gen_of(o) is not None:
-                pre = o
-        nstart = next((i['seq'] for v, i, c in starts if v == vol and i['seq'] > back_at and start_build(i, c) == new), None)
-        post = next((o for o in obs if reinstall is not None and o['volume'] == vol and o['seq'] > reinstall
-                     and cli_at.get(o['seq']) == new and gen_of(o) is not None), None)
-        not_cmp = "%s: %s gen across the old build's attempts not compared: " % (vol, rec)
-        if pre is None:
-            unknown.append(Coverage(not_cmp + 'no observation by the new CLI before the old build was installed (seq %d)' % back_at, 'unknown_unobserved'))
-        elif reinstall is None:
-            unknown.append(Coverage(not_cmp + 'the new CLI was not installed again after the old build (seq %d)' % back_at, 'unknown_unobserved'))
-        elif post is None or (nstart is not None and nstart < post['seq']):
-            unknown.append(Coverage(not_cmp + "no observation by the new CLI between its reinstall (seq %d) and the new build's start of %s (seq %s)"
-                                    % (reinstall, vol, nstart if nstart is not None else 'none'), 'unknown_unobserved'))
-        else:
-            judged[2] += 1
-            if gen_of(pre) != gen_of(post):
-                f.append("%s: %s gen changed across the old build's attempts: gen %d at observation seq %d (before the old install, seq %d), "
-                         "gen %d at observation seq %d (after the new CLI's reinstall, seq %d)"
-                         % (vol, rec, gen_of(pre), pre['seq'], back_at, gen_of(post), post['seq'], reinstall))
+            last = version_before(o['volume'], o['seq'])
+            if last is None or last[1] < 1:
+                continue
+            if cli_at.get(o['seq']) is None:
+                unclassified += 1
+                continue
+            if old is None or cli_at[o['seq']] != old:
+                continue
+            judged[1] += 1
+            vol, n = o['volume'], PRODUCT.newer_version_refusal(o)
+            where = '%s: observation seq %d by the old CLI (%s %s), %s version %d at observation seq %d' % (vol, o['seq'], cli, old, rec, last[1], last[0])
+            se = (o.get('result') or {}).get('show_error')
+            if n is not None:
+                if n != last[1]:
+                    notes.append(Note('%s: refused as newer, naming version %d' % (where, n)))
+            elif gen_of(o) is not None:
+                f.append('%s: read %s gen %d: the old build read a newer %s' % (where, rec, gen_of(o), rec))
+            elif isinstance(se, dict):
+                f.append('%s: answered code %r message %r: not the newer-version refusal' % (where, se.get('code'), se.get('message')))
             else:
-                notes.append(Note("%s: %s gen %d unchanged across the old build's attempts (observations seq %d and %d)"
-                                  % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
+                unknown.append(Coverage('%s: answered neither a %s nor an error' % (where, rec), 'unknown_unobserved'))
+        if unclassified:
+            notes.append(Note('observations of a version-1 %s by a CLI whose build no install names: %d, not judged' % (rec, unclassified)))
 
-    # 4. The old holder's start on a newer record or a v1.1 local store.
-    server_of, stores = {}, {}   # volume -> server of its last attach; (volume, server) -> the new build's first ok start seq
-    for vol, inv, comp in starts:
-        args = inv.get('args') or {}
-        if inv['verb'] == 'attach':
-            server_of[vol] = args.get('server')
-        server = server_of.get(vol)
-        b = start_build(inv, comp)
-        last, store = version_before(vol, inv['seq']), stores.get((vol, server))
-        if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
-            stores.setdefault((vol, server), inv['seq'])
-        newer = last is not None and last[1] >= 1
-        if not newer and store is None:
-            continue
-        if newer:
-            why = '%s version %d (observation seq %d)' % (rec, last[1], last[0])
-        else:
-            why = 'a v1.1 local store on %s (the new build served it at start seq %d)' % (server, store)
-        if b is None and back_at is not None and inv['seq'] > back_at:
-            unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded' % (vol, inv['seq'], inv['verb'], why), 'unknown_unobserved'))
-            continue
-        if old is None or b != old:
-            continue
-        judged[3] += 1
-        name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)
-        res = (comp.get('result') or {}) if comp is not None else {}
-        st = res.get('exit_status')
-        if comp is not None and comp['outcome'] == 'ok':
-            f.append('%s: the old holder served (outcome ok)' % name)
-        elif isinstance(st, int) and not isinstance(st, bool):
-            if st in final:
-                notes.append(Note('%s: exit status %d, a final refusal' % (name, st)))
+        # The old build's starts, classified by typed evidence (item 4's
+        # level of each earlier new-build start on that server): on a newer
+        # record or a v1.1 local store (it must refuse: items 3, 4), after
+        # a new-build start whose level the history does not tell
+        # (UNKNOWN), or after new-build starts at level 0 only, the record
+        # still version 0: a rollback (item 4r, it must serve).
+        # The level a new-build start attached at: what an observation of
+        # that start records (until the volume's next start), else 1 when
+        # an ok finalize answered before it; None when the history does
+        # not tell.
+        def start_level(vol, inv, comp):
+            nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == vol and i2['seq'] > inv['seq']), default=float('inf'))
+            seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
+            al = {PRODUCT.attach_level(o) for o in seen if PRODUCT.attach_level(o) is not None}
+            if len(al) == 1:
+                level, behind = al.pop()
+                return (1, 'observation of its attach level') if level >= 1 or behind else (0, 'observation of its attach level')
+            asl = {PRODUCT.assigned_level(o) for o in seen if PRODUCT.assigned_level(o) is not None}
+            if not al and len(asl) == 1:
+                return (min(asl.pop(), 1), 'observation of its assigned level')
+            okf = next((i['seq'] for i, c in fins if c is not None and c['outcome'] == 'ok' and c['seq'] < inv['seq']), None)
+            if okf is not None:
+                return 1, 'the ok finalize seq %d before it' % okf
+            return None, None
+        server_of, stores, classed = {}, {}, []   # stores: (volume, server) -> [(seq, level, why)] of the new build's ok starts
+        for vol, inv, comp in starts:
+            args = inv.get('args') or {}
+            if inv['verb'] == 'attach':
+                server_of[vol] = args.get('server')
+            server = server_of.get(vol)
+            b = start_build(inv, comp)
+            last, made = version_before(vol, inv['seq']), list(stores.get((vol, server), []))
+            if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
+                stores.setdefault((vol, server), []).append((inv['seq'],) + start_level(vol, inv, comp))
+            newer = last is not None and last[1] >= 1
+            v11 = next((m for m in made if m[1] == 1), None)
+            untold = next((m for m in made if m[1] is None), None)
+            if newer:
+                kind, why = 'refuse', '%s version %d (observation seq %d)' % (rec, last[1], last[0])
+            elif v11 is not None:
+                kind, why = 'refuse', 'a v1.1 local store on %s (the new build attached it at format level 1 at start seq %d: %s)' % (server, v11[0], v11[2])
+            elif untold is not None:
+                kind, why = 'untold', untold
+            elif made:
+                kind, why = 'rollback', made
             else:
-                f.append("%s: exit status %d, not a final refusal (%s, the unit's RestartPreventExitStatus): the unit restarts it, a restart loop"
-                         % (name, st, ' '.join(map(str, final))))
-        else:
-            unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
+                continue
+            if b is None and back_at is not None and inv['seq'] > back_at:
+                unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded'
+                                        % (vol, inv['seq'], inv['verb'], why if kind == 'refuse' else 'a local store of the new build'), 'unknown_unobserved'))
+                continue
+            if old is None or b != old:
+                continue
+            classed.append((vol, inv, comp, server, kind, why))
+        refuse_vols = {v for v, i, c, srv, k, w in classed if k == 'refuse'}
+        rollback_vols = {v for v, i, c, srv, k, w in classed if k == 'rollback'}
 
-    # 5. Never PASS by absence: an item with nothing to judge is not exercised.
-    items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
-             ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
-             ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
-    for label, i, none, owns in items:
-        if back_at is None:
-            cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
-        elif not judged[i] and not any(o in u for o in owns for u in unknown):
-            cov.append(Coverage('%s not exercised: %s' % (label, none)))
+        # 3. Zero writes by the old build, on the volumes where it must
+        # refuse (a rollback serves, and may write: item 4r).
+        old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old}
+                          - (rollback_vols - refuse_vols))
+        reinstall = next((s for s, name, sha in installs if back_at is not None and s > back_at and name == cli and sha == new), None)
+        for vol in old_vols:
+            pre = None
+            for o in obs:
+                if o['volume'] == vol and o['seq'] < back_at and new is not None and cli_at.get(o['seq']) == new and gen_of(o) is not None:
+                    pre = o
+            nstart = next((i['seq'] for v, i, c in starts if v == vol and i['seq'] > back_at and start_build(i, c) == new), None)
+            post = next((o for o in obs if reinstall is not None and o['volume'] == vol and o['seq'] > reinstall
+                         and cli_at.get(o['seq']) == new and gen_of(o) is not None), None)
+            not_cmp = "%s: %s gen across the old build's attempts not compared: " % (vol, rec)
+            if pre is None:
+                unknown.append(Coverage(not_cmp + 'no observation by the new CLI before the old build was installed (seq %d)' % back_at, 'unknown_unobserved'))
+            elif reinstall is None:
+                unknown.append(Coverage(not_cmp + 'the new CLI was not installed again after the old build (seq %d)' % back_at, 'unknown_unobserved'))
+            elif post is None or (nstart is not None and nstart < post['seq']):
+                unknown.append(Coverage(not_cmp + "no observation by the new CLI between its reinstall (seq %d) and the new build's start of %s (seq %s)"
+                                        % (reinstall, vol, nstart if nstart is not None else 'none'), 'unknown_unobserved'))
+            else:
+                judged[2] += 1
+                if gen_of(pre) != gen_of(post):
+                    f.append("%s: %s gen changed across the old build's attempts: gen %d at observation seq %d (before the old install, seq %d), "
+                             "gen %d at observation seq %d (after the new CLI's reinstall, seq %d)"
+                             % (vol, rec, gen_of(pre), pre['seq'], back_at, gen_of(post), post['seq'], reinstall))
+                else:
+                    notes.append(Note("%s: %s gen %d unchanged across the old build's attempts (observations seq %d and %d)"
+                                      % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
+
+        # 4. The old holder's start on a newer record or a v1.1 local store.
+        for vol, inv, comp, server, kind, why in classed:
+            if kind == 'untold':
+                unknown.append(Coverage('%s: start seq %d (%s) of the old build on %s after the new build\'s start seq %d, whose format level '
+                                        'the history does not tell (no observation of its level, no ok finalize before it): '
+                                        'whether its local store is v1.1 is not known' % (vol, inv['seq'], inv['verb'], server, why[0]),
+                                        'unknown_unobserved'))
+                continue
+            if kind != 'refuse':
+                continue
+            judged[3] += 1
+            name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)
+            res = (comp.get('result') or {}) if comp is not None else {}
+            st = res.get('exit_status')
+            if comp is not None and comp['outcome'] == 'ok':
+                f.append('%s: the old holder served (outcome ok)' % name)
+            elif comp is not None and comp['outcome'] == 'refused':
+                notes.append(Note('%s: refused: never served' % name))
+            elif isinstance(st, int) and not isinstance(st, bool):
+                # The design (docs/releases/v1.1.md): a v1.0.x holder refuses
+                # the volume and writes nothing, exiting with a status its unit
+                # treats as retryable (75 at the grant gate, 1 at the store
+                # marker); v1.1's own final exits (FINAL_START_STATUSES) do not
+                # apply to it. The exit alone does not show it never served:
+                # the observations bracketing it must show nothing changed.
+                effect, why = start_effect(recs, ops_, inv, comp)
+                if effect == 'none':
+                    notes.append(Note('%s: exited with exit status %d, %s: never served%s'
+                                      % (name, st, why, ' (a final refusal)' if st in final else ' (retryable: its unit restarts it until its start limit)')))
+                elif effect == 'changed':
+                    f.append('%s: exited with exit status %d, but took effect before it exited: %s' % (name, st, why))
+                else:
+                    unknown.append(Coverage('%s: exited with exit status %d; whether it took effect is not known: %s' % (name, st, why), 'unknown_unobserved'))
+            else:
+                unknown.append(Coverage('%s: no exit status recorded: whether it never served is not known' % name, 'unknown_unobserved'))
+
+        # 4r. A rollback at level 0: the old build started again on a store
+        # the new build attached at level 0 only, the record version 0. It
+        # must serve: the start ok; the old CLI's observations of the volume
+        # read the record (no newer-version refusal, no other error); every
+        # read after the start returns an acknowledged content (the replay
+        # C1 judges by). Exercised: an ok start, a record the old CLI read,
+        # and a matching read after it.
+        rollback_cov = []
+        if any(k == 'rollback' for _, _, _, _, k, _ in classed):
+            _, events, _ = replay(recs)
+        for vol, inv, comp, server, kind, made in classed:
+            if kind != 'rollback':
+                continue
+            name = ('%s: start seq %d (%s) of the old build on %s after the new build attached it at format level 0 only (start seq %s): a rollback'
+                    % (vol, inv['seq'], inv['verb'], server, ', '.join(str(m[0]) for m in made)))
+            if comp is None or comp['outcome'] == 'unknown':
+                unknown.append(Coverage('%s: its answer is unknown' % name, 'unknown_unobserved'))
+                continue
+            if comp['outcome'] != 'ok':
+                f.append('%s: answered %s: the old build must serve the v1.0 store the new build left at level 0' % (name, comp['outcome']))
+                continue
+            read_ok, cli_ok = 0, 0
+            for o in obs:
+                if o['volume'] != vol or back_at is None or o['seq'] <= back_at or cli_at.get(o['seq']) != old:
+                    continue
+                last = version_before(vol, o['seq'])
+                if last is not None and last[1] >= 1:
+                    continue
+                if PRODUCT.newer_version_refusal(o) is not None:
+                    f.append('%s: observation seq %d by the old CLI refused the version-0 %s as newer' % (name, o['seq'], rec))
+                elif gen_of(o) is not None:
+                    cli_ok += 1
+                else:
+                    se = (o.get('result') or {}).get('show_error')
+                    if isinstance(se, dict):
+                        f.append('%s: observation seq %d by the old CLI answered code %r message %r: it must read the version-0 %s'
+                                 % (name, o['seq'], se.get('code'), se.get('message'), rec))
+            for ev in events:
+                if ev[0] != 'read' or ev[1].get('volume') != vol or ev[1]['seq'] < comp['seq']:
+                    continue
+                got = (ev[2].get('result') or {}).get('sha256')
+                if got not in ev[3]:
+                    f.append('%s: read lba %s seq %d after it returned %s, not an acknowledged content (%s)'
+                             % (name, ev[1]['args'].get('lba'), ev[1]['seq'], got, sorted(ev[3])))
+                else:
+                    read_ok += 1
+            if cli_ok and read_ok:
+                judged[4] += 1
+                notes.append(Note('%s: served; the old CLI read the version-0 %s (%d observation(s)); %d read(s) after it match' % (name, rec, cli_ok, read_ok)))
+            else:
+                rollback_cov.append(Coverage('the rollback at level 0 (item 4r) not exercised: %s: %s' % (
+                    name, 'no observation by the old CLI that read the record' if not cli_ok else 'no read after it')))
+
+        # 5. Never PASS by absence: an item with nothing to judge is not
+        # exercised, unless the history's typed evidence makes it not
+        # applicable: after a rollback at level 0 (item 4r judged) with no
+        # newer record and no v1.1 local store, items 2, 3 and 4 have
+        # nothing to refuse.
+        level0 = judged[4] > 0 and not refuse_vols
+        untold_any = any(k == 'untold' for _, _, _, _, k, _ in classed)
+        items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
+                 ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
+                 ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
+        declared_none = upgrade_back(recs) == ''
+        for label, i, none, owns in items:
+            if back_at is None and declared_none:
+                notes.append(Note('%s not applicable: the run declares no back cell (run header upgrade_back "", gate row 2)' % label))
+            elif back_at is None:
+                cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
+            elif not judged[i] and level0:
+                notes.append(Note('%s not applicable at level 0: the old build came back on what the new build left at level 0 (item 4r)' % label))
+            elif not judged[i] and untold_any and not refuse_vols:
+                unknown.append(Coverage('%s not judged: the format level of the new build\'s start before the old build came back is not told, '
+                                        'so whether there is anything to refuse is not known' % label, 'unknown_unobserved'))
+            elif not judged[i] and not any(o in u for o in owns for u in unknown):
+                cov.append(Coverage('%s not exercised: %s' % (label, none)))
+        cov.extend(rollback_cov)
     n = sum(judged)
-    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s)' % tuple(judged)))
+    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s), %d rollback(s) at level 0' % tuple(judged)))
     if f:
         return {'verdict': 'FAIL', 'judged': n, 'findings': f + unknown + cov + notes}
     if cov:
@@ -4602,7 +5686,1373 @@ def up(recs):
     return {'verdict': 'PASS', 'judged': n, 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up}
+def pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes):
+    """UP 1c: the store upgrade's compare pass follows the attach level
+    (see UP above)."""
+    ps = PRODUCT.upgrade_pass
+    if new is None:
+        return
+    # Each ok start of the new build: (volume, its complete's seq, the
+    # volume's next start's invoke seq).
+    spans = []
+    for v, i, c in starts:
+        if c is None or c['outcome'] != 'ok' or start_build(i, c) != new:
+            continue
+        nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == v and i2['seq'] > i['seq']), default=float('inf'))
+        spans.append((v, c['seq'], nxt, i['seq']))
+
+    def span_of(vol, seq):
+        return next((s for s in reversed(spans) if s[0] == vol and s[1] < seq < s[2]), None)
+
+    def in_span(sp):
+        return [o for o in obs if o['volume'] == sp[0] and sp[1] < o['seq'] < sp[2]]
+
+    def level_of(sp):
+        lv = {PRODUCT.attach_level(o) for o in in_span(sp) if PRODUCT.attach_level(o) is not None}
+        return lv.pop() if len(lv) == 1 else None
+    ran = {'seeded': 0, 'compared': 0}
+    for o in obs:
+        st = ps(o)
+        if st is None:
+            continue
+        al = PRODUCT.attach_level(o)
+        if st == PRODUCT.UPGRADE_PASS_FAILED:
+            f.append('%s: observation seq %d shows the upgrade compare pass failed (%s)'
+                     % (o['volume'], o['seq'], ((o['result'].get('chunk_stats') or {}).get('UpgradePass') or {}).get('Outcome')))
+        if al == (0, False) and st not in PRODUCT.UPGRADE_PASS_NONE:
+            f.append('%s: observation seq %d shows its holder attached at format level 0 with the upgrade compare pass %s: '
+                     'at level 0 the store is not upgraded and no pass runs' % (o['volume'], o['seq'], st))
+        if al is not None and al[0] >= 1 and not al[1] and span_of(o['volume'], o['seq']) is not None:
+            if st == PRODUCT.UPGRADE_PASS_SEEDED:
+                ran['seeded'] += 1
+            elif st in PRODUCT.UPGRADE_PASS_COMPARED:
+                ran['compared'] += 1
+    held = 0
+    for inv, comp in ops_:
+        vol = inv.get('volume')
+        if inv['verb'] not in commits or not vol or comp is None:
+            continue
+        sp = span_of(vol, inv['seq'])
+        if sp is None:
+            continue
+        seen = [o for o in in_span(sp) if ps(o) is not None]
+        before = next((o for o in reversed(seen) if o['seq'] < inv['seq']), None)
+        after = next((o for o in seen if o['seq'] > comp['seq']), None)
+        what = '%s: %s seq %d' % (vol, inv['verb'], inv['seq'])
+        if comp['outcome'] == 'ok':
+            if after is not None and ps(after) == PRODUCT.UPGRADE_PASS_RUNNING:
+                f.append('%s answered ok, and observation seq %d after it shows the upgrade compare pass running: '
+                         'a commit while the pass runs' % (what, after['seq']))
+            continue
+        if not PRODUCT.upgrade_pass_held(comp):
+            continue
+        held += 1
+        lv = level_of(sp)
+        if lv == (0, False):
+            f.append('%s was held by the upgrade compare pass (in_progress), its holder attached at format level 0 '
+                     '(started seq %d): no pass runs at level 0' % (what, sp[3]))
+        elif before is not None and ps(before) in PRODUCT.UPGRADE_PASS_ENDED:
+            f.append('%s was held by the upgrade compare pass (in_progress) after observation seq %d showed it %s'
+                     % (what, before['seq'], ps(before) or 'never prepared'))
+        elif before is None and after is None:
+            unknown.append(Coverage('%s was held by the upgrade compare pass (in_progress): no observation of its holder '
+                                    '(started seq %d) shows the pass: not judged' % (what, sp[3]), 'unknown_unobserved'))
+        else:
+            notes.append(Note('%s held by the upgrade compare pass (in_progress)' % what))
+    if cell == 'clean' and not ran['seeded']:
+        cov.append(Coverage('row 2 (clean) not exercised: no observation of a holder attached at format level 1 shows the seeded upgrade'))
+    if cell == 'unclean' and not ran['compared']:
+        cov.append(Coverage('row 2 (unclean) not exercised: no observation of a holder attached at format level 1 shows the upgrade compare pass running or done'))
+    notes.append(Note('1c: %d observation(s) at level 1 with the seeded upgrade, %d with the compare pass; %d commit(s) held by it'
+                      % (ran['seeded'], ran['compared'], held)))
+
+
+def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commits, f, unknown, cov, notes):
+    """UP's rows of the format gate (cells rolling and finalize; see UP
+    above): row 5 before the first finalize that may have raised the level,
+    row 6 from it (cell finalize)."""
+    hv, gen_of = PRODUCT.record_version, PRODUCT.observed_gen
+    fin_verb, retire_verb = PRODUCT.FINALIZE_VERB, PRODUCT.RETIRE_VERB
+    holder = PRODUCT.UPGRADE_HOLDER
+    commits = tuple(PRODUCT.UPGRADE_COMMIT_VERBS)
+    big = float('inf')
+
+    def text_of(comp):
+        res = (comp or {}).get('result') or {}
+        return ' '.join(str(res[k]) for k in ('detail', 'reason') if isinstance(res.get(k), str))
+
+    # Each holder start with the server it ran on (an attach names it; a
+    # restart runs where the volume's last attach did) and its build.
+    server_of, ext = {}, []
+    for vol, inv, comp in starts:
+        if inv['verb'] == 'attach':
+            server_of[vol] = (inv.get('args') or {}).get('server')
+        ext.append((vol, inv, comp, server_of.get(vol), start_build(inv, comp)))
+    # The master's starts: every launch whose process is not a holder.
+    # The master's starts: every launch whose process is not a holder that
+    # answered ok (a proven new incarnation); a refused or unknown restart
+    # proves none, and keeps whatever the master held.
+    master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
+                     and c is not None and c['outcome'] == 'ok']
+    # The master's restarts answered unknown (or never): each may have
+    # installed a new master with no reports, or not.
+    master_uncertain = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
+                        and (c is None or c['outcome'] == 'unknown')]
+    retires = [(i['seq'], (i.get('args') or {}).get('server')) for i, c in ops_
+               if i['verb'] == retire_verb and c is not None and c['outcome'] == 'ok']
+
+    def old_servers(seq):
+        """The servers registered at seq whose latest holder start before
+        it (any answer but a refusal) ran the old build: an old binary, to
+        the master a host that does not read level 1 (it reports level 0,
+        or nothing once its process is gone). A server retired after that
+        start, and after the master's last start before seq (a start
+        imports the cluster spec, registering every host again), is not
+        registered."""
+        latest = {}
+        for vol, inv, comp, server, build in ext:
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                latest[server] = (inv['seq'], build)
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        out = set()
+        for server, (s0, build) in latest.items():
+            if old is None or build != old:
+                continue
+            if any(r_server == server and max(s0, last_master) < r_seq < seq for r_seq, r_server in retires):
+                continue
+            out.add(server)
+        return out
+
+    window = PRODUCT.FRESHNESS_WINDOW_NS
+
+    def finalize_blockers(seq):
+        """The servers that block a finalize invoked at seq, by the
+        history, as (definite, maybe). The product (finalizeCheck,
+        INV-FMT-FINALIZE-001) blocks only on a FRESH report below level 1
+        of a process holding a volume; a held volume with no report or a
+        stale one, a host with no report and an old process holding nothing
+        are listed and do not block. A report is fresh for the freshness
+        window after the process's last heartbeat (FRESHNESS_WINDOW_NS).
+        Per volume, its old-build holder processes:
+        - an ok old-build start whose process the history does not end
+          runs and reports level 0 fresh: definite when the start lies
+          after the master's last start (it got its assignment from that
+          master, which so holds its report); a master started since holds
+          no report of it until its next heartbeat, and no typed record
+          shows that report arriving: maybe;
+        - such a process ended (an ok kill, stop, move, forced move that is
+          not a dry run, delete, or a later ok start of the volume) stops
+          reporting at the end's completion: maybe while the finalize lies
+          within the window after it, else not blocking; a master start
+          between the end and the finalize clears the reports: not
+          blocking;
+        - an end answered unknown (or not at all) may not have ended it:
+          maybe;
+        - an old-build start that failed (its exit recorded) may have
+          reported before it exited: maybe within the window after its
+          completion, else not blocking; one that answered unknown with no
+          exit record may still run and report: maybe, however long ago;
+        - only an ok master start (a proven new incarnation) clears the
+          reports; a refused or unknown restart clears nothing, but an
+          unknown one may have installed a master with no reports: a
+          running old holder started before it is maybe, until a later ok
+          start of it;
+        - an ok retire of the server after the start clears its reports.
+        A new-build process reports level 1 and never blocks."""
+        t_of = {r['seq']: r.get('mono_ns') for r in recs}
+        t_fin = t_of.get(seq)
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        last_uncertain = max([m for m in master_uncertain if m < seq], default=0)
+        definite, maybe = set(), set()
+        for idx, (vol, inv, comp, server, build) in enumerate(ext):
+            if inv['seq'] >= seq or not server or old is None or build != old:
+                continue
+            if comp is not None and comp['outcome'] == 'refused':
+                continue
+            if any(r_server == server and inv['seq'] < r_seq < seq for r_seq, r_server in retires):
+                continue
+            started_ok = comp is not None and comp['outcome'] == 'ok' and comp['seq'] < seq
+            if not started_ok:
+                # Only a proven end (the launcher's exit record) starts the
+                # freshness clock; with none the process may still run and
+                # report: maybe, however long ago.
+                st = ((comp or {}).get('result') or {}).get('exit_status') if comp is not None and comp['seq'] < seq else None
+                if not isinstance(st, int) or isinstance(st, bool):
+                    maybe.add(server)
+                    continue
+                t_end = t_of.get(comp['seq'])
+                if (t_end is None or t_fin is None or t_fin - t_end < window) and not last_master > comp['seq']:
+                    maybe.add(server)
+                continue
+            # The process's end, if the history shows one before seq.
+            end, end_maybe = None, False
+            nxt = next((i2 for v2, i2, c2, _, _ in ext[idx + 1:] if v2 == vol and i2['seq'] < seq and c2 is not None and c2['outcome'] == 'ok'), None)
+            for i2, c2 in ops_:
+                if not (comp['seq'] < i2['seq'] < seq):
+                    continue
+                v2 = i2.get('volume') or (i2.get('args') or {}).get('volume')
+                if v2 != vol or i2['verb'] not in ('kill', 'stop', 'move', 'force_move', 'delete'):
+                    continue
+                if i2['verb'] == 'force_move' and (i2.get('args') or {}).get('dry_run') is not False:
+                    continue
+                if c2 is not None and c2['outcome'] == 'refused':
+                    continue
+                if c2 is not None and c2['outcome'] == 'ok' and c2['seq'] < seq:
+                    end = c2
+                    break
+                end_maybe = True
+            if end is None and nxt is not None:
+                end = next((c2 for i2, c2 in ops_ if i2 is nxt), None)
+            if end is None:
+                # Running. A master started since the old holder's start holds
+                # no report of it until its next heartbeat (finalizeCheck lists
+                # a held volume with no report, not blocking), and no typed
+                # record shows that report arriving: maybe. An ok start after
+                # the master's last start got its assignment from that master,
+                # which so holds its report: definite.
+                # A master restart answered unknown since may likewise have
+                # installed a master with no reports: maybe.
+                (maybe if end_maybe or last_master > inv['seq'] or last_uncertain > inv['seq'] else definite).add(server)
+                continue
+            if last_master > end['seq']:
+                continue
+            t_end = t_of.get(end['seq'])
+            if t_end is None or t_fin is None or t_fin - t_end < window:
+                maybe.add(server)
+        return definite, maybe - definite
+
+    def running_old(seq):
+        """The servers where an old holder runs at seq, by the history:
+        the latest start of some volume on that server ran the old build
+        and answered ok, after the master's last start, and no kill, stop,
+        move or forced move of that volume (any answer but a refusal) and
+        no ok retire of the server followed. Its process reports level 0
+        live, the only report placement reads (an emptied host's entry
+        expires after the freshness window, so a move to it is accepted by
+        design and the grant refuses it later)."""
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        latest = {}
+        for vol, inv, comp, server, build in ext:
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                latest[(server, vol)] = (inv, comp, build)
+        out = set()
+        for (server, vol), (inv, comp, build) in latest.items():
+            if old is None or build != old or comp is None or comp['outcome'] != 'ok' or inv['seq'] < last_master:
+                continue
+            if any(r_server == server and inv['seq'] < r_seq < seq for r_seq, r_server in retires):
+                continue
+            ended = False
+            for i2, c2 in ops_:
+                if not (comp['seq'] < i2['seq'] < seq) or i2['verb'] not in ('kill', 'stop', 'move', 'force_move'):
+                    continue
+                if c2 is not None and c2['outcome'] == 'refused':
+                    continue
+                if i2.get('volume') == vol or (i2.get('args') or {}).get('volume') == vol:
+                    ended = True
+                    break
+            if not ended:
+                out.add(server)
+        return out
+
+    def committed_by_new(vol, seq):
+        """An ok commit of vol before seq while the new build served it."""
+        for inv, comp in ops_:
+            if inv['verb'] in commits and inv.get('volume') == vol and comp is not None and comp['outcome'] == 'ok' and comp['seq'] < seq:
+                srv = None
+                for v, i, c in starts:
+                    if v == vol and i['seq'] < inv['seq'] and c is not None and c['outcome'] == 'ok':
+                        srv = start_build(i, c)
+                if srv == new and new is not None:
+                    return inv['seq']
+        return None
+
+    fins = [(i, c) for i, c in ops_ if i['verb'] == fin_verb]
+    decisive = next(((i, c) for i, c in fins if c is None or c['outcome'] in ('ok', 'unknown')), None)
+    window_end = decisive[0]['seq'] if decisive else big
+    fin_ok = decisive[1] if decisive is not None and decisive[1] is not None and decisive[1]['outcome'] == 'ok' else None
+    if decisive is not None and fin_ok is None:
+        unknown.append(Coverage('finalize seq %d answered unknown: the format level after it is not known; the rows after it not judged'
+                                % decisive[0]['seq'], 'unknown_unobserved'))
+    judged5 = [0, 0]   # observations judged at level 0; old-build starts after a new-build commit
+    # Row 5, before the finalize: the level is 0 everywhere and nothing is
+    # refused for it. (a) no version-1 HEAD; (b) no holder attached at, or
+    # assigned, level 1; (c) no answer carries the format gate's refusal;
+    # (d) no stranded volume: every start of the old build on a volume the
+    # new build committed answers ok.
+    for o in obs:
+        if o['seq'] >= window_end:
+            continue
+        v, al, asl = hv(o), PRODUCT.attach_level(o), PRODUCT.assigned_level(o)
+        if v is not None:
+            judged5[0] += 1
+            if v >= 1:
+                f.append('%s: %s %d at observation seq %d, before any finalize: a version-1 %s at format level 0'
+                         % (o['volume'], PRODUCT.UPGRADE_VERSION_FIELD, v, o['seq'], PRODUCT.UPGRADE_RECORD))
+        if al is not None and al[0] >= 1:
+            f.append('%s: observation seq %d shows its holder attached at format level %d before any finalize' % (o['volume'], o['seq'], al[0]))
+        if asl is not None and asl >= 1:
+            f.append('%s: observation seq %d shows its holder assigned format level %d before any finalize' % (o['volume'], o['seq'], asl))
+    for inv, comp in ops_:
+        if comp is None or comp['seq'] >= window_end:
+            continue
+        if PRODUCT.typed_reason(comp) == PRODUCT.BINARY_TOO_OLD:
+            f.append('%s seq %d of %s answered the format gate\'s typed refusal %s before any finalize: at level 0 every host reads the level'
+                     % (inv['verb'], inv['seq'], inv.get('volume') or '-', PRODUCT.BINARY_TOO_OLD))
+    for vol, inv, comp, server, build in ext:
+        if inv['seq'] >= window_end or old is None or build != old:
+            continue
+        c_seq = committed_by_new(vol, inv['seq'])
+        if c_seq is None:
+            continue
+        what = '%s: start seq %d (%s) of the old build on %s after the new build\'s commit seq %d' % (vol, inv['seq'], inv['verb'], server, c_seq)
+        if comp is None or comp['outcome'] == 'unknown':
+            unknown.append(Coverage('%s: its answer is unknown' % what, 'unknown_unobserved'))
+            continue
+        judged5[1] += 1
+        if comp['outcome'] != 'ok':
+            f.append('%s answered %s: a stranded volume before the finalize (%s)' % (what, comp['outcome'], text_of(comp)))
+        else:
+            notes.append(Note('%s served' % what))
+    # The rolling cell exercises row 5 whole; the finalize cell judges its
+    # part before the finalize as it comes.
+    if cell == 'rolling' and not judged5[1]:
+        cov.append(Coverage('row 5 (no stranded volume before the finalize) not exercised: no start of the old build on a volume the new build committed'))
+    if cell == 'rolling' and not level_commits[0]:
+        cov.append(Coverage('row 5 not exercised: no commit by the new build at format level 0 judged'))
+    notes.append(Note('row 5: %d observation(s) before the finalize, %d old-build start(s) after a new-build commit' % tuple(judged5)))
+    if cell != 'finalize':
+        return
+
+    # Row 6, the finalize. (a) A finalize refused while an old host is
+    # registered names it, and changes nothing; once a finalize answered ok
+    # every later one answers already at level 1 (a refusal, or a fresh
+    # raise, says the level dropped); an ok raise with an old host
+    # registered fails. (b) Every holder the new build starts after the ok
+    # finalize attaches, and is assigned, at level 1. (c) A move or
+    # failover to an old host after it is refused with the format gate's
+    # answer naming that host, and the volume stays where it was.
+    judged6 = [0, 0, 0]
+    fin_ok_seq = fin_ok['seq'] if fin_ok is not None else None
+    for inv, comp in fins:
+        if comp is None:
+            continue
+        res = comp.get('result') or {}
+        named_hosts = PRODUCT.finalize_refused_hosts(comp)
+        if fin_ok_seq is not None and inv['seq'] > decisive[0]['seq'] and comp is not fin_ok:
+            if named_hosts is not None:
+                f.append('finalize seq %d refused (%s) after the ok finalize seq %d: the format level dropped below 1'
+                         % (inv['seq'], ', '.join(named_hosts), decisive[0]['seq']))
+            elif comp['outcome'] == 'ok' and res.get('already') is not True:
+                f.append('finalize seq %d raised the format level again after the ok finalize seq %d: it was lowered between'
+                         % (inv['seq'], decisive[0]['seq']))
+            elif comp['outcome'] == 'ok' and res.get('format_level') != 1:
+                f.append('finalize seq %d answered format level %r after the ok finalize' % (inv['seq'], res.get('format_level')))
+            elif comp['outcome'] == 'ok':
+                notes.append(Note('finalize seq %d: already at level 1' % inv['seq']))
+            continue
+        olds, maybes = finalize_blockers(inv['seq'])
+        if named_hosts is not None:
+            named = set(named_hosts)
+            missing = sorted(olds - named)
+            if missing:
+                f.append('finalize seq %d refused without naming the host(s) %s, whose old holder serves a volume there (it named %s)'
+                         % (inv['seq'], ', '.join(missing), ', '.join(sorted(named)) or 'none'))
+            elif olds:
+                judged6[0] += 1
+                notes.append(Note('finalize seq %d refused, naming the old host(s) %s%s' % (
+                    inv['seq'], ', '.join(sorted(olds)),
+                    '; also %s' % ', '.join(sorted(named - olds)) if named - olds else '')))
+            else:
+                notes.append(Note('finalize seq %d refused naming %s; no old build was the last to run there'
+                                  % (inv['seq'], ', '.join(sorted(named)))))
+        elif comp['outcome'] == 'ok':
+            if res.get('format_level') != 1:
+                f.append('finalize seq %d answered format level %r, not 1' % (inv['seq'], res.get('format_level')))
+            if res.get('already') is True:
+                f.append('finalize seq %d answered already at level 1 before any finalize of this run raised it' % inv['seq'])
+            if olds:
+                f.append('finalize seq %d answered ok with the host(s) %s, whose old holder serves a volume there: '
+                         'a process that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
+            for m in sorted(maybes):
+                unknown.append(Coverage('finalize seq %d answered ok with %s, whose old-build holder ended (or may have) within the '
+                                        'freshness window, answered unknown, or runs since before a master restart (the restarted '
+                                        'master may not hold its report yet): whether its level-0 report was still fresh is not known'
+                                        % (inv['seq'], m), 'unknown_unobserved'))
+    if fin_ok is None:
+        cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
+        return
+    # (b) holders started by the new build after the ok finalize.
+    for idx, (vol, inv, comp, server, build) in enumerate(ext):
+        if inv['seq'] <= fin_ok['seq'] or comp is None or comp['outcome'] != 'ok' or build != new:
+            continue
+        nxt = next((i['seq'] for v, i, c, _, _ in ext[idx + 1:] if v == vol), big)
+        seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
+        lv = [(o['seq'], PRODUCT.attach_level(o)) for o in seen if PRODUCT.attach_level(o) is not None]
+        asl = [(o['seq'], PRODUCT.assigned_level(o)) for o in seen if PRODUCT.assigned_level(o) is not None]
+        # The attach and the assigned level are judged independently: a
+        # missing one is UNKNOWN beside the other's judgement.
+        if not lv:
+            unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level its holder attached at' % (vol, inv['seq']), 'unknown_unobserved'))
+        if not asl:
+            unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level it was assigned' % (vol, inv['seq']), 'unknown_unobserved'))
+        if lv and asl:
+            judged6[1] += 1
+        for q, (level, behind) in lv:
+            if level < 1:
+                f.append('%s: start seq %d of the new build after the ok finalize seq %d attached at format level 0 (observation seq %d): the level dropped'
+                         % (vol, inv['seq'], fin_ok['seq'], q))
+        for q, a_ in asl:
+            if a_ < 1:
+                f.append('%s: start seq %d after the ok finalize seq %d was assigned format level %d (observation seq %d): the level dropped'
+                         % (vol, inv['seq'], fin_ok['seq'], a_, q))
+    # (c) moves and failovers to an old host after the ok finalize.
+    for inv, comp in ops_:
+        if inv['seq'] <= fin_ok['seq'] or inv['verb'] not in ('force_move', 'move'):
+            continue
+        args = inv.get('args') or {}
+        target = args.get('target_server') if inv['verb'] == 'force_move' else args.get('to')
+        vol = inv.get('volume')
+        dry = args.get('dry_run') is True
+        if target not in running_old(inv['seq']):
+            if target in old_servers(inv['seq']):
+                notes.append(Note('%s seq %d of %s to %s, an old host with no old holder running there by the history: placement reads only '
+                                  'live reports (an emptied host\'s expire; one not reported to this master is placeable, product #942), '
+                                  'not judged' % (inv['verb'], inv['seq'], vol, target)))
+            continue
+        what = '%s seq %d of %s to the old host %s, an old holder running there, after the ok finalize seq %d' % (inv['verb'], inv['seq'], vol, target, fin_ok['seq'])
+        if dry:
+            what += ' (a dry run)'
+        if comp is None:
+            unknown.append(Coverage('%s: never answered' % what, 'unknown_unobserved'))
+            continue
+        tr_ = PRODUCT.typed_reason(comp)
+        if comp['outcome'] == 'ok':
+            f.append('%s was accepted: a host that does not read level 1 given work' % what)
+            continue
+        if tr_ is not None and tr_ != PRODUCT.BINARY_TOO_OLD:
+            f.append('%s was refused with the typed reason %s, not %s' % (what, tr_, PRODUCT.BINARY_TOO_OLD))
+            continue
+        if tr_ is None:
+            if comp['outcome'] == 'unknown':
+                unknown.append(Coverage('%s: answered unknown, no typed reason' % what, 'unknown_unobserved'))
+            elif dry:
+                notes.append(Note('%s: refused; a preview carries no typed reason' % what))
+            else:
+                f.append('%s was refused without the typed reason %s: not the format gate\'s refusal' % (what, PRODUCT.BINARY_TOO_OLD))
+            continue
+        fr = (PRODUCT.BINARY_TOO_OLD,)
+        # The volume stays where it was: HEAD's epoch after equals before.
+        epoch_of = PRODUCT.observed_epoch
+        before = next((o for o in reversed(obs) if o['volume'] == vol and o['seq'] < inv['seq'] and epoch_of(o) is not None), None)
+        after = next((o for o in obs if o['volume'] == vol and o['seq'] > comp['seq'] and epoch_of(o) is not None), None)
+        if before is None or after is None:
+            unknown.append(Coverage('%s: refused (%s), but no observation of %s %s it to show where the volume stayed'
+                                    % (what, fr[0], vol, 'before' if before is None else 'after'), 'unknown_unobserved'))
+            continue
+        judged6[2] += 1
+        if epoch_of(after) != epoch_of(before):
+            f.append("%s: refused (%s), yet the %s's epoch went %d -> %d (observations seq %d, %d): the volume did not stay where it was"
+                     % (what, fr[0], PRODUCT.UPGRADE_RECORD, epoch_of(before), epoch_of(after), before['seq'], after['seq']))
+        else:
+            notes.append(Note('%s: refused (%s), %s epoch %d unchanged' % (what, fr[0], PRODUCT.UPGRADE_RECORD, epoch_of(after))))
+    for i, label in ((0, 'a finalize refused naming an old host'), (1, 'a holder the new build started after the ok finalize, its level recorded')):
+        if not judged6[i]:
+            cov.append(Coverage('row 6 not exercised: no %s' % label))
+    # (c) is judged when the history holds such a move, and not required:
+    # the product's TestFormatGateRefusesPlacementAndMoveOntoAnOldHost covers
+    # it, the grant gate refuses an old binary's process (typed), and row 3's
+    # cell has an old binary on a v1.1 store refuse at the store marker with
+    # zero writes.
+    if not judged6[2]:
+        notes.append(Note('row 6 (c) not required: no move or failover to a host running an old holder after the ok finalize '
+                          '(covered by the product test TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate, and row 3)'))
+    if not level_commits[1]:
+        cov.append(Coverage('row 6 not exercised: no commit by the new build at format level 1 judged'))
+    notes.append(Note('row 6: %d refused finalize(s) naming an old host, %d start(s) after the finalize, %d move(s) to an old host' % tuple(judged6)))
+
+
+RG_WARMUP_H = 1.0    # the first hour of each series: not judged
+RG_MIN_SPAN_H = 2.0  # a series is judged with this many hours after its warm-up
+RG_MIN_POINTS = 8    # and at least this many points
+RG_WINDOW_H = 4.0    # the drain rule's window
+RG_LATE_H = 8.0      # the late slope's span: the last 8 h (two windows)
+RG_LATE_FRACTION = 0.5   # a series still grows when its late slope is above this fraction of the bound
+RG_MAX_UNREAD_FRACTION = 0.05   # an owner with more of its samples unread (a value, or its identity or listing) is not covered
+RG_LOAD_FRACTION = 0.5   # each late hour carries at least this fraction of the early hours' median load, per driving kind
+
+
+def _rg_slope(pts):
+    """The least-squares slope of [(hours, value)], per hour."""
+    n = len(pts)
+    mx = sum(t for t, _ in pts) / n
+    my = sum(v for _, v in pts) / n
+    den = sum((t - mx) ** 2 for t, _ in pts)
+    return sum((t - mx) * (v - my) for t, v in pts) / den if den else 0.0
+
+
+def _rg_amount(v, unit):
+    """A value in its unit, bytes as MiB."""
+    if unit == 'bytes':
+        return '%.4g MiB' % (v / float(1 << 20))
+    return '%.4g %s' % (v, unit)
+
+
+def _rg_windows(pts):
+    """The judged points in 4 h windows counted back from the last point,
+    the last window first; a part shorter than 4 h at the start is no window."""
+    first, end = pts[0][0], pts[-1][0]
+    out, k = [], 0
+    while end - (k + 1) * RG_WINDOW_H >= first - 1e-9:
+        lo, hi = end - (k + 1) * RG_WINDOW_H, end - k * RG_WINDOW_H
+        out.append([v for t, v in pts if lo <= t < hi or (k == 0 and t == end)])
+        k += 1
+    return out
+
+
+def _rg_load(recs):
+    """The run's load per hour, by kind (the reader's RESOURCE_LOAD_KINDS):
+    ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}, {hour: n}
+    ambiguous run-wide, {volume: {hour: n}} ambiguous). The hour is the
+    history clock's (mono_ns), as the samples'. A session's own invokes
+    (bound to the checkpoint cycle that made them by the records' order,
+    the reader's RESOURCE_SESSION_*: never by a name or a volume alone) are
+    its checkpoint work, counted in its cycles, not gen_ops; every other invoke
+    is gen_ops, on a session's volume too (before, during or after the
+    session); an invoke whose owner cannot be told is ambiguous, never
+    dropped silently."""
+    kinds = getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())
+    sverbs = getattr(PRODUCT, 'RESOURCE_SESSION_VERBS', ())
+    named_ops = getattr(PRODUCT, 'RESOURCE_SESSION_NAMED_OPS', ())
+    retain_verb, retire_verb, path_f, path_v = getattr(PRODUCT, 'RESOURCE_SESSION_RETAIN', (None, None, None, None))
+    sync_verb, sync_f = getattr(PRODUCT, 'RESOURCE_SESSION_SYNC', (None, None))
+    cycle_verb, name_f, out_f, incomplete = getattr(PRODUCT, 'RESOURCE_SESSION_CYCLE', (None, None, None, None))
+    del_verb, del_path, del_f = getattr(PRODUCT, 'RESOURCE_SESSION_DELETE', (None, None, None))
+    # Per volume: the session's span there (its records, first to last).
+    span = {}
+    for r in recs:
+        vol = r.get('volume')
+        if r['kind'] == 'observe' and r.get('verb') in sverbs and vol:
+            a, b = span.get(vol, (r['mono_ns'], r['mono_ns']))
+            span[vol] = (min(a, r['mono_ns']), max(b, r['mono_ns']))
+    # Each checkpoint cycle binds its own invokes, by the records' order: it
+    # runs from its sync step (the latest one naming its checkpoint on its
+    # volume, after that checkpoint's previous cycle) to its cycle record.
+    # A cycle without its sync step is unbound: a snapshot of its name before
+    # its record cannot be told, and stays ambiguous. Within a bound cycle a
+    # snapshot or delete-fallback claim needs exactly one candidate.
+    claimed, ambiguous_seq = set(), set()
+    res_of = lambda r: r.get('result') or {}
+    for e, r in enumerate(recs):
+        vol = r.get('volume')
+        if r['kind'] != 'observe' or r.get('verb') != cycle_verb or not vol or not res_of(r).get(name_f):
+            continue
+        name = res_of(r)[name_f]
+        start = None
+        for i in range(e - 1, -1, -1):
+            q = recs[i]
+            if q.get('volume') != vol or q['kind'] != 'observe':
+                continue
+            if q.get('verb') == cycle_verb and res_of(q).get(name_f) == name:
+                break   # that checkpoint's previous cycle: no sync step after it
+            if q.get('verb') == sync_verb and res_of(q).get(sync_f) == name:
+                start = i
+                break
+        made_snapshot = res_of(r).get(out_f) != incomplete
+        if start is None:
+            if made_snapshot:
+                for i in range(e - 1, -1, -1):
+                    q = recs[i]
+                    if (q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops and q.get('verb') != del_verb
+                            and (q.get('args') or {}).get('name') == name and q['seq'] not in claimed):
+                        ambiguous_seq.add(q['seq'])
+                        break
+            continue
+        inside = recs[start + 1:e]
+        # A claim needs exactly one candidate in its window (same verb,
+        # volume and name, neither claimed nor already ambiguous): parallel
+        # actions share the history, so two or more leave every candidate
+        # ambiguous, never gen_ops and never the session's.
+        def claim_one(cands):
+            cands = [x for x in cands if x['seq'] not in claimed and x['seq'] not in ambiguous_seq]
+            if len(cands) == 1:
+                claimed.add(cands[0]['seq'])
+            elif len(cands) > 1:
+                ambiguous_seq.update(x['seq'] for x in cands)
+        if made_snapshot:
+            claim_one([q for q in inside if q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops
+                       and q.get('verb') != del_verb and (q.get('args') or {}).get('name') == name])
+        anchor = 0   # the window of a delete-fallback opens at the sync step, or at the previous retirement record
+        for j, q in enumerate(inside):
+            if q['kind'] != 'observe' or q.get('volume') != vol or q.get('verb') != retire_verb:
+                continue
+            path = res_of(q).get(path_f)
+            if path == path_v:
+                # A retain: the latest unclaimed one before the record (an
+                # unclaimed retain stays ambiguous, as before).
+                for x in reversed(inside[:j]):
+                    if (x['kind'] == 'invoke' and x.get('volume') == vol and x.get('verb') == retain_verb
+                            and x['seq'] not in claimed and x['seq'] not in ambiguous_seq):
+                        claimed.add(x['seq'])
+                        break
+            elif path == del_path:
+                deleted = res_of(q).get(del_f)
+                claim_one([x for x in inside[anchor:j] if x['kind'] == 'invoke' and x.get('volume') == vol and x.get('verb') == del_verb
+                           and (x.get('args') or {}).get('name') == deleted])
+            anchor = j + 1
+    run, per_vol, amb_run, amb_vol = {k: {} for k, _, _ in kinds}, {}, {}, {}
+    for r in recs:
+        for k, rkind, verb in kinds:
+            if r['kind'] != rkind or (verb is not None and r.get('verb') != verb):
+                continue
+            h = int(r['mono_ns'] // 3600000000000)
+            vol = r.get('volume')
+            if rkind == 'invoke' and vol in span:
+                name = (r.get('args') or {}).get('name')
+                if r['seq'] in claimed:
+                    continue   # the session's own, bound to its cycle
+                a, b = span[vol]
+                if r['seq'] in ambiguous_seq or (a <= r['mono_ns'] <= b and ((r.get('verb') in named_ops and not name)
+                                                                            or (retain_verb and r.get('verb') == retain_verb))):
+                    amb_run[h] = amb_run.get(h, 0) + 1
+                    amb_vol.setdefault(vol, {})[h] = amb_vol.get(vol, {}).get(h, 0) + 1
+                    continue
+            run[k][h] = run[k].get(h, 0) + 1
+            if vol:
+                d = per_vol.setdefault(vol, {kk: {} for kk, _, _ in kinds})[k]
+                d[h] = d.get(h, 0) + 1
+    return run, per_vol, amb_run, amb_vol
+
+
+def _rg_load_matched(t0, t1, counts, ambiguous=None):
+    """Whether a series spanning hours t0..t1 had, in its late window, load
+    comparable to its early hours, on counts ({kind: {hour: n}}): (ok, why,
+    detail). The early hours are the full hours after its warm-up up to its
+    midpoint; the late hours the full hours of its last RG_LATE_H (the late
+    slope's window, after the warm-up). A kind drove the early hours when its median there is
+    above 0; each late hour must carry at least RG_LOAD_FRACTION of that
+    median, for every driving kind. No kind driving the early hours while
+    the run had load before the late window (a load that ended) is a late
+    window lighter than the early hours; no load at all, or no full early
+    or late hour, is no comparison: not ok either way. Each kind is held to
+    its own stopped-early load too: a kind that had load before the late
+    window, drove none of the early hours' median and has none in the late
+    window ended, and the late window is lighter whatever another kind
+    does. Load whose owner cannot be told (ambiguous: {hour: n}) in the
+    early or late hours leaves it not comparable."""
+    early = list(range(int(math.ceil(t0 + RG_WARMUP_H)), int(math.floor(t0 + (t1 - t0) / 2.0))))
+    late = list(range(int(math.ceil(max(t1 - RG_LATE_H, t0 + RG_WARMUP_H))), int(math.floor(t1))))
+    detail = {'early_hours': [early[0], early[-1]] if early else [], 'late_hours': [late[0], late[-1]] if late else [],
+              'early_median': {}, 'late_min': {}}
+    if not early or not late:
+        return False, 'no full hour early (after its warm-up, before its midpoint) or late to compare its load', detail
+    amb = sum((ambiguous or {}).get(h, 0) for h in range(early[0], late[-1] + 1))
+    if amb:
+        detail['ambiguous'] = amb
+        return False, ('load ownership ambiguous: %d invoke(s) in hours %d-%d on a session\'s volume during the session that '
+                       'neither its records claim nor are plainly another\'s' % (amb, early[0], late[-1] + 1)), detail
+    for k, by_h in sorted(counts.items()):
+        med = statistics.median(by_h.get(h, 0) for h in early)
+        if med > 0:
+            detail['early_median'][k] = med
+            detail['late_min'][k] = min(by_h.get(h, 0) for h in late)
+    # The stopped-kind evidence is this series' own interval: from the hour
+    # its first sample is in, never an earlier lifetime's load.
+    lo = int(math.floor(t0))
+    if not detail['early_median']:
+        # The series' load before the late window, if any: a load that ended
+        # (before or within the early hours) leaves the late window lighter.
+        before = {k: sum(n for h, n in by_h.items() if lo <= h < late[0]) for k, by_h in counts.items()}
+        if any(before.values()):
+            return False, ('late window lighter than the early hours: no load in its early hours (hours %d-%d), the load before its '
+                           'late window (%s) ended' % (early[0], early[-1] + 1,
+                                                       ', '.join('%s %d' % (k, n) for k, n in sorted(before.items()) if n))), detail
+        return False, 'no load recorded for its hours: its late window not comparable', detail
+    light = ['%s %d in hour %d against an early median of %g' % (k, counts[k].get(h, 0), h, med)
+             for k, med in sorted(detail['early_median'].items()) for h in late if counts[k].get(h, 0) < RG_LOAD_FRACTION * med]
+    # Each kind's stopped-early load on its own: one that ran before the late
+    # window, drove none of the early median and has none late ended.
+    for k, by_h in sorted(counts.items()):
+        if k in detail['early_median']:
+            continue
+        before = sum(n for h, n in by_h.items() if lo <= h < late[0])
+        if before and not any(by_h.get(h, 0) for h in late):
+            detail.setdefault('ended', {})[k] = before
+            light.insert(0, '%s ended: %d before its late window, none in it' % (k, before))
+    if light:
+        return False, ('late window lighter than the early hours (each late hour needs %g of the early median, per kind): %s%s'
+                       % (RG_LOAD_FRACTION, '; '.join(light[:3]), '; ...' if len(light) > 3 else '')), detail
+    return True, '', detail
+
+
+def _rg_reported(samples):
+    """The series RG reports and never judges (the reader's
+    RESOURCE_REPORTED): ({label: {samples, hours, slope_per_h,
+    late_slope_per_h, max, unit, unread}}, [notes]). A series' slope is the
+    least-squares slope after its warm-up, its late slope the last
+    RG_LATE_H's; a series too short for one has it null."""
+    series, unread = {}, {}
+    for kind, owner_f, fields in getattr(PRODUCT, 'RESOURCE_REPORTED', ()):
+        for r in samples:
+            res = r.get('result') or {}
+            if res.get('kind') != kind:
+                continue
+            for name, field, unit, per_lifetime in fields:
+                owner = _rg_owner(res, owner_f) if per_lifetime else res.get(owner_f)
+                label = '%s %s %s' % (res.get(owner_f), name, owner)
+                v = res.get(field)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    series.setdefault(label, (unit, []))[1].append((r['mono_ns'] / 3.6e12, v))
+                elif res.get('state') != 'stopped':
+                    unread[(res.get(owner_f), name)] = unread.get((res.get(owner_f), name), 0) + 1
+    out, notes = {}, []
+    for label, (unit, pts) in sorted(series.items()):
+        pts.sort()
+        post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
+        late = [(t, v) for t, v in post if post and t >= post[-1][0] - RG_LATE_H]
+        slope = _rg_slope(post) if len(post) > 1 else None
+        late_slope = _rg_slope(late) if len(late) > 1 else None
+        out[label] = {'samples': len(pts), 'hours': [pts[0][0], pts[-1][0]], 'slope_per_h': slope, 'late_slope_per_h': late_slope,
+                      'max': max(v for _, v in pts), 'unit': unit}
+        notes.append('%s: reported, not judged: slope %s/h over hours %.1f-%.1f, %s/h over the last %g h, max %s' % (
+            label, 'n/a' if slope is None else _rg_amount(slope, unit), pts[0][0], pts[-1][0],
+            'n/a' if late_slope is None else _rg_amount(late_slope, unit), RG_LATE_H, _rg_amount(out[label]['max'], unit)))
+    for (who, name), n in sorted(unread.items(), key=lambda x: str(x[0])):
+        notes.append('%s %s: reported, not judged: %d sample(s) unread' % (who, name, n))
+    return out, notes
+
+
+def _rg_owner(res, owner_f):
+    """A series' owner: the record's owner field, and for a kind with a
+    lifetime (the reader's RESOURCE_LIFETIME) the identity it was read
+    under: '<name> pid <pid> start <start>'."""
+    owner = res.get(owner_f)
+    fields = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(res.get('kind'), ())
+    if fields and all(res.get(k) is not None for k in fields):
+        return '%s %s' % (owner, ' '.join('%s %s' % (k, res.get(k)) for k in fields))
+    return owner
+
+
+HOLDER_LOGS = None   # RG's conservation rule: the holders' log files (--holder-logs), None: not given
+RG_DEFAULT_BUDGET_S = 300   # a sweep's work budget when the sampler's start record names none
+
+
+def _rg_conserved_volumes(recs, cons):
+    """The volumes the conservation rule judges: every attach of the volume
+    recorded its maintenance pass off. {volume: None} judged, {volume: why}
+    when attaches disagree (judged by neither rule: fail closed)."""
+    seen = {}
+    for r in recs:
+        if r['kind'] == 'invoke' and r.get('verb') == cons['attach_verb'] and r.get('volume'):
+            v = (r.get('args') or {}).get(cons['attach_arg'])
+            seen.setdefault(r['volume'], set()).add(None if v is None else str(v))
+    out = {}
+    for vol, vals in seen.items():
+        if cons['attach_off'] in vals:
+            out[vol] = None if vals == {cons['attach_off']} else (
+                'its attaches record %s %s: the pass was off for only part of the run' % (cons['attach_arg'], ', '.join(sorted(str(v) for v in vals))))
+    return out
+
+
+def _rg_holder_writes(paths, cons):
+    """The holders' logged object writes: {volume: [(wall ns, writes)]} from
+    every cut-phase line (its time read as UTC), and the count of lines
+    whose counts did not parse."""
+    import calendar
+    line_re = re.compile(cons['log_line'])
+    count_res = [re.compile(r'\b%s=(\d+)\b' % re.escape(k)) for k in cons['log_counts']]
+    out, bad = {}, 0
+    for path in paths or ():
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                m = line_re.match(line)
+                if not m:
+                    continue
+                counts = [c.search(line) for c in count_res]
+                if not all(counts):
+                    bad += 1
+                    continue
+                wall = calendar.timegm(time.strptime(m.group(1), '%Y/%m/%d %H:%M:%S')) * 10**9
+                out.setdefault(m.group(2), []).append((wall, sum(int(c.group(1)) for c in counts)))
+    return out, bad
+
+
+def _rg_budget_ns(recs):
+    """The sampler's sweep budget: a listing ends at its sample's record and
+    began at most this long before it."""
+    b = None
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') == 'resource_sampling_start':
+            res = r.get('result') or {}
+            b = res.get('sweep_budget_seconds') or res.get('interval_seconds') or b
+    return int((b or RG_DEFAULT_BUDGET_S) * 10**9), b is None
+
+
+def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
+    """Judge one conserved volume's listed objects, pts [(mono, wall, value,
+    seq)] in order: (findings, notes, not judged why or None)."""
+    if len(pts) < 2:
+        return [], [], 'objects %s: fewer than two samples: conservation not judged' % vol
+    if any(w is None for _, w, _, _ in pts):
+        return [], [], 'objects %s: a sample without its wall time (from_wall_ns): conservation not judged' % vol
+    logged = sorted(writes.get(vol, ()))
+    if not any(pts[0][1] - budget_ns <= w <= pts[-1][1] for w, _ in logged):
+        return [], [], ('objects %s: no cut-phase line of this volume in the holder logs within the sampled span: '
+                        'conservation not judged (the log is missing, or its clock is not UTC)' % vol)
+    invokes, ok_done = [], []
+    by_seq = {r['seq']: r for r in recs}
+    for r in recs:
+        if r.get('volume') != vol or r.get('verb') not in cons['receipt_verbs']:
+            continue
+        if r['kind'] == 'invoke':
+            invokes.append((r['mono_ns'], r['verb'], r['seq']))
+        elif r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in by_seq:
+            ok_done.append((by_seq[r['of']]['mono_ns'], r['mono_ns'], r['verb']))
+    # The receipt trim: from the volume's receipt_trim-th receipt request on,
+    # the product may delete an old receipt, so a fall or a shortfall is no
+    # evidence.
+    trim_at = invokes[cons['receipt_trim'] - 1] if len(invokes) >= cons['receipt_trim'] else None
+    trimmed = []
+    f, skipped, excess_total, first_excess = [], [], 0, None
+    windows = 0
+    # The leak side is judged per run of consecutive judged windows (a
+    # segment), not per window: a write logged near a boundary may belong to
+    # either neighbour, so the slack is taken only at a segment's two ends.
+    segs, seg = [], None
+    for (am, aw, av, aseq), (bm, bw, bv, bseq) in zip(pts, pts[1:]):
+        grew = bv - av
+        if trim_at is not None and bm >= trim_at[0]:
+            trimmed.append(bseq)
+        elif grew < 0:
+            f.append('REMOVAL: objects %s: listed %d at seq %d, %d at seq %d: fell by %d on a volume whose maintenance pass is off '
+                     '(nothing removes an object)' % (vol, av, aseq, bv, bseq, -grew))
+            continue
+        # At least one receipt per snapshot answered ok wholly inside the
+        # window: invoked after a's listing, done before b's could begin.
+        floor = sum(1 for im, cm, verb in ok_done if verb in cons['floor_verbs'] and im > am and cm <= bm - budget_ns)
+        if (not trimmed or trimmed[-1] != bseq) and grew < floor:
+            f.append('SHORTFALL: objects %s: grew %d between seq %d and %d, below the %d receipt(s) of requests answered ok in it '
+                     '(a receipt is never a reused name)' % (vol, grew, aseq, bseq, floor))
+        if any(am - budget_ns < cm <= bm and verb in cons['intent_verbs'] for _, cm, verb in ok_done):
+            skipped.append(bseq)
+            seg = None
+            continue
+        windows += 1
+        if seg is None:
+            seg = [(am, aw, av, aseq), None]
+            segs.append(seg)
+        seg[1] = (bm, bw, bv, bseq)
+    for (am, aw, av, aseq), (bm, bw, bv, bseq) in segs:
+        grew = bv - av
+        allow_w = sum(n for w, n in logged if aw - budget_ns - 10**9 < w <= bw + 10**9)
+        allow_r = sum(1 for m, _, _ in invokes if am - budget_ns < m <= bm)
+        if grew > allow_w + allow_r:
+            excess_total += grew - allow_w - allow_r
+            if first_excess is None:
+                first_excess = (aseq, bseq, grew, allow_w, allow_r)
+    if excess_total > cons['fixed']:
+        aseq, bseq, grew, allow_w, allow_r = first_excess
+        f.append('LEAK: objects %s: %d object(s) beyond the logged writes and receipts over the run (fixed records allow %d); '
+                 'first in the judged windows from seq %d to %d: grew %d, %d logged + %d receipt(s)'
+                 % (vol, excess_total, cons['fixed'], aseq, bseq, grew, allow_w, allow_r))
+    notes, trim_why = [], None
+    if trimmed:
+        # That span is not vouched for: the volume is UNKNOWN unless it FAILs.
+        trim_why = ('objects %s: the receipt trim: its %dth receipt request is seq %d, after which the product may delete an old '
+                    'receipt: REMOVAL and SHORTFALL not judged in %d window(s) from seq %d'
+                    % (vol, cons['receipt_trim'], trim_at[2], len(trimmed), trimmed[0]))
+        if f:
+            notes.append(trim_why)
+    if skipped:
+        notes.append('objects %s: %d window(s) holding a completed %s not judged for a leak (its intent pages are logged '
+                     'nowhere), first ending seq %d' % (vol, len(skipped), '/'.join(cons['intent_verbs']), skipped[0]))
+    if not f:
+        notes.append('objects %s: conserved over %d window(s): never fell, never below its receipts, %d beyond the logged '
+                     'writes and receipts (fixed records allow %d); listed %d -> %d'
+                     % (vol, windows, excess_total, cons['fixed'], pts[0][2], pts[-1][2]))
+    return f, notes, (trim_why if not f else None)
+
+
+def _rg_receipts(recs, vol, cons):
+    """The completion times (mono_ns, sorted) of the receipt requests on vol
+    answered ok (RESOURCE_CONSERVED receipt_verbs): each wrote one operation
+    receipt the product keeps until the volume holds receipt_trim of them. A
+    verb in receipt_min_version counts only when the volume's latest
+    observation before its invoke shows that head version or more."""
+    need, field = cons.get('receipt_min_version') or {}, cons.get('version_field')
+    inv, version = set(), None
+    for r in recs:
+        if r.get('volume') != vol:
+            continue
+        if r['kind'] == 'observe' and r.get('verb') == 'observe' and field:
+            hv = (r.get('result') or {}).get(field)
+            if isinstance(hv, int) and not isinstance(hv, bool):
+                version = hv
+        elif r['kind'] == 'invoke' and r.get('verb') in cons['receipt_verbs']:
+            # A verb that writes its receipt only from a head version on is
+            # counted only when the latest observation before it shows that
+            # version (none observed: not counted).
+            if r['verb'] not in need or (version is not None and version >= need[r['verb']]):
+                inv.add(r['seq'])
+    return sorted(r['mono_ns'] for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
+
+
+def _rg_minus_receipts(pts_ns, done, trim):
+    """[(mono_ns, objects - receipts)]: each sample less the ok receipt
+    requests completed at or before it, capped at trim (from the trim-th the
+    product deletes old receipts, so the subtraction stops growing)."""
+    out, k = [], 0
+    for ns, v in sorted(pts_ns):
+        while k < len(done) and done[k] <= ns:
+            k += 1
+        out.append((ns, v - min(k, trim)))
+    return out
+
+
+def rg(recs):
+    """RG, resource growth over a soak's samples (see RG above). For a
+    volume with its maintenance pass on, the objects series judged by the
+    slope is its objects minus the receipts the history accounts for
+    (_rg_minus_receipts): one per receipt request answered ok before the
+    sample, capped at receipt_trim. Answered ok, not invoked: any other
+    receipt stays in the judged series, the conservative side."""
+    need = ('RESOURCE_SAMPLE_VERB', 'RESOURCE_SERIES', 'RESOURCE_CAP')
+    if not all(hasattr(PRODUCT, n) for n in need):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('the product names no resource sample reader: RG not judged')]}
+    samples = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == PRODUCT.RESOURCE_SAMPLE_VERB]
+    f, notes, short = [], [], []
+    series = {}   # (name, owner) -> [(hours, value)]
+    series_vol = {}   # (name, owner) -> the first volume its load is attributed to
+    vol_conflict = {}   # (name, owner) -> the other volumes later samples named
+    spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
+    cons = getattr(PRODUCT, 'RESOURCE_CONSERVED', None)
+    conserved = _rg_conserved_volumes(recs, cons) if cons else {}
+    ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
+    sf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state')
+    over_cap, assumed_block, cap_owners, cap_samples = {}, set(), set(), 0
+    for r in samples:
+        res = r.get('result') or {}
+        t = r['mono_ns'] / 3.6e12
+        for kind, owner_f, name, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
+            v = res.get(field)
+            if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
+                series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
+            # The volume is the lifetime's identity evidence, whatever metric
+            # the sample read: every identity-bound sample of the kind (its
+            # lifetime fields all read, not stopped or unread) establishes it
+            # for each of the kind's series, the first one stays, a later one
+            # with none never broadens the evidence, and one naming another
+            # volume is a conflict.
+            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            vol = res.get('volume')
+            if (res.get('kind') == kind and vol and all(res.get(k) is not None for k in lifetime)
+                    and res.get(sf) not in ('unread', 'stopped', 'absent')):
+                key = (name, _rg_owner(res, owner_f))
+                if key not in series_vol:
+                    series_vol[key] = vol
+                elif vol != series_vol[key]:
+                    vol_conflict.setdefault(key, set()).add(vol)
+        a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
+        if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
+            # One filesystem block of slack: the sample's measured block size. A
+            # modern sample (one with a state) without it is no cap evidence (its
+            # block size is owed, never assumed); a legacy sample (no state)
+            # takes the reader's default, named.
+            if not (isinstance(b, int) and not isinstance(b, bool) and b > 0):
+                if sf in res:
+                    continue
+                b = cblock_default
+                assumed_block.add(res.get(cowner))
+            cap_samples += 1
+            cap_owners.add(str(res.get(cowner)))
+            if a > p + b:
+                over_cap.setdefault(res.get(cowner), []).append((r['seq'], a, p, b))
+    for owner, bad in sorted(over_cap.items(), key=lambda x: str(x[0])):
+        seq, a, p, b = bad[0]
+        f.append('%s: the store file allocated beyond its size and one %d-byte block in %d sample(s), first seq %d: allocated %d bytes, '
+                 'apparent %d' % (owner, b, len(bad), seq, a, p))
+    if assumed_block:
+        notes.append(Note('the store cap\'s one-block slack: legacy samples (no state) of %s record no filesystem block size: %d assumed'
+                          % (', '.join(sorted(str(o) for o in assumed_block)), cblock_default)))
+    # The run's load, per hour by kind, run-wide and per volume. A series is
+    # attributed its volume's load (a holder's: the volume it serves; a
+    # volume's: its own) when that volume has any load of its own, else the
+    # run-wide load.
+    load_run, load_vol, amb_run, amb_vol = _rg_load(recs)
+    load_cov, lighter = {}, []
+    judged = {name: [] for name in spec}       # name -> the owners of its judged series
+    not_judged = {name: 0 for name in spec}
+    cons_writes = None
+    for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
+        _, _, _, _, rule, bound, unit = spec[name]
+        if cons and name == cons['series'] and owner in conserved:
+            # The pass is off: the objects grow by design, judged by
+            # conservation (RESOURCE_CONSERVED), never by the slope.
+            if conserved[owner]:
+                lighter.append('%s %s: %s: judged by neither the slope nor conservation' % (name, owner, conserved[owner]))
+                continue
+            if HOLDER_LOGS is None:
+                lighter.append('%s %s: its maintenance pass is off: judged by conservation, which needs the holder logs '
+                               '(--holder-logs): not judged' % (name, owner))
+                continue
+            if cons_writes is None:
+                cons_writes, bad = _rg_holder_writes(HOLDER_LOGS, cons)
+                budget_ns, assumed = _rg_budget_ns(recs)
+                if bad:
+                    notes.append(Note('conservation: %d cut-phase line(s) without their write counts, not counted' % bad))
+                if assumed:
+                    notes.append(Note('conservation: the sampler names no sweep budget: %d s assumed' % RG_DEFAULT_BUDGET_S))
+            cpts = sorted((r['mono_ns'], r.get('from_wall_ns'), (r.get('result') or {}).get(cons['series']), r['seq']) for r in samples
+                          if (r.get('result') or {}).get('kind') == 'volume' and (r.get('result') or {}).get('volume') == owner
+                          and isinstance((r.get('result') or {}).get(cons['series']), int))
+            cf, cn, why = _rg_conserve(owner, cpts, recs, cons_writes, budget_ns, cons)
+            f += cf
+            notes += [Note(n) for n in cn]
+            if why:
+                lighter.append(why)
+            else:
+                judged[name].append(owner)
+            continue
+        if cons and name == cons['series'] and owner is not None:
+            # The pass is on: its operation receipts stay until the product
+            # trims them; they are not judged as growth.
+            done = _rg_receipts(recs, owner, cons)
+            if done:
+                raw = sorted((r['mono_ns'], (r.get('result') or {}).get(cons['series'])) for r in samples
+                             if (r.get('result') or {}).get('kind') == 'volume' and (r.get('result') or {}).get('volume') == owner
+                             and isinstance((r.get('result') or {}).get(cons['series']), int))
+                adj = _rg_minus_receipts(raw, done, cons['receipt_trim'])
+                pts = [(ns / 3.6e12, v) for ns, v in adj]
+                last = sum(1 for d in done if d <= raw[-1][0]) if raw else 0
+                notes.append(Note('%s %s: receipts subtracted: %d (one per ok %s request; the product trims at %d%s)' % (
+                    name, owner, min(last, cons['receipt_trim']), ' or '.join(cons['receipt_verbs']), cons['receipt_trim'],
+                    ': capped' if last > cons['receipt_trim'] else '')))
+        pts.sort()
+        post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
+        span = post[-1][0] - post[0][0] if post else 0.0
+        what = '%s %s' % (name, owner)
+        if len(post) < RG_MIN_POINTS or span < RG_MIN_SPAN_H - 1e-9:
+            not_judged[name] += 1
+            short.append('%s: %d sample(s) over %.1f h after its %g h warm-up: fewer than RG judges (%d over %g h): not judged'
+                         % (what, len(post), span, RG_WARMUP_H, RG_MIN_POINTS, RG_MIN_SPAN_H))
+            continue
+        hours = 'hours %.1f-%.1f' % (post[0][0], post[-1][0])
+        if rule == 'slope':
+            slope, top = _rg_slope(post), max(v for _, v in post)
+            late = [(t, v) for t, v in post if t >= post[-1][0] - RG_LATE_H]
+            late_slope = _rg_slope(late) if len(late) > 1 else 0.0
+            if slope > bound and late_slope > bound * RG_LATE_FRACTION:
+                # A measured growth FAILs whatever the load.
+                judged[name].append(owner)
+                f.append('UNBOUNDED: %s: slope %s/h over %s, above %s/h, and still %s/h over the last %g h (above %s/h); max %s'
+                         % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
+                            _rg_amount(bound * RG_LATE_FRACTION, unit), _rg_amount(top, unit)))
+            else:
+                # Bounded only under load comparable to the early hours.
+                vol = series_vol.get((name, owner))
+                if vol is None or (name, owner) in vol_conflict:
+                    # Fail closed: no volume, or volumes that conflict.
+                    other = sorted(vol_conflict.get((name, owner), ()))
+                    det = {'attributed': ('conflict: volumes %s' % ', '.join([vol] + other)) if vol else 'no volume', 'comparable': False}
+                    load_cov.setdefault(name, {})[str(owner)] = det
+                    lighter.append('%s: %s: its bound not judged' % (
+                        what, ('its volume attribution conflicts (volumes %s)' % ', '.join([vol] + other)) if vol
+                        else 'no volume its load could be attributed to'))
+                    continue
+                own = load_vol.get(vol)
+                counts = own if own and any(own.values()) else load_run
+                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run)
+                det['attributed'] = 'volume %s' % vol if counts is own else 'run-wide'
+                det['comparable'] = ok
+                load_cov.setdefault(name, {})[str(owner)] = det
+                if not ok:
+                    lighter.append('%s: %s (load %s): its bound not judged' % (what, why, det['attributed']))
+                    continue
+                # A growth that follows the operations shows in a lighter late
+                # window at that window's share of its rate: the late slope is
+                # judged scaled to the early load, by the lightest driving
+                # kind's ratio (late-hour min / early median, at most 1): exact
+                # for a per-operation growth, from above for a time-driven one.
+                ratio = min(1.0, min(det['late_min'][k] / float(m) for k, m in det['early_median'].items()))
+                scaled = late_slope / ratio
+                det['load_ratio'], det['late_slope_scaled_per_h'] = round(ratio, 4), scaled
+                if scaled > bound or (slope > bound and scaled > bound * RG_LATE_FRACTION):
+                    det['comparable'] = False
+                    lighter.append('%s: its late slope %s/h over the last %g h, scaled to the early load (load ratio %.4g, load %s), is '
+                                   '%s/h, above %s/h: its bound not judged'
+                                   % (what, _rg_amount(late_slope, unit), RG_LATE_H, ratio, det['attributed'], _rg_amount(scaled, unit),
+                                      _rg_amount(bound if scaled > bound else bound * RG_LATE_FRACTION, unit)))
+                    continue
+                judged[name].append(owner)
+                notes.append(Note('%s: slope %s/h over %s (bound %s/h), %s/h over the last %g h, max %s%s'
+                                  % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
+                                     _rg_amount(top, unit), '' if slope <= bound else ': levels off')))
+        elif rule == 'drain':
+            windows = _rg_windows(post)
+            vals = [v for _, v in post]
+            floor, top = min(vals), max(vals)
+            band = floor + bound * (top - floor)
+            if not windows or any(not w for w in windows):
+                not_judged[name] += 1
+                short.append('%s: a %g h window without a sample over %s: the drain rule not judged' % (what, RG_WINDOW_H, hours))
+                continue
+            judged[name].append(owner)
+            stuck = [i for i, w in enumerate(windows) if not any(v <= band for v in w)]
+            if stuck:
+                f.append('%s: never drained to within %g%% of its range above its floor (%s, top %s: at most %.4g %s) in %d of %d '
+                         '%g h window(s), the last first: %s' % (what, bound * 100, floor, top, band, unit, len(stuck), len(windows),
+                                                                 RG_WINDOW_H, ', '.join(str(i + 1) for i in stuck)))
+            else:
+                notes.append(Note('%s: drained to within %g%% of its range above its floor (%s, top %s) in each of %d %g h window(s) over %s'
+                                  % (what, bound * 100, floor, top, len(windows), RG_WINDOW_H, hours)))
+    total = sum(len(o) for o in judged.values())
+    # Every owner the sampler saw active owes its evidence; one owner's
+    # series prove nothing for another's.
+    uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp), cblock)
+    # The coverage behind the verdict: per series name, the judged series and
+    # their owners, and the series too short to judge; and what the run does
+    # not sample at all.
+    not_covered = dict(getattr(PRODUCT, 'RESOURCE_NOT_SAMPLED', ()))
+    coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
+                for name in spec}
+    coverage['not_covered'] = not_covered
+    # Reported, never judged: the series' slopes in coverage and notes only.
+    coverage['reported'], reported_notes = _rg_reported(samples)
+    for name, per in load_cov.items():
+        coverage[name]['load'] = per
+    last_h = int(max((r['mono_ns'] for r in recs), default=0) // 3600000000000)
+    hourly = lambda by_h: [by_h.get(h, 0) for h in range(last_h + 1)]
+    coverage['load'] = {'fraction': RG_LOAD_FRACTION, 'kinds': [k for k, _, _ in getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())],
+                        'run': {k: hourly(v) for k, v in load_run.items()},
+                        'volumes': {vol: {k: hourly(v) for k, v in per.items()} for vol, per in sorted(load_vol.items())}}
+    # The cap is judged on its own evidence: samples holding both sizes.
+    coverage['store_cap'] = {'judged': cap_samples, 'owners': sorted(cap_owners)}
+    cov_notes = []
+    for name in spec:
+        c = coverage[name]
+        if c['judged']:
+            cov_notes.append(Note('coverage: %s judged on %d series (%s)%s%s' % (
+                name, c['judged'], ', '.join(c['owners']),
+                ': n = 1, a claim about that one owner' if c['judged'] == 1 else '',
+                '; %d shorter series not judged' % c['not_judged'] if c['not_judged'] else '')))
+    if cap_samples:
+        cov_notes.append(Note('coverage: store cap judged on %d sample(s) of %s' % (cap_samples, ', '.join(sorted(cap_owners)))))
+    cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
+    cov_notes += [Note(n) for n in reported_notes]
+    notes = cov_notes + notes + [Note(s) for s in short]
+    capped = _rg_capped(recs)
+    coverage['capped'] = capped
+    # The read-gap disclosure is computed before any verdict and travels
+    # with every one: a FAIL keeps its precedence and its disclosure.
+    coverage['uncovered'] = [u for u, _ in uncovered]
+    coverage['unread'] = unread_report
+    notes += [Note(t) for t in tolerated]
+    if f:
+        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + [Note(why) for _, why in uncovered]
+                + [Note(w) for w in lighter] + notes,
+                'judged': total, 'coverage': coverage}
+    if not samples:
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
+                'coverage': coverage}
+    missing = [Coverage('capped: ' + c) for c in capped]
+    missing += [Coverage(why) for _, why in uncovered]
+    missing += [Coverage(w) for w in lighter]
+    missing += [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
+    if not cap_samples:
+        missing.append(Coverage('no sample holds both %s and %s: the store cap not judged' % (calloc, capp)))
+    if missing:
+        return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage, 'findings': missing + notes}
+    return {'verdict': 'PASS', 'findings': notes, 'judged': total, 'coverage': coverage}
+
+
+def _rg_capped(recs):
+    """Why a cap ended the soak before RG's window closed ([] when none):
+    no sampler end record (the run was cut), a sampler stopped by its
+    duration or its context before every activity it waited for ended, or
+    an activity it waited for that its own hard bound ended (the reader's
+    RESOURCE_CAPPED_STOPS). RG combines every sampler's samples, so every
+    sampler is judged, and none is dropped:
+    - each end is bound to its own start by start_token (an end without a
+      token, from an older sampler, to the one start between it and the
+      previous end, when there is exactly one); its stopped_by is judged,
+      and every record of each verb it waited for from its start on: a
+      hard-bound stop is kept whatever record of the same verb follows;
+    - a start with no end of its own is a sampler a cap cut, and the verbs
+      it waited for are judged from it on too;
+    - an end whose start cannot be found (with a token or without), or two
+      samplers whose scopes overlap, is capped, and an end without its
+      start is judged on the whole history.
+    A record before the first start is in no sampler's scope."""
+    verb = getattr(PRODUCT, 'RESOURCE_END_VERB', None)
+    if verb is None:
+        return []
+    obs = [r for r in recs if r['kind'] == 'observe']
+    ends = [i for i, r in enumerate(obs) if r.get('verb') == verb]
+    if not ends:
+        return ['no %s record: the sampler did not end its run (a cap cut it)' % verb]
+    sverb = getattr(PRODUCT, 'RESOURCE_START_VERB', None)
+    starts = [i for i, r in enumerate(obs) if sverb and r.get('verb') == sverb]
+    token = lambda i: (obs[i].get('result') or {}).get('start_token')
+    seq = lambda i: obs[i].get('seq')
+    stops = getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ())
+    out, seen, used, pairs = [], set(), set(), []
+
+    def awaited(verbs, scope):
+        for v in verbs or ():
+            for r in scope:
+                stop = (r.get('result') or {}).get('stopped_by') if r.get('verb') == v else None
+                if stop in stops and (v, r.get('seq')) not in seen:
+                    seen.add((v, r.get('seq')))
+                    out.append('%s: stopped by %s (seq %s)' % (v, stop, r.get('seq')))
+    prev = -1
+    for e in ends:
+        end = obs[e].get('result') or {}
+        tok = end.get('start_token')
+        if tok:
+            own = [i for i in starts if i < e and token(i) == tok and i not in used]
+        else:
+            between = [i for i in starts if prev < i < e and i not in used]
+            own = between if len(between) == 1 and not token(between[0]) else []
+            if len(between) > 1:
+                out.append('the sampler ended at seq %s names no start_token and %d starts precede it: unmatched' % (seq(e), len(between)))
+        who = 'the sampler' if len(ends) == 1 else 'the sampler ended at seq %s' % seq(e)
+        if own:
+            used.add(own[-1])
+            pairs.append((own[-1], e))
+            scope = obs[own[-1] + 1:]
+        else:
+            # An end that binds to no start is always capped, a tokenless
+            # one included: never silently judged as if it had a scope.
+            out.append('%s: no %s of its own (unmatched): judged on the whole history' % (who, sverb))
+            scope = obs
+        if end.get('stopped_by') != 'until':
+            out.append('%s stopped by its %s, not at the end of %s' % (who, end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
+        awaited(end.get('until'), scope)
+        prev = e
+    for i in starts:
+        if i not in used:
+            out.append('the sampler started at seq %s has no %s of its own (a cap cut it)' % (seq(i), verb))
+            awaited((obs[i].get('result') or {}).get('until'), obs[i + 1:])
+    pairs.sort()
+    for (s1, e1), (s2, e2) in zip(pairs, pairs[1:]):
+        if s2 < e1:
+            out.append('the samplers started at seq %s and seq %s overlap: their scopes are not separable' % (seq(s1), seq(s2)))
+    return out
+
+
+def _rg_obligations(samples, spec, cap_fields, block_field=None):
+    """([(owner, why)] of the owners not covered, [notes of tolerated gaps],
+    {owner: {value: {whole, last_8h}}} of the values unread: each window's
+    unread count, active samples and fraction, the last 8 h being the late
+    slope's window, counted back from the owner's last active sample
+    (report only: the rule is the whole span's). Every other owed read is
+    reported the same way, with what it is bound to: a holder's identity
+    or a volume's listing unread under its name ({name: {identity or
+    listing: ...}}; a holder's process identity unbound, never assumed),
+    counted back from that name's last sample; and the holders'
+    enumeration (the reader's RESOURCE_ENUMERATION_KIND: {kind:
+    {enumeration: ...}}), by sweep, counted back from the last sweep.
+    A holder lifetime seen active owes each holder series' value and the
+    cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
+    holder (by name) and a volume owe their identity and listing read in
+    at most that fraction of their samples. Stopped and absent samples owe
+    nothing."""
+    sf, uf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state'), getattr(PRODUCT, 'RESOURCE_UNREAD_FIELD', 'unread')
+    fields = {}
+    for kind, owner_f, _, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
+        fields.setdefault(kind, (owner_f, []))[1].append(field)
+    ckind = PRODUCT.RESOURCE_CAP[0]
+    if ckind in fields:
+        fields[ckind][1].extend(cap_fields)
+    active, gaps, seen, unread_state, times = {}, {}, {}, {}, {}   # times: owner -> [(hours, [values unread])]
+    name_pts, name_kind, sweep_t = {}, {}, {}   # name -> [(hours, unread)]; tick -> its hours
+    ekind = getattr(PRODUCT, 'RESOURCE_ENUMERATION_KIND', None)
+    failed_ticks = set()
+    for r in samples:
+        res = r.get('result') or {}
+        kind = res.get('kind')
+        t = r['mono_ns'] / 3.6e12
+        tick = res.get('tick')
+        sweep_t[tick] = min(sweep_t.get(tick, t), t)
+        if ekind and kind == ekind:
+            failed_ticks.add(tick)
+        if kind not in fields:
+            continue
+        owner_f, need = fields[kind]
+        name = str(res.get(owner_f))
+        seen[name] = seen.get(name, 0) + 1
+        state = res.get(sf)
+        if state is None:   # an older record: active when it names its lifetime or holds its value
+            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            state = 'active' if (all(res.get(k) is not None for k in lifetime) if lifetime else any(res.get(k) is not None for k in need)) else 'unread'
+        name_pts.setdefault(name, []).append((t, state == 'unread'))
+        name_kind[name] = kind
+        if state == 'unread':
+            unread_state[name] = unread_state.get(name, 0) + 1
+            continue
+        if state != 'active':
+            continue
+        owner = str(_rg_owner(res, owner_f))
+        active[owner] = active.get(owner, 0) + 1
+        listed = res.get(uf)
+        missed = []
+        # A modern sample (with a state) also owes its measured block size.
+        owed = need + [block_field] if block_field and kind == ckind and sf in res else need
+        for k in owed:
+            if res.get(k) is None and (k in listed if isinstance(listed, list) else True):
+                gaps.setdefault(owner, {})[k] = gaps.setdefault(owner, {}).get(k, 0) + 1
+                missed.append(k)
+        times.setdefault(owner, []).append((t, missed))
+    uncovered, tolerated, report = [], [], {}
+
+    def windows(n, total, late):
+        n8 = sum(1 for u in late if u)
+        return {'whole': {'unread': n, 'samples': total, 'fraction': n / float(total) if total else 0.0},
+                'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
+
+    def judge(key, what, n, total):
+        if n > RG_MAX_UNREAD_FRACTION * total:
+            uncovered.append((key, what + ': not covered'))
+        else:
+            tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
+    lifetimes = getattr(PRODUCT, 'RESOURCE_LIFETIME', {})
+    for name, n in sorted(unread_state.items()):
+        pts = sorted(name_pts[name])
+        late = [u for t, u in pts if t >= pts[-1][0] - RG_LATE_H]
+        read = 'identity' if name_kind[name] in lifetimes else 'listing'
+        w = windows(n, seen[name], late)
+        w['bound_to'] = ('the holder name %s; its process identity unbound (not read)' % name if read == 'identity'
+                         else 'the %s %s' % (name_kind[name], name))
+        report.setdefault(name, {})[read] = w
+        judge(name, '%s: its %s unread in %d of %d sample(s), %d of %d over the last %g h' % (
+            name, read, n, seen[name], w['last_8h']['unread'], len(late), RG_LATE_H), n, seen[name])
+    # The enumeration of the holders: a sweep whose ledger read failed is
+    # owed too (the holders it could not name).
+    if failed_ticks:
+        last = max(sweep_t.values())
+        late = [k in failed_ticks for k, t in sweep_t.items() if t >= last - RG_LATE_H]
+        w = windows(len(failed_ticks), len(sweep_t), late)
+        w['bound_to'] = 'the sweep: each sweep\'s enumeration of the holders'
+        report.setdefault(ekind, {})['enumeration'] = w
+        judge(ekind, 'the holders\' enumeration (%s) unread in %d of %d sweep(s), %d of %d over the last %g h' % (
+            ekind, len(failed_ticks), len(sweep_t), w['last_8h']['unread'], len(late), RG_LATE_H), len(failed_ticks), len(sweep_t))
+    for owner, per in sorted(gaps.items()):
+        pts = times[owner]
+        late = [m for t, m in pts if t >= pts[-1][0] - RG_LATE_H]
+        for k, n in sorted(per.items()):
+            n8 = sum(1 for m in late if k in m)
+            report.setdefault(owner, {})[k] = {
+                'whole': {'unread': n, 'samples': active[owner], 'fraction': n / float(active[owner])},
+                'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
+            what = '%s: %s unread in %d of its %d active sample(s), %d of %d over the last %g h' % (
+                owner, k, n, active[owner], n8, len(late), RG_LATE_H)
+            if n > RG_MAX_UNREAD_FRACTION * active[owner]:
+                uncovered.append((owner, what + ': not covered'))
+            else:
+                tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
+    return uncovered, tolerated, report
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C0S': c0s, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}
 # The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
@@ -4610,8 +7060,9 @@ CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1
 # that does not name it. GT judges a nightly row's named product tests: UP
 # judges the upgrade and the old build put back, which only an upgrade
 # scenario exercises: each selectable, required of no scenario that does not
-# name it.
-NAMED_ONLY = ('GT', 'UP', 'WP')
+# name it. C0S, C0's structural subset, is the whole-history check of a
+# concurrent history (the L runs): selectable, required where named.
+NAMED_ONLY = ('GT', 'UP', 'WP', 'RG', 'C0S')
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
@@ -4682,8 +7133,22 @@ def main(argv):
                    help='a checker that cannot judge this run (a product defect it would only report again): it '
                         'still runs and is written, marked blocked with WHY, decides nothing, and the summary says '
                         'the run is NOT verified by it (repeatable)')
+    p.add_argument('--not-applicable', action='append', default=[], metavar='NAME=WHY',
+                   help='a checker whose precondition this history does not hold (WHY names it; a concurrent '
+                        'history: one-at-a-time precondition): it still runs, is written with verdict '
+                        'NOT_APPLICABLE and its own verdict beside, decides nothing, is never PASS, and is '
+                        'listed first on stdout and stderr; it cannot gate the run (repeatable)')
+    p.add_argument('--holder-logs', metavar='DIR',
+                   help="RG's conservation rule: a directory of the holders' logs (every *.log below it), read for the "
+                        'cut-phase lines of a volume whose maintenance pass is off; without it such a volume is not '
+                        'judged (UNKNOWN)')
     a = p.parse_args(argv)
     load_product(a.product)
+    global HOLDER_LOGS
+    if a.holder_logs:
+        if not os.path.isdir(a.holder_logs):
+            p.error('--holder-logs %s: not a directory' % a.holder_logs)
+        HOLDER_LOGS = sorted(os.path.join(d, n) for d, _, ns in os.walk(a.holder_logs) for n in ns if n.endswith('.log'))
     required = sorted(c for c in CHECKERS if c not in NAMED_ONLY)
     if a.checkers:
         required = [c.strip() for c in a.checkers.split(',') if c.strip()]
@@ -4698,6 +7163,15 @@ def main(argv):
         if name not in CHECKERS or not why.strip():
             p.error('--blocked %r: NAME=WHY with a known checker and a reason' % b)
         blocked[name] = why.strip()
+    not_applicable = {}
+    for b in a.not_applicable:
+        name, _, why = b.partition('=')
+        if name not in CHECKERS or not why.strip():
+            p.error('--not-applicable %r: NAME=WHY with a known checker and the precondition it needs' % b)
+        if name in required or name in blocked:
+            p.error('--not-applicable %s: a checker not applicable cannot gate the run or be blocked; '
+                    'name the gating set with --checkers' % name)
+        not_applicable[name] = why.strip()
     with open(a.history, encoding='utf-8') as fh:
         result = check(fh.read().splitlines())
     # r2.527: --only marks which checkers GATE the run; it never drops a
@@ -4707,15 +7181,28 @@ def main(argv):
     unlisted_violations = []
     if a.only:
         unlisted_violations = [name for name, v in sorted(result.items())
-                               if name not in required and name not in blocked and name not in NAMED_ONLY
+                               if name not in required and name not in blocked and name not in not_applicable and name not in NAMED_ONLY
                                and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
     for name, why in blocked.items():
         result[name] = dict(result[name], blocked=why)
+    # Never PASS: the verdict written is NOT_APPLICABLE, the checker's own
+    # beside it, so no reader takes a precondition not held for a PASS.
+    for name, why in not_applicable.items():
+        result[name] = dict(result[name], verdict='NOT_APPLICABLE', own_verdict=result[name]['verdict'], not_applicable=why)
     text = json.dumps(result, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
+    if not_applicable:
+        # The run's header: what its verdict does not cover, on stdout and
+        # stderr both.
+        line = 'NOT APPLICABLE on this history: ' + ', '.join('%s (%s)' % (n, not_applicable[n]) for n in sorted(not_applicable))
+        print(line)
+        print(line, file=sys.stderr)
     for name, v in sorted(result.items()):
+        if name in not_applicable:
+            print('%s NOT_APPLICABLE: %s; its own verdict %s' % (name, not_applicable[name], v['own_verdict']))
+            continue
         if name in blocked:
             print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
             continue

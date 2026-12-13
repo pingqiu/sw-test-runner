@@ -1,0 +1,55 @@
+# B6 scenario 2, one repetition (included with rep): the holder process of
+# wb is stopped (SIGTERM, no lease revoke) and started again on the same
+# host slot with its recorded command line (v3_op_kill_term +
+# v3_op_restart_holder, as t5-upgrade's in-place path does): a clean
+# `v3_op_stop` revokes the lease, and the same holder is then refused
+# (status 79, revoked). The guest's controller reconnects to the restarted
+# holder. Rows: before (accounting), request (start_ms after the readings,
+# right before the stop), ready (mount + git status, then accounting),
+# full_read (verify, then accounting). wb is blockvolume:1 (the spec's order).
+phases:
+  - name: "warm-{{ rep }}"
+    actions:
+      - action: exec
+        node: host
+        timeout: 2m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ work }}/vol"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
+        cmd: |
+          set -eu
+          bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"before"}'
+          bash "$G" mark '{"scenario":"warm_boot","rep":{{ rep }},"at":"request"}'
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:1"}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:1"}
+      - action: exec
+        node: host
+        timeout: 5m
+        env.G: "{{ runner_src }}/scenarios/v3block/b6-guest.sh"
+        env.NQN: "{{ nqn_prefix }}wb"
+        env.MNT: "{{ work }}/mnt/wb"
+        env.REPO: "{{ repo }}"
+        env.TREE: "{{ ws0_tree }}"
+        env.B6_ROWS: "{{ work }}/b6-rows.jsonl"
+        env.B6_ACC: "{{ runner_src }}/scenarios/v3block/b6_account.py"
+        env.B6_TABLE: "{{ nft_table }}"
+        env.B6_ROOT: "{{ work }}/vol"
+        env.B6_WEED: "{{ weed }}"
+        env.B6_WMASTER: "{{ store_ip }}:{{ weed_master_port }}"
+        env.B6_CP: "{{ chunk_path }}"
+        env.B6_CGROUP: "{{ cgroup_dir }}"
+        cmd: |
+          set -eu
+          dev=$(bash "$G" dev "$NQN")
+          r=$(bash "$G" ready "$dev" "$MNT" "$REPO")
+          bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"ready"}' ready "$r"
+          rc=0; v=$(bash "$G" verify "$MNT" "$REPO" "$TREE") || rc=$?
+          bash "$G" acct '{"scenario":"warm_boot","rep":{{ rep }},"at":"full_read"}' verify "${v:-null}"
+          bash "$G" umount "$MNT"
+          [ "$rc" -eq 0 ]

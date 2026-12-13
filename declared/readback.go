@@ -16,6 +16,7 @@ package declared
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,26 @@ type readbackKey struct {
 }
 
 var readbackRecorded sync.Map // readbackKey -> true
+
+// effectiveKey is one volume's guest connect in one run's history.
+type effectiveKey struct {
+	h      *tr.History
+	volume string
+}
+
+var effectiveConnect sync.Map // effectiveKey -> map[string]int
+
+// EffectiveConnect is the effective values the last readback of volume's
+// guest connect showed in run h, as integers (a value text the resolver
+// maps, such as "off", as its integer; a value not shown is absent); false
+// when no readback of volume was made in h.
+func EffectiveConnect(h *tr.History, volume string) (map[string]int, bool) {
+	v, ok := effectiveConnect.Load(effectiveKey{h, volume})
+	if !ok {
+		return nil, false
+	}
+	return maps.Clone(v.(map[string]int)), true
+}
 
 // parseOptions reads ",key=value..." into its values.
 func parseOptions(s string) (map[string]int, error) {
@@ -92,6 +113,19 @@ func (x *Executor) readback(s *scope, ctx context.Context, pr *Probe, res map[st
 	}
 	if res != nil && pr.Into != "" {
 		res[pr.Into] = read
+	}
+	if ref, ok := OpOf(ctx); ok && ref.Volume != "" && why == "" {
+		ints := map[string]int{}
+		for o, v := range eff {
+			n, err := strconv.Atoi(v)
+			if t, ok := rb.TextValues[v]; ok {
+				n, err = t, nil
+			}
+			if err == nil {
+				ints[o] = n
+			}
+		}
+		effectiveConnect.Store(effectiveKey{ref.History, ref.Volume}, ints)
 	}
 	var bad []string
 	for _, o := range sortedKeysInt(declared) {

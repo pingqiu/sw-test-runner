@@ -105,7 +105,8 @@ phases:
       - action: wait_lsn
         target: replica
         lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: kill_primary
     actions:
