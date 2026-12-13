@@ -1890,13 +1890,18 @@ class V2Composed(unittest.TestCase):
                   row=None, generated=False, dt=10)
         uc = r.op('cut', 'ld', {'timeout_seconds': 60}, 'unknown', {'detail': 'timeout'}, H + 112,
                   opname='HolderInterface.Commit', row=None, generated=False, dt=10)
-        rs = r.runner_op('Env.StoreContinue', 'fault_restore', {'fault_key': self.FW_KEY, 'process': 'weed-volume'}, H + 174, H + 175)
-        restored = next(x['seq'] for x in r.recs if x.get('kind') == 'complete' and x.get('of') == rs)
+        def restore():
+            rs = r.runner_op('Env.StoreContinue', 'fault_restore', {'fault_key': self.FW_KEY, 'process': 'weed-volume'}, H + 174, H + 175)
+            return next(x['seq'] for x in r.recs if x.get('kind') == 'complete' and x.get('of') == rs)
+        # Seqs follow time in a history: the records are made in time order.
+        restored = restore() if read_at > 175 else None
         read_sha = {'new': sha(3), 'old': sha(2), 'neither': 'e' * 64}[write]
         rd = r.op('read', 'ld', {'lba': 1}, 'ok', {'sha256': read_sha}, H + read_at, opname='Guest.Read', row=None, generated=False)
         after = {'committed': (7, 5, 30), 'not_committed': (6, 4, 20), 'subsumed': (6, 4, 20)}[cut]
         ob = r.obs('observe', H + read_at + 10, {'head': {'gen': after[0]}, 'head_diag': {'position': after[2]},
                                          'holder_pre': holder(after[1]), 'holder': holder(after[1])}, volume='ld')['seq']
+        if restored is None:
+            restored = restore()
         if resolve:
             base = {'fault_key': self.FW_KEY, 'resolved': True, 'window': ap, 'restore': restored}
             r.obs('load_resolve', H + 185, dict(base, of=uw, action='v3_op_write', lba=1, by=rd, new_sha256=sha(3),

@@ -73,7 +73,8 @@ package v3block
 //
 // The declared fault windows (with settled_as; load_window.go): a window is
 // learned from the history's typed fault_apply / fault_restore records of a
-// declared fault_key (loadWindowPrefixes: the store pause), open from the
+// declared fault_key (checks.json unknown_windows, as the checkers read
+// it: the store pause; a row's volumes as its scope says), open from the
 // apply's ok completion to the restore's. While one is open the load starts
 // nothing: each open-loop slot is a typed load_shed record (reason
 // fault_window), never counted in shed. An unknown answer of an operation
@@ -265,7 +266,11 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		if c.read == nil || c.observe == nil {
 			return nil, errors.New("v3_capacity_load: no handler for v3_op_read or v3_op_observe (an unknown answer's resolution)")
 		}
-		if c.view, err = newLoadWindowView(actx.History.Path(), cfg.vols, actx.History.NextSeq()); err != nil {
+		rows, err := readLoadWindowRows(checksJSON)
+		if err != nil {
+			return nil, fmt.Errorf("v3_capacity_load: %w", err)
+		}
+		if c.view, err = newLoadWindowView(actx.History.Path(), cfg.vols, actx.History.NextSeq(), rows); err != nil {
 			return nil, fmt.Errorf("v3_capacity_load: %w", err)
 		}
 		c.waited = map[uint64]bool{}

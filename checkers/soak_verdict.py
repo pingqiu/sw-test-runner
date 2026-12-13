@@ -556,6 +556,9 @@ class Reading:
         self.ck = []                  # (mono_ns, verb, result) of the session's records CK reads (CK_VERBS)
         self.load_sheds = []          # (mono_ns, volume, reason) of each load_shed record
         self.load_resolves = []       # each load_resolve record
+        self.fault_invokes = {}       # seq -> (verb, fault_key) of each fault_apply / fault_restore invoke
+        self.fault_comps = {}         # invoke seq -> (complete seq, outcome) of those
+        self.fault_comp_of = {}       # complete seq -> invoke seq of those
 
     def _stop(self, t, r):
         if isinstance(t, int) and (self.store_stop is None or t < self.store_stop[0]):
@@ -671,6 +674,12 @@ class Reading:
         if kind in ('invoke', 'complete') and verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) \
                 and res['chunk'].get('metadata_guard'):
             self.guard_seen = True
+        if kind == 'invoke' and verb in ('fault_apply', 'fault_restore') and _int(r.get('seq')):
+            fargs = r.get('args') if isinstance(r.get('args'), dict) else {}
+            self.fault_invokes[r['seq']] = (verb, fargs.get('fault_key'))
+        if kind == 'complete' and r.get('of') in self.fault_invokes and _int(r.get('seq')):
+            self.fault_comps[r['of']] = (r['seq'], r.get('outcome'))
+            self.fault_comp_of[r['seq']] = r['of']
         self._n += 1
         seq = r.get('seq')
         if _int(seq):
@@ -1182,12 +1191,38 @@ def _typed_holder(h):
     return (h['process_id'], n) if _int(n) and n >= 0 else None
 
 
+def load_window_why(rd, res, inv_seq, comp_seq):
+    """Why a load_resolve record's window does not stand, or None: it names
+    its window's fault_apply (window, of its fault_key, answered ok: the
+    proof) and the ok completion of a fault_restore of that key invoked
+    after the proof (restore); the operation overlaps the window (answered
+    after the proof, invoked before the restore's completion); and the
+    observation it rests on (by) comes after the restore's completion."""
+    key, ap, rs, by = res.get('fault_key'), res.get('window'), res.get('restore'), res.get('by')
+    a = rd.fault_invokes.get(ap) if _int(ap) else None
+    if not key or a is None or a != ('fault_apply', key):
+        return 'it names no fault_apply of %r (window %r)' % (key, ap)
+    proof = rd.fault_comps.get(ap)
+    if proof is None or proof[1] != 'ok':
+        return 'its window\'s fault_apply seq %s was not answered ok' % ap
+    of = rd.fault_comp_of.get(rs) if _int(rs) else None
+    if of is None or rd.fault_invokes.get(of) != ('fault_restore', key) or of <= proof[0] or rd.fault_comps[of][1] != 'ok':
+        return 'it names no ok restore of %s invoked after the window\'s proof (restore %r)' % (key, rs)
+    if not (comp_seq > proof[0] and inv_seq < rs):
+        return 'the operation does not overlap the window (proof seq %s, restore seq %s)' % (proof[0], rs)
+    if not _int(by) or by <= rs:
+        return 'its observation seq %r is not after the window\'s restore completion seq %s' % (by, rs)
+    return None
+
+
 def place_load_resolutions(rd, vol):
     """The placement of each load operation of vol that answered unknown and
     that a load_resolve record says resolved, from the history's own typed
     records (the record names the operation, of, and the observation it
     rests on, by). {invoke seq: {of, verb, placed, why}}; placed None: not
-    placed (why says why), the operation stays unresolved.
+    placed (why says why), the operation stays unresolved. The record's
+    window must stand first (load_window_why: its apply's proof, a restore
+    after it, and the observation after the restore's completion).
       write: the read-back (by: a read of the write's lba invoked after its
         unknown answer, answered ok) shows the write's own pattern (applied)
         or the lba's last known one before it (not_applied: the last ok
@@ -1294,8 +1329,11 @@ def place_load_resolutions(rd, vol):
         c = comps.get(of)
         if c is None or c[1].get('outcome') != 'unknown':
             continue
+        wwhy = load_window_why(rd, res, of, c[1].get('seq')) if res.get('resolved') is True else None
         if res.get('resolved') is not True:
             placed, why = None, 'the load did not resolve it: %s' % (res.get('why') or res.get('placed'))
+        elif wwhy is not None:
+            placed, why = None, wwhy
         elif inv.get('verb') == 'write':
             placed, why = place_write(i, inv, c[0], res)
         elif inv.get('verb') == 'cut':

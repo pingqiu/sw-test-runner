@@ -1,11 +1,16 @@
 package v3block
 
 // The declared fault windows the soak's load waits out (v3_capacity_load
-// with settled_as): a window is a fault the history records as a typed
-// fault_apply with args.fault_key under one of loadWindowPrefixes, from
-// the apply's ok completion to the ok completion of a fault_restore of the
-// same key. The load learns of a window only from those records (read
-// from the history's first record as it grows), never from another source.
+// with settled_as): the product checks' unknown_windows rows (checks.json,
+// the rows the checkers' declared_windows reads). A window is a fault the
+// history records as a typed fault_apply whose args.fault_key starts with a
+// row's fault_key_prefix, from the apply's ok completion to the ok
+// completion of a fault_restore of the same key invoked after it. It covers
+// the volumes the apply names in the row's subjects_arg (space separated);
+// naming none, every volume for a shared_backend row, none for a
+// per_volume one. The load learns of a window only from those records
+// (read from the history's first record as it grows), never from another
+// source.
 //
 // The view also keeps what the load needs to resolve an unknown answer of
 // its own after a window: each load volume's write invokes (lba, sha256,
@@ -28,22 +33,53 @@ import (
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// loadWindowPrefixes are the fault_key prefixes of the windows the load
-// waits out: the store pause (actions.json v3_op_fault_apply_store, its
-// record's fault_key store_pause:<store>). The one place they are listed in
-// the runner; the list mirrors the store_pause row of the declared unknown
-// windows (checks.json unknown_windows) and is to be read from that row
-// once it exists there.
-var loadWindowPrefixes = []string{"store_pause:"}
+// loadWindowRow is one checks.json unknown_windows row: a declared fault
+// window's fault_key prefix, the apply's arg naming its volumes, its scope.
+type loadWindowRow struct {
+	prefix, subjectsArg, scope string
+}
 
-func loadWindowKey(args map[string]any) (string, bool) {
-	k, _ := args["fault_key"].(string)
-	for _, p := range loadWindowPrefixes {
-		if strings.HasPrefix(k, p) {
-			return k, true
-		}
+// readLoadWindowRows reads the unknown_windows rows of checks b; a row with
+// no prefix, subjects_arg or cite, or a scope other than shared_backend or
+// per_volume, is refused. No rows: no window.
+func readLoadWindowRows(b []byte) ([]loadWindowRow, error) {
+	var c struct {
+		Rows []struct {
+			Prefix      string `json:"fault_key_prefix"`
+			SubjectsArg string `json:"subjects_arg"`
+			Scope       string `json:"scope"`
+			Cite        string `json:"cite"`
+		} `json:"unknown_windows"`
 	}
-	return "", false
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, fmt.Errorf("checks.json: %w", err)
+	}
+	var out []loadWindowRow
+	for i, r := range c.Rows {
+		if r.Prefix == "" || r.SubjectsArg == "" || r.Cite == "" || (r.Scope != "shared_backend" && r.Scope != "per_volume") {
+			return nil, fmt.Errorf("checks.json unknown_windows row %d: a fault_key_prefix, a subjects_arg, a cite and scope shared_backend or per_volume", i)
+		}
+		out = append(out, loadWindowRow{prefix: r.Prefix, subjectsArg: r.SubjectsArg, scope: r.Scope})
+	}
+	return out, nil
+}
+
+// windowFault is the declared window a fault record's args name: its key and
+// the volumes it covers (all: every volume). ok false: no row declares it.
+func (v *loadWindowView) windowFault(args map[string]any) (key string, vols map[string]bool, all, ok bool) {
+	k, _ := args["fault_key"].(string)
+	for _, row := range v.rows {
+		if k == "" || !strings.HasPrefix(k, row.prefix) {
+			continue
+		}
+		raw, _ := args[row.subjectsArg].(string)
+		vols = map[string]bool{}
+		for _, x := range strings.Fields(raw) {
+			vols[x] = true
+		}
+		return k, vols, len(vols) == 0 && row.scope == "shared_backend", true
+	}
+	return "", nil, false, false
 }
 
 // loadZeroSHA is the pattern of an lba no write placed: a fresh volume reads
@@ -56,11 +92,15 @@ var loadZeroSHA = func() string {
 // loadWindow is one declared window as the history shows it.
 type loadWindow struct {
 	key      string
+	vols     map[string]bool // the volumes it covers
+	all      bool            // every volume (a shared_backend row's apply naming none)
 	applySeq uint64          // the fault_apply's invoke
 	openSeq  uint64          // its ok completion: the window opens
 	closeSeq uint64          // the restore's ok completion: it closes (0: open)
 	restores map[uint64]bool // restore invokes of the key not completed yet
 }
+
+func (w *loadWindow) covers(vol string) bool { return w.all || w.vols[vol] }
 
 // loadOp is a load volume's write or cut invoke.
 type loadOp struct {
@@ -93,7 +133,8 @@ type loadWindowView struct {
 	mu      sync.Mutex
 	tail    historyTail
 	vols    map[string]bool
-	pending map[uint64]string // fault_apply invokes of a window key not completed yet
+	rows    []loadWindowRow
+	pending map[uint64]*loadWindow // fault_apply invokes of a declared window not completed yet
 	windows []*loadWindow
 
 	ops     map[uint64]loadOp  // load volume write and cut invokes not completed yet
@@ -108,11 +149,11 @@ type loadWindowView struct {
 // newLoadWindowView reads the history from its FIRST record: a window
 // opened before the load started still holds it. Reads and observations
 // are kept from seq mark on.
-func newLoadWindowView(path string, vols []string, mark uint64) (*loadWindowView, error) {
+func newLoadWindowView(path string, vols []string, mark uint64, rows []loadWindowRow) (*loadWindowView, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	v := &loadWindowView{tail: historyTail{path: path}, vols: map[string]bool{}, pending: map[uint64]string{},
+	v := &loadWindowView{tail: historyTail{path: path}, vols: map[string]bool{}, rows: rows, pending: map[uint64]*loadWindow{},
 		ops: map[uint64]loadOp{}, unknown: map[uint64]loadOp{}, content: map[string]string{}, acks: map[string]loadAck{},
 		mark: mark, reads: map[uint64]*loadRead{}, obs: map[uint64]tr.HistoryRecord{}}
 	for _, x := range vols {
@@ -146,13 +187,15 @@ func (v *loadWindowView) readLocked() error {
 		case tr.HistoryInvoke:
 			switch {
 			case r.Verb == "fault_apply":
-				if k, ok := loadWindowKey(r.Args); ok {
-					v.pending[r.Seq] = k
+				if k, vols, all, ok := v.windowFault(r.Args); ok {
+					v.pending[r.Seq] = &loadWindow{key: k, vols: vols, all: all, applySeq: r.Seq, restores: map[uint64]bool{}}
 				}
 			case r.Verb == "fault_restore":
-				if k, ok := loadWindowKey(r.Args); ok {
+				if k, _, _, ok := v.windowFault(r.Args); ok {
 					for i := len(v.windows) - 1; i >= 0; i-- {
-						if w := v.windows[i]; w.key == k && w.closeSeq == 0 {
+						// Only a restore invoked after the apply's proof closes
+						// it (one sent before may have run before the fault).
+						if w := v.windows[i]; w.key == k && w.closeSeq == 0 && w.openSeq < r.Seq {
 							w.restores[r.Seq] = true
 							break
 						}
@@ -179,10 +222,11 @@ func (v *loadWindowView) readLocked() error {
 				}
 			}
 		case tr.HistoryComplete:
-			if k, ok := v.pending[r.Of]; ok {
+			if w, ok := v.pending[r.Of]; ok {
 				delete(v.pending, r.Of)
 				if r.Outcome == tr.OutcomeOK {
-					v.windows = append(v.windows, &loadWindow{key: k, applySeq: r.Of, openSeq: r.Seq, restores: map[uint64]bool{}})
+					w.openSeq = r.Seq
+					v.windows = append(v.windows, w)
 				}
 				continue
 			}
@@ -231,7 +275,7 @@ func (v *loadWindowView) readLocked() error {
 	return nil
 }
 
-// open is the first window open now (nil: none).
+// open is the first window open now that covers a load volume (nil: none).
 func (v *loadWindowView) open() (*loadWindow, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -239,7 +283,11 @@ func (v *loadWindowView) open() (*loadWindow, error) {
 		return nil, err
 	}
 	for _, w := range v.windows {
-		if w.closeSeq == 0 {
+		covers := false
+		for vol := range v.vols {
+			covers = covers || w.covers(vol)
+		}
+		if w.closeSeq == 0 && covers {
 			c := *w
 			return &c, nil
 		}
@@ -247,17 +295,17 @@ func (v *loadWindowView) open() (*loadWindow, error) {
 	return nil, nil
 }
 
-// covering is a window that overlaps an operation recorded between seqs
-// from and to (to: the history's next seq after its answer): opened before
-// to and not closed before from. nil when none.
-func (v *loadWindowView) covering(from, to uint64) (*loadWindow, error) {
+// covering is a window covering vol that overlaps an operation recorded
+// between seqs from and to (to: the history's next seq after its answer):
+// opened before to and not closed before from. nil when none.
+func (v *loadWindowView) covering(vol string, from, to uint64) (*loadWindow, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.readLocked(); err != nil {
 		return nil, err
 	}
 	for _, w := range v.windows {
-		if w.openSeq < to && (w.closeSeq == 0 || w.closeSeq > from) {
+		if w.covers(vol) && w.openSeq < to && (w.closeSeq == 0 || w.closeSeq > from) {
 			c := *w
 			return &c, nil
 		}
@@ -407,7 +455,7 @@ func (c *capLoad) waitPoll() bool {
 // resolution (load_resolve) and answers it: resolved true lets the load go
 // on. A runner error of the read or observe is answered as an error.
 func (c *capLoad) resolveUnknown(ctx context.Context, v *capVol, action string, params map[string]string, from, to uint64) (map[string]any, error) {
-	w, err := c.view.covering(from, to)
+	w, err := c.view.covering(v.name, from, to)
 	if err != nil || w == nil {
 		return nil, err
 	}
@@ -455,7 +503,7 @@ func (c *capLoad) resolveUnknown(ctx context.Context, v *capVol, action string, 
 			return record()
 		}
 	}
-	if cw, err := c.view.covering(from, to); err == nil && cw != nil {
+	if cw, err := c.view.covering(v.name, from, to); err == nil && cw != nil {
 		res["restore"] = cw.closeSeq
 	}
 	local := *c.actx
