@@ -133,6 +133,8 @@ while :; do
       if echo "$g" | grep -q '"gate": "stop"'; then
         stopped="mid-run check at $m"; say "STOP at $m: $g"
         on 120 "sudo systemctl stop $UNIT" >> "$LOG" 2>&1
+        # A stopped unit runs no teardown: release the run's own mounts and nvme connections.
+        say "released: $(on 300 "sudo bash $S/release.sh $S $TAG" 2>>"$LOG" | tail -1)"
         break 2
       elif echo "$g" | grep -q '"gate": "judged"'; then
         say "mid-run check at $m: judged"
