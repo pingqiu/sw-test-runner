@@ -28,6 +28,9 @@ CHECKERS_DIR = os.path.join(HERE, '..', '..', 'checkers')
 FIXTURE = os.path.join(HERE, 'testdata', 'soak4g-ld.jsonl.gz')
 SOAK = 'C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG'
 STEP = 1000
+TOP = ('seq', 'kind', 'verb', 'op', 'client', 'volume', 'mono_ns', 'of', 'outcome', 'args', 'result')
+ARGS = ('lba', 'round', 'sha256', 'size_bytes', 'expect_row')
+RESULT = ('lsn_before', 'lsn_after')
 
 
 def records():
@@ -94,6 +97,19 @@ class ReplaySoak4g(unittest.TestCase):
     def setUpClass(cls):
         cls.recs = records()
         cls.ov = first_overlap(cls.recs)
+
+    def test_red_the_fixture_keeps_no_location_or_identity_of_the_run(self):
+        # The repository is public: only the fields the replay needs, from
+        # make_soak4g_ld.py's allowlist; no path, device, layout, server,
+        # process or pid of the run it came from.
+        with gzip.open(FIXTURE, 'rt', encoding='utf-8') as f:
+            text = f.read()
+        for bad in ('/data', '/dev/', '.log', 'a-ld', 'a16221f4', 'pid', 'process', 'layout', 'server', 'device', 'holder'):
+            self.assertNotIn(bad, text)
+        for r in self.recs:
+            self.assertLessEqual(set(r), set(TOP), r)
+            self.assertLessEqual(set(r.get('args') or {}), set(ARGS), r)
+            self.assertLessEqual(set(r.get('result') or {}), set(RESULT), r)
 
     def test_the_fixture_holds_the_overlap(self):
         self.assertIsNotNone(self.ov)
