@@ -4380,7 +4380,7 @@ def up(recs):
                 # HEAD's version is the layout's format version: any HEAD
                 # writer, a holder start included, may raise it 0 -> 1 (the
                 # old build of an upgrade cannot: that stays a FAIL below).
-                notes.append(Note('%s across start seq %s: a start may write %s at its format version (0 -> 1)'
+                notes.append(Note('%s across start seq %s: a start may write %s at its format version (0 -> 1; allowed at cluster format level 1; the cluster format level is not recorded, so not checked)'
                                   % (rise, ', '.join(map(str, sts)), rec)))
             elif not okc and sts:
                 f.append('%s across start seq %s with no ok %s of %s between: %s turned version %d at a start'
