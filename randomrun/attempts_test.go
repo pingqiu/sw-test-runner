@@ -274,13 +274,15 @@ func TestDriverRecordsAGuardTrip(t *testing.T) {
 // invocation record to its completion record: the time a handler spends
 // before it records the invocation is not in it (a kill timed into the
 // operation runs from that record). Red control: a handler that works
-// 120 ms before its invocation and 20 ms inside it measures about 20 ms,
-// not 140.
+// 1 s before its invocation and 20 ms inside it measures under 1 s (about
+// 20 ms), never 1 s or more. The before-invoke work is long so that a
+// loaded machine stretching the 20 ms cannot reach it.
 func TestAttemptsWithTookIsTheRecordWindow(t *testing.T) {
 	actx, _ := rerunHistory(t)
 	defer actx.History.Close()
+	const before = time.Second
 	h := func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(before)
 		seq, err := actx.History.Invoke(tr.HistoryRecord{Op: "X.Y", Verb: "write", Volume: "v1"})
 		if err != nil {
 			return nil, err
@@ -292,8 +294,8 @@ func TestAttemptsWithTookIsTheRecordWindow(t *testing.T) {
 	if _, _, err := AttemptsWith(context.Background(), actx, h, tr.Action{Action: "write", Params: map[string]string{}}, nil, "v1", nil, hk); err != nil {
 		t.Fatal(err)
 	}
-	if hk.Took < 20*time.Millisecond || hk.Took >= 120*time.Millisecond {
-		t.Fatalf("took %v, want the record window (about 20 ms)", hk.Took)
+	if hk.Took < 20*time.Millisecond || hk.Took >= before {
+		t.Fatalf("took %v, want the record window (about 20 ms, under the %v before the invocation)", hk.Took, before)
 	}
 	// recordWindow: a kill's records between are not the operation's; no
 	// completion gives 0.
