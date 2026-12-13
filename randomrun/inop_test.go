@@ -674,3 +674,34 @@ func TestStorePauseResolvesAtAQuietHealthyPoint(t *testing.T) {
 		}
 	}
 }
+
+// A call that never completes keeps every healthy record from being a C6
+// point: the healthy point waits for it once (bounded), looks once, and the
+// next healthy point does not wait again until the history is seen idle. So
+// one stuck call costs one wait, not one per point, and never more looks.
+func TestAStuckCallCostsOneQuietWait(t *testing.T) {
+	x := &inOpRunner{}
+	r := x.runner(storeDriver{})
+	looks, sleeps := 0, 0
+	healthy := r.Handlers["healthy"]
+	r.Handlers["healthy"] = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		looks++
+		return healthy(ctx, actx, act)
+	}
+	r.Sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+	actx, _ := rerunHistory(t)
+	defer actx.History.Close()
+	if _, err := actx.History.Invoke(tr.HistoryRecord{Op: "S.stuck", Verb: "retain", Volume: "sv"}); err != nil {
+		t.Fatal(err)
+	}
+	fr := newFaultRun(r, nil, nil, map[string]any{}, nil)
+	for i, want := range []int{quietPolls, 0} {
+		looks, sleeps = 0, 0
+		if err := fr.healthy(context.Background(), actx); err != nil {
+			t.Fatal(err)
+		}
+		if looks != 1 || sleeps != want {
+			t.Fatalf("healthy point %d: %d looks, %d waits; want 1 look, %d waits", i+1, looks, sleeps, want)
+		}
+	}
+}

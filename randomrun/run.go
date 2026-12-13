@@ -779,6 +779,9 @@ type faultRun struct {
 	skippedCuts map[int]bool
 	// looked: the open cut's look ran (CutLooker).
 	looked bool
+	// unquiet: a healthy point's wait for no invocation open ran out, and
+	// the history has not been seen idle since (quietStart).
+	unquiet bool
 }
 
 // stepOp runs one proposed operation: with the in-operation fault it fires
@@ -1457,17 +1460,96 @@ func (f *faultRun) healthy(ctx context.Context, actx *tr.ActionContext) error {
 	if !ok {
 		return fmt.Errorf("no handler for %s", o.Action)
 	}
-	out, err := h(ctx, actx, tr.Action{Action: o.Action, Node: f.r.Node, Params: o.Params})
-	if err != nil {
-		return fmt.Errorf("%s: %w", o.Action, err)
-	}
-	if out[HealthyKey] != HealthyTrue {
-		if f.stopOnUnhealthy {
-			return errUnhealthy
+	// A healthy record is a healthy point for C6 only when no invocation is
+	// open as it is written (history_check.py healthy_points): another
+	// writer's call (a session's checkpoint, a steady load) open then moves
+	// C6's due point to a later record, past what the run does next on the
+	// unknown's subject (a store pause's follow-up). So the look waits for
+	// nothing open and is repeated until its record is one, up to
+	// quietLooks looks; the resolution then follows that record.
+	for look := 1; ; look++ {
+		from, seq, idle := f.quietStart(ctx, actx)
+		out, err := h(ctx, actx, tr.Action{Action: o.Action, Node: f.r.Node, Params: o.Params})
+		if err != nil {
+			return fmt.Errorf("%s: %w", o.Action, err)
 		}
-		return nil // not a healthy point: unknowns stay pending
+		if out[HealthyKey] != HealthyTrue {
+			if f.stopOnUnhealthy {
+				return errUnhealthy
+			}
+			return nil // not a healthy point: unknowns stay pending
+		}
+		// Not idle within the wait: a look again would not be either.
+		if !idle || look >= quietLooks || quietRecord(actx.History, from, seq) {
+			break
+		}
 	}
 	return f.resolve(ctx, actx)
+}
+
+// quietLooks bounds the healthy looks of one healthy point (healthy), and
+// quietPolls x quietPoll each wait for no invocation open before a look: a
+// session's checkpoint or a steady load's call takes about a second. Past
+// the bound the last look stands, as before. A wait that ran out (a call
+// that never completes) is not waited again until the history is seen idle
+// (faultRun.unquiet): one such call costs one wait, not one per point.
+const (
+	quietLooks = 10
+	quietPolls = 300
+	quietPoll  = 100 * time.Millisecond
+)
+
+// quietStart waits (bounded) until the history has no invocation open, and
+// answers where the next records begin (byte offset and seq) and whether
+// none was open there. The seq is read before the count: a call invoked
+// between the two is counted (not idle, conservative); with none open, an
+// invocation recorded from then on has a seq from seq on, so quietRecord
+// sees every call that can be open at a later record.
+func (f *faultRun) quietStart(ctx context.Context, actx *tr.ActionContext) (int64, uint64, bool) {
+	if actx.History == nil {
+		return 0, 0, false
+	}
+	for i := 0; ; i++ {
+		from := historySize(actx.History)
+		seq := actx.History.NextSeq()
+		if actx.History.Open() == 0 {
+			f.unquiet = false
+			return from, seq, true
+		}
+		if f.unquiet || i >= quietPolls || f.sleep == nil || f.sleep(ctx, quietPoll) != nil {
+			f.unquiet = f.unquiet || i >= quietPolls
+			return from, seq, false
+		}
+	}
+}
+
+// quietRecord says whether the healthy record written since (from, seq) was
+// written with no invocation open: the calls invoked from seq on, less
+// those completed before it (none was open at seq, quietStart). A history
+// with no healthy record there (a driver that records none) has nothing
+// for C6 to count: quiet.
+func quietRecord(h *tr.History, from int64, seq uint64) bool {
+	recs, err := historySince(h, from)
+	if err != nil {
+		return false
+	}
+	open := map[uint64]bool{}
+	for _, r := range recs {
+		if r.Seq < seq {
+			continue
+		}
+		switch r.Kind {
+		case tr.HistoryInvoke:
+			open[r.Seq] = true
+		case tr.HistoryComplete:
+			delete(open, r.Of)
+		case tr.HistoryObserve:
+			if r.Verb == VerbHealthy {
+				return len(open) == 0
+			}
+		}
+	}
+	return true
 }
 
 // resolve resolves every pending unknown, in the order they happened.

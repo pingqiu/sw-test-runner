@@ -3112,13 +3112,17 @@ def _call_matches(x, call):
 
 
 def after_store_fault(recs):
-    """C6's rule after a store fault: (failures, notes). The requests
-    between a store_pause record and the run's next step (gen_step,
-    gen_sweep or the end) must each answer ok, and there must be at least
-    one. Each follow-up the record names (action, volume, parameters) must
-    be one of them, in order: the product reader's followup_calls gives the
-    invocations it makes (verb, volume, record args); a later attempt of the
-    same call is that call again. An invocation that is no named follow-up,
+    """C6's rule after a store fault: (failures, notes). The requests on
+    the record's volume (its subject: every follow-up names it) between a
+    store_pause record and the run's next step (gen_step, gen_sweep or the
+    end) must each answer ok, and there must be at least one; a request on
+    another volume there is another writer's (a session's checkpoint, a
+    steady load running beside the run), never a follow-up. A record that
+    names no volume takes every request. Each follow-up the record names
+    (action, volume, parameters) must be one of them, in order: the
+    product reader's followup_calls gives the invocations it makes (verb,
+    volume, record args); a later attempt of the same call is that call
+    again. An invocation that is no named follow-up,
     a named one that never ran, or a named one the reader cannot resolve
     FAILS. Only a reader with no followup_calls at all (an older reader)
     keeps the count rule, and says so in a note: "matched by count only"."""
@@ -3128,11 +3132,14 @@ def after_store_fault(recs):
         if r['kind'] != 'observe' or r.get('verb') != 'store_pause':
             continue
         ran = []
+        subject = r.get('volume')
         for x in recs[i + 1:]:
             if x['kind'] == 'observe' and x.get('verb') in ('gen_step', 'gen_sweep'):
                 break
             if x['kind'] != 'invoke' or x['verb'] in FAULT_VERBS or x['verb'] in RUNNER_VERBS:
                 continue
+            if subject and x.get('volume') and x['volume'] != subject:
+                continue   # another writer's request on another volume (a session's checkpoint, a steady load): not on the fault's subject
             ran.append(x)
             c = comp.get(x['seq'])
             if c is None or c['outcome'] != 'ok':
