@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"sync"
@@ -33,6 +34,8 @@ type fwFake struct {
 	unknownAt   int
 	window      time.Duration // 0: no store pause
 	read        string
+	faultKey    string // the pause's fault_key ("": fwFaultKey)
+	faultVols   string // the volumes its apply names ("": none)
 
 	mu       sync.Mutex
 	calls    map[string]int
@@ -43,8 +46,15 @@ type fwFake struct {
 const fwFaultKey = "store_pause:weed-volume"
 
 func (f *fwFake) pause(h *tr.History) error {
-	seq, err := h.Invoke(tr.HistoryRecord{Client: "runner", Op: "Env.StorePause", Verb: "fault_apply",
-		Args: map[string]any{"fault_key": fwFaultKey, "process": "weed-volume", "bound_seconds": 75}})
+	key := f.faultKey
+	if key == "" {
+		key = fwFaultKey
+	}
+	args := map[string]any{"fault_key": key, "process": "weed-volume", "bound_seconds": 75}
+	if f.faultVols != "" {
+		args["volumes"] = f.faultVols
+	}
+	seq, err := h.Invoke(tr.HistoryRecord{Client: "runner", Op: "Env.StorePause", Verb: "fault_apply", Args: args})
 	if err != nil {
 		return err
 	}
@@ -55,7 +65,7 @@ func (f *fwFake) pause(h *tr.History) error {
 		defer close(f.restored)
 		time.Sleep(f.window)
 		seq, err := h.Invoke(tr.HistoryRecord{Client: "runner", Op: "Env.StoreContinue", Verb: "fault_restore",
-			Args: map[string]any{"fault_key": fwFaultKey, "process": "weed-volume"}})
+			Args: map[string]any{"fault_key": key, "process": "weed-volume"}})
 		if err == nil {
 			_ = h.Complete(seq, tr.OutcomeOK, map[string]any{})
 		}
@@ -391,5 +401,100 @@ func TestCapacityLoadReadBackShowingNeitherPatternStopsTheLoad(t *testing.T) {
 	st, _ := fwOneSummary(t, p)["stopped"].(map[string]any)
 	if st["by"] != "unknown" || st["resolution"] == nil {
 		t.Errorf("load_summary stopped %v: want the unknown write named with its failed resolution", st)
+	}
+}
+
+// fwChecks swaps the pack's product checks for a copy whose unknown_windows
+// rows are rows, for the test's length.
+func fwChecks(t *testing.T, rows []map[string]any) {
+	t.Helper()
+	var c map[string]any
+	if err := json.Unmarshal(checksJSON, &c); err != nil {
+		t.Fatal(err)
+	}
+	c["unknown_windows"] = rows
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := checksJSON
+	checksJSON = b
+	t.Cleanup(func() { checksJSON = old })
+}
+
+func fwRow(prefix, scope string) map[string]any {
+	return map[string]any{"fault_key_prefix": prefix, "subjects_arg": "volumes", "scope": scope, "cite": "a test row"}
+}
+
+// The load's declared windows are the product checks' unknown_windows rows
+// (the checkers' declared_windows), not a list of its own: a fault whose
+// key a row's prefix starts holds and resolves; one no row declares is no
+// window, and its unknown stops the load.
+func TestCapacityLoadWindowsAreTheChecksUnknownWindowsRows(t *testing.T) {
+	var c struct {
+		Rows []struct {
+			Prefix string `json:"fault_key_prefix"`
+		} `json:"unknown_windows"`
+	}
+	if err := json.Unmarshal(checksJSON, &c); err != nil || len(c.Rows) == 0 {
+		t.Fatalf("the product checks declare no unknown_windows rows (%v)", err)
+	}
+	resolved := func(t *testing.T, f *fwFake) bool {
+		t.Helper()
+		_, p := fwRun(t, f, nil)
+		m := fwMark(t, p)
+		if m.unknown < 0 {
+			t.Fatal("no unknown answer")
+		}
+		return m.resolve >= 0 && m.rs[m.resolve].Result["resolved"] == true
+	}
+	for _, r := range c.Rows {
+		t.Run("product row "+r.Prefix, func(t *testing.T) {
+			if !resolved(t, &fwFake{unknownVerb: "write", unknownAt: 3, window: 300 * time.Millisecond, read: "new", faultKey: r.Prefix + "x"}) {
+				t.Errorf("a fault keyed %sx (a product row's prefix) held no window", r.Prefix)
+			}
+		})
+	}
+	t.Run("a row added in a copy", func(t *testing.T) {
+		fwChecks(t, []map[string]any{fwRow("disk_pause:", "shared_backend")})
+		if !resolved(t, &fwFake{unknownVerb: "write", unknownAt: 3, window: 300 * time.Millisecond, read: "new", faultKey: "disk_pause:d1"}) {
+			t.Errorf("a fault keyed by the copy's row held no window")
+		}
+	})
+	t.Run("a prefix no row declares", func(t *testing.T) {
+		fwChecks(t, []map[string]any{fwRow("disk_pause:", "shared_backend")})
+		if resolved(t, &fwFake{unknownVerb: "write", unknownAt: 3, window: 300 * time.Millisecond, read: "new"}) {
+			t.Errorf("a store pause held a window though the checks declare no store_pause row")
+		}
+	})
+}
+
+// A per_volume row opens a window only for the volumes its apply names (the
+// row's subjects_arg), as the checkers read it; a shared_backend row naming
+// none covers every volume.
+func TestCapacityLoadPerVolumeWindowCoversOnlyItsVolumes(t *testing.T) {
+	cases := []struct {
+		name, scope, vols string
+		want              bool
+	}{
+		{"per_volume naming the load volume", "per_volume", "v1", true},
+		{"per_volume naming another volume", "per_volume", "tgt", false},
+		{"per_volume naming none", "per_volume", "", false},
+		{"shared_backend naming none", "shared_backend", "", true},
+		{"shared_backend naming another volume", "shared_backend", "tgt", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fwChecks(t, []map[string]any{fwRow("store_pause:", tc.scope)})
+			_, p := fwRun(t, &fwFake{unknownVerb: "write", unknownAt: 3, window: 300 * time.Millisecond, read: "new", faultVols: tc.vols}, nil)
+			m := fwMark(t, p)
+			got := m.resolve >= 0 && m.rs[m.resolve].Result["resolved"] == true
+			if got != tc.want {
+				t.Errorf("resolved %v, want %v (resolve records %d, fault_window sheds %d)", got, tc.want, m.resolveNo, m.faultSheds)
+			}
+			if !tc.want && (m.faultSheds != 0 || m.resolveNo != 0) {
+				t.Errorf("a window the row does not open for v1 held the load (%d sheds, %d resolve records)", m.faultSheds, m.resolveNo)
+			}
+		})
 	}
 }
