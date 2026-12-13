@@ -311,6 +311,19 @@ class StartWritesTheFormat(unittest.TestCase):
         self.assertNotEqual(v.get('fail_kind'), 'violation', v)
         self.assertTrue(any('not placed' in f and 'format level' in f for f in v['findings']), v['findings'])
 
+    def test_red_a_start_of_an_unknown_build_in_an_upgrade_is_not_a_note(self):
+        # Only the CLI install is recorded and the attach reports no build:
+        # that start may explain the rise, but it is no known writer of the
+        # newer format, so the rise is not placed.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('sw-block', NEW).attach('v1', 'a-v1', 'unknown').obs('v1', 3, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertFalse(any('a start may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('build is not known' in f for f in v['findings']), v['findings'])
+
     def test_red_only_a_refused_start_fails(self):
         # A refused attach wrote nothing: no HEAD writer explains the rise.
         with self.with_level(1):
