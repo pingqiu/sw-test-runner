@@ -242,6 +242,111 @@ class WindowLossesAndOrder(unittest.TestCase):
             self.assertTrue(any('declared fault window' in x and 'twice' in x for x in violations(v)), text(v))
 
 
+def case(defect, path):
+    """The real cut with one defect, judged by one path. defect: clean,
+    lost (found by the first list after the window, missing from the next
+    with no delete), twice (the first list names it twice), appeared
+    (placed absent, then listed), order (the restore invoked before the
+    apply's proof). path: fallback (the cut as is: the next healthy point
+    lies past a change of the volume, so the window fallback places it) or
+    healthy_point (a healthy point right after the restore, before the
+    first list: the ordinary healthy-point placement places it)."""
+    recs = real()
+    if defect == 'lost':
+        recs[AFTER - 1]['result']['snapshots'] = ['v02-s11']
+    elif defect == 'twice':
+        recs[AFTER - 1]['result']['snapshots'] = ['v02-s11', 'v02-s11']
+        for r in recs:
+            if r.get('verb') == 'observe' and r['seq'] > AFTER:
+                r['result']['snapshots'] = sorted(set(r['result']['snapshots']) | {'v02-s11'})
+    elif defect == 'appeared':
+        recs[NEXT - 1]['result']['snapshots'] = ['v02-s11']
+    elif defect == 'order':
+        order = [1, APPLY, RESTORE, APPLY_OK, SNAP, SNAP + 1, RESTORE_OK]
+        monos = [recs[i - 1]['mono_ns'] for i in range(1, RESTORE_OK + 1)]
+        head = [copy.deepcopy(recs[i - 1]) for i in order]
+        for r, m in zip(head, monos):
+            r['mono_ns'] = m
+        recs = head + recs[RESTORE_OK:]
+    if path == 'healthy_point':
+        i = next(n for n, r in enumerate(recs) if r['kind'] == 'complete' and r['verb'] == 'fault_restore')
+        recs.insert(i + 1, {'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': recs[i]['mono_ns'] + 1,
+                            'result': {'healthy': True}})
+    return renumbered(recs)
+
+
+def window_placements(judge, recs):
+    """(verdict, the number of placements by a window's end) of one judge."""
+    calls = []
+    real_resolve = hc.resolve_unknown
+
+    def spy(*a, **k):
+        if k.get('window_end') is not None:
+            calls.append(k['window_end'])
+        return real_resolve(*a, **k)
+    with mock.patch.object(hc, 'resolve_unknown', spy):
+        v = judge(recs)
+    return v, len(calls)
+
+
+class EveryPathOneRule(unittest.TestCase):
+    """THE WINDOW RULE'S INVARIANT: every path that resolves or places an
+    unknown answer invoked inside a declared fault window (the ordinary
+    healthy-point placement or the window fallback, in C0 and in C6)
+    applies the same restore-order, later-list agreement and duplicate
+    checks (history_check.py window_resolution). One test per entry point;
+    each pins the path it takes."""
+
+    def judge_path(self, judge, path):
+        name = judge.__name__
+        v, n = window_placements(judge, case('clean', path))
+        self.assertEqual(v['verdict'], 'PASS', (name, path, text(v)))
+        # The path taken: the fallback places by the window's end, the
+        # healthy point never needs to.
+        self.assertEqual(n > 0, path == 'fallback', (name, path, n))
+        for defect, words in (('lost', 'lost'), ('twice', 'twice'), ('appeared', 'appeared')):
+            v = judge(case(defect, path))
+            self.assertEqual(v['verdict'], 'FAIL', (name, path, defect, text(v)))
+            self.assertTrue(any('declared fault window' in x and words in x for x in violations(v)), (name, path, defect, text(v)))
+        v = judge(case('order', path))
+        if judge is c6:
+            self.assertNotEqual(v['verdict'], 'PASS', (name, path, 'order', text(v)))   # C6 judges no overlapping history
+        else:
+            self.assertEqual(v['verdict'], 'FAIL', (name, path, 'order', text(v)))
+            self.assertTrue(any('declared fault window' in x and 'never closed' in x for x in violations(v)), (name, path, 'order', text(v)))
+
+    def test_path_c0_healthy_point(self):
+        self.judge_path(c0, 'healthy_point')
+
+    def test_path_c0_fallback(self):
+        self.judge_path(c0, 'fallback')
+
+    def test_path_c6_healthy_point(self):
+        self.judge_path(c6, 'healthy_point')
+
+    def test_path_c6_fallback(self):
+        self.judge_path(c6, 'fallback')
+
+    def test_red_healthy_point_twins_fail(self):
+        for judge in (c0, c6):
+            for defect in ('lost', 'twice'):
+                v = judge(case(defect, 'healthy_point'))
+                self.assertEqual(v['verdict'], 'FAIL', (judge.__name__, defect, text(v)))
+        v = c0(case('order', 'healthy_point'))
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_every_unknown_goes_through_the_helper(self):
+        src = Path(hc.__file__).read_text(encoding='utf-8')
+        # The later-list and duplicate checks run in the helper alone, and
+        # each checker hands it every unknown's ordinary placement, never
+        # only an unresolved one.
+        checks = {owner(src, m.start()) for m in re.finditer(r'\b_contradicted_later\(', src)} - {'_contradicted_later'}
+        self.assertEqual(checks, {'window_resolution'})
+        for m in re.finditer(r'window_resolution\(([^\n]*)', src):
+            if owner(src, m.start()) in ('c0', 'c6'):
+                self.assertNotIn("state == 'unresolved'", m.group(1), m.group(0))
+
+
 ROW = {'fault_key_prefix': 'store_pause:', 'subjects_arg': 'volumes', 'cite': 'a cite'}
 
 
