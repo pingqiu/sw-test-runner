@@ -494,6 +494,17 @@ class StartWritesTheFormat(unittest.TestCase):
         v = up(self.recorded_levels(1).lines())
         self.assertTrue(any('a HEAD writer may write HEAD at its format version (0 -> 1, cluster format level 1' in f for f in v['findings']), v['findings'])
 
+    def test_red_a_start_with_no_completion_never_earns_the_note(self):
+        # Only a completed writer has both stamps: with the new start's
+        # completion missing, the closing observation does not stand in.
+        h = self.recorded_levels(1)
+        inv = [r for r in h.recs if r['kind'] == 'invoke' and r.get('verb') == 'attach'][-1]['seq']
+        h.recs = [r for r in h.recs if r.get('of') != inv]
+        v = up(h.lines())
+        self.assertFalse(any('a HEAD writer may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('so not placed' in f for f in v['findings']), v['findings'])
+
     def test_red_the_recorded_level_0_fails_the_start(self):
         v = up(self.recorded_levels(0).lines())
         self.assertEqual(v['verdict'], 'FAIL', v)
