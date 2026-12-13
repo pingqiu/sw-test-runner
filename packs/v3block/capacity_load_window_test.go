@@ -130,6 +130,9 @@ func (f *fwFake) handler(name string) tr.ActionHandlerFunc {
 			res["detail"] = "timeout after 150ms"
 		} else {
 			time.Sleep(time.Millisecond)
+			if verb == "write" {
+				res["lsn_after"] = 10 * n // the durable LSN read after an ok write
+			}
 		}
 		if err := h.Complete(seq, outcome, res); err != nil {
 			return nil, err
@@ -241,6 +244,7 @@ func TestCapacityLoadUnknownInAStorePauseIsResolvedAfterItThenResumes(t *testing
 		{"write placed new", "write", "new", "new", "read", nil},
 		{"write placed old", "write", "old", "old", "read", nil},
 		{"cut", "cut", "new", "observed", "observe", map[string]string{"cut_first": "true"}},
+		{"cut after writes", "cut", "new", "observed", "observe", map[string]string{"cut_every": "2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -275,6 +279,32 @@ func TestCapacityLoadUnknownInAStorePauseIsResolvedAfterItThenResumes(t *testing
 			z := m.rs[m.resolve].Result
 			if z["resolved"] != true || z["placed"] != tc.placed || z["of"] != float64(m.rs[m.unknownInv].Seq) || z["fault_key"] != fwFaultKey {
 				t.Errorf("load_resolve %v: want resolved, placed %s, of seq %d, fault_key %s", z, tc.placed, m.rs[m.unknownInv].Seq, fwFaultKey)
+			}
+			if tc.verb == "cut" {
+				// The cut's record carries the HEAD read and the load's last
+				// acknowledged write LSN before the cut's invoke (the ok write's
+				// lsn_after), so a checker can place the cut.
+				var lsn, of any
+				writes := map[uint64]tr.HistoryRecord{}
+				for _, r := range m.rs[:m.unknownInv] {
+					if r.Kind == tr.HistoryInvoke && r.Verb == "write" && r.Volume == "v1" {
+						writes[r.Seq] = r
+					}
+					if w, ok := writes[r.Of]; ok && r.Kind == tr.HistoryComplete && r.Outcome == tr.OutcomeOK {
+						lsn, of = r.Result["lsn_after"], float64(w.Seq)
+					}
+				}
+				for _, k := range []string{"head_gen", "position", "write_lsn", "write_lsn_of"} {
+					if _, ok := z[k]; !ok {
+						t.Errorf("load_resolve of the cut has no %s: %v", k, z)
+					}
+				}
+				if z["write_lsn"] != lsn || z["write_lsn_of"] != of {
+					t.Errorf("load_resolve write_lsn %v (of %v), want %v (of %v): the last ok write before the cut", z["write_lsn"], z["write_lsn_of"], lsn, of)
+				}
+				if tc.name == "cut after writes" && lsn == nil {
+					t.Errorf("no ok write before the cut: the case tests nothing")
+				}
 			}
 			// The typed observation it rests on lies between the restore and it.
 			byVerb := map[string]string{"read": "read", "observe": "observe"}[tc.by]
