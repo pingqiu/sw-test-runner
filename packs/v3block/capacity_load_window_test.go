@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -494,6 +496,67 @@ func TestCapacityLoadPerVolumeWindowCoversOnlyItsVolumes(t *testing.T) {
 			}
 			if !tc.want && (m.faultSheds != 0 || m.resolveNo != 0) {
 				t.Errorf("a window the row does not open for v1 held the load (%d sheds, %d resolve records)", m.faultSheds, m.resolveNo)
+			}
+		})
+	}
+}
+
+// fwHistory writes recs (each: kind, verb, args, of, outcome) as a history
+// file, seqs from 1 in order, and returns its path.
+func fwHistory(t *testing.T, recs []tr.HistoryRecord) string {
+	t.Helper()
+	var b []byte
+	for i, r := range recs {
+		r.Seq, r.MonoNs = uint64(i+1), int64(i+1)*1e6
+		if r.Client == "" {
+			r.Client = "runner"
+		}
+		line, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = append(append(b, line...), '\n')
+	}
+	p := filepath.Join(t.TempDir(), "history.jsonl")
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func fwFault(verb, key string) tr.HistoryRecord {
+	op := map[string]string{"fault_apply": "Env.StorePause", "fault_restore": "Env.StoreContinue"}[verb]
+	return tr.HistoryRecord{Kind: tr.HistoryInvoke, Op: op, Verb: verb, Args: map[string]any{"fault_key": key}}
+}
+
+func fwDone(of uint64, outcome string) tr.HistoryRecord {
+	return tr.HistoryRecord{Kind: tr.HistoryComplete, Of: of, Outcome: outcome}
+}
+
+// A second apply of a key whose window is open leaves that window open for
+// good (the checkers' declared_windows: no restore closes it), whatever the
+// second apply answers: the load keeps holding past the restore that
+// follows, as C0 still calls the window open. The generator should never
+// double-apply; the run's judge FAILs the window as never closed.
+func TestLoadWindowDoubleApplyKeepsTheWindowOpen(t *testing.T) {
+	rows := []loadWindowRow{{prefix: "store_pause:", subjectsArg: "volumes", scope: "shared_backend"}}
+	for _, second := range []string{tr.OutcomeOK, tr.OutcomeRefused} {
+		t.Run("second apply "+second, func(t *testing.T) {
+			p := fwHistory(t, []tr.HistoryRecord{
+				fwFault("fault_apply", "store_pause:s"), fwDone(1, tr.OutcomeOK), // the window, proven at 2
+				fwFault("fault_apply", "store_pause:s"), fwDone(3, second), // applied again while open
+				fwFault("fault_restore", "store_pause:s"), fwDone(5, tr.OutcomeOK),
+			})
+			v, err := newLoadWindowView(p, []string{"v1"}, 0, rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err := v.open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w == nil || w.applySeq != 1 {
+				t.Errorf("open window %+v after the restore, want the first apply's (seq 1) still open", w)
 			}
 		})
 	}
