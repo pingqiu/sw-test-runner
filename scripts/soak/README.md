@@ -27,7 +27,8 @@ the second runs at the end, also after a failure.
    run the answer or observation that settles it can come after the copy was cut.
 6. **Mid-run checks** (`box/midcheck.sh`, at `--mid`, default 2h,7h): every checker on a fresh copy
    (`histcopy.py`: whole records only, plus a synthetic end record). The run is **stopped** when any of the soak's
-   checkers cannot judge (UNKNOWN or INVALID with nothing judged, or with a finding naming the load volume), and
+   checkers cannot judge (UNKNOWN or INVALID with nothing judged, with a finding naming the load volume, or with
+   any `operations overlap on <volume>` finding, which blinds the one-at-a-time checkers for the rest of the run), and
    from h7 also when RG has no comparable series for the load volume (`gates.mid_gate`). A FAIL does not stop the
    run; it is reported.
 7. **Harvest**: results, driver and run logs, the run's log directory, with the sha256 checked against the box's.
