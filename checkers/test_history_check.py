@@ -5259,6 +5259,23 @@ class StoreFault(unittest.TestCase):
             v = self.case([step], self.RESTORE)
             self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
 
+    def test_red_a_restore_into_the_wrong_target_fails(self):
+        v = self.case([('restore', 'ok', 'WRONG', {'source': 'v1', 'snapshot': 's0'})], self.RESTORE)
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_an_extra_request_on_the_named_target_is_judged(self):
+        # The restore's target is in the window's scope: an extra snapshot
+        # of it is a request the record does not name.
+        v = self.case([('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's0'}), ('snapshot', 'ok', 'v1r', {'name': 'x'})], self.RESTORE)
+        self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_a_release_into_the_subject_from_another_source_is_judged(self):
+        # A release recorded on another source with the subject as its target
+        # touches the subject: it is in scope, and not a named follow-up.
+        v = self.case(self.RIGHT[:2] + [('release', 'ok', 'v9', {'target': 'v1'})] + self.RIGHT[2:])
+        self.assertTrue(any('is not the follow-up it names next' in x and 'release v9' in x for x in v['C6']['findings']), v['C6'])
+
     def test_red_nothing_after_a_store_pause_fails_c6(self):
         v = self.case([])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
