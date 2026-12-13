@@ -6,8 +6,9 @@ HERE = os.path.dirname(os.path.abspath(__file__)).replace(os.sep, '/')
 
 
 def run(*args):
-    # relative paths and cwd: whichever bash is found (Git Bash or WSL's) resolves them the same
-    return subprocess.run(['bash', 'pipeline.sh'] + list(args), cwd=HERE, capture_output=True, text=True, timeout=120)
+    # through the POSIX env, so the shell is the one on its PATH (on Windows,
+    # never a bash.exe the process lookup finds first); relative paths and cwd
+    return subprocess.run(['env', 'bash', 'pipeline.sh'] + list(args), cwd=HERE, capture_output=True, text=True, timeout=120)
 
 
 class Args(unittest.TestCase):
