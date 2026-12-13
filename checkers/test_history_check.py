@@ -3807,6 +3807,32 @@ class MainRgShort(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn('--window', err)
 
+    def test_red_a_seeded_rg_pass_fails_the_1h_row(self):
+        # A 1 h run cannot give RG PASS (soak_verdict.py's row rejects it as
+        # not a 1 h answer): seeded, the switch fails the step.
+        seeded = {'RG': lambda recs: {'verdict': 'PASS', 'judged': 6, 'findings': []}}
+        with mock.patch.dict(hc.CHECKERS, seeded):
+            code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600')
+        self.assertEqual(v['RG']['verdict'], 'PASS', v['RG'])
+        self.assertEqual(code, 1, (err, self.stdout))
+        self.assertIn('RG answered PASS, not UNKNOWN', err)
+        self.assertNotIn('the 1 h row: not judgeable', self.stdout)
+
+    def test_red_a_blocked_rg_fails_the_1h_row(self):
+        # --blocked does not bypass the predicate on the 1 h row.
+        code, v, err = self.run_main(rg_1h_history(unread_listing=True), '--rg-short', '--window', '3600',
+                                     '--blocked', 'RG=control')
+        self.assertEqual(code, 1, (err, self.stdout))
+        self.assertIn('RG blocked (control)', err)
+        code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600', '--blocked', 'RG=control')
+        self.assertEqual(code, 1, (err, self.stdout))
+
+    def test_red_the_switch_needs_rg_in_the_deciding_set(self):
+        code, v, err = self.run_main(rg_1h_history(), '--rg-short', '--window', '3600', '--checkers', 'C0')
+        self.assertEqual(code, 2, (err, self.stdout))
+        self.assertIn('refused', err)
+        self.assertIn('RG', err)
+
     def test_the_scenario_passes_the_switch_to_the_checkers_step(self):
         y = Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'soak-24h.yaml'
         s = y.read_text(encoding='utf-8')
