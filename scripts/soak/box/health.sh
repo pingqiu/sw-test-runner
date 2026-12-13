@@ -15,10 +15,15 @@ D=$(ls -1td "$S"/results/*/ 2>/dev/null | head -1)
 [ -n "$D" ] || { echo '{"error":"no results dir yet"}'; exit 0; }
 python3 -I "$C/scripts/soak/histcopy.py" "$D/history.jsonl" "$P/history.jsonl" > "$P/copy.json"
 echo '{}' > "$P/checks.json"
+# The verdict goes to a file of this run's own (emptied first: a pid reused after a killed run finds its file empty),
+# moved over v.json only when the run wrote it: a run that failed leaves no earlier v.json to be read as its own.
+J=$P/v.json.$$; : > "$J"
 nice -n 10 python3 -I "$C/checkers/soak_verdict.py" "$P/history.jsonl" --checks "$P/checks.json" \
   --checkers "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG" --window "$WIN" --gap-limit 300 --untyped-share 0.05 \
   --expectations "$C/packs/v3block/product/expectations.json" --sampler-streams "volume@32 holder:holder host master store" \
-  --session-volume "$SV" --load-volume "$LD" --json "$P/v.json" > "$P/out.txt" 2>&1
+  --session-volume "$SV" --load-volume "$LD" --json "$J" > "$P/out.txt" 2>&1
+[ -s "$J" ] || { echo '{"error":"the verdict run wrote no result (peek/out.txt says why)"}'; exit 0; }
+mv -f "$J" "$P/v.json" || { echo '{"error":"the verdict could not be moved over peek/v.json"}'; exit 0; }
 python3 -I - "$P/v.json" "$P/copy.json" "$UNIT" "$S" "$C/scripts/soak" <<'PY'
 import json, os, subprocess, sys
 sys.path.insert(0, sys.argv[5])
