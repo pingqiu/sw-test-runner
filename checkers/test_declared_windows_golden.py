@@ -35,6 +35,24 @@ class GoldenDeclaredWindows(unittest.TestCase):
                             'end_seq': w['end_seq'], 'closed': w['end_seq'] is not None, 'covers': covers})
         self.assertEqual(got, want)
 
+    def test_rows_are_a_parameter_and_the_global_is_untouched(self):
+        # Two calls with different rows, the module's table left as it is:
+        # different windows (the vol_pause: windows only under the rows
+        # declaring them), and the module's UNKNOWN_WINDOWS not modified.
+        with open(os.path.join(D, 'rows.json'), encoding='utf-8') as fh:
+            rows = hc.unknown_window_rows(json.load(fh)['unknown_windows'])
+        with open(os.path.join(D, 'history.jsonl'), encoding='utf-8') as fh:
+            ops_ = hc.operations(hc.read_history(fh))
+        before = hc.UNKNOWN_WINDOWS
+        store_only = tuple(r for r in rows if r['fault_key_prefix'] == 'store_pause:')
+        both = hc.declared_windows(ops_, rows=rows)
+        one = hc.declared_windows(ops_, rows=store_only)
+        self.assertIs(hc.UNKNOWN_WINDOWS, before)
+        self.assertEqual(sorted({w['key'] for w in both} - {w['key'] for w in one}), ['vol_pause:d', 'vol_pause:e'])
+        self.assertFalse([w for w in one if w['key'].startswith('vol_pause:')])
+        # The default stays the module's table (C0 and C6 unchanged).
+        self.assertEqual(hc.declared_windows(ops_), hc.declared_windows(ops_, rows=hc.UNKNOWN_WINDOWS))
+
 
 if __name__ == '__main__':
     unittest.main()
