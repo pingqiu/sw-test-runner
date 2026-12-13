@@ -231,6 +231,27 @@ class Pass(unittest.TestCase):
         self.assertFalse(any('start seq %d (' % setup in f for f in v['findings']), v['findings'])
 
 
+class StartWritesTheFormat(unittest.TestCase):
+    """HEAD's version is the layout's format version: any HEAD writer, a
+    holder start included, may raise it 0 -> 1 (designed: the soak's v08
+    rose across a start with no commit)."""
+
+    def test_version_1_at_a_start_of_the_new_build_is_a_note(self):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
+        v = up(h.lines())
+        self.assertFalse(any('across start seq' in f and 'turned version' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('a holder start may write HEAD at the format version' in f for f in v['findings']), v['findings'])
+
+    def test_version_1_at_a_start_with_no_upgrade_is_a_note(self):
+        # The soak's shape: one build throughout, v08 0 -> 1 across a start.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
+        v = up(h.lines())
+        self.assertFalse(any('turned version' in f for f in v['findings']), v['findings'])
+
+
 class Fail(unittest.TestCase):
     """One seeded defect per FAIL rule; each must name it."""
 
@@ -241,10 +262,20 @@ class Fail(unittest.TestCase):
         self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
         return v
 
-    def test_version_1_at_attach(self):
+    def test_version_1_at_a_start_of_the_old_build(self):
+        # The old build cannot write the newer format: a rise to 1 across
+        # only its start stays a FAIL.
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
-        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
+        h.install('blockvolume', NEW).install('sw-block', NEW).install('blockvolume', OLD).attach('v1', 'a-v1', OLD).obs('v1', 3, 1)
+        self.fails(h, 'across start seq')
+
+    def test_version_2_at_a_start(self):
+        # Only 0 -> 1 is the format the start may write; any other rise at a
+        # start stays a FAIL.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 2)
         self.fails(h, 'across start seq')
 
     def test_version_1_with_no_commit_between(self):
