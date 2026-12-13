@@ -115,6 +115,30 @@
     "v1"
    ],
    "why": "a shared_backend row whose apply names v1: v1 only"
+  },
+  {
+   "key": "store_pause:j",
+   "apply_seq": 41,
+   "proof_seq": 42,
+   "end_seq": 46,
+   "closed": true,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "two restores after the proof completing out of order: the first-invoked restore's ok completion ends it, not the earlier completion of the second"
+  },
+  {
+   "key": "store_pause:k",
+   "apply_seq": 47,
+   "proof_seq": 48,
+   "end_seq": 51,
+   "closed": true,
+   "covers": [
+    "v1",
+    "v2"
+   ],
+   "why": "two restores after the proof, the first-invoked refused: it closes nothing, the second's ok completion ends it"
   }
  ]
 }

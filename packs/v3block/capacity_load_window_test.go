@@ -629,3 +629,50 @@ func TestLoadWindowsMatchTheGoldenDeclaredWindows(t *testing.T) {
 		t.Errorf("the load's windows differ from the golden ones:\n got  %s\n want %s", gb, wb)
 	}
 }
+
+// Two restores of one key, both invoked after the apply's proof, complete
+// out of order: the window ends at the FIRST-INVOKED restore's ok
+// completion (as C0's declared_windows takes it), so the load does not
+// resume on the later-invoked one's earlier completion; a first-invoked
+// restore answered other than ok closes nothing, and the next restore's ok
+// completion ends the window.
+func TestLoadWindowEndsAtTheFirstInvokedRestore(t *testing.T) {
+	rows := []loadWindowRow{{prefix: "store_pause:", subjectsArg: "volumes", scope: "shared_backend"}}
+	head := []tr.HistoryRecord{
+		fwFault("fault_apply", "store_pause:s"), fwDone(1, tr.OutcomeOK), // proven at 2
+		fwFault("fault_restore", "store_pause:s"), fwFault("fault_restore", "store_pause:s"), // 3, 4
+		fwDone(4, tr.OutcomeOK), // 5: the later-invoked restore answers first
+	}
+	open := func(t *testing.T, recs []tr.HistoryRecord) *loadWindow {
+		t.Helper()
+		v, err := newLoadWindowView(fwHistory(t, recs), []string{"v1"}, 0, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := v.open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	if w := open(t, head); w == nil {
+		t.Errorf("the window closed on the later-invoked restore's completion (seq 5) while the first-invoked one (seq 3) is unanswered")
+	}
+	for _, tc := range []struct {
+		first string
+		end   uint64
+	}{{tr.OutcomeOK, 6}, {tr.OutcomeRefused, 5}} {
+		recs := append(append([]tr.HistoryRecord{}, head...), fwDone(3, tc.first))
+		v, err := newLoadWindowView(fwHistory(t, recs), []string{"v1"}, 0, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws, err := v.all()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ws) != 1 || ws[0].closeSeq != tc.end {
+			t.Errorf("first-invoked restore %s: windows %+v, want one ending at seq %d", tc.first, ws, tc.end)
+		}
+	}
+}
