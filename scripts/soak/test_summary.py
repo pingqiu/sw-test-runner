@@ -26,6 +26,17 @@ class Summary(unittest.TestCase):
         self.assertEqual(miss, [3])
         self.assertIn('missed hours: 3', text)
 
+    def test_red_an_unreadable_hour_is_said_unreadable_not_missed(self):
+        # The pipeline records an hour it could not read after its retries.
+        self.put('card.json', {'tag': 't', 'hours': 2})
+        with open(os.path.join(self.d, 'health.jsonl'), 'w', encoding='utf-8') as f:
+            f.write(json.dumps({'hour': 1, 'health': 'unreadable', 'attempts': 3, 'why': 'Connection reset by the-box port 22'}) + '\n')
+            f.write(json.dumps({'hour': 2, 'unit': 'active', 'findings': []}) + '\n')
+        text, miss = summary.render(self.d)
+        self.assertEqual(miss, [])
+        self.assertIn('lines: 1; unreadable hours: 1; missed hours: none', text)
+        self.assertIn('h1 unreadable after 3 attempt(s): Connection reset by the-box port 22', text)
+
     def test_a_run_that_ended_early_owes_no_later_hour(self):
         self.put('card.json', {'tag': 't', 'hours': 24, 'ended_hour': 2.4, 'stopped_by': 'mid-run gate at h2'})
         self.health([1, 2])

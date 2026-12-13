@@ -74,6 +74,7 @@ KH=${KH:-$O/known_hosts}
 SSH=(ssh -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30)
 [ -z "$KEY" ] || SSH+=(-i "$KEY")
 on() { local t=$1; shift; timeout "$t" "${SSH[@]}" "$BOX" "$@"; }
+. "$HERE/hourly.sh"
 put() { scp -q -o UserKnownHostsFile="$KH" -o BatchMode=yes ${KEY:+-i "$KEY"} "$@"; }
 card tag="$TAG" hours="$HOURS" seed="$SEED" product="$PRODUCT" runner="$RUNNER" box="\"${BOX#*@}\"" root="$ROOT" mid="$MID"
 for e in "${ENVS[@]}"; do echo "$e"; done > "$O/env.txt"
@@ -114,13 +115,7 @@ while :; do
   ended=$(on 60 "sudo grep -c 'DRIVER END' $S/driver.log" 2>/dev/null)
   if [ "${ended:-0}" -ge 1 ] || { [ -n "$active" ] && [ "$active" != active ] && [ "$active" != activating ]; }; then break; fi
   if [ "$el" -ge $((next_h * HS)) ]; then
-    h=$(on 900 "sudo bash $S/health.sh $R $S $UNIT.service $LD $SV $((HOURS * 3600))" 2>>"$LOG" | tail -1)
-    if [ -n "$h" ]; then
-      echo "$h" | "$PY" -I -c "import json,sys;d=json.loads(sys.stdin.read());d['hour']=$next_h;print(json.dumps(d,sort_keys=True))" >> "$O/health.jsonl" \
-        && say "h$next_h $(tail -1 "$O/health.jsonl" | cut -c1-600)"
-    else
-      say "h$next_h health line not read"
-    fi
+    health_hour "$next_h"
     next_h=$((next_h + 1))
   fi
   for i in "${!MIDS[@]}"; do
