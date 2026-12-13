@@ -4375,6 +4375,13 @@ def up(recs):
             rise = '%s: %s rose %d -> %d between observations seq %d and %d' % (vol, vf, va, vb, a['seq'], b['seq'])
             if not okc and unk:
                 unknown.append(Coverage('%s, bracketing only the unknown commit seq %s: not placed' % (rise, ', '.join(map(str, unk))), 'unknown_unobserved'))
+            elif not okc and sts and va == 0 and vb == 1 and not (
+                    new is not None and all(start_build(i, c) == old for v, i, c in starts if v == vol and i['seq'] in sts)):
+                # HEAD's version is the layout's format version: any HEAD
+                # writer, a holder start included, may raise it 0 -> 1 (the
+                # old build of an upgrade cannot: that stays a FAIL below).
+                notes.append(Note('%s across start seq %s: a start may write %s at its format version (0 -> 1)'
+                                  % (rise, ', '.join(map(str, sts)), rec)))
             elif not okc and sts:
                 f.append('%s across start seq %s with no ok %s of %s between: %s turned version %d at a start'
                          % (rise, ', '.join(map(str, sts)), commit_names, vol, rec, vb))
