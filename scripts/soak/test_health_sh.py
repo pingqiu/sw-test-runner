@@ -50,6 +50,8 @@ def box(prior=None, results=True):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
+        if rel.startswith('bin/'):
+            os.chmod(p, 0o755)   # a stub that is not executable is skipped on PATH, and the host's tool runs instead
     if prior is not None:
         os.makedirs(os.path.join(d, 's', 'peek'), exist_ok=True)
         with open(os.path.join(d, 's', 'peek', 'v.json'), 'w', encoding='utf-8') as f:
