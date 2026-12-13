@@ -29,10 +29,13 @@ while (($#)); do
 done
 [ -n "$HOURS" ] && [ -n "$SEED" ] && [ -n "$PRODUCT" ] && [ -n "$TREE" ] && [ -n "$OUT" ] || { sed -n 2,12p "$0" >&2; exit 2; }
 [ -n "$BOX$PROV" ] || { echo "--box or --provision" >&2; exit 2; }
+TAG=${TAG:-soak${HOURS}h$(date -u +%m%d%H%M)}
+# The scenario takes the tag as its run tag, which must match [a-z0-9]{1,32} (v3_run_plan); refuse it here, before
+# anything is staged, not a minute into the run.
+echo "$TAG" | grep -Eqx '[a-z0-9]{1,32}' || { echo "tag $TAG is not [a-z0-9]{1,32} (the scenario's run tag rule)" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 RUNNER=$(git -C "$TREE" rev-parse HEAD) || exit 2
 [ -z "$(git -C "$TREE" status --porcelain --untracked-files=no)" ] || { echo "runner tree $TREE has local changes" >&2; exit 2; }
-TAG=${TAG:-soak$HOURS-$(date -u +%m%d%H%M)}
 [ -n "$MID" ] || { if [ "$HOURS" -ge 7 ]; then MID=2h,7h; else MID=20m,45m; fi; }
 O=$OUT/$TAG; mkdir -p "$O"; LOG=$O/pipeline.log
 UNIT=soak-$TAG; S=$ROOT/$TAG; R=$ROOT/r
