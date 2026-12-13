@@ -5222,6 +5222,28 @@ class StoreFault(unittest.TestCase):
             self.assertEqual(v['C6']['verdict'], 'FAIL', (name, v['C6']))
             self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), (name, v['C6']))
 
+    # Another writer's request on another volume (the session's checkpoint
+    # snapshot of sv, the steady load's write) inside the window: not a
+    # request after the store fault on its subject, and not a follow-up.
+    SESSION = ('snapshot', 'ok', 'sv', {'name': 'cp741', 'request': 'sv-cp741', 'attempt': 1})
+
+    def test_another_volumes_request_in_the_window_is_not_a_follow_up(self):
+        # The soak's cp741: the session's snapshot after the last follow-up
+        # (the detach still open: before the next step), and one between.
+        for name, steps in (('after the last', self.RIGHT + [self.SESSION]),
+                            ('between', self.RIGHT[:2] + [self.SESSION] + self.RIGHT[2:])):
+            v = self.case(steps)
+            self.assertFalse(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
+
+    def test_red_a_wrong_follow_up_beside_another_volumes_request_still_fails_c6(self):
+        for name, steps in (('a wrong action', [self.SESSION, ('delete', 'ok')] + self.RIGHT[1:]),
+                            ('a refused detach', self.RIGHT[:3] + [self.SESSION, ('stop', 'refused')]),
+                            ('a missing detach', self.RIGHT[:3] + [self.SESSION]),
+                            ('nothing on its volume', [self.SESSION])):
+            v = self.case(steps)
+            self.assertEqual(v['C6']['verdict'], 'FAIL', (name, v['C6']))
+            self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
+
     def test_red_nothing_after_a_store_pause_fails_c6(self):
         v = self.case([])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])

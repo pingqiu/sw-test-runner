@@ -1146,3 +1146,93 @@ func runKills(t *testing.T, cfg GenConfig) ([]GenOp, *Generator) {
 	}
 	return ops, g
 }
+
+// A write that lands on the release probe's source between the window's
+// read-back and its stop (a master outage's write: a fault event runs
+// between two steps, and the model's windows, unlike the generator's queue,
+// outlive it) is read back before the stop: every block written before the
+// stop is read after its last write, so C1 never reports it written and
+// never read afterwards (the soak's v09 lba 6, an outage write after the
+// probe's reads). Red control: the outage write itself, without it the stop
+// follows the planned reads with nothing read again.
+func TestAWriteBetweenTheProbeReadBackAndItsStopIsReadBack(t *testing.T) {
+	for _, outage := range []bool{true, false} {
+		g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 50, Pool: pool(6), Blocks: 8})
+		drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
+			op("v3_op_snapshot", "g1", "name", "g1-s1"), op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"),
+			op("v3_op_write", "g3", "lbas", "1", "round", "r"), op("v3_op_snapshot", "g3", "name", "g3-s1"),
+			op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"), op("v3_op_restore", "g3", "snapshot", "g3-s1", "target_volume", "g4"))
+		var w *pairWin
+		for i := 0; i < 40 && w == nil; i++ {
+			for _, x := range g.m.wins {
+				if x.probe {
+					w = x
+				}
+			}
+			if w != nil {
+				break
+			}
+			if d := g.m.Due(); len(d) > 0 {
+				g.Learn(d[0], answer(d[0]))
+			} else {
+				g.Learn(op("v3_op_read", "g1", "lbas", "2"), tr.OutcomeOK)
+			}
+		}
+		if w == nil {
+			t.Fatal("no probe window")
+		}
+		src, _, _ := strings.Cut(w.key, "|")
+		// The probe's read-back runs up to its stop.
+		var ran []string
+		for d := g.m.Due(); len(d) > 0; d = g.m.Due() {
+			if d[0].Volume == src && d[0].Action == "v3_op_stop" {
+				break
+			}
+			if d[0].Volume == src {
+				ran = append(ran, d[0].Action+" "+d[0].Params["lbas"])
+			}
+			g.Learn(d[0], answer(d[0]))
+		}
+		if len(g.m.vols[src].dirty) != 0 {
+			t.Fatalf("%s: dirty %v after the probe's read-back %v", src, sortedLBAs(g.m.vols[src].dirty), ran)
+		}
+		// A master outage after the last read: one write on every serving
+		// volume, learnt as the fault run learns it.
+		lba := -1
+		if outage {
+			for _, o := range g.m.OutageWrites(14) {
+				if o.Volume == src {
+					lba, _ = strconv.Atoi(o.Params["lbas"])
+				}
+				g.Learn(o, tr.OutcomeOK)
+			}
+			if lba < 0 {
+				t.Fatalf("the outage wrote nothing on the probe's source %s", src)
+			}
+		}
+		// Up to the stop: the outage's block is read on the source first.
+		var after []string
+		stopped := false
+		for d := g.m.Due(); len(d) > 0; d = g.m.Due() {
+			if d[0].Volume == src {
+				after = append(after, d[0].Action+" "+d[0].Params["lbas"])
+			}
+			g.Learn(d[0], answer(d[0]))
+			if d[0].Volume == src && d[0].Action == "v3_op_stop" {
+				stopped = true
+				break
+			}
+		}
+		if !stopped {
+			t.Fatalf("outage %v: the probe never stopped %s: %v", outage, src, after)
+		}
+		if outage {
+			want := []string{"v3_op_read " + strconv.Itoa(lba), "v3_op_stop "}
+			if strings.Join(after, "|") != strings.Join(want, "|") {
+				t.Fatalf("after the outage write of %s lba %d the probe ran %q, want %q (a block written before the stop, never read after)", src, lba, after, want)
+			}
+		} else if strings.Join(after, "|") != "v3_op_stop " {
+			t.Fatalf("no write after the read-back: the probe ran %q, want only its stop", after)
+		}
+	}
+}
