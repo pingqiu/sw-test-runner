@@ -566,3 +566,142 @@ func TestStoreRestoreRunsWhenAnEarlierPartFails(t *testing.T) {
 		t.Fatalf("records:\n%s", strings.Join(shape, "\n"))
 	}
 }
+
+// quietPoints is C6's healthy points (history_check.py healthy_points): the
+// seqs of the healthy records answered healthy with no invocation open.
+func quietPoints(recs []tr.HistoryRecord) []uint64 {
+	open := map[uint64]bool{}
+	var out []uint64
+	for _, r := range recs {
+		switch {
+		case r.Kind == tr.HistoryInvoke:
+			open[r.Seq] = true
+		case r.Kind == tr.HistoryComplete:
+			delete(open, r.Of)
+		case r.Kind == tr.HistoryObserve && r.Verb == VerbHealthy && r.Result["healthy"] == true && len(open) == 0:
+			out = append(out, r.Seq)
+		}
+	}
+	return out
+}
+
+// The healthy point that resolves a store pause's unknown is one C6 counts:
+// a healthy record with no invocation open (history_check.py
+// healthy_points), so the observation after it places the unknown before
+// the follow-up changes its volume. Another writer's call (the session's
+// checkpoint, the steady load's write) open when the healthy record is
+// written makes it no healthy point for C6, whose due point is then a later
+// one, past the follow-up snapshot (the soak's v10-s44: the session's
+// retain open at the healthy record, the follow-up snapshot changed v10
+// before the observation C6 placed it by). The look is repeated, after the
+// other call ended, until it is one; its resolution's observation follows
+// that look. Red control: with no other writer the first look is the point
+// and the shape is the one-look shape.
+func TestStorePauseResolvesAtAQuietHealthyPoint(t *testing.T) {
+	for _, busy := range []bool{true, false} {
+		x := &inOpRunner{}
+		r := x.runner(storeDriver{})
+		looks := 0
+		var other uint64 // another writer's open call
+		healthy := r.Handlers["healthy"]
+		r.Handlers["healthy"] = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			if act.Params["look"] == "" {
+				looks++
+				if busy && looks == 1 {
+					seq, err := actx.History.Invoke(tr.HistoryRecord{Op: "S.retain", Verb: "retain", Volume: "sv"})
+					if err != nil {
+						return nil, err
+					}
+					other = seq
+				}
+			}
+			return healthy(ctx, actx, act)
+		}
+		var actx *tr.ActionContext
+		r.Sleep = func(ctx context.Context, d time.Duration) error {
+			if other != 0 {
+				err := actx.History.Complete(other, tr.OutcomeOK, nil) // the other call ends
+				other = 0
+				return err
+			}
+			return nil
+		}
+		actx, p := rerunHistory(t)
+		e := FaultEvent{AfterOp: 0, Action: FaultStorePause, Process: "store", Target: "snapshot"}
+		fr := newFaultRun(r, []FaultEvent{e}, nil, map[string]any{"fault_store_bound": 75}, nil)
+		follow := Op{Action: "write", Volume: "v1", Params: map[string]string{"volume": "v1"}}
+		fr.inOpRecs = map[int]inOpRecord{1: {Action: FaultStorePause, AfterOp: 0, OpNo: 1, Followups: []Op{follow}}}
+		fr.arm(e)
+		o := Op{No: 1, Action: "snapshot", Volume: "v1", Params: map[string]string{"volume": "v1"}}
+		got, err := fr.stepOp(context.Background(), actx, r, o)
+		if err == nil {
+			fr.note(o, got)
+			err = fr.afterStep(context.Background(), actx)
+		}
+		actx.History.Close()
+		if err != nil || got != tr.OutcomeUnknown {
+			t.Fatalf("busy %v: %q %v", busy, got, err)
+		}
+		shape, recs := inOpShape(t, p)
+		var done, obs, fu uint64
+		for _, r := range recs {
+			switch {
+			case r.Kind == tr.HistoryComplete && r.Verb == "snapshot":
+				done = r.Seq
+			case r.Kind == tr.HistoryInvoke && r.Verb == "write":
+				fu = r.Seq
+			}
+		}
+		var due uint64
+		for _, s := range quietPoints(recs) {
+			if s > done {
+				due = s
+				break
+			}
+		}
+		for _, r := range recs {
+			if due != 0 && r.Kind == tr.HistoryObserve && r.Verb == VerbObserve && r.Volume == "v1" && r.Seq > due {
+				obs = r.Seq
+				break
+			}
+		}
+		if due == 0 || obs == 0 || fu == 0 || obs > fu {
+			t.Fatalf("busy %v: C6's due point %d, the observation after it %d, the follow-up %d: the unknown is not placed before the follow-up\n%s",
+				busy, due, obs, fu, strings.Join(shape, "\n"))
+		}
+		if want := map[bool]int{true: 2, false: 1}[busy]; looks != want {
+			t.Fatalf("busy %v: %d healthy looks, want %d\n%s", busy, looks, want, strings.Join(shape, "\n"))
+		}
+	}
+}
+
+// A call that never completes keeps every healthy record from being a C6
+// point: the healthy point waits for it once (bounded), looks once, and the
+// next healthy point does not wait again until the history is seen idle. So
+// one stuck call costs one wait, not one per point, and never more looks.
+func TestAStuckCallCostsOneQuietWait(t *testing.T) {
+	x := &inOpRunner{}
+	r := x.runner(storeDriver{})
+	looks, sleeps := 0, 0
+	healthy := r.Handlers["healthy"]
+	r.Handlers["healthy"] = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		looks++
+		return healthy(ctx, actx, act)
+	}
+	r.Sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+	actx, _ := rerunHistory(t)
+	defer actx.History.Close()
+	if _, err := actx.History.Invoke(tr.HistoryRecord{Op: "S.stuck", Verb: "retain", Volume: "sv"}); err != nil {
+		t.Fatal(err)
+	}
+	fr := newFaultRun(r, nil, nil, map[string]any{}, nil)
+	for i, want := range []int{quietPolls, 0} {
+		looks, sleeps = 0, 0
+		if err := fr.healthy(context.Background(), actx); err != nil {
+			t.Fatal(err)
+		}
+		if looks != 1 || sleeps != want {
+			t.Fatalf("healthy point %d: %d looks, %d waits; want 1 look, %d waits", i+1, looks, sleeps, want)
+		}
+	}
+}

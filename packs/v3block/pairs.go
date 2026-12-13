@@ -165,6 +165,9 @@ type pairWin struct {
 	ops   []GenOp
 	probe bool // the release probe's window (its steps are forced "probe")
 	looks int  // the tail's lease observations for this probe
+	// writesAt: the stop's volume's write count when its read-back was
+	// planned (winNext reads back what was written after it).
+	writesAt int
 }
 
 // probeLeaseLooks bounds the tail's lease observations for one release
@@ -476,7 +479,7 @@ func (m *blockModel) setAside(c *c3Pair, src, tgt *genVol) bool {
 	rel := forced(op("v3_op_release", src.name, "target_volume", tgt.name), "probe")
 	rel.Negative = limReleaseLive
 	ops = append(ops, rel)
-	m.wins = append(m.wins, &pairWin{key: pairKey(src, tgt), dir: 1, ops: ops, probe: true})
+	m.wins = append(m.wins, &pairWin{key: pairKey(src, tgt), dir: 1, ops: ops, probe: true, writesAt: src.writes})
 	c.tries[1]++
 	c.open[1] = true
 	return true
@@ -533,6 +536,7 @@ func (m *blockModel) winNext() (GenOp, bool) {
 		}
 		switch state(w.ops[0]) {
 		case "go":
+			m.readBackFirst(w)
 			return w.ops[0], true
 		case "drop":
 			m.probeDropped(w)
@@ -544,6 +548,28 @@ func (m *blockModel) winNext() (GenOp, bool) {
 		}
 	}
 	return GenOp{}, false
+}
+
+// readBackFirst puts, before a window's stop or move, the reads of its
+// volume's dirty lbas when the volume was written after the window's
+// read-back was planned: a fault event between two steps (a master
+// outage's write on every serving volume) does not drop a window as it
+// drops the generator's queue, and a block written before the stop must be
+// read after its last write (C1), as a drawn stop's are (Before). Once per
+// write: a read-back that did not answer ok is not repeated.
+func (m *blockModel) readBackFirst(w *pairWin) {
+	o := w.ops[0]
+	if o.Action != "v3_op_stop" && o.Action != "v3_op_move" {
+		return
+	}
+	v := m.vols[o.Volume]
+	if v == nil || v.writes == w.writesAt {
+		return
+	}
+	w.writesAt = v.writes
+	if len(v.dirty) > 0 {
+		w.ops = append(m.readsOf(v, sortedLBAs(v.dirty), o.Forced), w.ops...)
+	}
 }
 
 // winLearnt pops a learnt window step; a window with no step left is done

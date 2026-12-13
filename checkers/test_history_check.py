@@ -5126,8 +5126,8 @@ class StoreFault(unittest.TestCase):
             vol, args = (step[2:] + (None, None))[:2]
             args = dict(self.ARGS.get(verb, {}), **(args or {}))
             n = len(recs)
-            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol or 'v1', 'args': args, 'mono_ns': n + 1})
-            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': vol or 'v1', 'mono_ns': n + 2, 'outcome': out, 'result': {}})
+            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': 'v1' if vol is None else vol, 'args': args, 'mono_ns': n + 1})
+            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': 'v1' if vol is None else vol, 'mono_ns': n + 2, 'outcome': out, 'result': {}})
         recs.append(end)
         for i, r in enumerate(recs):
             if r['kind'] == 'complete' and r['outcome'] == 'unknown':
@@ -5221,6 +5221,66 @@ class StoreFault(unittest.TestCase):
             v = self.case(steps)
             self.assertEqual(v['C6']['verdict'], 'FAIL', (name, v['C6']))
             self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), (name, v['C6']))
+
+    # Another writer's request on another volume (the session's checkpoint
+    # snapshot of sv, the steady load's write) inside the window: not a
+    # request after the store fault on its subject, and not a follow-up.
+    SESSION = ('snapshot', 'ok', 'sv', {'name': 'cp741', 'request': 'sv-cp741', 'attempt': 1})
+
+    def test_another_volumes_request_in_the_window_is_not_a_follow_up(self):
+        # The soak's cp741: the session's snapshot after the last follow-up
+        # (the detach still open: before the next step), and one between.
+        for name, steps in (('after the last', self.RIGHT + [self.SESSION]),
+                            ('between', self.RIGHT[:2] + [self.SESSION] + self.RIGHT[2:])):
+            v = self.case(steps)
+            self.assertFalse(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
+
+    def test_red_a_wrong_follow_up_beside_another_volumes_request_still_fails_c6(self):
+        for name, steps in (('a wrong action', [self.SESSION, ('delete', 'ok')] + self.RIGHT[1:]),
+                            ('a refused detach', self.RIGHT[:3] + [self.SESSION, ('stop', 'refused')]),
+                            ('a missing detach', self.RIGHT[:3] + [self.SESSION]),
+                            ('nothing on its volume', [self.SESSION])):
+            v = self.case(steps)
+            self.assertEqual(v['C6']['verdict'], 'FAIL', (name, v['C6']))
+            self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
+
+    RESTORE = [{'action': 'v3_op_restore', 'volume': 'v1', 'params': {'volume': 'v1', 'snapshot': 's0', 'target_volume': 'v1r'}}]
+
+    def test_a_restore_follow_up_is_matched_on_its_target(self):
+        # A follow-up that touches another volume (a restore into a new
+        # name, recorded on its target with the subject as its source)
+        # cannot fail for its name alone.
+        v = self.case([('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's0'})], self.RESTORE)
+        self.assertFalse(any('after the store fault' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_a_restore_from_the_wrong_snapshot_or_refused_still_fails(self):
+        for name, step in (('another snapshot', ('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's9'})),
+                           ('refused', ('restore', 'refused', 'v1r', {'source': 'v1', 'snapshot': 's0'}))):
+            v = self.case([step], self.RESTORE)
+            self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), (name, v['C6']))
+
+    def test_red_a_restore_into_the_wrong_target_fails(self):
+        v = self.case([('restore', 'ok', 'WRONG', {'source': 'v1', 'snapshot': 's0'})], self.RESTORE)
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertTrue(any('after the store fault' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_an_extra_request_on_the_named_target_is_judged(self):
+        # The restore's target is in the window's scope: an extra snapshot
+        # of it is a request the record does not name.
+        v = self.case([('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's0'}), ('snapshot', 'ok', 'v1r', {'name': 'x'})], self.RESTORE)
+        self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_a_release_into_the_subject_from_another_source_is_judged(self):
+        # A release recorded on another source with the subject as its target
+        # touches the subject: it is in scope, and not a named follow-up.
+        v = self.case(self.RIGHT[:2] + [('release', 'ok', 'v9', {'target': 'v1'})] + self.RIGHT[2:])
+        self.assertTrue(any('is not the follow-up it names next' in x and 'release v9' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_an_unattributed_request_before_the_named_restore_is_judged(self):
+        # A request with no volume and no endpoint cannot be told another
+        # writer's: it stays in the window and is not the named follow-up.
+        v = self.case([('restore', 'ok', '', {}), ('restore', 'ok', 'v1r', {'source': 'v1', 'snapshot': 's0'})], self.RESTORE)
+        self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), v['C6'])
 
     def test_red_nothing_after_a_store_pause_fails_c6(self):
         v = self.case([])

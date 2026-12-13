@@ -3105,20 +3105,37 @@ def _settle(recs, ops_, inv, comp):
 
 
 def _call_matches(x, call):
-    """Whether invocation x is the expected call (verb, volume, {arg: value})."""
+    """Whether invocation x is the expected call (verb, recorded volume,
+    {arg: value}): the volume it is recorded on (a restore's target) and
+    each named arg (a restore's source, a release's target) exactly."""
     verb, vol, args = call
     got = x.get('args') or {}
     return x['verb'] == verb and (x.get('volume') or '') == vol and all(k in got and str(got[k]) == v for k, v in args.items())
 
 
+ENDPOINT_ARGS = ('source', 'target')   # the other volume a restore or a release touches
+
+
+def _touched(x):
+    got = x.get('args') or {}
+    return ({x.get('volume')} | {got.get(k) for k in ENDPOINT_ARGS}) - {None, ''}   # empty: unattributed, kept in the window
+
+
 def after_store_fault(recs):
-    """C6's rule after a store fault: (failures, notes). The requests
-    between a store_pause record and the run's next step (gen_step,
-    gen_sweep or the end) must each answer ok, and there must be at least
-    one. Each follow-up the record names (action, volume, parameters) must
-    be one of them, in order: the product reader's followup_calls gives the
-    invocations it makes (verb, volume, record args); a later attempt of the
-    same call is that call again. An invocation that is no named follow-up,
+    """C6's rule after a store fault: (failures, notes). The requests that
+    touch the record's volumes (its subject, and every volume its resolved
+    follow-ups are recorded on or name as an endpoint: a restore's target and
+    source, a release's source and target; a request touches the volume it
+    is recorded on and its source or target arg) between a
+    store_pause record and the run's next step (gen_step, gen_sweep or the
+    end) must each answer ok, and there must be at least one; a request on
+    another volume there is another writer's (a session's checkpoint, a
+    steady load running beside the run), never a follow-up. A record that
+    names no volume takes every request. Each follow-up the record names
+    (action, volume, parameters) must be one of them, in order: the
+    product reader's followup_calls gives the invocations it makes (verb,
+    volume, record args); a later attempt of the same call is that call
+    again. An invocation that is no named follow-up,
     a named one that never ran, or a named one the reader cannot resolve
     FAILS. Only a reader with no followup_calls at all (an older reader)
     keeps the count rule, and says so in a note: "matched by count only"."""
@@ -3128,11 +3145,23 @@ def after_store_fault(recs):
         if r['kind'] != 'observe' or r.get('verb') != 'store_pause':
             continue
         ran = []
+        subject = r.get('volume')
+        subjects = {subject}
+        if hasattr(PRODUCT, 'followup_calls'):
+            for fu in (r.get('result') or {}).get('followups') or []:
+                subjects.add(fu.get('volume') or subject)
+                for c in PRODUCT.followup_calls(fu) or []:
+                    subjects.add(c[1])
+                    subjects.update(c[2].get(k) for k in ENDPOINT_ARGS)
+        subjects -= {None, ''}
         for x in recs[i + 1:]:
             if x['kind'] == 'observe' and x.get('verb') in ('gen_step', 'gen_sweep'):
                 break
             if x['kind'] != 'invoke' or x['verb'] in FAULT_VERBS or x['verb'] in RUNNER_VERBS:
                 continue
+            touched = _touched(x)
+            if subject and touched and not touched & subjects:
+                continue   # another writer's request on another volume (a session's checkpoint, a steady load): not on the fault's subject
             ran.append(x)
             c = comp.get(x['seq'])
             if c is None or c['outcome'] != 'ok':

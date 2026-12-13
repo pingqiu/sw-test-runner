@@ -106,7 +106,9 @@ import (
 // m1-gen/22: a move resets the volume's lapse as a stop does: a moved
 // volume's delete waits for its lease seen expired by the same rule, and Due
 // observes it.
-const GenVersion = "m1-gen/22"
+// m1-gen/23: a window's stop or move first reads back what its volume was
+// written after the window's read-back was planned (readBackFirst).
+const GenVersion = "m1-gen/23"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -130,7 +132,11 @@ const GenVersion = "m1-gen/22"
 // m2-gen/21: as m1-gen/20.
 // m2-gen/22: as m1-gen/21.
 // m2-gen/23: as m1-gen/22.
-const GenVersionFaults = "m2-gen/23"
+// m2-gen/24: as m1-gen/23 (a master outage's write between the release
+// probe's read-back and its stop is read back); and a healthy point is one
+// C6 counts (randomrun: no invocation open at its record), so a store
+// pause's unknown is placed before its follow-ups change the volume.
+const GenVersionFaults = "m2-gen/24"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -286,6 +292,9 @@ type genVol struct {
 	// last ok read. A stop or move would leave them unread for good (no
 	// attach after a stop): they are read back first (Before).
 	dirty map[int]bool
+	// writes counts the writes learnt on it (any outcome): a window's stop
+	// reads back what was written after its planned read-back (winNext).
+	writes int
 	// moved: moved since its last attach; its next attach (on the new host)
 	// is followed by a read of its whole content (due).
 	moved bool
@@ -984,6 +993,9 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	}
 	if o.Action == "v3_op_observe" && v != nil {
 		v.awaitObs = false
+	}
+	if o.Action == "v3_op_write" && o.Negative == "" && v != nil {
+		v.writes++
 	}
 	if o.Forced == "lease" && v != nil {
 		v.leaseObsAt = m.drawn

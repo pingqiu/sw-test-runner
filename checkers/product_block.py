@@ -1502,10 +1502,25 @@ def bind(checks):
 
 
 # The description's actions (product/actions.json): {action: (verb, each,
-# {record arg: the param its template names, or ITEM})}. An action with
-# "each" records one invocation per item of that param ({{item}}).
+# {record arg: the param its template names, or ITEM, or SUBJECT}, the param
+# naming the recorded volume or SUBJECT)}. An action with "each" records one
+# invocation per item of that param ({{item}}); {{volume.name}} is the
+# follow-up's subject (SUBJECT).
 _actions = {}
 ITEM = object()
+SUBJECT = object()
+
+
+def _template_source(t):
+    """The param a record template names, ITEM, SUBJECT, or None."""
+    if not isinstance(t, str):
+        return None
+    if t == '{{volume.name}}':
+        return SUBJECT
+    m = re.fullmatch(r'\{\{(\w+)\}\}', t)
+    if not m:
+        return None
+    return ITEM if m.group(1) == 'item' else m.group(1)
 
 
 def bind_product_dir(product_dir):
@@ -1536,36 +1551,49 @@ def bind_product_dir(product_dir):
         doc = json.load(fh)
     for a in doc.get('actions', []):
         args = {}
-        for k, v in ((a.get('record') or {}).get('args') or {}).items():
-            t = v.get('template') if isinstance(v, dict) else v
-            m = re.fullmatch(r'\{\{(\w+)\}\}', t) if isinstance(t, str) else None
-            if m:
-                args[k] = ITEM if m.group(1) == 'item' else m.group(1)
-        _actions[a['action']] = (a.get('verb'), a.get('each'), args)
+        rec = a.get('record') or {}
+        for k, v in (rec.get('args') or {}).items():
+            src = _template_source(v.get('template') if isinstance(v, dict) else v)
+            if src is not None:
+                args[k] = src
+        vol = rec.get('volume')
+        vol = _template_source(vol.get('template') if isinstance(vol, dict) else vol) if vol is not None else SUBJECT
+        _actions[a['action']] = (a.get('verb'), a.get('each'), args, SUBJECT if vol in (None, ITEM) else vol)
 
 
 def followup_calls(fu):
     """The invocations a store pause's follow-up {action, volume, params}
     makes, as the description records them: one per item of its "each"
-    param (a read or a write: one per lba), else one; each (verb, volume,
-    {record arg: the value the follow-up's param gives it}). None when the
+    param (a read or a write: one per lba), else one; each (verb, the
+    volume the invocation is recorded on (a restore: its target), {record
+    arg: the value the follow-up's param, or its subject, gives it}). None
+    when the
     action is not in the description (or no description was read): the
     follow-up cannot be resolved, and the checker FAILS that evidence."""
     a = _actions.get(fu.get('action'))
     if a is None or not a[0]:
         return None
-    verb, each, args = a
+    verb, each, args, volsrc = a
     params = fu.get('params') or {}
+    subject = fu.get('volume') or ''
     items = str(params.get(each, '')).split() if each else [None]
+    if volsrc is SUBJECT:
+        vol = subject
+    elif volsrc in params:
+        vol = str(params[volsrc])
+    else:
+        return None   # the recorded volume is a param the follow-up does not give: unresolved
     out = []
     for item in items:
         want = {}
         for k, src in args.items():
             if src is ITEM:
                 want[k] = item
+            elif src is SUBJECT:
+                want[k] = subject
             elif src in params:
                 want[k] = str(params[src])
-        out.append((verb, fu.get('volume') or '', want))
+        out.append((verb, vol, want))
     return out
 
 
