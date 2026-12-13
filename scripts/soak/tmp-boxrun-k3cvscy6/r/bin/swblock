@@ -1,3 +1,0 @@
-#!/bin/bash
-env > "$(dirname "$0")/../env.out"
-exit 0
