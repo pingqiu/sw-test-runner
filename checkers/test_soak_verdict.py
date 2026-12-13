@@ -1741,11 +1741,12 @@ class V2Composed(unittest.TestCase):
         self.steady(r)
         v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
         hours = v2['load_volume_hours']
-        # From the load's first call (its create, 20 s before the window) to
-        # the history's end: two whole hours and a last partial one, under
-        # LOAD_HOUR_MIN_S, reported and never flagged.
-        self.assertEqual([h['hour'] for h in hours], [0, 1, 2], hours)
-        self.assertLess(hours[2]['nominal'], 600, hours)
+        # The load's measured window: from its first write (1 s; the create
+        # 20 s before the window is setup, not the load) to its last answer,
+        # about two hours, so two hours each at its nominal rate, none shed.
+        self.assertEqual([h['hour'] for h in hours], [0, 1], hours)
+        self.assertEqual(hours[0]['started'], 3600, hours)
+        self.assertEqual([h['shed'] for h in hours], [0, 0], hours)
         self.assertEqual(v2['load_volume_slow_hours'], [], hours)
         self.assertLessEqual(max(h['longest_wait_s'] for h in hours), 0.1, hours)
 
@@ -1769,6 +1770,29 @@ class V2Composed(unittest.TestCase):
         self.assertNotIn('load_volume_slow_hours', v2)
         self.assertNotIn('shed', v2['load_volume_hours'][1])
         self.assertAlmostEqual(v2['load_volume_hours'][1]['longest_wait_s'], 9.8, places=2)
+
+    def test_red_setup_readback_and_a_tail_after_the_load_are_not_shed(self):
+        # The load writes one a second for its first hour only; before it the
+        # volume's setup (create, attach), after it the final readback, and the
+        # history goes on for another hour (the generator, the teardown). None
+        # of that is the load's: nominal and shed count only the load's own
+        # writes and cuts, over the load's measured window (its first invoke
+        # to its last answer), so the hour after it is no shed hour.
+        r = self.run_()
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        r.op('attach', 'ld', {}, 'ok', {}, -10, opname='HolderInterface.Attach', row=None, generated=False)
+        for k in range(3600):
+            r.op('write', 'ld', {'lba': 1}, 'ok', {}, 100 + k, row=None, generated=False, dt=0.01)
+        r.op('cut', 'ld', {}, 'ok', {}, 3690.5, opname='HolderInterface.Cut', row=None, generated=False, dt=0.4)
+        r.op('read', 'ld', {'lbas': [1]}, 'ok', {}, 3720, opname='HolderInterface.Read', row=None, generated=False)
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        hours = v2['load_volume_hours']
+        self.assertEqual([h['hour'] for h in hours], [0], hours)
+        self.assertEqual(hours[0]['started'], 3601, hours)        # the writes and the cut, not the setup or the read
+        self.assertEqual(hours[0]['shed'], 0, hours)
+        self.assertEqual(v2['load_volume_slow_hours'], [], hours)
+        w = v2['load_volume_window']
+        self.assertAlmostEqual(w['end_s'] - w['start_s'], 3599.01, places=2)
 
     def test_cli_load_rate(self):
         r = self.run_()

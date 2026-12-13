@@ -3018,6 +3018,12 @@ UPGRADE_COMMIT_VERBS = ('cut', 'snapshot')
 # field that carries it (0 for the v1.0 record, 1 for v1.1).
 UPGRADE_RECORD = 'HEAD'
 UPGRADE_VERSION_FIELD = 'head_version'
+# The verbs that write HEAD besides a holder start and a commit: a move
+# (its answer: a new epoch and head_gen). An ok call of one wrote HEAD when
+# its answer has no head_gen, or shows it above the gen seen before it; a
+# gen another verb returns is no evidence of a write.
+RECORD_GEN_FIELD = 'head_gen'
+RECORD_WRITER_VERBS = ('move',)
 # The v1.0.x reader's refusal of a HEAD with a version field (product
 # v1.0.2, 2a91bfe: core/frontend/chunkstore/layout/layout.go:40
 # ErrMalformed "layout: malformed", head.go:325 ErrHeadNewerVersion, :349

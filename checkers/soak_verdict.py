@@ -1137,23 +1137,37 @@ LOAD_FLOOR = 0.9          # an hour of the load below 90% of its nominal operati
 LOAD_HOUR_MIN_S = 600     # a last partial hour shorter than this is reported, never flagged
 
 
+LOAD_VERBS = ('write', 'cut')   # the load's own operations (v3_capacity_load); setup and the final read are not
+
+
 def load_hours(out, rd, mine, load_rate):
     """The load volume hour by hour, reported and never deciding V2: one at
     a time, a slow answer holds the next operation, so a slow hour sheds
-    operations instead of overlapping them; each hour (from the load's first
-    invoke) carries its started operations and its longest single wait
-    (invoke to answer; a call never answered waits to the history's end),
-    and with the load's nominal rate (operations a second) its nominal
-    count, its shed (nominal less started) and, below LOAD_FLOOR of nominal,
-    its index in load_volume_slow_hours."""
+    operations instead of overlapping them. Only the load's own operations
+    count (LOAD_VERBS: its writes and cuts; the volume's setup calls and the
+    final read are not the load's), over the load's measured window
+    (load_volume_window): from its first invoke to its last answer, or to
+    the history's end while one of them is never answered. Each hour (from
+    the window's start) carries its started operations and its longest
+    single wait (invoke to answer; a call never answered waits to the
+    history's end), and with the load's nominal rate (operations a second)
+    its nominal count over the part of the hour inside the window, its shed
+    (nominal less started) and, below LOAD_FLOOR of nominal, its index in
+    load_volume_slow_hours. A load that stopped early (an unknown answer:
+    load_summary stopped) ends its window there: the time after it is not
+    counted as shed."""
     S_ = 1e9
-    done = {of: t for t, of, _, _, _ in rd.v2_completions if of in mine and t is not None}
-    starts = sorted((x[0], seq) for seq, x in mine.items() if x[0] is not None)
+    ops = {seq: x for seq, x in mine.items() if x[1] in LOAD_VERBS}
+    done = {of: t for t, of, _, _, _ in rd.v2_completions if of in ops and t is not None}
+    starts = sorted((x[0], seq) for seq, x in ops.items() if x[0] is not None)
     if not starts or rd.last_ns is None:
         out['load_volume_hours'] = []
         return
     t0 = starts[0][0]
-    n = int((rd.last_ns - t0) // (3600 * S_)) + 1
+    t1 = rd.last_ns if any(seq not in done for _, seq in starts) else max(max(done.values()), starts[-1][0])
+    rel = lambda t: None if rd.first_ns is None else round((t - rd.first_ns) / S_, 3)
+    out['load_volume_window'] = {'start_s': rel(t0), 'end_s': rel(t1), 'operations': len(starts)}
+    n = int((t1 - t0) // (3600 * S_)) + 1
     hours = [{'hour': k, 'started': 0, 'longest_wait_s': 0.0} for k in range(n)]
     for t, seq in starts:
         h = hours[min(n - 1, int((t - t0) // (3600 * S_)))]
@@ -1165,7 +1179,7 @@ def load_hours(out, rd, mine, load_rate):
     if load_rate:
         slow = []
         for h in hours:
-            span = min(3600.0, (rd.last_ns - t0) / S_ - 3600.0 * h['hour'])
+            span = min(3600.0, (t1 - t0) / S_ - 3600.0 * h['hour'])
             h['nominal'] = int(round(float(load_rate) * span))
             h['shed'] = max(0, h['nominal'] - h['started'])
             if span >= LOAD_HOUR_MIN_S and h['started'] < LOAD_FLOOR * h['nominal']:
