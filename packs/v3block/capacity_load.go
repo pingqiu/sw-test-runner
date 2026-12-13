@@ -69,7 +69,30 @@ package v3block
 // ("settled" when every operation it started answered something other than
 // unknown and no runner error came): the final readback runs on settled
 // only. With max_inflight above 1 an operation already in flight still
-// runs to its answer; one at a time (the soak's) none is. Without
+// runs to its answer; one at a time (the soak's) none is.
+//
+// The declared fault windows (with settled_as; load_window.go): a window is
+// learned from the history's typed fault_apply / fault_restore records of a
+// declared fault_key (loadWindowPrefixes: the store pause), open from the
+// apply's ok completion to the restore's. While one is open the load starts
+// nothing: each open-loop slot is a typed load_shed record (reason
+// fault_window), never counted in shed. An unknown answer of an operation
+// that overlaps a window (invoked before its restore completed, answered
+// after it opened) does not stop the load: the load holds (its slots shed
+// the same way) until no window is open, then resolves the operation by a
+// typed action: a write by v3_op_read of its lba (placed: new, its own
+// pattern; old, the lba's last known one, a fresh lba's zeros; anything
+// else neither), a cut by v3_op_observe of its volume (files skipped; the
+// HEAD read: observed). It records load_resolve (of: the operation's
+// invoke seq, fault_key, window: the apply's seq, restore: the restore's
+// completion seq, by: the read's invoke or the observation's seq, placed,
+// resolved, why when not). Resolved, the load resumes (one at a time, the
+// next operation starts only after the resolution); not resolved (neither,
+// a read not ok, the HEAD not read, a window still open at the window's
+// end), it stops as above, stopped naming the resolution. load_summary
+// adds shed_fault_window, unknowns_resolved and windows_waited (null
+// without settled_as). An unknown answer outside any window stops the load
+// as above. The checkers judge the resolution's records as any other. Without
 // settled_as an unknown answer stops nothing: the capacity storm's loads
 // overlap by design (max_inflight 8, the overload judge), and its until
 // full holds on past a cut's remote_full, an unknown answer.
@@ -85,6 +108,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -231,8 +255,19 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &capLoad{actx: actx, node: act.Node, write: write, cut: cut, cfg: cfg, prefix: prefix, cancel: cancel, ok: map[string]int{}}
+	c := &capLoad{actx: actx, node: act.Node, write: write, cut: cut, cfg: cfg, prefix: prefix, cancel: cancel, ok: map[string]int{}, wctx: wctx}
 	c.fail = make(chan struct{})
+	if cfg.settledAs != "" {
+		c.read, c.observe = churnHandler("v3_op_read"), churnHandler("v3_op_observe")
+		if c.read == nil || c.observe == nil {
+			return nil, errors.New("v3_capacity_load: no handler for v3_op_read or v3_op_observe (an unknown answer's resolution)")
+		}
+		if c.view, err = newLoadWindowView(actx.History.Path(), cfg.vols, actx.History.NextSeq()); err != nil {
+			return nil, fmt.Errorf("v3_capacity_load: %w", err)
+		}
+		c.waited = map[uint64]bool{}
+		c.hold = c.holdFor
+	}
 	for _, v := range cfg.vols {
 		cv := &capVol{name: v}
 		if cfg.cutFirst {
@@ -255,6 +290,7 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	} else {
 		close(watched)
 	}
+	c.end = start.Add(window)
 	c.run(wctx, cfg.churnConfig, window, c.next)
 	cancel()
 	<-watched
@@ -263,7 +299,7 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	ops, lerr := log.ops()
 	sc := cfg.churnConfig
 	c.mu.Lock()
-	stopped := c.stopped
+	stopped, resolved, waited := c.stopped, c.resolved, len(c.waited)
 	c.mu.Unlock()
 	if cfg.until || cfg.minOK > 0 || stopped != nil {
 		sc.duration = elapsed
@@ -274,6 +310,10 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	res["cut_timeout_seconds"], res["min_ok"], res["until"], res["stopped"] = nil, nil, nil, nil
 	if stopped != nil {
 		res["stopped"] = stopped
+	}
+	res["shed_fault_window"], res["unknowns_resolved"], res["windows_waited"] = nil, nil, nil
+	if c.view != nil {
+		res["shed_fault_window"], res["unknowns_resolved"], res["windows_waited"] = c.fwShed.Load(), resolved, waited
 	}
 	res["hold_seconds"], res["fill_max_seconds"], res["full"], res["fill_seconds"] = nil, nil, nil, nil
 	if cfg.cutTimeout > 0 {
@@ -376,6 +416,18 @@ type capLoad struct {
 	n       int
 	ok      map[string]int // action -> ok answers
 	stopped map[string]any // the first unknown answer, which stopped new starts (nil: none)
+
+	// With settled_as: the declared fault windows (load_window.go) and the
+	// resolution of an unknown answer after one.
+	wctx      context.Context // the window: a resolution waits no longer
+	end       time.Time       // the window's planned end: nor past it
+	view      *loadWindowView
+	read      tr.ActionHandlerFunc
+	observe   tr.ActionHandlerFunc
+	resolving *loadWindow     // the window an unknown answer is being resolved after (nil: none)
+	waited    map[uint64]bool // apply seqs of the windows the load held for
+	resolved  int             // unknown answers resolved
+	fwShed    atomic.Int64    // open-loop slots shed for a fault window
 }
 
 type capVol struct {
@@ -423,7 +475,18 @@ func (c *capLoad) do(ctx context.Context, v *capVol, action string, params map[s
 	if action == "v3_op_cut" {
 		h = c.cut
 	}
+	var from uint64
+	if c.view != nil {
+		from = c.actx.History.NextSeq()
+	}
 	out, err := h(ctx, &local, tr.Action{Action: action, Node: c.node, Params: params})
+	var resolution map[string]any
+	if err == nil && out["value"] == tr.OutcomeUnknown && c.view != nil {
+		var rerr error
+		if resolution, rerr = c.resolveUnknown(ctx, v, action, params, from, c.actx.History.NextSeq()); rerr != nil {
+			err = rerr
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if action == "v3_op_cut" {
@@ -433,11 +496,16 @@ func (c *capLoad) do(ctx context.Context, v *capVol, action string, params map[s
 		c.runnerError(fmt.Sprintf("%s %s: %v", action, v.name, err))
 		return
 	}
-	if out["value"] == tr.OutcomeUnknown && c.cfg.settledAs != "" && c.stopped == nil {
+	if out["value"] == tr.OutcomeUnknown && c.cfg.settledAs != "" && resolution != nil && resolution["resolved"] == true {
+		c.resolved++
+	} else if out["value"] == tr.OutcomeUnknown && c.cfg.settledAs != "" && c.stopped == nil {
 		// Not settled: no new start until the window's end (the header).
 		c.stopped = map[string]any{"by": tr.OutcomeUnknown, "action": action, "volume": v.name}
 		if r := params["round"]; r != "" {
 			c.stopped["round"] = r
+		}
+		if resolution != nil {
+			c.stopped["resolution"] = resolution
 		}
 		c.cancel()
 	}

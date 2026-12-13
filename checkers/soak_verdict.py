@@ -553,6 +553,7 @@ class Reading:
         self.header = {}              # the run_header fields (the later record wins)
         self.guard_seen = False       # a chunk usage observation recorded chunk.metadata_guard
         self.ck = []                  # (mono_ns, verb, result) of the session's records CK reads (CK_VERBS)
+        self.load_sheds = []          # (mono_ns, volume, reason) of each load_shed record
 
     def _stop(self, t, r):
         if isinstance(t, int) and (self.store_stop is None or t < self.store_stop[0]):
@@ -607,11 +608,13 @@ class Reading:
             # Operations alone never cover a gap in what was observed.
             readable = not (verb == SAMPLE_VERB and (res.get('kind') in NOT_AN_OBSERVATION_KINDS
                                                        or res.get('state') == UNREAD_STATE))
-            if kind == 'observe' and r.get('client') != GEN_CLIENT and readable:
+            if kind == 'observe' and r.get('client') != GEN_CLIENT and readable and verb not in LOAD_BOOK_VERBS:
                 self.seconds.add(sec)
         if kind == 'end':
             self.ended = True
         if kind == 'observe':
+            if verb == LOAD_SHED_VERB:
+                self.load_sheds.append((t if isinstance(t, int) else None, volume, res.get('reason')))
             if verb in START_VERBS and sec is not None and (self.start is None or sec < self.start):
                 self.start = sec
             if verb == CGROUP_END_VERB:
@@ -1138,9 +1141,13 @@ LOAD_HOUR_MIN_S = 600     # a last partial hour shorter than this is reported, n
 
 
 LOAD_VERBS = ('write', 'cut')   # the load's own operations (v3_capacity_load); setup and the final read are not
+LOAD_SHED_VERB = 'load_shed'    # a slot the load shed and why (v3_capacity_load, packs/v3block/load_window.go)
+LOAD_RESOLVE_VERB = 'load_resolve'   # the load's resolution of an unknown answer after a fault window
+LOAD_SHED_FAULT_WINDOW = 'fault_window'   # the reason of a slot shed while a declared fault window held the load
+LOAD_BOOK_VERBS = (LOAD_SHED_VERB, LOAD_RESOLVE_VERB)   # the load's own bookkeeping: never an observation of the system
 
 
-def load_hours(out, rd, mine, load_rate):
+def load_hours(out, rd, mine, load_rate, load_volume=None):
     """The load volume hour by hour, reported and never deciding V2: one at
     a time, a slow answer holds the next operation, so a slow hour sheds
     operations instead of overlapping them. Only the load's own operations
@@ -1155,7 +1162,11 @@ def load_hours(out, rd, mine, load_rate):
     (nominal less started) and, below LOAD_FLOOR of nominal, its index in
     load_volume_slow_hours. A load that stopped early (an unknown answer:
     load_summary stopped) ends its window there: the time after it is not
-    counted as shed."""
+    counted as shed. A slot the load shed while a declared fault window
+    held it (a typed load_shed record of the load volume, reason
+    fault_window) is the window's, not the load's: each hour carries them
+    as shed_fault_window, apart from its shed (nominal less started less
+    shed_fault_window), and the floor applies to the nominal less them."""
     S_ = 1e9
     ops = {seq: x for seq, x in mine.items() if x[1] in LOAD_VERBS}
     done = {of: t for t, of, _, _, _ in rd.v2_completions if of in ops and t is not None}
@@ -1168,7 +1179,13 @@ def load_hours(out, rd, mine, load_rate):
     rel = lambda t: None if rd.first_ns is None else round((t - rd.first_ns) / S_, 3)
     out['load_volume_window'] = {'start_s': rel(t0), 'end_s': rel(t1), 'operations': len(starts)}
     n = int((t1 - t0) // (3600 * S_)) + 1
-    hours = [{'hour': k, 'started': 0, 'longest_wait_s': 0.0} for k in range(n)]
+    hours = [{'hour': k, 'started': 0, 'longest_wait_s': 0.0, 'shed_fault_window': 0} for k in range(n)]
+    fw = 0
+    for t, vol, reason in rd.load_sheds:
+        if vol == load_volume and reason == LOAD_SHED_FAULT_WINDOW and t is not None and t0 <= t <= t1:
+            hours[min(n - 1, int((t - t0) // (3600 * S_)))]['shed_fault_window'] += 1
+            fw += 1
+    out['load_volume_shed_fault_window'] = fw
     for t, seq in starts:
         h = hours[min(n - 1, int((t - t0) // (3600 * S_)))]
         h['started'] += 1
@@ -1181,8 +1198,8 @@ def load_hours(out, rd, mine, load_rate):
         for h in hours:
             span = min(3600.0, (t1 - t0) / S_ - 3600.0 * h['hour'])
             h['nominal'] = int(round(float(load_rate) * span))
-            h['shed'] = max(0, h['nominal'] - h['started'])
-            if span >= LOAD_HOUR_MIN_S and h['started'] < LOAD_FLOOR * h['nominal']:
+            h['shed'] = max(0, h['nominal'] - h['started'] - h['shed_fault_window'])
+            if span >= LOAD_HOUR_MIN_S and h['started'] < LOAD_FLOOR * (h['nominal'] - h['shed_fault_window']):
                 slow.append(h['hour'])
         out['load_volume_slow_hours'] = slow
         out['load_volume_floor'] = LOAD_FLOOR
@@ -1421,7 +1438,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, l
         rel = lambda t: None if t is None or rd.first_ns is None else round((t - rd.first_ns) / float(S), 3)
         out['load_volume_ran'] = {'ok_cuts': len(cut_ts), 'last_ok_cut_s': rel(max(cut_ts) if cut_ts else None),
                                   'history_end_s': rel(rd.last_ns)}
-        load_hours(out, rd, mine, load_rate)
+        load_hours(out, rd, mine, load_rate, load_volume)
         if odd:
             out['row_unknowns'].append('the load volume %s: %d answer(s) other than ok or a declared environmental code, UNKNOWN '
                                        '(the first: %s)' % (load_volume, len(odd), '; '.join(odd[:MAX_NAMED])))

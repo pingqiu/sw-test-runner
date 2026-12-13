@@ -332,6 +332,11 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 // runner errors (the first one stops new starts).
 type loadRun struct {
 	shed atomic.Int64
+	// hold, when set, is asked before each start: true holds it (a declared
+	// fault window open, or an unknown answer being resolved after one).
+	// slot true is an open-loop slot: hold books it as its own shed (never
+	// in shed). nil: nothing holds.
+	hold func(slot bool) bool
 
 	errMu  sync.Mutex
 	errs   []string
@@ -377,6 +382,16 @@ func (l *loadRun) run(ctx context.Context, cfg churnConfig, window time.Duration
 			go func() {
 				defer wg.Done()
 				for time.Now().Before(end) && ctx.Err() == nil && !l.failed() {
+					if l.hold != nil && l.hold(false) {
+						t := time.NewTimer(capacityPoll)
+						select {
+						case <-t.C:
+						case <-ctx.Done():
+						case <-l.fail:
+						}
+						t.Stop()
+						continue
+					}
 					next()(octx)
 				}
 			}()
@@ -427,6 +442,9 @@ func (l *loadRun) openLoop(ctx, octx context.Context, cfg churnConfig, window ti
 			// within one tick's slots.
 			if ctx.Err() != nil || l.failed() {
 				return
+			}
+			if l.hold != nil && l.hold(true) {
+				continue
 			}
 			if openLoopAdmitHook != nil {
 				openLoopAdmitHook(&inflight)

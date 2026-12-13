@@ -152,7 +152,7 @@ func fwRun(t *testing.T, f *fwFake, over map[string]string) (*tr.ActionContext, 
 	old := churnHandler
 	churnHandler = f.handler
 	t.Cleanup(func() { churnHandler = old })
-	params := map[string]string{"volumes": "v1", "lbas": "0", "cut_every": "100000", "duration": "1500ms", "rate": "20",
+	params := map[string]string{"volumes": "v1", "lbas": "0", "cut_every": "100000", "duration": "4s", "rate": "20",
 		"max_inflight": "1", "settled_as": "ld_settled"}
 	for k, v := range over {
 		params[k] = v
@@ -270,7 +270,7 @@ func TestCapacityLoadUnknownInAStorePauseIsResolvedAfterItThenResumes(t *testing
 				t.Errorf("no slot shed with reason fault_window while the window was open")
 			}
 			if m.resolve < m.restored {
-				t.Errorf("the resolution (seq %d) comes before the restore's completion (seq %d)", m.rs[m.resolve].Seq, m.rs[m.restored].Seq)
+				t.Fatalf("the resolution (seq %d, %v) comes before the restore's completion (seq %d)", m.rs[m.resolve].Seq, m.rs[m.resolve].Result, m.rs[m.restored].Seq)
 			}
 			z := m.rs[m.resolve].Result
 			if z["resolved"] != true || z["placed"] != tc.placed || z["of"] != float64(m.rs[m.unknownInv].Seq) || z["fault_key"] != fwFaultKey {

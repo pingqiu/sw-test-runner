@@ -1,0 +1,495 @@
+package v3block
+
+// The declared fault windows the soak's load waits out (v3_capacity_load
+// with settled_as): a window is a fault the history records as a typed
+// fault_apply with args.fault_key under one of loadWindowPrefixes, from
+// the apply's ok completion to the ok completion of a fault_restore of the
+// same key. The load learns of a window only from those records (read
+// from the history's first record as it grows), never from another source.
+//
+// The view also keeps what the load needs to resolve an unknown answer of
+// its own after a window: each load volume's write invokes (lba, sha256,
+// round), the last known pattern of each of its lbas (an ok write's, or a
+// read-back a load_resolve placed), and the reads and observations of its
+// volumes recorded since a mark (the resolution's typed observation).
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// loadWindowPrefixes are the fault_key prefixes of the windows the load
+// waits out: the store pause (actions.json v3_op_fault_apply_store, its
+// record's fault_key store_pause:<store>). The one place they are listed:
+// the checks.json row naming the declared unknown windows can replace it.
+var loadWindowPrefixes = []string{"store_pause:"}
+
+func loadWindowKey(args map[string]any) (string, bool) {
+	k, _ := args["fault_key"].(string)
+	for _, p := range loadWindowPrefixes {
+		if strings.HasPrefix(k, p) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+// loadZeroSHA is the pattern of an lba no write placed: a fresh volume reads
+// zeros (4096-byte blocks, the write's input size).
+var loadZeroSHA = func() string {
+	s := sha256.Sum256(make([]byte, 4096))
+	return hex.EncodeToString(s[:])
+}()
+
+// loadWindow is one declared window as the history shows it.
+type loadWindow struct {
+	key      string
+	applySeq uint64          // the fault_apply's invoke
+	openSeq  uint64          // its ok completion: the window opens
+	closeSeq uint64          // the restore's ok completion: it closes (0: open)
+	restores map[uint64]bool // restore invokes of the key not completed yet
+}
+
+// loadOp is a load volume's write or cut invoke.
+type loadOp struct {
+	seq                      uint64
+	verb, volume, round, sha string
+	lba                      int // a write's (-1: a cut)
+}
+
+type loadRead struct {
+	volume, sha, outcome string
+	lba                  int
+	done                 bool
+}
+
+// loadWindowView reads the windows and the load volumes' writes, reads and
+// observations from the history as it grows.
+type loadWindowView struct {
+	mu      sync.Mutex
+	tail    historyTail
+	vols    map[string]bool
+	pending map[uint64]string // fault_apply invokes of a window key not completed yet
+	windows []*loadWindow
+
+	ops     map[uint64]loadOp // load volume write and cut invokes not completed yet
+	unknown map[uint64]loadOp // those answered unknown, by invoke seq
+	content map[string]string // volume/lba -> the last known pattern
+	mark    uint64            // reads and observations from this seq on are kept
+	reads   map[uint64]*loadRead
+	obs     map[uint64]tr.HistoryRecord
+}
+
+// newLoadWindowView reads the history from its FIRST record: a window
+// opened before the load started still holds it. Reads and observations
+// are kept from seq mark on.
+func newLoadWindowView(path string, vols []string, mark uint64) (*loadWindowView, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	v := &loadWindowView{tail: historyTail{path: path}, vols: map[string]bool{}, pending: map[uint64]string{},
+		ops: map[uint64]loadOp{}, unknown: map[uint64]loadOp{}, content: map[string]string{},
+		mark: mark, reads: map[uint64]*loadRead{}, obs: map[uint64]tr.HistoryRecord{}}
+	for _, x := range vols {
+		v.vols[x] = true
+	}
+	return v, nil
+}
+
+func lbaOf(x any) (int, bool) {
+	f, ok := x.(float64)
+	if !ok || f < 0 || f != float64(int(f)) {
+		return 0, false
+	}
+	return int(f), true
+}
+
+func contentKey(vol string, lba int) string { return vol + "/" + strconv.Itoa(lba) }
+
+// readLocked takes in every record appended since the last read.
+func (v *loadWindowView) readLocked() error {
+	lines, err := v.tail.lines()
+	if err != nil {
+		return err
+	}
+	for _, l := range lines {
+		var r tr.HistoryRecord
+		if json.Unmarshal(l, &r) != nil {
+			continue
+		}
+		switch r.Kind {
+		case tr.HistoryInvoke:
+			switch {
+			case r.Verb == "fault_apply":
+				if k, ok := loadWindowKey(r.Args); ok {
+					v.pending[r.Seq] = k
+				}
+			case r.Verb == "fault_restore":
+				if k, ok := loadWindowKey(r.Args); ok {
+					for i := len(v.windows) - 1; i >= 0; i-- {
+						if w := v.windows[i]; w.key == k && w.closeSeq == 0 {
+							w.restores[r.Seq] = true
+							break
+						}
+					}
+				}
+			case r.Verb == "write" && v.vols[r.Volume]:
+				lba, ok := lbaOf(r.Args["lba"])
+				if !ok {
+					continue
+				}
+				sha, _ := r.Args["sha256"].(string)
+				round, _ := r.Args["round"].(string)
+				v.ops[r.Seq] = loadOp{seq: r.Seq, verb: r.Verb, volume: r.Volume, round: round, sha: sha, lba: lba}
+			case r.Verb == "cut" && v.vols[r.Volume]:
+				v.ops[r.Seq] = loadOp{seq: r.Seq, verb: r.Verb, volume: r.Volume, lba: -1}
+			case r.Verb == "read" && v.vols[r.Volume] && r.Seq >= v.mark:
+				if lba, ok := lbaOf(r.Args["lba"]); ok {
+					v.reads[r.Seq] = &loadRead{volume: r.Volume, lba: lba}
+				}
+			}
+		case tr.HistoryComplete:
+			if k, ok := v.pending[r.Of]; ok {
+				delete(v.pending, r.Of)
+				if r.Outcome == tr.OutcomeOK {
+					v.windows = append(v.windows, &loadWindow{key: k, applySeq: r.Of, openSeq: r.Seq, restores: map[uint64]bool{}})
+				}
+				continue
+			}
+			for _, w := range v.windows {
+				if w.restores[r.Of] {
+					delete(w.restores, r.Of)
+					if r.Outcome == tr.OutcomeOK && w.closeSeq == 0 {
+						w.closeSeq = r.Seq
+					}
+				}
+			}
+			if o, ok := v.ops[r.Of]; ok {
+				delete(v.ops, r.Of)
+				switch {
+				case r.Outcome == tr.OutcomeOK && o.verb == "write":
+					v.content[contentKey(o.volume, o.lba)] = o.sha
+				case r.Outcome == tr.OutcomeUnknown:
+					v.unknown[o.seq] = o
+				}
+			}
+			if rd, ok := v.reads[r.Of]; ok {
+				rd.done, rd.outcome = true, r.Outcome
+				rd.sha, _ = r.Result["sha256"].(string)
+			}
+		case tr.HistoryObserve:
+			switch {
+			case r.Verb == "observe" && v.vols[r.Volume] && r.Seq >= v.mark:
+				v.obs[r.Seq] = r
+			case r.Verb == loadResolveVerb && v.vols[r.Volume]:
+				// A read-back that placed a write: the lba's pattern now.
+				if p := r.Result["placed"]; p == "old" || p == "new" {
+					lba, ok := lbaOf(r.Result["lba"])
+					sha, _ := r.Result["read_sha256"].(string)
+					if ok && sha != "" {
+						v.content[contentKey(r.Volume, lba)] = sha
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// open is the first window open now (nil: none).
+func (v *loadWindowView) open() (*loadWindow, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.readLocked(); err != nil {
+		return nil, err
+	}
+	for _, w := range v.windows {
+		if w.closeSeq == 0 {
+			c := *w
+			return &c, nil
+		}
+	}
+	return nil, nil
+}
+
+// covering is a window that overlaps an operation recorded between seqs
+// from and to (to: the history's next seq after its answer): opened before
+// to and not closed before from. nil when none.
+func (v *loadWindowView) covering(from, to uint64) (*loadWindow, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.readLocked(); err != nil {
+		return nil, err
+	}
+	for _, w := range v.windows {
+		if w.openSeq < to && (w.closeSeq == 0 || w.closeSeq > from) {
+			c := *w
+			return &c, nil
+		}
+	}
+	return nil, nil
+}
+
+// setMark keeps the reads and observations of the load volumes from seq on.
+func (v *loadWindowView) setMark(seq uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.mark = seq
+	v.reads, v.obs = map[uint64]*loadRead{}, map[uint64]tr.HistoryRecord{}
+}
+
+// unknownOp is vol's write or cut (verb) invoked from seq from on, before
+// to, that answered unknown, and for a write the last known pattern of its
+// lba before it (a fresh lba's zeros).
+func (v *loadWindowView) unknownOp(verb, vol string, from, to uint64) (loadOp, string, bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.readLocked(); err != nil {
+		return loadOp{}, "", false, err
+	}
+	for s, o := range v.unknown {
+		if s >= from && s < to && o.verb == verb && o.volume == vol {
+			delete(v.unknown, s)
+			old := ""
+			if o.verb == "write" {
+				var seen bool
+				if old, seen = v.content[contentKey(o.volume, o.lba)]; !seen {
+					old = loadZeroSHA
+				}
+			}
+			return o, old, true, nil
+		}
+	}
+	return loadOp{}, "", false, nil
+}
+
+// readBack is the read of vol's lba recorded from the mark, its invoke seq.
+func (v *loadWindowView) readBack(vol string, lba int) (uint64, *loadRead, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.readLocked(); err != nil {
+		return 0, nil, err
+	}
+	var best uint64
+	var out *loadRead
+	for s, r := range v.reads {
+		if r.volume == vol && r.lba == lba && s >= best {
+			best, out = s, r
+		}
+	}
+	if out == nil {
+		return 0, nil, nil
+	}
+	c := *out
+	return best, &c, nil
+}
+
+// observation is the observe record of vol recorded from the mark.
+func (v *loadWindowView) observation(vol string) (*tr.HistoryRecord, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.readLocked(); err != nil {
+		return nil, err
+	}
+	var out *tr.HistoryRecord
+	for s, r := range v.obs {
+		if r.Volume == vol && (out == nil || s > out.Seq) {
+			c := r
+			out = &c
+		}
+	}
+	return out, nil
+}
+
+// The load's typed records of a fault window (observe records, client
+// runner): a slot shed while a window holds the load, and the resolution
+// of an unknown answer after one.
+const (
+	loadShedVerb    = "load_shed"
+	loadResolveVerb = "load_resolve"
+	// loadShedFaultWindow is the reason of a slot shed for a fault window
+	// (V2 counts it apart from the load's overload shed).
+	loadShedFaultWindow = "fault_window"
+)
+
+// holdFor is the load's hold (loadRun.hold): a window open, or an unknown
+// answer being resolved after one, holds every start; an open-loop slot is
+// then a typed load_shed, reason fault_window.
+func (c *capLoad) holdFor(slot bool) bool {
+	c.mu.Lock()
+	w := c.resolving
+	c.mu.Unlock()
+	if w == nil {
+		open, err := c.view.open()
+		if err != nil {
+			c.runnerError("history read: " + err.Error())
+			return true
+		}
+		w = open
+	}
+	if w == nil {
+		return false
+	}
+	c.mu.Lock()
+	c.waited[w.applySeq] = true
+	vol := c.vols[c.turn%len(c.vols)].name
+	c.mu.Unlock()
+	if slot {
+		c.fwShed.Add(1)
+		if err := c.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: loadShedVerb, Volume: vol,
+			Result: map[string]any{"reason": loadShedFaultWindow, "fault_key": w.key, "window": w.applySeq, "step": c.cfg.step, "name_prefix": c.prefix}}); err != nil {
+			c.runnerError("load_shed: " + err.Error())
+		}
+	}
+	return true
+}
+
+// waitPoll waits one capacityPoll, no later than the load's window end:
+// false once that end has come.
+func (c *capLoad) waitPoll() bool {
+	left := time.Until(c.end)
+	if left <= 0 || c.wctx.Err() != nil {
+		return false
+	}
+	t := time.NewTimer(min(left, capacityPoll))
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return time.Now().Before(c.end)
+	case <-c.wctx.Done():
+		return false
+	}
+}
+
+// resolveUnknown is called when the load's operation action on v, recorded
+// between seqs from and to, answered unknown. Outside any declared window
+// it answers nil (the load stops, as before). Inside one (a window opened
+// before the answer and not closed before the invoke) it holds the load
+// until no window is open, then observes the operation through a typed
+// action: a write by reading back its lba (placed by its own pattern, new,
+// or the lba's last known one, old; anything else is neither), a cut by
+// observing the volume's HEAD (readable: observed). It records the
+// resolution (load_resolve) and answers it: resolved true lets the load go
+// on. A runner error of the read or observe is answered as an error.
+func (c *capLoad) resolveUnknown(ctx context.Context, v *capVol, action string, params map[string]string, from, to uint64) (map[string]any, error) {
+	w, err := c.view.covering(from, to)
+	if err != nil || w == nil {
+		return nil, err
+	}
+	verb := map[string]string{"v3_op_write": "write", "v3_op_cut": "cut"}[action]
+	c.mu.Lock()
+	c.resolving = w
+	c.waited[w.applySeq] = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.resolving = nil
+		c.mu.Unlock()
+	}()
+	res := map[string]any{"action": action, "fault_key": w.key, "window": w.applySeq, "resolved": false}
+	if r := params["round"]; r != "" {
+		res["round"] = r
+	}
+	record := func() (map[string]any, error) {
+		return res, c.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: loadResolveVerb, Volume: v.name, Result: res})
+	}
+	op, old, ok, err := c.view.unknownOp(verb, v.name, from, to)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		res["placed"], res["why"] = "not_read", "the unknown "+verb+"'s invoke is not in the history"
+		return record()
+	}
+	res["of"] = op.seq
+	// Hold until no window is open (each one the load waited for named).
+	for {
+		open, err := c.view.open()
+		if err != nil {
+			return nil, err
+		}
+		if open == nil {
+			break
+		}
+		c.mu.Lock()
+		c.resolving = open
+		c.waited[open.applySeq] = true
+		c.mu.Unlock()
+		if !c.waitPoll() {
+			res["placed"], res["why"] = "not_read", "the window "+open.key+" was still open at the load's end"
+			return record()
+		}
+	}
+	if cw, err := c.view.covering(from, to); err == nil && cw != nil {
+		res["restore"] = cw.closeSeq
+	}
+	local := *c.actx
+	c.mu.Lock()
+	local.Vars = make(map[string]string, len(c.actx.Vars))
+	for k, val := range c.actx.Vars {
+		local.Vars[k] = val
+	}
+	c.mu.Unlock()
+	c.view.setMark(c.actx.History.NextSeq())
+	if verb == "write" {
+		lba := strconv.Itoa(op.lba)
+		res["lba"], res["new_sha256"], res["old_sha256"] = op.lba, op.sha, old
+		out, err := c.read(ctx, &local, tr.Action{Action: "v3_op_read", Node: c.node, Params: map[string]string{"volume": v.name, "lbas": lba}})
+		if err != nil {
+			return nil, fmt.Errorf("v3_op_read %s %s (the resolution of seq %d): %w", v.name, lba, op.seq, err)
+		}
+		seq, rd, err := c.view.readBack(v.name, op.lba)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case rd == nil || !rd.done:
+			res["placed"], res["why"] = "not_read", fmt.Sprintf("no read-back of lba %s recorded (the read answered %s)", lba, out["value"])
+		case rd.outcome != tr.OutcomeOK:
+			res["by"], res["placed"], res["why"] = seq, "not_read", "the read-back answered "+rd.outcome
+		default:
+			res["by"], res["read_sha256"] = seq, rd.sha
+			switch rd.sha {
+			case op.sha:
+				res["placed"], res["resolved"] = "new", true
+			case old:
+				res["placed"], res["resolved"] = "old", true
+			default:
+				res["placed"], res["why"] = "neither", "the read-back shows neither the write's pattern nor the lba's last known one"
+			}
+		}
+		return record()
+	}
+	if _, err := c.observe(ctx, &local, tr.Action{Action: "v3_op_observe", Node: c.node, Params: map[string]string{"volume": v.name, "files": "skipped"}}); err != nil {
+		return nil, fmt.Errorf("v3_op_observe %s (the resolution of seq %d): %w", v.name, op.seq, err)
+	}
+	o, err := c.view.observation(v.name)
+	if err != nil {
+		return nil, err
+	}
+	if o == nil {
+		res["placed"], res["why"] = "not_read", "no observation of the volume recorded"
+		return record()
+	}
+	res["by"] = o.Seq
+	head, ok := o.Result["head"].(map[string]any)
+	if !ok {
+		res["placed"], res["why"] = "not_read", "the volume's HEAD was not read"
+		return record()
+	}
+	res["placed"], res["resolved"], res["head_gen"] = "observed", true, head["gen"]
+	if d, ok := o.Result["head_diag"].(map[string]any); ok {
+		res["position"] = d["position"]
+	}
+	return record()
+}
