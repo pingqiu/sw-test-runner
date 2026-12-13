@@ -567,8 +567,9 @@ code is 0 only when every checker passes.
       holders failed (RESOURCE_ENUMERATION_KIND) is owed beyond that
       fraction of the sweeps too. A DECLARED WINDOW THAT COVERS THE STORE
       (checks.json unknown_windows, by declared_windows over the product's
-      rows): a sample whose identity or listing went unread (state unread)
-      made inside one, after its apply's ok completion and before or at its
+      rows): a sample read from the store (the reader's
+      RESOURCE_STORE_READS kinds: a volume's listing, through the filer)
+      that went unread (state unread) made inside one, after its apply's ok completion and before or at its
       end (an unclosed window runs to the end of the history), is owed
       nothing: neither counted unread nor counted as a sample owed. A row
       covers the store when its declared scope is shared_backend (its
@@ -577,8 +578,9 @@ code is 0 only when every checker passes.
       sample's volume; a per_volume row's process is not that store and
       covers nothing. A read outside every window, inside an undeclared
       fault or inside a window that does not cover the store still counts.
-      A value unread in an active sample (a holder's values, the cap's) is
-      not excused: it is read from the holder, not from the store listing.
+      A holder's identity (read from the ownership ledger and the holder's
+      status address) and a value unread in an active sample (a holder's
+      values, the cap's) are not excused: none is read from the store.
       coverage.excused names every excused read, per owner: the read, the
       count, the samples' seqs and the windows (key, scope, apply seq, proof
       seq, end seq); a note says each. coverage.unread reports, per
@@ -7253,9 +7255,10 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None, windows=()):
     cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
     holder (by name) and a volume owe their identity and listing read in
     at most that fraction of their samples. Stopped and absent samples owe
-    nothing. A sample whose identity or listing went unread inside one of
-    windows (the store windows, _rg_store_windows) owes nothing either: it
-    is not counted at all, and the fourth result names it ({name: {read,
+    nothing. A sample of a kind read from the store (the reader's
+    RESOURCE_STORE_READS: a volume's listing) unread inside one of windows
+    (the store windows, _rg_store_windows) owes nothing either: it is not
+    counted at all, and the fourth result names it ({name: {read,
     count, seqs, windows}})."""
     sf, uf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state'), getattr(PRODUCT, 'RESOURCE_UNREAD_FIELD', 'unread')
     fields = {}
@@ -7270,6 +7273,7 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None, windows=()):
     failed_ticks = set()
     excused = {}
     lifetimes = getattr(PRODUCT, 'RESOURCE_LIFETIME', {})
+    store_kinds = getattr(PRODUCT, 'RESOURCE_STORE_READS', ())
     for r in samples:
         res = r.get('result') or {}
         kind = res.get('kind')
@@ -7286,7 +7290,7 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None, windows=()):
         if state is None:   # an older record: active when it names its lifetime or holds its value
             lifetime = lifetimes.get(kind, ())
             state = 'active' if (all(res.get(k) is not None for k in lifetime) if lifetime else any(res.get(k) is not None for k in need)) else 'unread'
-        inside = _rg_covering(windows, r) if state == 'unread' else []
+        inside = _rg_covering(windows, r) if state == 'unread' and kind in store_kinds else []
         if inside:
             # Read from the store a declared window paused: owed nothing.
             e = excused.setdefault(name, {'read': 'identity' if kind in lifetimes else 'listing', 'count': 0, 'seqs': [], 'windows': []})
