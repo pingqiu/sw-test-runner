@@ -276,6 +276,41 @@ class StartWritesTheFormat(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(any('format level 0' in f for f in v['findings']), v['findings'])
 
+    def start_seqs(self, h):
+        """(invoke seq, complete seq) of the last attach in h."""
+        recs = [json.loads(l) for l in h.lines()]
+        inv = [r for r in recs if r['kind'] == 'invoke' and r.get('verb') == 'attach'][-1]
+        comp = next(r for r in recs if r['kind'] == 'complete' and r.get('of') == inv['seq'])
+        return inv['seq'], comp['seq']
+
+    def test_red_a_refused_new_start_beside_an_ok_old_start_fails(self):
+        # No single start is both not refused and able to write the newer
+        # format: the new build's was refused, the old build's cannot.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW, outcome='refused')
+        h.install('blockvolume', OLD).attach('v1', 'a-v1', OLD).obs('v1', 3, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('turned version' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_start_that_ran_at_level_0_is_not_blessed_by_a_later_finalize(self):
+        h = self.new_build_start()
+        _, done = self.start_seqs(h)
+        with mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: 0 if seq <= done else 1, create=True):
+            v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('format level 0' in f for f in v['findings']), v['findings'])
+
+    def test_a_level_change_during_the_start_is_not_placed(self):
+        h = self.new_build_start()
+        inv, done = self.start_seqs(h)
+        with mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: 0 if seq <= inv else 1, create=True):
+            v = up(h.lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('not placed' in f and 'format level' in f for f in v['findings']), v['findings'])
+
     def test_red_only_a_refused_start_fails(self):
         # A refused attach wrote nothing: no HEAD writer explains the rise.
         with self.with_level(1):
