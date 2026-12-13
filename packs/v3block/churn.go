@@ -397,6 +397,11 @@ func (l *loadRun) run(ctx context.Context, cfg churnConfig, window time.Duration
 	wg.Wait()
 }
 
+// openLoopAdmitHook, nil outside tests, runs between the scheduler's first
+// cancellation check and its slot check: a test holds it there to force an
+// operation's cancel and slot release into that gap.
+var openLoopAdmitHook func(inflight *atomic.Int64)
+
 // openLoop starts slot k at start + k / target for every slot inside the
 // window, each in its own goroutine while fewer than max_inflight are in
 // flight, shed otherwise. Slots missed by a late tick are taken in the next
@@ -422,6 +427,9 @@ func (l *loadRun) openLoop(ctx, octx context.Context, cfg churnConfig, window ti
 			// within one tick's slots.
 			if ctx.Err() != nil || l.failed() {
 				return
+			}
+			if openLoopAdmitHook != nil {
+				openLoopAdmitHook(&inflight)
 			}
 			if inflight.Load() >= int64(cfg.maxInflight) {
 				l.shed.Add(1)
