@@ -4,6 +4,10 @@
 set -u
 R=$1; S=$2; UNIT=$3; LD=$4; SV=$5; WIN=${6:-86400}
 C=$R/src/sw-test-runner; P=$S/peek; mkdir -p "$P"
+# Safe to run again (the pipeline retries after an ssh reset): it reads the run only and rewrites its own peek files.
+# An attempt whose ssh was reset may still run here, so each run holds the peek's lock while it writes and reads it.
+exec 9>"$P/.lock"
+flock -w 600 9 || { echo '{"error":"the peek is held by another health.sh for 600 s"}'; exit 0; }
 D=$(ls -1td "$S"/results/*/ 2>/dev/null | head -1)
 [ -n "$D" ] || { echo '{"error":"no results dir yet"}'; exit 0; }
 python3 -I "$C/scripts/soak/histcopy.py" "$D/history.jsonl" "$P/history.jsonl" > "$P/copy.json"

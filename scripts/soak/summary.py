@@ -6,7 +6,9 @@ Reads <out>/card.json (pins), health.jsonl (one line an hour, each with its
 soak-verdict.json when present. It reports and never judges: the verdict is
 the soak verdict's (or, for a run stopped at a gate, the pipeline's own judge
 on a copy, which it labels so). Every planned hour with no health line is
-named, as is a missing verdict.
+named, as is a missing verdict. An hour the pipeline could not read after its
+retries has a record of its own ("health": "unreadable", its attempts and
+why): it is named unreadable, never counted as a line nor as missed.
 """
 import argparse
 import glob
@@ -35,6 +37,11 @@ def health_lines(path):
     except OSError:
         pass
     return out
+
+
+def unreadable(h):
+    """Whether a health.jsonl record is the pipeline's unreadable record."""
+    return h.get('health') == 'unreadable'
 
 
 def missed_hours(health, planned_hours, ended_hour=None):
@@ -86,8 +93,13 @@ def render(out_dir):
     planned = int(card.get('hours') or 0)
     ended = card.get('ended_hour')
     miss = missed_hours(health, planned, ended)
+    lost = [h for h in health if unreadable(h)]
     L.append('## Hourly health')
-    L.append('- lines: %d; missed hours: %s' % (len(health), ', '.join(map(str, miss)) if miss else 'none'))
+    L.append('- lines: %d; unreadable hours: %s; missed hours: %s' % (
+        len(health) - len(lost), ', '.join(str(h.get('hour')) for h in lost) if lost else 'none',
+        ', '.join(map(str, miss)) if miss else 'none'))
+    for h in lost:
+        L.append('- h%s unreadable after %s attempt(s): %s' % (h.get('hour'), h.get('attempts'), str(h.get('why'))[:300]))
     for h in health:
         if h.get('findings'):
             L.append('- h%s findings: %s' % (h.get('hour'), first(h['findings'])[:300]))
