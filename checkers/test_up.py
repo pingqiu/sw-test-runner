@@ -14,6 +14,7 @@ for both old holder starts on v1 (a v1.1 local store)."""
 import copy
 import json
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import history_check as hc
@@ -29,7 +30,7 @@ NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
        'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean',
        'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.Retire', 'force_move': 'HolderInterface.ForcedMove',
-       'write': 'Guest.Write', 'read': 'Guest.Read', 'delete': 'MoveAdmission.DelMark'}
+       'write': 'Guest.Write', 'read': 'Guest.Read', 'delete': 'MoveAdmission.DelMark', 'stop': 'HolderInterface.Stop'}
 
 
 class H:
@@ -330,6 +331,199 @@ class Pass(unittest.TestCase):
         self.assertFalse(any('start seq %d (' % setup in f for f in v['findings']), v['findings'])
 
 
+class StartWritesTheFormat(unittest.TestCase):
+    """HEAD's version is the layout's format version: any HEAD writer, a
+    holder start included, may raise it 0 -> 1 while the cluster format
+    level is 1 (designed: the soak's v08 rose across a start with no
+    commit). The allowance needs both: a start that may have written HEAD
+    (not refused) and the level shown 1. A refused start alone, or a level
+    shown 0, FAILS; a level the history does not show is UNKNOWN."""
+
+    def new_build_start(self, outcome='ok'):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW, outcome=outcome).obs('v1', 3, 1)
+        return h
+
+    def with_level(self, level):
+        return mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: level, create=True)
+
+    def test_red_the_level_not_recorded_is_unknown_not_a_note(self):
+        # Not a violation, and placed UNKNOWN (this fixture has no back cell,
+        # so its coverage gaps decide the verdict; the rise is not a FAIL).
+        v = up(self.new_build_start().lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('the cluster format level is not recorded (during start seq' in f for f in v['findings']), v['findings'])
+        self.assertFalse(any('turned version' in f for f in v['findings']), v['findings'])
+
+    def test_the_soaks_shape_with_no_level_record_is_unknown(self):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
+        v = up(h.lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('so not placed' in f for f in v['findings']), v['findings'])
+
+    def test_level_1_shown_is_a_note(self):
+        with self.with_level(1):
+            v = up(self.new_build_start().lines())
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f for f in v['findings']), v['findings'])
+        self.assertFalse(any('across start seq' in f and 'turned version' in f for f in v['findings']), v['findings'])
+
+    def test_red_level_0_shown_fails(self):
+        with self.with_level(0):
+            v = up(self.new_build_start().lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('format level 0' in f for f in v['findings']), v['findings'])
+
+    def start_seqs(self, h):
+        """(invoke seq, complete seq) of the last attach in h."""
+        recs = [json.loads(l) for l in h.lines()]
+        inv = [r for r in recs if r['kind'] == 'invoke' and r.get('verb') == 'attach'][-1]
+        comp = next(r for r in recs if r['kind'] == 'complete' and r.get('of') == inv['seq'])
+        return inv['seq'], comp['seq']
+
+    def test_red_a_refused_new_start_beside_an_ok_old_start_fails(self):
+        # No single start is both not refused and able to write the newer
+        # format: the new build's was refused, the old build's cannot.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW, outcome='refused')
+        h.install('blockvolume', OLD).attach('v1', 'a-v1', OLD).obs('v1', 3, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('turned version' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_start_that_ran_at_level_0_is_not_blessed_by_a_later_finalize(self):
+        h = self.new_build_start()
+        _, done = self.start_seqs(h)
+        with mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: 0 if seq <= done else 1, create=True):
+            v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('format level 0' in f for f in v['findings']), v['findings'])
+
+    def test_a_level_change_during_the_start_is_not_placed(self):
+        h = self.new_build_start()
+        inv, done = self.start_seqs(h)
+        with mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: 0 if seq <= inv else 1, create=True):
+            v = up(h.lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('not placed' in f and 'format level' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_start_of_an_unknown_build_in_an_upgrade_is_not_a_note(self):
+        # Only the CLI install is recorded and the attach reports no build:
+        # that start may explain the rise, but it is no known writer of the
+        # newer format, so the rise is not placed.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('sw-block', NEW).attach('v1', 'a-v1', 'unknown').obs('v1', 3, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertFalse(any('a start may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('of a build that is not known' in f for f in v['findings']), v['findings'])
+
+    def moved(self, head_gen='4', cli_back_to_old=False):
+        # The soak's v05: one build, version 0, an ok move whose answer shows
+        # HEAD's gen advanced, version 1 after; no start or commit between.
+        h = H()
+        if cli_back_to_old:
+            h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+            h.install('blockvolume', NEW).install('sw-block', NEW).install('sw-block', OLD)
+        else:
+            h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0)
+        h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1}, result={'head_gen': head_gen, 'ack_gen': head_gen, 'new_epoch': '2', 'exit': 0})
+        h.obs('v1', 4, 1)
+        return h
+
+    def test_red_a_move_that_wrote_head_at_level_1_is_a_note(self):
+        with self.with_level(1):
+            v = up(self.moved().lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f and 'move seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_move_that_wrote_head_with_no_level_is_not_placed(self):
+        v = up(self.moved().lines())
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('the cluster format level is not recorded (during move seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_any_operation_whose_answer_shows_head_gen_advanced_is_a_writer(self):
+        # A verb the product declares a writer of the record (here stop, by
+        # patching the declaration) whose answer shows the gen advanced.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0)
+        h.op('stop', 'v1', result={'head_gen': '3'}).obs('v1', 3, 1)
+        with self.with_level(1), mock.patch.object(hc.PRODUCT, 'RECORD_WRITER_VERBS', ('move', 'stop')):
+            v = up(h.lines())
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version' in f and 'stop seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_returned_gen_alone_is_no_evidence_of_a_write(self):
+        # An old CLI move answers gen 4, then a new CLI read echoes gen 4: the
+        # read wrote nothing, so the only writer is the old move: a FAIL.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', OLD)
+        h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1}, result={'head_gen': '4', 'new_epoch': '2', 'exit': 0})
+        h.install('sw-block', NEW).op('read', 'v1', {'lba': 0}, result={'head_gen': '4'}).obs('v1', 4, 1)
+        with self.with_level(1):
+            v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
+
+    def test_a_move_whose_head_gen_did_not_advance_is_no_writer(self):
+        with self.with_level(1):
+            v = up(self.moved(head_gen='2').lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
+
+    def test_a_move_by_the_old_cli_in_an_upgrade_is_no_writer(self):
+        with self.with_level(1):
+            v = up(self.moved(cli_back_to_old=True).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
+
+    def recorded_levels(self, level):
+        # The level as the history records it: each observation's holder
+        # format_level (its latest assignment), no reader patched.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0, assigned=level)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1, assigned=level)
+        return h
+
+    def test_red_the_recorded_level_1_makes_the_start_a_note(self):
+        v = up(self.recorded_levels(1).lines())
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version (0 -> 1, cluster format level 1' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_start_with_no_completion_never_earns_the_note(self):
+        # Only a completed writer has both stamps: with the new start's
+        # completion missing, the closing observation does not stand in.
+        h = self.recorded_levels(1)
+        inv = [r for r in h.recs if r['kind'] == 'invoke' and r.get('verb') == 'attach'][-1]['seq']
+        keep = [r for r in h.recs if r.get('of') != inv]
+        new = {r['seq']: n + 1 for n, r in enumerate(keep)}
+        for r in keep:
+            r['seq'] = new[r['seq']]
+            if 'of' in r:
+                r['of'] = new[r['of']]
+        h.recs = keep
+        v = up(h.lines())
+        self.assertFalse(any('a HEAD writer may write HEAD at its format version (0 -> 1, cluster' in f for f in v['findings']), v['findings'])
+        self.assertNotEqual(v.get('fail_kind'), 'violation', v)
+        self.assertTrue(any('so not placed' in f for f in v['findings']), v['findings'])
+
+    def test_red_the_recorded_level_0_fails_the_start(self):
+        v = up(self.recorded_levels(0).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('at cluster format level 0' in f for f in v['findings']), v['findings'])
+
+    def test_red_only_a_refused_start_fails(self):
+        # A refused attach wrote nothing: no HEAD writer explains the rise.
+        with self.with_level(1):
+            v = up(self.new_build_start(outcome='refused').lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('turned version' in f for f in v['findings']), v['findings'])
+
+
 class Fail(unittest.TestCase):
     """One seeded defect per FAIL rule; each must name it."""
 
@@ -340,10 +534,20 @@ class Fail(unittest.TestCase):
         self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
         return v
 
-    def test_version_1_at_attach(self):
+    def test_version_1_at_a_start_of_the_old_build(self):
+        # The old build cannot write the newer format: a rise to 1 across
+        # only its start stays a FAIL.
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
-        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
+        h.install('blockvolume', NEW).install('sw-block', NEW).install('blockvolume', OLD).attach('v1', 'a-v1', OLD).obs('v1', 3, 1)
+        self.fails(h, 'across start seq')
+
+    def test_version_2_at_a_start(self):
+        # Only 0 -> 1 is the format the start may write; any other rise at a
+        # start stays a FAIL.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 2)
         self.fails(h, 'across start seq')
 
     def test_version_1_with_no_commit_between(self):

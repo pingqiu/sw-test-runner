@@ -5157,6 +5157,7 @@ def gt(recs):
 
 UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VERBS', 'FINAL_START_STATUSES',
              'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key',
+             'RECORD_GEN_FIELD', 'RECORD_WRITER_VERBS',
              'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'typed_reason', 'BINARY_TOO_OLD',
              'FORMAT_HOSTS_TOO_OLD', 'finalize_refused_hosts',
              'observed_epoch', 'upgrade_pass', 'upgrade_pass_held', 'UPGRADE_PASS_RUNNING', 'UPGRADE_PASS_NONE',
@@ -5274,6 +5275,52 @@ def up(recs):
             starts.append((k[0], inv, comp))
     judged = [0, 0, 0, 0, 0]
 
+    hg_field, hw_verbs = PRODUCT.RECORD_GEN_FIELD, tuple(PRODUCT.RECORD_WRITER_VERBS)
+
+    def as_int(x):
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return None
+
+    def record_writers(vol, a, b):
+        """(kind, invoke, complete, build) of each writer of vol's versioned
+        record between observations a and b (see rule 1's start allowance):
+        a holder start, or an ok operation of a verb the product declares a
+        writer of the record (RECORD_WRITER_VERBS: a returned gen alone is no
+        evidence of a write), whose answer either has no gen field or shows
+        the gen above the highest seen before it (a's, or an earlier writer's
+        in the bracket)."""
+        out = [('start', i, c, start_build(i, c)) for v, i, c in starts if v == vol and a['seq'] < i['seq'] < b['seq']]
+        seen = as_int(gen_of(a))
+        for i, c in ops_:
+            if i.get('volume') != vol or not a['seq'] < i['seq'] < b['seq'] or PRODUCT.launch_key(i) is not None \
+                    or i['verb'] not in hw_verbs or c is None or c['seq'] > b['seq'] or c['outcome'] != 'ok':
+                continue
+            res = c.get('result') or {}
+            if hg_field in res:
+                hg = as_int(res.get(hg_field))
+                if hg is None or seen is None or hg <= seen:
+                    continue
+                seen = hg
+            out.append((i['verb'], i, c, cli_at.get(i['seq'])))
+        return out
+
+    # The cluster's format level at a record: the product reader's
+    # format_levels, built once (format_level_at, when a product names one,
+    # takes its place).
+    if hasattr(PRODUCT, 'format_level_at'):
+        level_at = PRODUCT.format_level_at
+    elif hasattr(PRODUCT, 'format_levels'):
+        _levels = PRODUCT.format_levels(recs)
+        level_at = lambda _recs, seq: _levels(seq)[0]
+    else:
+        level_at = None
+
+    def eligible(w):
+        _, i, c, build = w
+        return (c is None or c['outcome'] != 'refused') and (new is None or build != old)
+
     # 1. The version never decreases, and rises at a commit.
     by_vol = {}
     for o in obs:
@@ -5295,6 +5342,42 @@ def up(recs):
             rise = '%s: %s rose %d -> %d between observations seq %d and %d' % (vol, vf, va, vb, a['seq'], b['seq'])
             if not okc and unk:
                 unknown.append(Coverage('%s, bracketing only the unknown commit seq %s: not placed' % (rise, ', '.join(map(str, unk))), 'unknown_unobserved'))
+            elif not okc and va == 0 and vb == 1 and any(eligible(w) for w in record_writers(vol, a, b)):
+                # HEAD's version is the layout's format version: any HEAD
+                # writer may raise it 0 -> 1 while the cluster format level is
+                # 1. A HEAD writer in the bracket is a holder start, an ok
+                # operation whose answer shows HEAD's gen advanced over a's, or
+                # (an answer without that field) an ok operation of a verb that
+                # writes HEAD. A candidate is one not refused and not the old
+                # build of an upgrade (a start's build; another operation's,
+                # the CLI's then); in an upgrade only a known new build is a
+                # known writer, and an unknown build never makes a note. The
+                # level is the product reader's (format_level_at) at the
+                # writer's own invoke and completion: 1 or more at both a note;
+                # 0 at both for every known writer a FAIL (a later finalize
+                # does not cover it); otherwise (changing, not shown) UNKNOWN.
+                hw = record_writers(vol, a, b)
+                cands = [w for w in hw if eligible(w)]
+                writers = [w for w in cands if new is None or w[3] == new]
+                across = ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in hw)
+                lv = level_at
+                if not writers:
+                    unknown.append(Coverage('%s across %s: the only %s writer that may have written it (%s) is of a build that is not known, so not placed'
+                                            % (rise, across, rec, ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in cands)), 'unknown_unobserved'))
+                    continue
+                levels = [((lv(recs, i['seq']), lv(recs, c['seq']) if c is not None else None) if lv else (None, None)) for _, i, c, _ in writers]   # a writer with no completion has no second stamp: never a note or a level-0 FAIL
+                ws = ', '.join('%s seq %d' % (k, i['seq']) for k, i, _, _ in writers)
+                if any(a_ is not None and z is not None and a_ >= 1 and z >= 1 for a_, z in levels):
+                    notes.append(Note('%s across %s: a %s writer may write %s at its format version (0 -> 1, cluster format level 1 or more during %s)'
+                                      % (rise, across, rec, rec, ws)))
+                elif all(a_ == 0 and z == 0 for a_, z in levels):
+                    f.append('%s across %s at cluster format level 0 (during %s): a %s writer may raise %s\'s format version only at level 1'
+                             % (rise, across, ws, rec, rec))
+                else:
+                    unknown.append(Coverage('%s across %s: a %s writer may write %s at its format version (0 -> 1) only at cluster format level 1; '
+                                            'the cluster format level is %s (during %s), so not placed'
+                                            % (rise, across, rec, rec,
+                                               'not recorded' if not lv or all(a_ is None and z is None for a_, z in levels) else 'changing', ws), 'unknown_unobserved'))
             elif not okc and sts:
                 f.append('%s across start seq %s with no ok %s of %s between: %s turned version %d at a start'
                          % (rise, ', '.join(map(str, sts)), commit_names, vol, rec, vb))
