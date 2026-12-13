@@ -101,13 +101,38 @@ type loadWindow struct {
 	applySeq uint64          // the fault_apply's invoke
 	openSeq  uint64          // its ok completion: the window opens
 	closeSeq uint64          // the restore's ok completion: it closes (0: open)
-	restores map[uint64]bool // restore invokes of the key not completed yet
+	// restores are the key's restores invoked after the proof, in invoke
+	// order: the first of them answered ok ends the window (C0's rule), so
+	// a later-invoked one's earlier completion waits for those before it;
+	// one answered other than ok closes nothing.
+	restores []*loadRestore
 	// orphaned: the key was applied again while it was open; no restore
 	// closes it (the checkers' declared_windows), it stays open for good.
 	orphaned bool
 }
 
 func (w *loadWindow) covers(vol string) bool { return w.all || w.vols[vol] }
+
+// loadRestore is a restore of a window's key: its invoke seq and, once
+// answered, its completion seq and whether it answered ok.
+type loadRestore struct {
+	seq, comp uint64
+	done, ok  bool
+}
+
+// settle closes the window at the first restore, in invoke order, answered
+// ok, once every restore invoked before it has answered.
+func (w *loadWindow) settle() {
+	for _, r := range w.restores {
+		if !r.done {
+			return
+		}
+		if r.ok {
+			w.closeSeq = r.comp
+			return
+		}
+	}
+}
 
 // loadOp is a load volume's write or cut invoke.
 type loadOp struct {
@@ -207,7 +232,7 @@ func (v *loadWindowView) readLocked() error {
 							w.orphaned = true
 						}
 					}
-					v.pending[r.Seq] = &loadWindow{key: k, vols: vols, all: all, applySeq: r.Seq, restores: map[uint64]bool{}}
+					v.pending[r.Seq] = &loadWindow{key: k, vols: vols, all: all, applySeq: r.Seq}
 				}
 			case r.Verb == "fault_restore":
 				if k, _, _, ok := v.windowFault(r.Args); ok {
@@ -215,7 +240,7 @@ func (v *loadWindowView) readLocked() error {
 						// Only a restore invoked after the apply's proof closes
 						// it (one sent before may have run before the fault).
 						if w := v.windows[i]; w.key == k && w.closeSeq == 0 && !w.orphaned && w.openSeq < r.Seq {
-							w.restores[r.Seq] = true
+							w.restores = append(w.restores, &loadRestore{seq: r.Seq})
 							break
 						}
 					}
@@ -250,10 +275,12 @@ func (v *loadWindowView) readLocked() error {
 				continue
 			}
 			for _, w := range v.windows {
-				if w.restores[r.Of] {
-					delete(w.restores, r.Of)
-					if r.Outcome == tr.OutcomeOK && w.closeSeq == 0 {
-						w.closeSeq = r.Seq
+				for _, rs := range w.restores {
+					if rs.seq == r.Of && !rs.done {
+						rs.done, rs.ok, rs.comp = true, r.Outcome == tr.OutcomeOK, r.Seq
+						if w.closeSeq == 0 {
+							w.settle()
+						}
 					}
 				}
 			}
