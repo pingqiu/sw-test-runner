@@ -3,9 +3,10 @@
 
 mid_gate: the mid-run check at about h2 and h7. history_check runs every
 checker on a fresh copy of the history; the run is stopped when any of the
-soak's checkers cannot judge (UNKNOWN or INVALID with nothing judged, or
-with a finding that names the load volume, such as "operations overlap on
-ld"), and at h7 and later also when rg_gate stops. A FAIL is a finding to
+soak's checkers cannot judge (UNKNOWN or INVALID with nothing judged, with
+a finding that names the load volume, or with a finding of the permanent
+kind: "operations overlap on <any volume>", which blinds the one-at-a-time
+checkers for the rest of the run, however long it goes on), and at h7 and later also when rg_gate stops. A FAIL is a finding to
 report and does not stop the run; RG before h7 is not gated (its series
 span is below what it needs by design).
 
@@ -50,6 +51,7 @@ def rg_gate(rg, load_volume):
 
 RG_GATE_HOUR = 7
 BLIND = ('UNKNOWN', 'INVALID')
+PERMANENT = re.compile(r'^operations overlap on ')
 
 
 def mid_gate(checks, load_volume, checkers, hour):
@@ -64,7 +66,7 @@ def mid_gate(checks, load_volume, checkers, hour):
             continue
         if r.get('verdict') in BLIND:
             fs = r.get('findings') or []
-            if not r.get('judged') or any(named.search(f) for f in fs):
+            if not r.get('judged') or any(named.search(f) or PERMANENT.search(f) for f in fs):
                 why.append('%s %s: %s' % (c, r.get('verdict'), fs[0] if fs else 'nothing judged'))
     rg = {}
     if 'RG' in checkers and hour >= RG_GATE_HOUR:
@@ -76,7 +78,7 @@ def mid_gate(checks, load_volume, checkers, hour):
     return out
 
 
-SEQ = re.compile(r'op seq (\d+)')
+SEQ = re.compile(r'(?<![\w-])op seq (\d+)')  # the op's own seq, never 'invoke seq'
 
 
 def peek_lines(v2, last_seq, tail=50):
