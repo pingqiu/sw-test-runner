@@ -624,6 +624,7 @@ REQUIRED_PARTS = ()   # of those, the parts C5 requires in both observations of 
 MASTER = None      # the fault target whose role is master
 MASTER_OUTAGE = None   # MO: (max seconds, cite) of an outage the pages say interrupts nothing, or None
 NET_CUT = None   # FM: checks.json net_cut (the network cut's names and the forced move's), or None
+UNKNOWN_WINDOWS = ()   # C0: checks.json unknown_windows (the declared fault windows an unknown that resolves is excused in)
 HOLDER_PREFIX = None   # a process whose name starts with this is a holder
 PLACED_BY_OBSERVATION = ('write',)   # extended by the product's PLACED_BY_STATUS
 
@@ -645,7 +646,7 @@ def _load_module(name, product_dir):
 def load_product(product_dir):
     """Read checks.json from `product_dir` and load its reader module. The
     tables BOUNDS and RECOVERY are filled in place (a test may patch them)."""
-    global CHECKS, PRODUCT, STATE_PARTS, REQUIRED_PARTS, MASTER, HOLDER_PREFIX, PLACED_BY_OBSERVATION, ZERO, MASTER_OUTAGE, NET_CUT
+    global CHECKS, PRODUCT, STATE_PARTS, REQUIRED_PARTS, MASTER, HOLDER_PREFIX, PLACED_BY_OBSERVATION, ZERO, MASTER_OUTAGE, NET_CUT, UNKNOWN_WINDOWS
     with open(os.path.join(product_dir, 'checks.json'), encoding='utf-8') as fh:
         checks = json.load(fh)
     mod = _load_module(checks['reader']['module'], product_dir)
@@ -688,6 +689,11 @@ def load_product(product_dir):
     mo_row = checks.get('master_outage')
     MASTER_OUTAGE = (mo_row['max_seconds'], mo_row['cite']) if mo_row else None
     NET_CUT = checks.get('net_cut')
+    windows = checks.get('unknown_windows', [])
+    if not isinstance(windows, list) or not all(isinstance(w, dict) and isinstance(w.get('fault_key_prefix'), str) and w['fault_key_prefix']
+                                                and isinstance(w.get('subjects_arg'), str) and w.get('cite') for w in windows):
+        raise ValueError('unknown_windows: each row a non-empty fault_key_prefix, a subjects_arg and a cite')
+    UNKNOWN_WINDOWS = tuple(windows)
 
 
 class Malformed(ValueError):
@@ -934,14 +940,32 @@ def c0(recs):
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
-    unsettled, or of a verb with no rule fails."""
+    unsettled, or of a verb with no rule fails.
+    A DECLARED FAULT WINDOW (checks.json unknown_windows: a fault the
+    history declares by its fault_apply and fault_restore of one fault_key
+    with a row's prefix, e.g. the generator's store pause; declared_windows)
+    excuses an unknown that C6's resolution leaves unresolved, and only one
+    that resolves: the operation was invoked inside the window's proven
+    span (after the apply's ok completion, before the ok completion of the
+    first fault_restore of its key after it) on a volume it covers (the
+    volumes the apply names in the row's subjects_arg; none named: every
+    volume), and the first observation (or read) of its volume after the
+    window's end places it, through the same resolve_unknown and the same
+    placement rules (took effect or did not; nothing changing the volume
+    between), and no later observation of the volume, before a re-issue or
+    a reset of it, shows a "did not" taking effect. Resolved, it is judged
+    and noted ("unknown inside the declared fault window ..., resolved");
+    otherwise ("... not resolved", a window never closed too) it FAILs.
+    Outside every declared window the rule above is unchanged."""
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
     declared_recovering = []   # (invoke, complete) of the steps declared expect recovering
     in_band = []   # seqs of the undeclared probes whose interval reaches their cut's band
+    window_excused = []   # notes: the unknowns a declared fault window excused, each resolved
     ops_ = operations(recs)
     cuts = net_cuts(ops_)
+    windows = declared_windows(ops_)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
     run_end = max(r['mono_ns'] for r in recs)
@@ -1047,8 +1071,23 @@ def c0(recs):
             state, why = 'not placed: C6 does not judge this history', []
             if placing_for(inv):
                 _, state, why, _, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+            win = declared_window(inv, windows) if state == 'unresolved' else None
             if state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
+            elif win is not None:
+                # Invoked inside a declared fault window: excused only when
+                # it resolves, placed by the first observation after the
+                # window's end (and never contradicted later).
+                where = 'the declared fault window %s (seq %d to %s)' % (win['key'], win['proof_seq'], win['end_seq'] if win['end_seq'] is not None else 'never closed')
+                wstate, wfind, wnotes = 'unresolved', ['the window never closed: no fault_restore of its key completed ok'], []
+                if win['end_seq'] is not None:
+                    _, wstate, wfind, wnotes, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier, window_end=win['end_seq'])
+                if wstate == 'resolved':
+                    judged += 1
+                    window_excused.append(Note('unknown inside %s, resolved: %s' % (where, '; '.join(wnotes) or name)))
+                else:
+                    f.append('outcome unknown inside %s, not resolved: %s: %s: %s' % (
+                        where, name, (comp.get('result') or {}).get('detail', '') or (comp.get('result') or {}).get('code', ''), '; '.join(str(x) for x in wfind)))
             else:
                 text = 'outcome unknown: %s: %s' % (name, (comp.get('result') or {}).get('detail', '')) + ('' if state == 'unresolved' else ' (%s)' % state)
                 # The same unknown has the same kind here as in C6: the case
@@ -1072,6 +1111,7 @@ def c0(recs):
         excused = sum(1 for i, c in declared_recovering if c is not None and c['outcome'] != 'ok' and not not_recovering(i, ops_, cuts))
         notok_notes.append(Note('declared recovering: %d (%s); answers excused: %d' % (
             len(declared_recovering), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_recovering), excused)))
+    notok_notes += window_excused
     if in_band:
         notok_notes.append(Note('in band, undeclared: %d (seqs %s): not findings, no product evidence either way'
                                 % (len(in_band), ', '.join(str(x) for x in in_band))))
@@ -1145,6 +1185,43 @@ def net_cuts(ops_):
                 and latest[key]['heal_seq'] is None:
             latest[key]['heal_seq'], latest[key]['heal_ns'] = comp['seq'], comp['mono_ns']
     return out
+
+
+def declared_windows(ops_):
+    """Every declared fault window (checks.json unknown_windows: a fault
+    whose fault_key starts with a row's fault_key_prefix), in invocation
+    order: its key, its subjects (the volumes the apply's args name in the
+    row's subjects_arg, space separated; none named: every volume, the
+    record names no volume), proof_seq (the apply's ok completion: an apply
+    not answered ok proves no window) and end_seq (the ok completion of the
+    first fault_restore of the key after it; None while none came)."""
+    out, open_ = [], {}
+    for inv, comp in ops_:
+        args = inv.get('args') or {}
+        key = str(args.get('fault_key') or '')
+        row = next((w for w in UNKNOWN_WINDOWS if key.startswith(w['fault_key_prefix'])), None)
+        if row is None:
+            continue
+        if inv['verb'] == 'fault_apply':
+            open_.pop(key, None)
+            if comp is not None and comp['outcome'] == 'ok':
+                open_[key] = {'key': key, 'volumes': set(str(args.get(row['subjects_arg']) or '').split()),
+                              'proof_seq': comp['seq'], 'end_seq': None}
+                out.append(open_[key])
+        elif inv['verb'] == 'fault_restore' and key in open_ and comp is not None and comp['outcome'] == 'ok':
+            open_.pop(key)['end_seq'] = comp['seq']
+    return out
+
+
+def declared_window(inv, windows):
+    """The declared fault window an operation was invoked inside: after its
+    apply's ok completion and before its end (or with no end yet), on a
+    volume it covers; None when there is none."""
+    for w in windows:
+        if w['proof_seq'] < inv['seq'] and (w['end_seq'] is None or inv['seq'] < w['end_seq']) \
+                and (not w['volumes'] or inv.get('volume') in w['volumes']):
+            return w
+    return None
 
 
 def host_name(host):
@@ -3254,7 +3331,7 @@ def start_effect(recs, ops_, inv, comp):
     return 'changed', 'I/O served at seq %s (%s)' % (', '.join(map(str, io)), span)
 
 
-def resolve_unknown(recs, ops_, inv, comp, points, earlier):
+def resolve_unknown(recs, ops_, inv, comp, points, earlier, window_end=None):
     """Resolve one unknown operation for C0, C5 and C6. A lifecycle verb (NEEDS_SETTLED) by
     its settled record; a write by reading its block; a verb the product
     places by status (PLACED_BY_OBSERVATION) by the observation after it
@@ -3269,7 +3346,13 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     or None when there is only a settlement or no placement. A holder start (attach, restart)
     whose completion records the launcher's exit status is resolved first
     when its bracketing observations show nothing changed (start_effect):
-    it did not take effect; the exit record alone is no such evidence."""
+    it did not take effect; the exit record alone is no such evidence.
+    window_end (C0's declared fault window, declared_window): the seq of the
+    window's end; the operation is then placed by the first observation (or
+    read) after it instead of the next healthy point, and a placement "did
+    not" by an observation is contradicted (a third state) when a later
+    observation of the volume, before anything re-issues it or resets the
+    volume (_appeared_later), places it "took effect"."""
     name = 'seq %d %s %s' % (inv['seq'], inv['verb'], inv.get('volume', ''))
     replaced = inv['seq'] in earlier
     if replaced:
@@ -3322,10 +3405,12 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
         # A typed answer the product's description places by the first
         # observation after it (placed_by_first_observation: it cannot take
         # effect later): that observation, healthy point or not.
-        first = not replaced and getattr(PRODUCT, 'placed_by_first_observation', lambda i, c: False)(inv, comp)
-        due = None if (replaced or first) else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
+        first = window_end is None and not replaced and getattr(PRODUCT, 'placed_by_first_observation', lambda i, c: False)(inv, comp)
+        due = None if (replaced or first or window_end is not None) else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
         after = done if due is None else due
         at = ('its typed %s answer' % (comp.get('result') or {}).get('code') if first else 'its re-issue' if replaced else 'the end')             if due is None else 'healthy point seq %d' % due
+        if window_end is not None:
+            after, at = max(done, window_end), 'the end of its declared fault window, seq %d' % window_end
         if inv['verb'] == 'write':
             how, why = _place_write(recs, inv, done, after)
             unseen = how is None and why.startswith('no ok read of ')
@@ -3342,6 +3427,11 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                 how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
             else:
                 how, why = PRODUCT.place_by_status(inv, obs, base)
+                if window_end is not None and how is not None:
+                    why = '%s (observation seq %d)' % (why, obs['seq'])
+                    late = _appeared_later(recs, ops_, inv, obs, base) if how == 'did not' else ''
+                    if late:
+                        how, why = 'third', '%s; then %s' % (why, late)
             if first:
                 if how == 'took effect':
                     how, why = 'third', ('placed took effect after a typed %s answer, which the product description says cannot '
@@ -3361,9 +3451,33 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                                             'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0, None
     if how == 'third':
         return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0), None
-    if not settled_ok and inv['verb'] in PRODUCT.NOTED:
+    if not settled_ok and (inv['verb'] in PRODUCT.NOTED or window_end is not None):
         notes.append('%s placed %s: %s' % (name, how, why))   # names which rule judged it
     return name, 'resolved', [], notes, 1, how
+
+
+# The verbs after which a volume's later observations no longer speak of an
+# earlier operation on it (the volume itself removed, replaced or made anew).
+RESETTING_VERBS = ('delete', 'restore', 'create')
+
+
+def _appeared_later(recs, ops_, inv, obs, base):
+    """Why an unknown operation that observation `obs` placed "did not"
+    took effect after all, or '': a later observation of its volume, before
+    the next operation on the volume naming the same args.name (a re-issue,
+    or one undoing it) or resetting the volume (RESETTING_VERBS), that the
+    same placement rule places "took effect" against the same baseline."""
+    vol, nm = inv.get('volume'), (inv.get('args') or {}).get('name')
+    stop = next((i['seq'] for i, c in ops_ if i['seq'] > inv['seq'] and i.get('volume') == vol and not (c is not None and c['outcome'] == 'refused')
+                 and ((nm is not None and (i.get('args') or {}).get('name') == nm) or i['verb'] in RESETTING_VERBS)), None)
+    for r in recs:
+        if stop is not None and r['seq'] > stop:
+            break
+        if r['seq'] > obs['seq'] and r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
+            how, why = PRODUCT.place_by_status(inv, r, base)
+            if how == 'took effect':
+                return 'it appeared later: %s (observation seq %d)' % (why, r['seq'])
+    return ''
 
 
 @unknown_on_overlap
