@@ -14,6 +14,7 @@ for both old holder starts on v1 (a v1.1 local store)."""
 import copy
 import json
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import history_check as hc
@@ -233,23 +234,50 @@ class Pass(unittest.TestCase):
 
 class StartWritesTheFormat(unittest.TestCase):
     """HEAD's version is the layout's format version: any HEAD writer, a
-    holder start included, may raise it 0 -> 1 (designed: the soak's v08
-    rose across a start with no commit)."""
+    holder start included, may raise it 0 -> 1 while the cluster format
+    level is 1 (designed: the soak's v08 rose across a start with no
+    commit). The allowance needs both: a start that may have written HEAD
+    (not refused) and the level shown 1. A refused start alone, or a level
+    shown 0, FAILS; a level the history does not show is UNKNOWN."""
 
-    def test_version_1_at_a_start_of_the_new_build_is_a_note(self):
+    def new_build_start(self, outcome='ok'):
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
-        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
-        v = up(h.lines())
-        self.assertFalse(any('across start seq' in f and 'turned version' in f for f in v['findings']), v['findings'])
-        self.assertTrue(any('the cluster format level is not recorded, so not checked' in f for f in v['findings']), v['findings'])
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW, outcome=outcome).obs('v1', 3, 1)
+        return h
 
-    def test_version_1_at_a_start_with_no_upgrade_is_a_note(self):
-        # The soak's shape: one build throughout, v08 0 -> 1 across a start.
+    def with_level(self, level):
+        return mock.patch.object(hc.PRODUCT, 'format_level_at', lambda recs, seq: level, create=True)
+
+    def test_red_the_level_not_recorded_is_unknown_not_a_note(self):
+        v = up(self.new_build_start().lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('the cluster format level is not recorded' in f for f in v['findings']), v['findings'])
+        self.assertFalse(any('turned version' in f for f in v['findings']), v['findings'])
+
+    def test_the_soaks_shape_with_no_level_record_is_unknown(self):
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', NEW).obs('v1', 2, 0).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
-        v = up(h.lines())
-        self.assertFalse(any('turned version' in f for f in v['findings']), v['findings'])
+        self.assertEqual(up(h.lines())['verdict'], 'UNKNOWN')
+
+    def test_level_1_shown_is_a_note(self):
+        with self.with_level(1):
+            v = up(self.new_build_start().lines())
+        self.assertTrue(any('a start may write HEAD at its format version' in f for f in v['findings']), v['findings'])
+        self.assertFalse(any('across start seq' in f and 'turned version' in f for f in v['findings']), v['findings'])
+
+    def test_red_level_0_shown_fails(self):
+        with self.with_level(0):
+            v = up(self.new_build_start().lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('format level 0' in f for f in v['findings']), v['findings'])
+
+    def test_red_only_a_refused_start_fails(self):
+        # A refused attach wrote nothing: no HEAD writer explains the rise.
+        with self.with_level(1):
+            v = up(self.new_build_start(outcome='refused').lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('turned version' in f for f in v['findings']), v['findings'])
 
 
 class Fail(unittest.TestCase):
