@@ -78,20 +78,20 @@ for e in "${ENVS[@]}"; do echo "$e"; done > "$O/env.txt"
 # Stage: the swblock binary and the runner tree at RUNNER, stamped.
 st=$O/stage; mkdir -p "$st/tree"
 git -C "$TREE" archive HEAD | tar -xf - -C "$st/tree" && echo "$RUNNER" > "$st/tree/RUNNER_BASE_COMMIT" || exit 1
-(cd "$st/tree" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$st/swblock" ./cmd/swblock) || { say "build FAILED"; exit 1; }
+(cd "$st/tree" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$st/swblock" ./cmd/swblock) || { say "build FAILED"; exit 1; }
 tar -czf "$st/runner.tgz" -C "$st/tree" . && (cd "$st" && sha256sum swblock runner.tgz > staged.sha256)
 say "staged runner $RUNNER product $PRODUCT ($(cut -c1-12 "$st/staged.sha256" | tr '\n' ' '))"
 for i in 1 2 3 4 5 6 7 8 9 10; do on 30 true 2>/dev/null && break; sleep 30; done
-on 30 "mkdir -p soak-in" && put "$st/swblock" "$st/runner.tgz" "$O/env.txt" "$st"/tree/scripts/soak/box/*.sh "$BOX:soak-in/" || { say "copy FAILED"; exit 1; }
+on 30 "mkdir -p soak-in-$TAG" && put "$st/swblock" "$st/runner.tgz" "$O/env.txt" "$st"/tree/scripts/soak/box/*.sh "$BOX:soak-in-$TAG/" || { say "copy FAILED"; exit 1; }
 if [ -n "$REPLAY" ]; then
-  put "$REPLAY" "$BOX:soak-in/replay.jsonl" || exit 1
-  on 300 "sudo mkdir -p $R/src/sw-test-runner $S && sudo tar -xzf soak-in/runner.tgz -C $R/src/sw-test-runner && sudo cp soak-in/replay.jsonl $S/" || { say "rehearsal stage FAILED"; exit 1; }
+  put "$REPLAY" "$BOX:soak-in-$TAG/replay.jsonl" || exit 1
+  on 300 "sudo mkdir -p $R/src/sw-test-runner $S && sudo tar -xzf soak-in-$TAG/runner.tgz -C $R/src/sw-test-runner && sudo cp soak-in-$TAG/replay.jsonl $S/" || { say "rehearsal stage FAILED"; exit 1; }
   card replay="\"$(basename "$REPLAY")\""
 else
-  on 3600 "sudo bash soak-in/prep.sh $R $PRODUCT \$HOME/soak-in $DISK" > "$O/prep.out" 2>&1
+  on 3600 "sudo bash soak-in-$TAG/prep.sh $R $PRODUCT \$HOME/soak-in-$TAG $DISK" > "$O/prep.out" 2>&1
   grep -q PREP-OK "$O/prep.out" || { say "prep FAILED: $(grep MISS "$O/prep.out" | head -1)"; exit 1; }
 fi
-on 60 "sudo mkdir -p $S && sudo cp soak-in/*.sh soak-in/env.txt $S/" || exit 1
+on 60 "sudo mkdir -p $S && sudo cp soak-in-$TAG/*.sh soak-in-$TAG/env.txt $S/" || exit 1
 
 # Launch in its own unit (its cgroup holds every process the run starts).
 if [ -n "$REPLAY" ]; then RUN="bash $S/replay.sh $S $TAG $S/replay.jsonl $REPLAY_S"; else RUN="bash $S/run.sh $R $S $TAG $SEED $PRODUCT $RUNNER $HOURS $S/env.txt"; fi
