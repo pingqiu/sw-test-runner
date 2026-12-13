@@ -618,9 +618,15 @@ func (c *capLoad) resolveUnknown(ctx context.Context, v *capVol, action string, 
 	res["by"] = o.Seq
 	// What a checker places the cut by: the load's last acknowledged write
 	// before the cut's invoke (null when none, or its LSN unread).
+	// That write with no typed LSN leaves the frontier unproven, never 0:
+	// write_lsn null and write_lsn_unproven true, apart from no write at
+	// all (write_lsn and write_lsn_of null).
 	res["write_lsn"], res["write_lsn_of"] = op.ackLSN, nil
 	if op.ackOf != 0 {
 		res["write_lsn_of"] = op.ackOf
+		if f, ok := op.ackLSN.(float64); !ok || f < 0 || f != float64(int64(f)) {
+			res["write_lsn"], res["write_lsn_unproven"] = nil, true
+		}
 	}
 	head, ok := o.Result["head"].(map[string]any)
 	if !ok {

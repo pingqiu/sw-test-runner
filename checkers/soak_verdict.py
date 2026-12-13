@@ -1269,7 +1269,12 @@ def place_load_resolutions(rd, vol, windows=()):
         noop) or placed committed in between, with the observed position at
         or past the last acknowledged write's LSN before the cut's invoke;
         otherwise subsumed when the next cut answered ok after the
-        observation has a cut_lsn at or past that LSN, else not_committed."""
+        observation has a cut_lsn at or past that LSN, else not_committed.
+        That LSN is the last acknowledged write's typed lsn_after (else
+        lsn); with no acknowledged write before the cut it is 0 (nothing to
+        cover); an acknowledged write with no typed LSN leaves it unproven
+        and the cut not placed (neither committed, subsumed nor
+        not_committed), so it never counts as coverage."""
     recs = rd.v2_volume_records.get(vol, [])
     invs, comps, obs = {}, {}, {}
     for i, r in enumerate(recs):
@@ -1317,13 +1322,22 @@ def place_load_resolutions(rd, vol, windows=()):
         gen, pos = (ores.get('head') or {}).get('gen'), (ores.get('head_diag') or {}).get('position')
         if not _int(gen):
             return None, 'the observation seq %r read no HEAD generation' % res.get('by')
-        lsn = 0
+        # The frontier the cut must cover: the last acknowledged (ok) write
+        # before its invoke, by its typed LSN. No acknowledged write at all:
+        # an empty frontier (0). That write with no typed LSN: unproven, the
+        # cut is not placed (never taken as 0).
+        last, lsn = None, None
         for j in range(i):
             w = recs[j]
             if w.get('kind') == 'invoke' and w.get('verb') == 'write':
                 c = ok_comp(w.get('seq'))
                 if c is not None and c[0] < i:
-                    lsn = _write_lsn(c[1].get('result') or {}) or 0
+                    last, lsn = w.get('seq'), _write_lsn(c[1].get('result') or {})
+        if last is None:
+            lsn = 0
+        elif lsn is None:
+            return None, ('the last acknowledged write before the cut (invoke seq %s) has no typed LSN: write LSN unproven, '
+                          'the cut is not placed' % last)
         ref = None
         for j in range(i - 1, -1, -1):
             o = recs[j]
