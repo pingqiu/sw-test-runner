@@ -1794,6 +1794,38 @@ class V2Composed(unittest.TestCase):
         w = v2['load_volume_window']
         self.assertAlmostEqual(w['end_s'] - w['start_s'], 3599.01, places=2)
 
+    def test_red_slots_shed_for_a_fault_window_are_counted_apart_from_overload_shed(self):
+        # The load writes one a second but admits nothing while a declared
+        # store pause is open (H + 600 to H + 900): each skipped slot is a
+        # typed load_shed, reason fault_window. Those 300 slots are the
+        # window's, not the load's overload shed: the hour is not slow, its
+        # overload shed is nil, and the fault_window shed is reported apart.
+        r = self.run_()
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        t = 1.0
+        while t < r.window - 1:
+            if H + 600 <= t < H + 900:
+                r.obs('load_shed', t, {'reason': 'fault_window', 'fault_key': 'store_pause:weed-volume', 'window': 1},
+                      client='runner', volume='ld')
+            else:
+                r.op('write', 'ld', {'lba': 1}, 'ok', {}, t, row=None, generated=False, dt=0.01)
+            t += 1.0
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        h1 = v2['load_volume_hours'][1]
+        self.assertEqual(h1['shed_fault_window'], 300, h1)
+        self.assertEqual(h1['shed'], 0, h1)
+        self.assertEqual(v2['load_volume_slow_hours'], [], v2['load_volume_hours'])
+        self.assertEqual(v2['load_volume_shed_fault_window'], 300, v2)
+        # Overload shed is still counted: a slow stretch outside the window.
+        r2 = self.run_()
+        self.steady(r2, slow=(H + 60, 2 * H - 60, 9.8))
+        r2.obs('load_shed', H + 30, {'reason': 'fault_window', 'fault_key': 'store_pause:weed-volume', 'window': 1},
+               client='runner', volume='ld')
+        v2b = r2.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(v2b['load_volume_slow_hours'], [1], v2b['load_volume_hours'])
+        self.assertEqual(v2b['load_volume_hours'][1]['shed_fault_window'], 1, v2b['load_volume_hours'][1])
+        self.assertGreater(v2b['load_volume_hours'][1]['shed'], 2500, v2b['load_volume_hours'][1])
+
     def test_cli_load_rate(self):
         r = self.run_()
         self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))

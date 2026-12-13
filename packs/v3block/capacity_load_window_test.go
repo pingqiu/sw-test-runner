@@ -1,0 +1,365 @@
+package v3block
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// fwSHA is the fake's pattern of a write round: what a read-back of its lba
+// shows once it is placed.
+func fwSHA(round string) string {
+	s := sha256.Sum256([]byte(round))
+	return hex.EncodeToString(s[:])
+}
+
+// fwFake stands in for the load's typed operations (write, cut) and for the
+// typed read and observe a resolution issues. Each records its invoke and
+// complete (or observe) as the declared actions do. The nth call of the
+// verb given by unknownAt answers unknown; with window set, that call first
+// opens a store pause (the typed fault_apply, answered ok) and a restore of
+// it (the typed fault_restore, answered ok) is recorded window later. The
+// read answers read (by lba: "new" the pattern of the last write invoked on
+// it, "old" the one before it, anything else that text as its sha256).
+type fwFake struct {
+	unknownVerb string
+	unknownAt   int
+	window      time.Duration // 0: no store pause
+	read        string
+
+	mu       sync.Mutex
+	calls    map[string]int
+	patterns map[string][]string // lba -> the patterns of the writes invoked on it, in order
+	restored chan struct{}
+}
+
+const fwFaultKey = "store_pause:weed-volume"
+
+func (f *fwFake) pause(h *tr.History) error {
+	seq, err := h.Invoke(tr.HistoryRecord{Client: "runner", Op: "Env.StorePause", Verb: "fault_apply",
+		Args: map[string]any{"fault_key": fwFaultKey, "process": "weed-volume", "bound_seconds": 75}})
+	if err != nil {
+		return err
+	}
+	if err := h.Complete(seq, tr.OutcomeOK, map[string]any{}); err != nil {
+		return err
+	}
+	go func() {
+		defer close(f.restored)
+		time.Sleep(f.window)
+		seq, err := h.Invoke(tr.HistoryRecord{Client: "runner", Op: "Env.StoreContinue", Verb: "fault_restore",
+			Args: map[string]any{"fault_key": fwFaultKey, "process": "weed-volume"}})
+		if err == nil {
+			_ = h.Complete(seq, tr.OutcomeOK, map[string]any{})
+		}
+	}()
+	return nil
+}
+
+func (f *fwFake) handler(name string) tr.ActionHandlerFunc {
+	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		h := actx.History
+		vol := act.Params["volume"]
+		var verb, op string
+		args := map[string]any{}
+		res := map[string]any{}
+		switch name {
+		case "v3_op_write":
+			verb, op = "write", "HolderInterface.Write"
+			lba, err := strconv.Atoi(act.Params["lbas"])
+			if err != nil {
+				return nil, fmt.Errorf("fake write: lbas %q", act.Params["lbas"])
+			}
+			round := act.Params["round"]
+			args["lba"], args["round"], args["sha256"] = lba, round, fwSHA(round)
+			f.mu.Lock()
+			f.patterns[act.Params["lbas"]] = append(f.patterns[act.Params["lbas"]], fwSHA(round))
+			f.mu.Unlock()
+		case "v3_op_cut":
+			verb, op = "cut", "HolderInterface.Commit"
+		case "v3_op_read":
+			verb, op = "read", "Guest.Read"
+			lba, err := strconv.Atoi(act.Params["lbas"])
+			if err != nil {
+				return nil, fmt.Errorf("fake read: lbas %q", act.Params["lbas"])
+			}
+			args["lba"] = lba
+			f.mu.Lock()
+			ps := f.patterns[act.Params["lbas"]]
+			switch {
+			case f.read == "new" && len(ps) > 0:
+				res["sha256"] = ps[len(ps)-1]
+			case f.read == "old" && len(ps) > 1:
+				res["sha256"] = ps[len(ps)-2]
+			default:
+				res["sha256"] = f.read
+			}
+			f.mu.Unlock()
+		case "v3_op_observe":
+			err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "c1", Verb: "observe", Volume: vol, Result: map[string]any{
+				"head": map[string]any{"gen": 7, "epoch": 1, "holder": "s1/r1", "state": "attached"}, "snapshots": []any{},
+				"head_diag": map[string]any{"position": 9, "current": map[string]any{"Hash": []any{1, 2}}}}})
+			return map[string]string{"value": "observed"}, err
+		default:
+			return nil, fmt.Errorf("fake: the load called %s", name)
+		}
+		f.mu.Lock()
+		f.calls[verb]++
+		n := f.calls[verb]
+		f.mu.Unlock()
+		seq, err := h.Invoke(tr.HistoryRecord{Client: "c1", Op: op, Verb: verb, Volume: vol, Args: args})
+		if err != nil {
+			return nil, err
+		}
+		outcome := tr.OutcomeOK
+		if verb == f.unknownVerb && n == f.unknownAt {
+			if f.window > 0 {
+				if err := f.pause(h); err != nil {
+					return nil, err
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			outcome = tr.OutcomeUnknown
+			res["detail"] = "timeout after 150ms"
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+		if err := h.Complete(seq, outcome, res); err != nil {
+			return nil, err
+		}
+		return map[string]string{"value": outcome}, nil
+	}
+}
+
+// fwRun runs the load as the soak does (open loop, max_inflight 1, one
+// volume, settled_as) over f, and closes the history once the load and
+// any restore are done.
+func fwRun(t *testing.T, f *fwFake, over map[string]string) (*tr.ActionContext, string) {
+	t.Helper()
+	f.calls, f.patterns, f.restored = map[string]int{}, map[string][]string{}, make(chan struct{})
+	if f.window == 0 {
+		close(f.restored)
+	}
+	actx, p := deadlineCtx(t, &fakeNode{})
+	actx.Vars["run_tag"] = "t1"
+	old := churnHandler
+	churnHandler = f.handler
+	t.Cleanup(func() { churnHandler = old })
+	params := map[string]string{"volumes": "v1", "lbas": "0", "cut_every": "100000", "duration": "1500ms", "rate": "20",
+		"max_inflight": "1", "settled_as": "ld_settled"}
+	for k, v := range over {
+		params[k] = v
+	}
+	if _, err := capRun(t, actx, capParams(params)); err != nil {
+		t.Fatalf("the load answered a runner error: %v", err)
+	}
+	select {
+	case <-f.restored:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the restore never ran")
+	}
+	_ = actx.History.Close()
+	return actx, p
+}
+
+// fwMarks are the records a window test judges, by index in the history.
+type fwMarks struct {
+	rs                    []tr.HistoryRecord
+	opened, restored      int // the fault_apply's and the fault_restore's ok completes (-1: none)
+	unknown, unknownInv   int // the load operation's unknown complete and its invoke (-1: none)
+	resolve               int // the load's load_resolve record (-1: none)
+	loadOps               []int
+	faultSheds, resolveNo int
+}
+
+func fwMark(t *testing.T, p string) fwMarks {
+	t.Helper()
+	m := fwMarks{rs: historyRecords(t, p), opened: -1, restored: -1, unknown: -1, unknownInv: -1, resolve: -1}
+	inv := map[uint64]int{}
+	for i, r := range m.rs {
+		switch {
+		case r.Kind == tr.HistoryInvoke:
+			inv[r.Seq] = i
+			if r.Volume == "v1" && (r.Verb == "write" || r.Verb == "cut") {
+				m.loadOps = append(m.loadOps, i)
+			}
+		case r.Kind == tr.HistoryComplete:
+			j, ok := inv[r.Of]
+			if !ok {
+				continue
+			}
+			v := m.rs[j]
+			switch {
+			case v.Verb == "fault_apply" && r.Outcome == tr.OutcomeOK:
+				m.opened = i
+			case v.Verb == "fault_restore" && r.Outcome == tr.OutcomeOK:
+				m.restored = i
+			case (v.Verb == "write" || v.Verb == "cut") && r.Outcome == tr.OutcomeUnknown && m.unknown < 0:
+				m.unknown, m.unknownInv = i, j
+			}
+		case r.Kind == tr.HistoryObserve && r.Verb == "load_shed":
+			if r.Result["reason"] == "fault_window" {
+				m.faultSheds++
+			}
+		case r.Kind == tr.HistoryObserve && r.Verb == "load_resolve":
+			if m.resolve < 0 {
+				m.resolve = i
+			}
+			m.resolveNo++
+		}
+	}
+	return m
+}
+
+func fwOneSummary(t *testing.T, p string) map[string]any {
+	t.Helper()
+	s := capSummaries(t, p)
+	if len(s) != 1 {
+		t.Fatalf("%d capacity load_summary records, want 1", len(s))
+	}
+	return s[0]
+}
+
+// A load operation answering unknown inside a declared store-pause window
+// does not stop the load: it admits nothing while the window is open (each
+// slot a typed shed, reason fault_window), resolves the unknown operation
+// after the restore's ok completion by a typed observation (a write: the
+// read-back of its lba, placed by the old or the new pattern; a cut: the
+// volume's HEAD observed), records the resolution, and only then resumes.
+func TestCapacityLoadUnknownInAStorePauseIsResolvedAfterItThenResumes(t *testing.T) {
+	cases := []struct {
+		name, verb, read, placed, by string
+		over                         map[string]string
+	}{
+		{"write placed new", "write", "new", "new", "read", nil},
+		{"write placed old", "write", "old", "old", "read", nil},
+		{"cut", "cut", "new", "observed", "observe", map[string]string{"cut_first": "true"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			at := 3
+			if tc.verb == "cut" {
+				at = 1
+			}
+			f := &fwFake{unknownVerb: tc.verb, unknownAt: at, window: 400 * time.Millisecond, read: tc.read}
+			actx, p := fwRun(t, f, tc.over)
+			m := fwMark(t, p)
+			if m.opened < 0 || m.restored < 0 || m.unknown < 0 {
+				t.Fatalf("no window or no unknown answer in the history (opened %d restored %d unknown %d)", m.opened, m.restored, m.unknown)
+			}
+			if m.resolve < 0 {
+				t.Fatalf("no load_resolve record: the unknown %s (seq %d) inside the window was never resolved", tc.verb, m.rs[m.unknownInv].Seq)
+			}
+			for _, i := range m.loadOps {
+				r := m.rs[i]
+				if i > m.opened && i < m.restored {
+					t.Errorf("seq %d (%s) was invoked while the store pause was open (seqs %d..%d)", r.Seq, r.Verb, m.rs[m.opened].Seq, m.rs[m.restored].Seq)
+				}
+				if i > m.unknown && i < m.resolve {
+					t.Errorf("seq %d (%s) was invoked between the unknown answer (seq %d) and its resolution (seq %d)", r.Seq, r.Verb, m.rs[m.unknown].Seq, m.rs[m.resolve].Seq)
+				}
+			}
+			if m.faultSheds == 0 {
+				t.Errorf("no slot shed with reason fault_window while the window was open")
+			}
+			if m.resolve < m.restored {
+				t.Errorf("the resolution (seq %d) comes before the restore's completion (seq %d)", m.rs[m.resolve].Seq, m.rs[m.restored].Seq)
+			}
+			z := m.rs[m.resolve].Result
+			if z["resolved"] != true || z["placed"] != tc.placed || z["of"] != float64(m.rs[m.unknownInv].Seq) || z["fault_key"] != fwFaultKey {
+				t.Errorf("load_resolve %v: want resolved, placed %s, of seq %d, fault_key %s", z, tc.placed, m.rs[m.unknownInv].Seq, fwFaultKey)
+			}
+			// The typed observation it rests on lies between the restore and it.
+			byVerb := map[string]string{"read": "read", "observe": "observe"}[tc.by]
+			found := false
+			for _, r := range m.rs[m.restored:m.resolve] {
+				if r.Volume == "v1" && r.Verb == byVerb && float64(r.Seq) == z["by"] {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("load_resolve by %v: no %s of v1 between the restore and the resolution", z["by"], byVerb)
+			}
+			later := 0
+			for _, i := range m.loadOps {
+				if i > m.resolve {
+					later++
+				}
+			}
+			if later == 0 {
+				t.Errorf("no load operation after the resolution: the load did not resume")
+			}
+			if got := actx.Vars["ld_settled"]; got != "settled" {
+				t.Errorf("settled_as var %q after every unknown was resolved, want settled", got)
+			}
+			s := fwOneSummary(t, p)
+			if s["stopped"] != nil || s["unknowns_resolved"] != float64(1) || s["windows_waited"] != float64(1) {
+				t.Errorf("load_summary stopped %v, unknowns_resolved %v, windows_waited %v: want null, 1, 1", s["stopped"], s["unknowns_resolved"], s["windows_waited"])
+			}
+			if n, _ := s["shed_fault_window"].(float64); int(n) != m.faultSheds {
+				t.Errorf("load_summary shed_fault_window %v, %d load_shed records", s["shed_fault_window"], m.faultSheds)
+			}
+		})
+	}
+}
+
+// The control: an unknown answer outside any declared window still stops
+// the load, as before, and nothing resolves it.
+func TestCapacityLoadUnknownOutsideAWindowStillStops(t *testing.T) {
+	f := &fwFake{unknownVerb: "write", unknownAt: 3, read: "new"}
+	actx, p := fwRun(t, f, nil)
+	m := fwMark(t, p)
+	if m.unknown < 0 {
+		t.Fatal("no unknown answer")
+	}
+	for _, i := range m.loadOps {
+		if i > m.unknown {
+			t.Errorf("seq %d (%s) was invoked after an unknown answer outside any window", m.rs[i].Seq, m.rs[i].Verb)
+		}
+	}
+	if m.resolveNo != 0 || m.faultSheds != 0 {
+		t.Errorf("%d load_resolve and %d fault_window shed records with no window", m.resolveNo, m.faultSheds)
+	}
+	if got := actx.Vars["ld_settled"]; got != "unresolved" {
+		t.Errorf("settled_as var %q, want unresolved", got)
+	}
+	st, _ := fwOneSummary(t, p)["stopped"].(map[string]any)
+	if st["by"] != "unknown" || st["action"] != "v3_op_write" {
+		t.Errorf("load_summary stopped %v: want the unknown write named", st)
+	}
+}
+
+// The control: a read-back that shows neither the old nor the new pattern
+// is recorded as such (placed neither, not resolved, why named); the load
+// does not resume and says unresolved. The checkers judge the read.
+func TestCapacityLoadReadBackShowingNeitherPatternStopsTheLoad(t *testing.T) {
+	f := &fwFake{unknownVerb: "write", unknownAt: 3, window: 300 * time.Millisecond, read: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
+	actx, p := fwRun(t, f, nil)
+	m := fwMark(t, p)
+	if m.resolve < 0 {
+		t.Fatal("no load_resolve record for the read-back")
+	}
+	z := m.rs[m.resolve].Result
+	if z["resolved"] != false || z["placed"] != "neither" || z["why"] == nil || z["why"] == "" {
+		t.Errorf("load_resolve %v: want resolved false, placed neither, why named", z)
+	}
+	for _, i := range m.loadOps {
+		if i > m.unknown {
+			t.Errorf("seq %d (%s) was invoked after an unresolved unknown", m.rs[i].Seq, m.rs[i].Verb)
+		}
+	}
+	if got := actx.Vars["ld_settled"]; got != "unresolved" {
+		t.Errorf("settled_as var %q, want unresolved", got)
+	}
+	st, _ := fwOneSummary(t, p)["stopped"].(map[string]any)
+	if st["by"] != "unknown" || st["resolution"] == nil {
+		t.Errorf("load_summary stopped %v: want the unknown write named with its failed resolution", st)
+	}
+}
