@@ -1861,7 +1861,7 @@ class V2Composed(unittest.TestCase):
     # observations they rest on (the read-back, the HEAD observation).
     FW_KEY = 'store_pause:weed-volume'
 
-    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180):
+    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180, key=None, fault_volumes=None):
         """The load volume ld: setup, an observation before the load (HEAD
         gen 5, 3 commit HEAD writes), two ok writes of lba 1 (lsn_after 10,
         20) and an ok cut, then a store pause (H + 100 to H + 175) inside
@@ -1873,7 +1873,13 @@ class V2Composed(unittest.TestCase):
         (as not_committed, then a later ok cut whose cut_lsn 40 covers 20).
         write picks the read-back's pattern: new, old or neither. read_at:
         when the read-back (and 10 s later the observation) is taken, in
-        seconds after H (the restore completes at H + 175)."""
+        seconds after H (the restore completes at H + 175). key: the pause's
+        fault_key (default FW_KEY, the product's store_pause row);
+        fault_volumes: the volumes its apply names (default none)."""
+        key = key or self.FW_KEY
+        apply_args = {'fault_key': key, 'process': 'weed-volume', 'bound_seconds': 75}
+        if fault_volumes is not None:
+            apply_args['volumes'] = fault_volumes
         r = self.run_()
         r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
         holder = lambda n: {'process_id': 'p1', 'head_writes': {'commit': n}, 'unknown_outcome': {}}
@@ -1884,14 +1890,13 @@ class V2Composed(unittest.TestCase):
         r.op('write', 'ld', {'lba': 1, 'sha256': sha(2), 'round': 'k2'}, 'ok', {'lsn_after': 20}, H + 20, row=None, generated=False)
         r.op('cut', 'ld', {'timeout_seconds': 60}, 'ok', {'head_gen': 6, 'cut_lsn': 20, 'noop': False}, H + 30,
              opname='HolderInterface.Commit', row=None, generated=False)
-        ap = r.runner_op('Env.StorePause', 'fault_apply', {'fault_key': self.FW_KEY, 'process': 'weed-volume', 'bound_seconds': 75},
-                         H + 99, H + 100)
+        ap = r.runner_op('Env.StorePause', 'fault_apply', apply_args, H + 99, H + 100)
         uw = r.op('write', 'ld', {'lba': 1, 'sha256': sha(3), 'round': 'k3'}, 'unknown', {'detail': 'timeout'}, H + 101,
                   row=None, generated=False, dt=10)
         uc = r.op('cut', 'ld', {'timeout_seconds': 60}, 'unknown', {'detail': 'timeout'}, H + 112,
                   opname='HolderInterface.Commit', row=None, generated=False, dt=10)
         def restore():
-            rs = r.runner_op('Env.StoreContinue', 'fault_restore', {'fault_key': self.FW_KEY, 'process': 'weed-volume'}, H + 174, H + 175)
+            rs = r.runner_op('Env.StoreContinue', 'fault_restore', {'fault_key': key, 'process': 'weed-volume'}, H + 174, H + 175)
             return next(x['seq'] for x in r.recs if x.get('kind') == 'complete' and x.get('of') == rs)
         # Seqs follow time in a history: the records are made in time order.
         restored = restore() if read_at > 175 else None
@@ -1903,7 +1908,7 @@ class V2Composed(unittest.TestCase):
         if restored is None:
             restored = restore()
         if resolve:
-            base = {'fault_key': self.FW_KEY, 'resolved': True, 'window': ap, 'restore': restored}
+            base = {'fault_key': key, 'resolved': True, 'window': ap, 'restore': restored}
             r.obs('load_resolve', H + 185, dict(base, of=uw, action='v3_op_write', lba=1, by=rd, new_sha256=sha(3),
                                                  old_sha256=sha(2), read_sha256=read_sha,
                                                  placed=write if write != 'neither' else 'neither',
@@ -1949,6 +1954,27 @@ class V2Composed(unittest.TestCase):
         self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
         named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
         self.assertTrue(named and 'restore' in named[0], v2['row_unknowns'])
+
+    def test_red_a_pair_no_unknown_windows_row_declares_places_nothing(self):
+        # The apply/restore pair's key (disk_pause:) is in no row of the
+        # product checks' unknown_windows: it is no declared window, so the
+        # resolved write is not counted applied nor the cut committed; both
+        # stay unresolved, V2 UNKNOWN naming why.
+        v2 = self.fw_load(key='disk_pause:d1').judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        uw, uc = self.fw_seqs
+        self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
+        named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+        self.assertTrue(named and 'declared' in named[0], v2['row_unknowns'])
+
+    def test_red_a_window_naming_only_another_volume_places_nothing(self):
+        # The store pause's apply names only v99: the window covers v99, not
+        # the load volume ld (the checkers' declared_windows), so nothing of
+        # ld is placed by it.
+        v2 = self.fw_load(fault_volumes='v99').judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        uw, uc = self.fw_seqs
+        self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
+        named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+        self.assertTrue(named and 'cover' in named[0], v2['row_unknowns'])
 
     def test_red_a_cut_is_placed_committed_not_committed_or_subsumed(self):
         for cut in ('committed', 'not_committed', 'subsumed'):
