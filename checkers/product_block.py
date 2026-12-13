@@ -1851,6 +1851,14 @@ RESOURCE_LIFETIME = {'holder': ('pid', 'start'), 'master': ('pid', 'start')}
 # record) is active when it names its lifetime (holder) or holds its value
 # (volume), and its nulls are unread.
 RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
+# The samples read from the shared backend store, by record kind: a volume's
+# listing goes through the filer's HTTP listing (sample_resources.go volume:
+# listDirs and listFiles, ops.go:1027-1070), the process a store fault with
+# scope shared_backend pauses, so such a declared window fails it by design
+# and RG owes no listing unread inside it. A holder's identity is not among
+# them: proc_peak.py reads it from the ownership ledger and the holder's
+# status address (sample_resources.go:916-937), not from the store.
+RESOURCE_STORE_READS = ('volume',)
 # The sampler's end record: how it stopped (until: every activity it waited
 # for wrote its end record; duration or context: a cap ended it first) and
 # the verbs it waited for. A cap that ends the soak leaves RG unable to vouch

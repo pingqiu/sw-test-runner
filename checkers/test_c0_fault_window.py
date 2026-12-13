@@ -190,13 +190,16 @@ class OneWindowRule(unittest.TestCase):
             self.assertEqual(c6(real())['verdict'], 'FAIL')
 
     def test_only_the_helper_reads_the_windows_and_places_by_them(self):
+        # RG reads the same windows (rg passes the product rows to
+        # _rg_store_windows, which calls declared_windows) only to excuse a
+        # resource read made inside one; it places no operation by them.
         src = Path(hc.__file__).read_text(encoding='utf-8')
         readers = {owner(src, m.start()) for m in re.finditer(r'\bUNKNOWN_WINDOWS\b', src)}
-        self.assertEqual(readers - {'<module>', 'load_product'}, {'declared_windows'})
+        self.assertEqual(readers - {'<module>', 'load_product'}, {'declared_windows', 'rg'})
         placers = {owner(src, m.start()) for m in re.finditer(r'window_end=(?!None)', src)}
         self.assertEqual(placers, {'window_resolution'})
         callers = {owner(src, m.start()) for m in re.finditer(r'\bdeclared_windows\(', src)} - {'declared_windows'}
-        self.assertEqual(callers, {'window_resolution'})
+        self.assertEqual(callers, {'window_resolution', '_rg_store_windows'})
 
 
 class WindowLossesAndOrder(unittest.TestCase):

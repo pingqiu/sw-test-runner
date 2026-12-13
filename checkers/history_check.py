@@ -565,7 +565,25 @@ code is 0 only when every checker passes.
       fraction of its samples; a positively stopped holder or absent volume
       owes nothing (the sample's state); a sweep whose enumeration of the
       holders failed (RESOURCE_ENUMERATION_KIND) is owed beyond that
-      fraction of the sweeps too. coverage.unread reports, per
+      fraction of the sweeps too. A DECLARED WINDOW THAT COVERS THE STORE
+      (checks.json unknown_windows, by declared_windows over the product's
+      rows): a sample read from the store (the reader's
+      RESOURCE_STORE_READS kinds: a volume's listing, through the filer)
+      that went unread (state unread) made inside one, after its apply's ok completion and before or at its
+      end (an unclosed window runs to the end of the history), is owed
+      nothing: neither counted unread nor counted as a sample owed. A row
+      covers the store when its declared scope is shared_backend (its
+      fault's process is the shared backend every volume's store is on: the
+      store a volume's listing reads) and its apply names no volumes or the
+      sample's volume; a per_volume row's process is not that store and
+      covers nothing. A read outside every window, inside an undeclared
+      fault or inside a window that does not cover the store still counts.
+      A holder's identity (read from the ownership ledger and the holder's
+      status address) and a value unread in an active sample (a holder's
+      values, the cap's) are not excused: none is read from the store.
+      coverage.excused names every excused read, per owner: the read, the
+      count, the samples' seqs and the windows (key, scope, apply seq, proof
+      seq, end seq); a note says each. coverage.unread reports, per
       owner lifetime and value unread, the count and fraction over the
       whole span and over its last 8 h (the late slope's window): report
       only, the rule is the whole span's. A soak a cap ended is capped
@@ -6859,8 +6877,10 @@ def _rg_minus_receipts(pts_ns, done, trim):
     return out
 
 
-def rg(recs):
-    """RG, resource growth over a soak's samples (see RG above). For a
+def rg(recs, rows=None):
+    """RG, resource growth over a soak's samples (see RG above). rows: the
+    unknown_windows rows a declared window is read by (None: the product's,
+    as load_product read them), passed to declared_windows. For a
     volume with its maintenance pass on, the objects series judged by the
     slope is its objects minus the receipts the history accounts for
     (_rg_minus_receipts): one per receipt request answered ok before the
@@ -7058,7 +7078,8 @@ def rg(recs):
     total = sum(len(o) for o in judged.values())
     # Every owner the sampler saw active owes its evidence; one owner's
     # series prove nothing for another's.
-    uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp), cblock)
+    store_windows = _rg_store_windows(recs, UNKNOWN_WINDOWS if rows is None else rows)
+    uncovered, tolerated, unread_report, excused = _rg_obligations(samples, spec, (calloc, capp), cblock, store_windows)
     # The coverage behind the verdict: per series name, the judged series and
     # their owners, and the series too short to judge; and what the run does
     # not sample at all.
@@ -7096,7 +7117,15 @@ def rg(recs):
     # with every one: a FAIL keeps its precedence and its disclosure.
     coverage['uncovered'] = [u for u, _ in uncovered]
     coverage['unread'] = unread_report
+    coverage['excused'] = excused
     notes += [Note(t) for t in tolerated]
+    for owner, e in sorted(excused.items()):
+        notes.append(Note('%s: its %s unread in %d sample(s) excused (seq %s): inside the declared fault window %s' % (
+            owner, e['read'], e['count'], ', '.join(map(str, e['seqs'])), '; '.join(
+                '%s (apply seq %d, proven at %d, %s; scope %s: the shared store the read is on)' % (
+                    w['fault_key'], w['apply_seq'], w['proof_seq'],
+                    'ended at %d' % w['end_seq'] if w['end_seq'] is not None else 'never ended: to the end of the history', w['scope'])
+                for w in e['windows']))))
     if f:
         return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + [Note(why) for _, why in uncovered]
                 + [Note(w) for w in lighter] + notes,
@@ -7190,7 +7219,27 @@ def _rg_capped(recs):
     return out
 
 
-def _rg_obligations(samples, spec, cap_fields, block_field=None):
+def _rg_store_windows(recs, rows):
+    """The declared fault windows (declared_windows over rows) that cover
+    the store a volume's listing reads: a row's declared scope
+    shared_backend (the fault's process is the shared backend store). Each
+    with the seq of its apply's invoke."""
+    ops_ = operations(recs)
+    apply_of = {comp['seq']: inv['seq'] for inv, comp in ops_ if comp is not None}
+    return [dict(w, apply_seq=apply_of[w['proof_seq']]) for w in declared_windows(ops_, rows=rows) if w['scope'] == 'shared_backend']
+
+
+def _rg_covering(windows, r):
+    """The store windows a sample record was made inside (after the apply's
+    ok completion, before or at the window's end; an unclosed one runs to
+    the end of the history) that cover its volume (the apply names none, or
+    names it)."""
+    vol = (r.get('result') or {}).get('volume') or r.get('volume')
+    return [w for w in windows if w['proof_seq'] < r['seq'] and (w['end_seq'] is None or r['seq'] <= w['end_seq'])
+            and (not w['volumes'] or vol in w['volumes'])]
+
+
+def _rg_obligations(samples, spec, cap_fields, block_field=None, windows=()):
     """([(owner, why)] of the owners not covered, [notes of tolerated gaps],
     {owner: {value: {whole, last_8h}}} of the values unread: each window's
     unread count, active samples and fraction, the last 8 h being the late
@@ -7206,7 +7255,11 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
     cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
     holder (by name) and a volume owe their identity and listing read in
     at most that fraction of their samples. Stopped and absent samples owe
-    nothing."""
+    nothing. A sample of a kind read from the store (the reader's
+    RESOURCE_STORE_READS: a volume's listing) unread inside one of windows
+    (the store windows, _rg_store_windows) owes nothing either: it is not
+    counted at all, and the fourth result names it ({name: {read,
+    count, seqs, windows}})."""
     sf, uf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state'), getattr(PRODUCT, 'RESOURCE_UNREAD_FIELD', 'unread')
     fields = {}
     for kind, owner_f, _, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
@@ -7218,6 +7271,9 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
     name_pts, name_kind, sweep_t = {}, {}, {}   # name -> [(hours, unread)]; tick -> its hours
     ekind = getattr(PRODUCT, 'RESOURCE_ENUMERATION_KIND', None)
     failed_ticks = set()
+    excused = {}
+    lifetimes = getattr(PRODUCT, 'RESOURCE_LIFETIME', {})
+    store_kinds = getattr(PRODUCT, 'RESOURCE_STORE_READS', ())
     for r in samples:
         res = r.get('result') or {}
         kind = res.get('kind')
@@ -7230,11 +7286,22 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
             continue
         owner_f, need = fields[kind]
         name = str(res.get(owner_f))
-        seen[name] = seen.get(name, 0) + 1
         state = res.get(sf)
         if state is None:   # an older record: active when it names its lifetime or holds its value
-            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            lifetime = lifetimes.get(kind, ())
             state = 'active' if (all(res.get(k) is not None for k in lifetime) if lifetime else any(res.get(k) is not None for k in need)) else 'unread'
+        inside = _rg_covering(windows, r) if state == 'unread' and kind in store_kinds else []
+        if inside:
+            # Read from the store a declared window paused: owed nothing.
+            e = excused.setdefault(name, {'read': 'identity' if kind in lifetimes else 'listing', 'count': 0, 'seqs': [], 'windows': []})
+            e['count'] += 1
+            e['seqs'].append(r['seq'])
+            for w in inside:
+                row = {'fault_key': w['key'], 'scope': w['scope'], 'apply_seq': w['apply_seq'], 'proof_seq': w['proof_seq'], 'end_seq': w['end_seq']}
+                if row not in e['windows']:
+                    e['windows'].append(row)
+            continue
+        seen[name] = seen.get(name, 0) + 1
         name_pts.setdefault(name, []).append((t, state == 'unread'))
         name_kind[name] = kind
         if state == 'unread':
@@ -7255,7 +7322,7 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
         times.setdefault(owner, []).append((t, missed))
     uncovered, tolerated, report = [], [], {}
 
-    def windows(n, total, late):
+    def spans(n, total, late):
         n8 = sum(1 for u in late if u)
         return {'whole': {'unread': n, 'samples': total, 'fraction': n / float(total) if total else 0.0},
                 'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
@@ -7265,12 +7332,11 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
             uncovered.append((key, what + ': not covered'))
         else:
             tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
-    lifetimes = getattr(PRODUCT, 'RESOURCE_LIFETIME', {})
     for name, n in sorted(unread_state.items()):
         pts = sorted(name_pts[name])
         late = [u for t, u in pts if t >= pts[-1][0] - RG_LATE_H]
         read = 'identity' if name_kind[name] in lifetimes else 'listing'
-        w = windows(n, seen[name], late)
+        w = spans(n, seen[name], late)
         w['bound_to'] = ('the holder name %s; its process identity unbound (not read)' % name if read == 'identity'
                          else 'the %s %s' % (name_kind[name], name))
         report.setdefault(name, {})[read] = w
@@ -7281,7 +7347,7 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
     if failed_ticks:
         last = max(sweep_t.values())
         late = [k in failed_ticks for k, t in sweep_t.items() if t >= last - RG_LATE_H]
-        w = windows(len(failed_ticks), len(sweep_t), late)
+        w = spans(len(failed_ticks), len(sweep_t), late)
         w['bound_to'] = 'the sweep: each sweep\'s enumeration of the holders'
         report.setdefault(ekind, {})['enumeration'] = w
         judge(ekind, 'the holders\' enumeration (%s) unread in %d of %d sweep(s), %d of %d over the last %g h' % (
@@ -7300,7 +7366,7 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
                 uncovered.append((owner, what + ': not covered'))
             else:
                 tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
-    return uncovered, tolerated, report
+    return uncovered, tolerated, report, excused
 
 
 CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C0S': c0s, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}
