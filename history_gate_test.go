@@ -1,6 +1,8 @@
 package testrunner
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -74,5 +76,52 @@ func TestInvokeGateDecidesOnTheRecordedStamp(t *testing.T) {
 	}
 	if gap := time.Duration(invoked - moved); gap < hold {
 		t.Errorf("the held invocation is stamped %v after the completion, want at least %v", gap, hold)
+	}
+}
+
+// A held invocation ends with its caller's context: cancelled during the
+// gate's wait, it answers the context's error and appends no invocation
+// record (the gate's note, recorded when the hold began, stays: it records
+// the hold), and the history goes on (a later invocation is recorded).
+func TestAHeldInvocationEndsWithItsContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := OpenHistory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic, ok := any(h).(interface {
+		InvokeCtx(context.Context, HistoryRecord) (uint64, error)
+	})
+	if !ok {
+		h.Close()
+		t.Fatal("the history has no context-aware invocation (InvokeCtx): a held invocation cannot end with its caller's context")
+	}
+	h.SetInvokeGate(func(r HistoryRecord, stamp int64, lastOK func(volume, verb string) (int64, bool)) (time.Duration, *HistoryRecord) {
+		if r.Verb != "attach" {
+			return 0, nil
+		}
+		return time.Minute, &HistoryRecord{Client: "gen", Verb: "start_wait", Volume: r.Volume}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	_, err = ic.InvokeCtx(ctx, HistoryRecord{Op: "X.attach", Verb: "attach", Volume: "v1"})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) > 10*time.Second {
+		t.Fatalf("the held invocation answered %v after %v, want the context's deadline at once", err, time.Since(t0))
+	}
+	h.SetInvokeGate(nil)
+	w, err := h.Invoke(HistoryRecord{Op: "X.write", Verb: "write", Volume: "v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Complete(w, OutcomeOK, nil)
+	if h.Open() != 0 {
+		t.Errorf("%d invocations left open", h.Open())
+	}
+	h.Close()
+	for _, r := range readHistory(t, path) {
+		if r.Kind == HistoryInvoke && r.Verb == "attach" {
+			t.Fatalf("the cancelled invocation was recorded: %+v", r)
+		}
 	}
 }

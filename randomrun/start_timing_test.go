@@ -2,6 +2,7 @@ package randomrun
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -260,5 +261,82 @@ func TestAStartIsGatedAtItsRecordedInvocation(t *testing.T) {
 	}
 	if gap > 1300*time.Millisecond && gap < 2600*time.Millisecond {
 		t.Fatalf("the start's invocation is recorded %v after the move's completion, inside (1.3 s, 2.6 s)", gap)
+	}
+}
+
+// A fault replay's start guard installs its gate on the history through its
+// steps (stepOpN); the gate is the replay's: once the replay returns, an
+// attach invocation on the same history, 1.5 s after an ok move (inside the
+// scaled rule's forbidden interval), is recorded at once, no start_wait.
+func TestAReplayClearsItsInvocationGate(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src.jsonl")
+	h, err := tr.OpenHistory(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := func(verb, vol string, res map[string]any) {
+		_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: verb, Volume: vol, Result: res})
+	}
+	op := func(verb, outcome string) {
+		seq, _ := h.Invoke(tr.HistoryRecord{Op: "X." + verb, Verb: verb, Volume: "v1"})
+		_ = h.Complete(seq, outcome, nil)
+	}
+	obs("gen_header", "", map[string]any{"generator": "toy-f/1", "seed": "1", "ops": 2, "fault_restart_within": 20})
+	obs("fault_schedule", "", FaultSchedule{Seed: 1, Events: []FaultEvent{{AfterOp: 1, Action: FaultKill, Process: "p1"}, {AfterOp: 2, Action: FaultRestart, Process: "p1"}}}.Record())
+	obs("gen_step", "v1", map[string]any{"opno": 1, "action": "move", "params": map[string]any{"volume": "v1"}})
+	op("move", tr.OutcomeOK)
+	op(VerbKill, tr.OutcomeOK)
+	obs("gen_step", "v1", map[string]any{"opno": 2, "action": "attach", "params": map[string]any{"volume": "v1"}, "forced": "move-start"})
+	op("attach", tr.OutcomeOK)
+	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: VerbHealthy, Result: map[string]any{"healthy": true}})
+	op(VerbRestart, tr.OutcomeOK)
+	_ = h.Close()
+
+	rec := func(verb string) tr.ActionHandlerFunc {
+		return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			seq, err := actx.History.Invoke(tr.HistoryRecord{Op: "T." + verb, Verb: verb, Volume: act.Params["volume"]})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]string{"value": tr.OutcomeOK}, actx.History.Complete(seq, tr.OutcomeOK, nil)
+		}
+	}
+	r := Runner{Name: "t", Node: "n", Driver: fastStartDriver{}, Handlers: map[string]tr.ActionHandlerFunc{
+		"move": rec("move"), "attach": rec("attach"), "kill": rec(VerbKill), "restart": rec(VerbRestart),
+		"healthy": func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			if act.Params["look"] != "" {
+				return map[string]string{"value": "ok", DownKey: ""}, nil
+			}
+			return map[string]string{"value": "ok", HealthyKey: HealthyTrue}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: VerbHealthy, Result: map[string]any{"healthy": true}})
+		},
+		"observe": func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: VerbObserve, Volume: act.Params["volume"]})
+		},
+	}}
+	actx, p := rerunHistory(t)
+	if _, err := r.Replay(context.Background(), actx, src); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	// After the replay, on the same history: an ok move, 1.5 s, an attach.
+	m, _ := actx.History.Invoke(tr.HistoryRecord{Op: "T.move", Verb: "move", Volume: "v1"})
+	_ = actx.History.Complete(m, tr.OutcomeOK, nil)
+	time.Sleep(1500 * time.Millisecond)
+	t0 := time.Now()
+	a, err := actx.History.Invoke(tr.HistoryRecord{Op: "T.attach", Verb: "attach", Volume: "v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := time.Since(t0)
+	_ = actx.History.Complete(a, tr.OutcomeOK, nil)
+	actx.History.Close()
+	_, recs := inOpShape(t, p)
+	waits := 0
+	for _, x := range recs {
+		if x.Verb == VerbStartWait {
+			waits++
+		}
+	}
+	if held > 500*time.Millisecond || waits != 0 {
+		t.Fatalf("after the replay returned, an attach was held %v (%d start_wait records): the replay left its gate on the history", held, waits)
 	}
 }
