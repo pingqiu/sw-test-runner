@@ -17,9 +17,12 @@ follow-up snapshot changes the volume before the next healthy point, so the
 healthy-point placement cannot place it.
 """
 import copy
+import inspect
 import json
+import re
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import history_check as hc
 
@@ -47,6 +50,10 @@ def renumbered(recs):
 
 def c0(recs):
     return hc.check([json.dumps(r) for r in recs])['C0']
+
+
+def c6(recs):
+    return hc.check([json.dumps(r) for r in recs])['C6']
 
 
 def text(v):
@@ -126,6 +133,104 @@ class StorePauseWindow(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', text(v))
         self.assertIn('declared fault window', text(v))
         self.assertIn('appeared', text(v))
+
+
+def violations(v):
+    return [str(x) for x in v['findings'] if hc.kind_of(x) == 'violation']
+
+
+class C6StorePauseWindow(unittest.TestCase):
+    """C6 judges the same unknown by the same window rule as C0 (one helper)."""
+
+    def test_red_c6_resolves_the_real_unknown_inside_the_store_pause(self):
+        v = c6(real())
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('declared fault window', text(v))
+        self.assertIn('unknowns resolved: 1', text(v))
+
+    def test_c6_control_the_same_unknown_outside_any_window_fails(self):
+        v = c6(renumbered([r for r in real() if r['seq'] not in (APPLY, APPLY_OK, RESTORE, RESTORE_OK)]))
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertTrue(any('unknown not resolved: seq' in x and 'snapshot v02' in x for x in violations(v)), text(v))
+
+    def test_c6_control_inside_the_window_never_resolved_fails(self):
+        v = c6(renumbered([r for r in real() if not (r.get('verb') == 'observe' and r['seq'] > RESTORE_OK)]))
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertTrue(any('declared fault window' in x and 'not resolved' in x for x in violations(v)), text(v))
+
+    def test_c6_control_appearing_after_it_was_placed_absent_fails(self):
+        recs = real()
+        recs[NEXT - 1]['result']['snapshots'] = ['v02-s11']
+        v = c6(recs)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertTrue(any('declared fault window' in x and 'appeared' in x for x in violations(v)), text(v))
+
+
+class OneWindowRule(unittest.TestCase):
+    """One implementation of the window excuse and its resolution: the
+    helper window_resolution, which alone reads the declared windows; C0 and
+    C6 both call it."""
+
+    def test_both_checkers_call_the_one_helper(self):
+        for fn in (hc.c0, hc.c6):
+            self.assertIn('window_resolution(', inspect.getsource(fn), fn.__name__)
+        # Without it neither excuses the real case.
+        with mock.patch.object(hc, 'window_resolution', lambda *a, **k: None):
+            self.assertEqual(c0(real())['verdict'], 'FAIL')
+            self.assertEqual(c6(real())['verdict'], 'FAIL')
+
+    def test_only_the_helper_reads_the_windows_and_places_by_them(self):
+        src = (Path(hc.__file__)).read_text(encoding='utf-8')
+        funcs = {m.group(1): m.start() for m in re.finditer(r'^def (\w+)\(', src, re.M)}
+        starts = sorted(funcs.values())
+
+        def owner(pos):
+            before = [s for s in starts if s <= pos]
+            return next(n for n, s in funcs.items() if s == before[-1]) if before else '<module>'
+        readers = {owner(m.start()) for m in re.finditer(r'\bUNKNOWN_WINDOWS\b', src)}
+        self.assertEqual(readers - {'<module>', 'load_product'}, {'declared_windows'})
+        placers = {owner(m.start()) for m in re.finditer(r'window_end=', src)}
+        self.assertEqual(placers, {'window_resolution'})
+        callers = {owner(m.start()) for m in re.finditer(r'\bdeclared_windows\(', src)} - {'declared_windows'}
+        self.assertEqual(callers, {'window_resolution'})
+
+
+ROW = {'fault_key_prefix': 'store_pause:', 'subjects_arg': 'volumes', 'cite': 'a cite'}
+
+
+class WindowScope(unittest.TestCase):
+    """A window row says its scope: shared_backend (the fault's process
+    serves every volume: no volume list means every volume) or per_volume
+    (the fault's process serves some volumes: its apply must name them; one
+    naming none excuses nothing, and says so)."""
+
+    def test_the_rows_scope_is_typed(self):
+        hc.unknown_window_rows([dict(ROW, scope='shared_backend'), dict(ROW, scope='per_volume')])
+        for bad in (dict(ROW), dict(ROW, scope='every'), dict(ROW, scope='per_volume', cite='')):
+            with self.assertRaises(ValueError, msg=bad):
+                hc.unknown_window_rows([bad])
+
+    def test_the_store_pause_row_is_a_shared_backend_with_its_assumption_cited(self):
+        rows = json.loads((Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product' / 'checks.json')
+                          .read_text(encoding='utf-8'))['unknown_windows']
+        row = next(r for r in rows if r['fault_key_prefix'] == 'store_pause:')
+        self.assertEqual(row['scope'], 'shared_backend')
+        self.assertIn('shared store backend every chunkstore volume uses', row['cite'])
+
+    def test_control_a_per_volume_window_naming_no_volumes_excuses_nothing(self):
+        with mock.patch.object(hc, 'UNKNOWN_WINDOWS', (dict(ROW, scope='per_volume'),)):
+            for judge in (c0, c6):
+                v = judge(real())
+                self.assertEqual(v['verdict'], 'FAIL', text(v))
+                self.assertIn('names no volumes', text(v))
+
+    def test_a_per_volume_window_naming_the_volume_excuses(self):
+        recs = real()
+        recs[APPLY - 1]['args']['volumes'] = 'v01 v02'
+        with mock.patch.object(hc, 'UNKNOWN_WINDOWS', (dict(ROW, scope='per_volume'),)):
+            for judge in (c0, c6):
+                v = judge(recs)
+                self.assertEqual(v['verdict'], 'PASS', text(v))
 
 
 if __name__ == '__main__':
