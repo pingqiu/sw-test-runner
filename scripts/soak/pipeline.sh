@@ -169,7 +169,7 @@ else
   nice -n 10 "$PY" -I "$TREE/checkers/history_check.py" "$O/history.judged.jsonl" --json "$O/checks.json" \
     --product "$TREE/packs/v3block/product" --checkers C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG > "$O/check.out" 2>&1
   nice -n 10 "$PY" -I "$TREE/checkers/soak_verdict.py" "$O/history.judged.jsonl" --checks "$O/checks.json" \
-    --checkers C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG --window $((HOURS * 3600)) --gap-limit 300 --untyped-share 0.05 \
+    --product "$TREE/packs/v3block/product" --checkers C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG --window $((HOURS * 3600)) --gap-limit 300 --untyped-share 0.05 \
     --expectations "$TREE/packs/v3block/product/expectations.json" --sampler-streams "volume@32 holder:holder host master store" \
     --session-volume $SV --load-volume $LD $(grep -q -- "'--load-rate'" "$TREE/checkers/soak_verdict.py" && echo --load-rate 1) $([ "$HOURS" = 1 ] && echo --rg-short) --json "$O/soak-verdict.json" > "$O/verdict.out" 2>&1
 fi

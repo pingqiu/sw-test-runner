@@ -3,12 +3,14 @@ history per class and condition, each judged by the module alone.
 
 python3 -I -m unittest test_soak_verdict   (from checkers/)
 """
+import hashlib
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import soak_verdict as sv  # noqa: E402
@@ -303,6 +305,35 @@ class V1Window(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
         self.assertEqual(v['conditions']['V1']['status'], 'not met')
         self.assertIn('in the history', text(v))  # the history's own gap, not only the sampler series'
+
+    def test_red_the_loads_shed_and_resolve_records_do_not_cover_a_gap_in_observations(self):
+        # Inside a 400 s gap in the system's observations, the load's own
+        # bookkeeping (load_shed every 10 s, a load_resolve) goes on, as do
+        # the resolving read's invoke and complete. None of it is an
+        # observation of the system: the gap stays (operations never cover
+        # one; the load's records are its own account, not a read of the system).
+        def run(verb):
+            r = Run()
+            r.drop(1000, 1400, lambda x: x.get('kind') == 'observe')
+            for k in range(40):
+                r.obs(verb, 1000 + 10 * k, {'reason': 'fault_window', 'fault_key': 'store_pause:weed-volume', 'window': 1},
+                      client='runner', volume='ld')
+            seq = r.op('read', 'ld', {'lba': 1}, 'ok', {'sha256': 'a' * 64}, 1200, opname='Guest.Read', row=None, generated=False)
+            r.obs('load_resolve' if verb == 'load_shed' else verb, 1201, {'of': seq - 2, 'by': seq, 'placed': 'new', 'resolved': True},
+                  client='runner', volume='ld')
+            return r.judge(kinds=(), load_volume='ld')
+        for verb in ('load_shed', 'load_resolve'):
+            v = run(verb)
+            self.assertEqual(v['conditions']['V1']['status'], 'not met', (verb, text(v)))
+            self.assertIn('in the history', text(v))
+        # The control: the same records as observations of the system
+        # (observe records of ld) cover the history's own gap (the sampler
+        # series' gaps stay: their samples were dropped).
+        v = run('observe')
+        self.assertNotIn('in the history', text(v))
+        # The resolving read is judged as an operation of the load volume.
+        v2 = run('load_shed')['conditions']['V2']
+        self.assertEqual(v2['load_volume_outcomes'].get('read'), {'ok': 1}, v2['load_volume_outcomes'])
 
     def test_red_a_declared_slot_stream_missing_is_a_gap_while_another_slot_writes(self):
         r = Run()
@@ -1793,6 +1824,287 @@ class V2Composed(unittest.TestCase):
         self.assertEqual(v2['load_volume_slow_hours'], [], hours)
         w = v2['load_volume_window']
         self.assertAlmostEqual(w['end_s'] - w['start_s'], 3599.01, places=2)
+
+    def test_red_slots_shed_for_a_fault_window_are_counted_apart_from_overload_shed(self):
+        # The load writes one a second but admits nothing while a declared
+        # store pause is open (H + 600 to H + 900): each skipped slot is a
+        # typed load_shed, reason fault_window. Those 300 slots are the
+        # window's, not the load's overload shed: the hour is not slow, its
+        # overload shed is nil, and the fault_window shed is reported apart.
+        r = self.run_()
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        t = 1.0
+        while t < r.window - 1:
+            if H + 600 <= t < H + 900:
+                r.obs('load_shed', t, {'reason': 'fault_window', 'fault_key': 'store_pause:weed-volume', 'window': 1},
+                      client='runner', volume='ld')
+            else:
+                r.op('write', 'ld', {'lba': 1}, 'ok', {}, t, row=None, generated=False, dt=0.01)
+            t += 1.0
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        h1 = v2['load_volume_hours'][1]
+        self.assertEqual(h1['shed_fault_window'], 300, h1)
+        self.assertEqual(h1['shed'], 0, h1)
+        self.assertEqual(v2['load_volume_slow_hours'], [], v2['load_volume_hours'])
+        self.assertEqual(v2['load_volume_shed_fault_window'], 300, v2)
+        # Overload shed is still counted: a slow stretch outside the window.
+        r2 = self.run_()
+        self.steady(r2, slow=(H + 60, 2 * H - 60, 9.8))
+        r2.obs('load_shed', H + 30, {'reason': 'fault_window', 'fault_key': 'store_pause:weed-volume', 'window': 1},
+               client='runner', volume='ld')
+        v2b = r2.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(v2b['load_volume_slow_hours'], [1], v2b['load_volume_hours'])
+        self.assertEqual(v2b['load_volume_hours'][1]['shed_fault_window'], 1, v2b['load_volume_hours'][1])
+        self.assertGreater(v2b['load_volume_hours'][1]['shed'], 2500, v2b['load_volume_hours'][1])
+
+    # A store pause on the load volume's soak: the load's unknown answers
+    # inside it, their resolution records (load_resolve) and the typed
+    # observations they rest on (the read-back, the HEAD observation).
+    FW_KEY = 'store_pause:weed-volume'
+
+    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180, key=None, fault_volumes=None, lsn2=True, writes_before=True, last_lsn=20, head_gens=None):
+        """The load volume ld: setup, an observation before the load (HEAD
+        gen 5, 3 commit HEAD writes), two ok writes of lba 1 (lsn_after 10,
+        20) and an ok cut, then a store pause (H + 100 to H + 175) inside
+        which a write of lba 1 and a cut answer unknown; after it a read-back
+        of lba 1 and an observation of ld, and the two load_resolve records
+        (resolve False: none). cut picks the observation after: committed
+        (gen 7, commit 5, position 30 >= the last acknowledged write LSN 20),
+        not_committed (gen 6, commit 4: only the ok cut's commit), subsumed
+        (as not_committed, then a later ok cut whose cut_lsn 40 covers 20).
+        write picks the read-back's pattern: new, old or neither. read_at:
+        when the read-back (and 10 s later the observation) is taken, in
+        seconds after H (the restore completes at H + 175). key: the pause's
+        fault_key (default FW_KEY, the product's store_pause row);
+        fault_volumes: the volumes its apply names (default none). lsn2
+        False: the second ok write (the last acknowledged before the cut)
+        carries no typed LSN; writes_before False: no ok write before the
+        cut at all. last_lsn: that write's lsn_after (default 20);
+        head_gens: (the HEAD gen before the load, after the window) instead
+        of (5, the cut case's)."""
+        key = key or self.FW_KEY
+        apply_args = {'fault_key': key, 'process': 'weed-volume', 'bound_seconds': 75}
+        if fault_volumes is not None:
+            apply_args['volumes'] = fault_volumes
+        r = self.run_()
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        holder = lambda n: {'process_id': 'p1', 'head_writes': {'commit': n}, 'unknown_outcome': {}}
+        r.obs('observe', H, {'head': {'gen': 5 if head_gens is None else head_gens[0]}, 'head_diag': {'position': 0}, 'holder_pre': holder(3), 'holder': holder(3)},
+              volume='ld')
+        sha = lambda k: ('%x' % k) * 64
+        if writes_before:
+            r.op('write', 'ld', {'lba': 1, 'sha256': sha(1), 'round': 'k1'}, 'ok', {'lsn_after': 10}, H + 10, row=None, generated=False)
+            r.op('write', 'ld', {'lba': 1, 'sha256': sha(2), 'round': 'k2'}, 'ok', {'lsn_after': last_lsn} if lsn2 else {}, H + 20,
+                 row=None, generated=False)
+        r.op('cut', 'ld', {'timeout_seconds': 60}, 'ok', {'head_gen': 6, 'cut_lsn': 20, 'noop': False}, H + 30,
+             opname='HolderInterface.Commit', row=None, generated=False)
+        ap = r.runner_op('Env.StorePause', 'fault_apply', apply_args, H + 99, H + 100)
+        uw = r.op('write', 'ld', {'lba': 1, 'sha256': sha(3), 'round': 'k3'}, 'unknown', {'detail': 'timeout'}, H + 101,
+                  row=None, generated=False, dt=10)
+        uc = r.op('cut', 'ld', {'timeout_seconds': 60}, 'unknown', {'detail': 'timeout'}, H + 112,
+                  opname='HolderInterface.Commit', row=None, generated=False, dt=10)
+        def restore():
+            rs = r.runner_op('Env.StoreContinue', 'fault_restore', {'fault_key': key, 'process': 'weed-volume'}, H + 174, H + 175)
+            return next(x['seq'] for x in r.recs if x.get('kind') == 'complete' and x.get('of') == rs)
+        # Seqs follow time in a history: the records are made in time order.
+        restored = restore() if read_at > 175 else None
+        read_sha = {'new': sha(3), 'old': sha(2), 'neither': 'e' * 64}[write]
+        rd = r.op('read', 'ld', {'lba': 1}, 'ok', {'sha256': read_sha}, H + read_at, opname='Guest.Read', row=None, generated=False)
+        after = {'committed': (7, 5, 30), 'not_committed': (6, 4, 20), 'subsumed': (6, 4, 20)}[cut]
+        ob = r.obs('observe', H + read_at + 10, {'head': {'gen': after[0] if head_gens is None else head_gens[1]}, 'head_diag': {'position': after[2]},
+                                         'holder_pre': holder(after[1]), 'holder': holder(after[1])}, volume='ld')['seq']
+        if restored is None:
+            restored = restore()
+        if resolve:
+            base = {'fault_key': key, 'resolved': True, 'window': ap, 'restore': restored}
+            r.obs('load_resolve', H + 185, dict(base, of=uw, action='v3_op_write', lba=1, by=rd, new_sha256=sha(3),
+                                                 old_sha256=sha(2), read_sha256=read_sha,
+                                                 placed=write if write != 'neither' else 'neither',
+                                                 resolved=write != 'neither'), client='runner', volume='ld')
+            r.obs('load_resolve', H + 191, dict(base, of=uc, action='v3_op_cut', by=ob, placed='observed', head_gen=after[0],
+                                                 position=after[2], write_lsn=20), client='runner', volume='ld')
+        if cut == 'subsumed':
+            r.op('cut', 'ld', {'timeout_seconds': 60}, 'ok', {'head_gen': 7, 'cut_lsn': 40, 'noop': False}, H + 200,
+                 opname='HolderInterface.Commit', row=None, generated=False)
+        self.fw_seqs = (uw, uc)
+        return r
+
+    def fw_placed(self, v2):
+        return {x['of']: x['placed'] for x in v2['load_volume_resolutions']}
+
+    def test_red_resolved_unknowns_inside_a_fault_window_count_with_their_placement(self):
+        v2 = self.fw_load().judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        uw, uc = self.fw_seqs
+        self.assertEqual(self.fw_placed(v2), {uw: 'applied', uc: 'committed'}, v2.get('load_volume_resolutions'))
+        self.assertFalse([x for x in v2['row_unknowns'] if 'load volume' in x], v2['row_unknowns'])
+        self.assertEqual(v2['load_volume_outcomes']['write'].get('unknown resolved applied'), 1, v2['load_volume_outcomes'])
+        self.assertEqual(v2['load_volume_outcomes']['cut'].get('unknown resolved committed'), 1, v2['load_volume_outcomes'])
+        self.assertEqual(v2['status'], 'met', v2.get('row_unknowns'))
+
+    def test_v2_names_the_rows_its_windows_were_judged_by(self):
+        v2 = self.fw_load().judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        used = v2['load_window_rows']
+        path = os.path.abspath(os.path.join(sv.hc.DEFAULT_PRODUCT, 'checks.json'))
+        with open(path, 'rb') as fh:
+            self.assertEqual(used['sha256'], hashlib.sha256(fh.read()).hexdigest(), used)
+        self.assertEqual(used['checks'], path)
+        self.assertIn('store_pause:', used['prefixes'])
+
+    def test_red_a_write_placed_old_is_not_applied(self):
+        v2 = self.fw_load(write='old').judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(self.fw_placed(v2)[self.fw_seqs[0]], 'not_applied', v2['load_volume_resolutions'])
+        self.assertFalse([x for x in v2['row_unknowns'] if 'load volume' in x], v2['row_unknowns'])
+
+    def test_red_unresolved_unknowns_keep_v2_unknown(self):
+        for kw in ({'resolve': False}, {'write': 'neither'}):
+            v2 = self.fw_load(**kw).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+            self.assertTrue(named, (kw, v2['row_unknowns']))
+            self.assertIn('op seq', named[0], kw)
+
+    def test_red_a_resolution_observed_before_the_windows_restore_is_not_placed(self):
+        # The read-back (H + 150) and the observation (H + 160) lie inside
+        # the window (restored at H + 175): they place nothing, both
+        # operations stay unresolved, V2 UNKNOWN naming why.
+        v2 = self.fw_load(read_at=150).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        uw, uc = self.fw_seqs
+        self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
+        named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+        self.assertTrue(named and 'restore' in named[0], v2['row_unknowns'])
+
+    def test_red_a_pair_no_unknown_windows_row_declares_places_nothing(self):
+        # The apply/restore pair's key (disk_pause:) is in no row of the
+        # product checks' unknown_windows: it is no declared window, so the
+        # resolved write is not counted applied nor the cut committed; both
+        # stay unresolved, V2 UNKNOWN naming why.
+        v2 = self.fw_load(key='disk_pause:d1').judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        uw, uc = self.fw_seqs
+        self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
+        named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+        self.assertTrue(named and 'declared' in named[0], v2['row_unknowns'])
+
+    def test_red_unreadable_product_checks_refuse_the_verdict(self):
+        # The declared windows come from the product checks (--product, by
+        # default the runner tree's): when they cannot be read the verdict
+        # refuses, never placing a load resolution without them.
+        d = tempfile.mkdtemp(prefix='soakv-noproduct-')
+        try:
+            with self.assertRaises(ValueError) as e:
+                self.fw_load().judge(load_volume='ld', load_rate=1, product=d)
+            self.assertIn('product checks', str(e.exception))
+        finally:
+            shutil.rmtree(d)
+
+    def test_red_a_window_naming_only_another_volume_places_nothing(self):
+        # The store pause's apply names only v99: the window covers v99, not
+        # the load volume ld (the checkers' declared_windows), so nothing of
+        # ld is placed by it.
+        v2 = self.fw_load(fault_volumes='v99').judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        uw, uc = self.fw_seqs
+        self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
+        named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+        self.assertTrue(named and 'cover' in named[0], v2['row_unknowns'])
+
+    def test_red_an_unread_write_lsn_leaves_the_cut_unplaced_and_uncovering(self):
+        # The last acknowledged write before the cut carries no typed LSN:
+        # the frontier the cut must cover is unproven (never taken as 0), so
+        # the cut is placed neither committed nor subsumed, it does not
+        # count as coverage, and it stays unresolved, named.
+        for cut in ('committed', 'subsumed'):
+            v2 = self.fw_load(cut=cut, lsn2=False).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            uc = self.fw_seqs[1]
+            self.assertIsNone(self.fw_placed(v2)[uc], (cut, v2['load_volume_resolutions']))
+            named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+            self.assertTrue(named and 'LSN unproven' in named[0], (cut, v2['row_unknowns']))
+            ok_cuts = 2 if cut == 'subsumed' else 1
+            self.assertEqual(sum(h['cuts_covering'] for h in v2['load_volume_hours']), ok_cuts, (cut, v2['load_volume_hours']))
+
+    def test_red_a_negative_or_untyped_write_lsn_is_unproven(self):
+        # The frontier's LSN is a nonnegative integer (a bool, a string or a
+        # float is no typed LSN), as the load's reader takes it: -1, "20",
+        # 20.5 or true on the last acknowledged write leaves the cut not
+        # placed, unresolved, named.
+        for bad in (-1, '20', 20.5, True):
+            v2 = self.fw_load(last_lsn=bad).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            self.assertIsNone(self.fw_placed(v2)[self.fw_seqs[1]], (bad, v2['load_volume_resolutions']))
+            named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+            self.assertTrue(named and 'LSN unproven' in named[0], (bad, v2['row_unknowns']))
+
+    def test_red_a_negative_head_generation_is_no_head_read(self):
+        # A HEAD generation is a nonnegative integer: an observation reading
+        # -1 (after) over -3 (before) shows no generation rise; the cut is
+        # not placed by it.
+        v2 = self.fw_load(head_gens=(-3, -1)).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertIsNone(self.fw_placed(v2)[self.fw_seqs[1]], v2['load_volume_resolutions'])
+
+    def test_no_acknowledged_write_before_the_cut_is_an_empty_frontier(self):
+        # The control: no ok write on the volume before the cut, the frontier
+        # is legitimately empty (nothing acknowledged to cover): the cut is
+        # still placed committed.
+        v2 = self.fw_load(writes_before=False).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(self.fw_placed(v2)[self.fw_seqs[1]], 'committed', v2['load_volume_resolutions'])
+
+    def test_red_overlapping_window_reads_do_not_swap_each_others_rows(self):
+        # Two load_declared_windows calls with different rows, forced to be
+        # inside the reader at once (two threads meeting at a barrier in it):
+        # each yields its own rows' windows and the module's table is left
+        # as it was (a swap of the module's table would hand one call the
+        # other's rows and leave the wrong table behind).
+        import threading
+        d = os.path.join(os.path.dirname(os.path.abspath(sv.__file__)), 'testdata', 'declared-windows')
+        with open(os.path.join(d, 'rows.json'), encoding='utf-8') as fh:
+            rows = sv.hc.unknown_window_rows(json.load(fh)['unknown_windows'])
+        rd = sv.Reading()
+        with open(os.path.join(d, 'history.jsonl'), encoding='utf-8') as fh:
+            for line in fh:
+                if line.strip():
+                    rd.feed(json.loads(line))
+        store_only = tuple(x for x in rows if x['fault_key_prefix'] == 'store_pause:')
+        before, real = sv.hc.UNKNOWN_WINDOWS, sv.hc.declared_windows
+        meet, lock, order, first_done = threading.Barrier(2, timeout=10), threading.Lock(), [], threading.Event()
+
+        def inside(*a, **k):
+            # Both calls meet inside the reader; the first to arrive reads
+            # while the second waits, then the second reads: the interleaving
+            # a swap of the module's table gets wrong.
+            with lock:
+                order.append(1)
+                me = len(order)
+            meet.wait()
+            if me == 2:
+                first_done.wait(10)
+            try:
+                return real(*a, **k)
+            finally:
+                if me == 1:
+                    first_done.set()
+        out = {}
+        with mock.patch.object(sv.hc, 'declared_windows', inside):
+            ts = [threading.Thread(target=lambda n=n, r=r: out.__setitem__(n, sv.load_declared_windows(rd, r)))
+                  for n, r in (('both', rows), ('store', store_only))]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(20)
+        self.assertIs(sv.hc.UNKNOWN_WINDOWS, before)
+        self.assertTrue(any(w['key'].startswith('vol_pause:') for w in out['both']), out.get('both'))
+        self.assertFalse(any(w['key'].startswith('vol_pause:') for w in out['store']), out.get('store'))
+
+    def test_red_a_cut_is_placed_committed_not_committed_or_subsumed(self):
+        for cut in ('committed', 'not_committed', 'subsumed'):
+            v2 = self.fw_load(cut=cut).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            self.assertEqual(self.fw_placed(v2)[self.fw_seqs[1]], cut, (cut, v2['load_volume_resolutions']))
+            self.assertFalse([x for x in v2['row_unknowns'] if 'load volume' in x], (cut, v2['row_unknowns']))
+
+    def test_red_cut_coverage_counts_only_ok_or_committed_cuts(self):
+        # The hour (1) has one ok cut before the window; the unknown cut adds
+        # to its coverage only when placed committed; subsumed adds the later
+        # ok cut, never the unknown one.
+        for cut, want in (('committed', 2), ('not_committed', 1), ('subsumed', 2)):
+            v2 = self.fw_load(cut=cut).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            hours = v2['load_volume_hours']
+            self.assertEqual(sum(h['cuts_covering'] for h in hours), want, (cut, hours))
+            self.assertEqual(v2['load_volume_ran']['committed_cuts'], 1 if cut == 'committed' else 0, (cut, v2['load_volume_ran']))
 
     def test_cli_load_rate(self):
         r = self.run_()

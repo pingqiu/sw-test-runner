@@ -187,18 +187,20 @@ var writeRound = regexp.MustCompile(`^[A-Za-z0-9_-]{1,16}$`)
 // declared write's round pattern. The closed loop at inflight 1 issues
 // them back to back, volumes in turn. One load_summary (load capacity)
 // with churn's fields, by_outcome per verb; the value is the achieved
-// rate.
+// rate. The run is counted, not timed: min_ok 7 ends it once 7 cuts (so at
+// least 14 writes) answered ok, the 60 s duration only a bound, so a busy
+// host slows it without cutting it short.
 func TestCapacityLoadWritesThenCutsPerVolume(t *testing.T) {
 	f := &capFake{latency: map[string]time.Duration{"write": 2 * time.Millisecond, "cut": 4 * time.Millisecond}}
 	actx, p := capCtx(t, f)
-	out, err := capRun(t, actx, capParams(map[string]string{"step": "baseline", "duration": "300ms", "inflight": "1"}))
+	out, err := capRun(t, actx, capParams(map[string]string{"step": "baseline", "duration": "60s", "min_ok": "7", "inflight": "1"}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = actx.History.Close()
 	ops := capOps(t, p)
 	if len(ops) < 20 {
-		t.Fatalf("%d operations in 300 ms back to back", len(ops))
+		t.Fatalf("%d operations back to back to min_ok 7 (7 cuts, 14 writes at least)", len(ops))
 	}
 	per := map[string][]string{}
 	rounds := map[string]bool{}

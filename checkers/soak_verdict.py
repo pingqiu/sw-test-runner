@@ -289,6 +289,7 @@ named checker's verdict as read and as counted), product_findings, inputs.
 import argparse
 import datetime
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -553,6 +554,11 @@ class Reading:
         self.header = {}              # the run_header fields (the later record wins)
         self.guard_seen = False       # a chunk usage observation recorded chunk.metadata_guard
         self.ck = []                  # (mono_ns, verb, result) of the session's records CK reads (CK_VERBS)
+        self.load_sheds = []          # (mono_ns, volume, reason) of each load_shed record
+        self.load_resolves = []       # each load_resolve record
+        self.fault_invokes = {}       # seq -> (verb, fault_key) of each fault_apply / fault_restore invoke
+        self.fault_comps = {}         # invoke seq -> (complete seq, outcome) of those
+        self.fault_args = {}          # seq -> the args of each fault_apply / fault_restore invoke
 
     def _stop(self, t, r):
         if isinstance(t, int) and (self.store_stop is None or t < self.store_stop[0]):
@@ -589,10 +595,16 @@ class Reading:
                 cs = res.get('chunk_stats')
                 if isinstance(cs, dict):
                     record['result']['chunk_stats'] = {k: cs[k] for k in ('CutsOK', 'CutsNoop', 'CutsFailed', 'DirtyChunks') if k in cs}
+                # The placement of a load cut resolved after a fault window
+                # (place_load_resolutions) reads the HEAD's generation and position.
+                if isinstance(res.get('head'), dict):
+                    record['result']['head'] = {'gen': res['head'].get('gen')}
+                if isinstance(res.get('head_diag'), dict):
+                    record['result']['head_diag'] = {'position': res['head_diag'].get('position')}
             elif kind == 'invoke':
                 record = r
             elif kind == 'complete':
-                record = dict(r, result={'code': res.get('code')})
+                record = dict(r, result=dict({'code': res.get('code')}, **{k: res[k] for k in LOAD_PLACE_FIELDS if k in res}))
             else:
                 record = None
             if record is not None:
@@ -607,11 +619,15 @@ class Reading:
             # Operations alone never cover a gap in what was observed.
             readable = not (verb == SAMPLE_VERB and (res.get('kind') in NOT_AN_OBSERVATION_KINDS
                                                        or res.get('state') == UNREAD_STATE))
-            if kind == 'observe' and r.get('client') != GEN_CLIENT and readable:
+            if kind == 'observe' and r.get('client') != GEN_CLIENT and readable and verb not in LOAD_BOOK_VERBS:
                 self.seconds.add(sec)
         if kind == 'end':
             self.ended = True
         if kind == 'observe':
+            if verb == LOAD_SHED_VERB:
+                self.load_sheds.append((t if isinstance(t, int) else None, volume, res.get('reason')))
+            if verb == LOAD_RESOLVE_VERB:
+                self.load_resolves.append(r)
             if verb in START_VERBS and sec is not None and (self.start is None or sec < self.start):
                 self.start = sec
             if verb == CGROUP_END_VERB:
@@ -658,6 +674,12 @@ class Reading:
         if kind in ('invoke', 'complete') and verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) \
                 and res['chunk'].get('metadata_guard'):
             self.guard_seen = True
+        if kind == 'invoke' and verb in ('fault_apply', 'fault_restore') and _int(r.get('seq')):
+            fargs = r.get('args') if isinstance(r.get('args'), dict) else {}
+            self.fault_invokes[r['seq']] = (verb, fargs.get('fault_key'))
+            self.fault_args[r['seq']] = fargs
+        if kind == 'complete' and r.get('of') in self.fault_invokes and _int(r.get('seq')):
+            self.fault_comps[r['of']] = (r['seq'], r.get('outcome'))
         self._n += 1
         seq = r.get('seq')
         if _int(seq):
@@ -1138,9 +1160,246 @@ LOAD_HOUR_MIN_S = 600     # a last partial hour shorter than this is reported, n
 
 
 LOAD_VERBS = ('write', 'cut')   # the load's own operations (v3_capacity_load); setup and the final read are not
+LOAD_SHED_VERB = 'load_shed'    # a slot the load shed and why (v3_capacity_load, packs/v3block/load_window.go)
+LOAD_RESOLVE_VERB = 'load_resolve'   # the load's resolution of an unknown answer after a fault window
+LOAD_SHED_FAULT_WINDOW = 'fault_window'   # the reason of a slot shed while a declared fault window held the load
+LOAD_BOOK_VERBS = (LOAD_SHED_VERB, LOAD_RESOLVE_VERB)   # the load's own bookkeeping: never an observation of the system
+# A completion's typed fields the placement of a resolved load operation
+# reads: a write's durable LSN after it (lsn_after, else lsn: checks.json
+# net_cut write_lsn_after / write_lsn), a cut's cut_lsn, noop and head_gen,
+# a read's sha256.
+LOAD_PLACE_FIELDS = ('lsn_after', 'lsn', 'cut_lsn', 'noop', 'head_gen', 'sha256')
+# The cut's HEAD-write cause (checks.json net_cut write_causes: commit, the
+# holder's commit of a cut, HolderInterface.Commit).
+CUT_HEAD_CAUSE = 'commit'
+ZERO_BLOCK_SHA = hashlib.sha256(b'\0' * 4096).hexdigest()   # a never-written block reads zeros (4096-byte blocks)
 
 
-def load_hours(out, rd, mine, load_rate):
+def _nonneg(v):
+    """A typed LSN, generation or position: a nonnegative int (never a bool,
+    float or string), as the load's reader takes them."""
+    return _int(v) and v >= 0
+
+
+def _write_lsn(res):
+    v = res.get('lsn_after', res.get('lsn'))
+    return v if _nonneg(v) else None
+
+
+def _typed_holder(h):
+    """(process_id, the cut cause's HEAD writes) of a typed counter read, or None."""
+    if not isinstance(h, dict) or not isinstance(h.get('process_id'), str) or not h['process_id']:
+        return None
+    hw = h.get('head_writes')
+    if not isinstance(hw, dict):
+        return None
+    n = hw.get(CUT_HEAD_CAUSE, 0)
+    return (h['process_id'], n) if _int(n) and n >= 0 else None
+
+
+def product_window_rows(product=None):
+    """The product checks' unknown_windows rows (checks.json in product, by
+    default the runner tree's own product: history_check DEFAULT_PRODUCT),
+    checked by the checkers' own reader (unknown_window_rows), and which
+    they are: {checks: the file's path, sha256: of its bytes, prefixes: the
+    rows' fault_key_prefix}. ValueError (the verdict refuses) when they
+    cannot be read."""
+    path = os.path.abspath(os.path.join(product or hc.DEFAULT_PRODUCT, 'checks.json'))
+    try:
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+        checks = json.loads(raw.decode('utf-8'))
+    except (OSError, ValueError) as e:
+        raise ValueError('the product checks %s cannot be read: %s' % (path, e))
+    rows = hc.unknown_window_rows(checks.get('unknown_windows', []))
+    return rows, {'checks': path, 'sha256': hashlib.sha256(raw).hexdigest(), 'prefixes': [r['fault_key_prefix'] for r in rows]}
+
+
+def load_declared_windows(rd, rows):
+    """The declared fault windows of the history, by C0's own reader
+    (history_check declared_windows) over rows."""
+    ops_ = []
+    for seq in sorted(rd.fault_invokes):
+        verb, _ = rd.fault_invokes[seq]
+        c = rd.fault_comps.get(seq)
+        ops_.append(({'seq': seq, 'verb': verb, 'args': rd.fault_args.get(seq, {})},
+                     None if c is None else {'seq': c[0], 'outcome': c[1]}))
+    return hc.declared_windows(ops_, rows=rows)
+
+
+def load_window_why(rd, res, inv_seq, comp_seq, vol, windows):
+    """Why a load_resolve record's window does not stand, or None: its
+    window (the fault_apply it names, window, of its fault_key) is one
+    declared_windows returns (a declared row's key, proven by the apply's ok
+    completion); it covers vol (the volumes its apply names; naming none,
+    every volume for a shared_backend row, none for a per_volume one); it
+    closed (declared_windows' end: the first restore invoked after the proof
+    answered ok); the operation overlaps it (answered after the proof,
+    invoked before the end); and the observation it rests on (by) comes
+    after that end."""
+    key, ap, by = res.get('fault_key'), res.get('window'), res.get('by')
+    proof = rd.fault_comps.get(ap) if _int(ap) else None
+    w = next((w for w in windows if proof is not None and w['key'] == key and w['proof_seq'] == proof[0]), None)
+    if w is None:
+        return 'its window (fault_apply seq %r, %r) is no declared window (checks.json unknown_windows)' % (ap, key)
+    covers = vol in w['volumes'] if w['volumes'] else w['scope'] == 'shared_backend'
+    if not covers:
+        return 'its window %s (proven at seq %s) does not cover %s' % (key, w['proof_seq'], vol)
+    if w['end_seq'] is None:
+        return 'its window %s (proven at seq %s) never closed (no restore after its proof answered ok)' % (key, w['proof_seq'])
+    if not (comp_seq > w['proof_seq'] and inv_seq < w['end_seq']):
+        return 'the operation does not overlap the window (proof seq %s, restore seq %s)' % (w['proof_seq'], w['end_seq'])
+    if not _int(by) or by <= w['end_seq']:
+        return 'its observation seq %r is not after the window\'s restore completion seq %s' % (by, w['end_seq'])
+    return None
+
+
+def place_load_resolutions(rd, vol, windows=()):
+    """The placement of each load operation of vol that answered unknown and
+    that a load_resolve record says resolved, from the history's own typed
+    records (the record names the operation, of, and the observation it
+    rests on, by). {invoke seq: {of, verb, placed, why}}; placed None: not
+    placed (why says why), the operation stays unresolved. The record's
+    window must stand first (load_window_why: a declared window of vol by
+    C0's reader, closed, the observation after its end).
+      write: the read-back (by: a read of the write's lba invoked after its
+        unknown answer, answered ok) shows the write's own pattern (applied)
+        or the lba's last known one before it (not_applied: the last ok
+        write's, or a write placed applied before; a never-written block's
+        zeros); anything else is not placed.
+      cut: committed when, between the last observation of vol before the
+        cut's invoke (typed HEAD generation and holder counters) and the
+        resolution's observation (by, after the unknown answer; the same
+        holder process), the HEAD generation rose and the cut cause's HEAD
+        writes (CUT_HEAD_CAUSE) rose by more than the cuts answered ok (not
+        noop) or placed committed in between, with the observed position at
+        or past the last acknowledged write's LSN before the cut's invoke;
+        otherwise subsumed when the next cut answered ok after the
+        observation has a cut_lsn at or past that LSN, else not_committed.
+        That LSN is the last acknowledged write's typed lsn_after (else
+        lsn); with no acknowledged write before the cut it is 0 (nothing to
+        cover); an acknowledged write with no typed LSN leaves it unproven
+        and the cut not placed (neither committed, subsumed nor
+        not_committed), so it never counts as coverage."""
+    recs = rd.v2_volume_records.get(vol, [])
+    invs, comps, obs = {}, {}, {}
+    for i, r in enumerate(recs):
+        if r.get('kind') == 'invoke':
+            invs[r.get('seq')] = (i, r)
+        elif r.get('kind') == 'complete':
+            comps[r.get('of')] = (i, r)
+        elif r.get('kind') == 'observe' and r.get('verb') == 'observe':
+            obs[r.get('seq')] = (i, r)
+    out = {}
+    committed = set()
+
+    def ok_comp(seq):
+        c = comps.get(seq)
+        return c if c is not None and c[1].get('outcome') == 'ok' else None
+
+    def place_write(i, inv, ci, res):
+        args = inv.get('args') or {}
+        lba, new = args.get('lba'), args.get('sha256')
+        by = invs.get(res.get('by'))
+        if by is None or by[1].get('verb') != 'read' or (by[1].get('args') or {}).get('lba') != lba or by[0] < ci:
+            return None, 'no read-back of lba %r invoked after the unknown answer (by %r)' % (lba, res.get('by'))
+        rc = ok_comp(by[1].get('seq'))
+        if rc is None or not isinstance((rc[1].get('result') or {}).get('sha256'), str):
+            return None, 'the read-back seq %r did not answer ok with a sha256' % res.get('by')
+        old = ZERO_BLOCK_SHA
+        for j in range(i):
+            w = recs[j]
+            if w.get('kind') != 'invoke' or w.get('verb') != 'write' or (w.get('args') or {}).get('lba') != lba:
+                continue
+            if ok_comp(w.get('seq')) is not None or (out.get(w.get('seq')) or {}).get('placed') == 'applied':
+                old = (w.get('args') or {}).get('sha256')
+        got = rc[1]['result']['sha256']
+        if got == new:
+            return 'applied', None
+        if got == old:
+            return 'not_applied', None
+        return None, 'the read-back shows neither the write\'s pattern nor the lba\'s last known one'
+
+    def place_cut(i, inv, ci, res):
+        ob = obs.get(res.get('by'))
+        if ob is None or ob[0] < ci:
+            return None, 'no observation of %s after the unknown answer (by %r)' % (vol, res.get('by'))
+        ores = ob[1].get('result') or {}
+        gen, pos = (ores.get('head') or {}).get('gen'), (ores.get('head_diag') or {}).get('position')
+        if not _nonneg(gen):
+            return None, 'the observation seq %r read no HEAD generation' % res.get('by')
+        # The frontier the cut must cover: the last acknowledged (ok) write
+        # before its invoke, by its typed LSN. No acknowledged write at all:
+        # an empty frontier (0). That write with no typed LSN: unproven, the
+        # cut is not placed (never taken as 0).
+        last, lsn = None, None
+        for j in range(i):
+            w = recs[j]
+            if w.get('kind') == 'invoke' and w.get('verb') == 'write':
+                c = ok_comp(w.get('seq'))
+                if c is not None and c[0] < i:
+                    last, lsn = w.get('seq'), _write_lsn(c[1].get('result') or {})
+        if last is None:
+            lsn = 0
+        elif lsn is None:
+            return None, ('the last acknowledged write before the cut (invoke seq %s) has no typed LSN: write LSN unproven, '
+                          'the cut is not placed' % last)
+        ref = None
+        for j in range(i - 1, -1, -1):
+            o = recs[j]
+            if o.get('kind') == 'observe' and o.get('verb') == 'observe':
+                ores0 = o.get('result') or {}
+                if _nonneg((ores0.get('head') or {}).get('gen')) and _typed_holder(ores0.get('holder')):
+                    ref = (j, ores0['head']['gen'], _typed_holder(ores0['holder']))
+                    break
+        after = _typed_holder(ores.get('holder'))
+        if ref is not None and after is not None and after[0] == ref[2][0] and _nonneg(pos) and pos >= lsn and gen > ref[1]:
+            between = 0
+            for j in range(ref[0] + 1, i):
+                c = recs[j]
+                if c.get('kind') != 'invoke' or c.get('verb') != 'cut':
+                    continue
+                cc = ok_comp(c.get('seq'))
+                if (cc is not None and cc[0] < i and (cc[1].get('result') or {}).get('noop') is not True) or c.get('seq') in committed:
+                    between += 1
+            if after[1] - ref[2][1] > between:
+                return 'committed', None
+        for j in range(ob[0] + 1, len(recs)):
+            c = recs[j]
+            if c.get('kind') == 'invoke' and c.get('verb') == 'cut':
+                cc = ok_comp(c.get('seq'))
+                if cc is not None:
+                    cl = (cc[1].get('result') or {}).get('cut_lsn')
+                    return ('subsumed' if _nonneg(cl) and cl >= lsn else 'not_committed'), None
+        return 'not_committed', None
+
+    for z in sorted((x for x in rd.load_resolves if x.get('volume') == vol and _int(x.get('seq'))), key=lambda x: x['seq']):
+        res = z.get('result') if isinstance(z.get('result'), dict) else {}
+        of = res.get('of')
+        if not _int(of) or of not in invs or of in out:
+            continue
+        i, inv = invs[of]
+        c = comps.get(of)
+        if c is None or c[1].get('outcome') != 'unknown':
+            continue
+        wwhy = load_window_why(rd, res, of, c[1].get('seq'), vol, windows) if res.get('resolved') is True else None
+        if res.get('resolved') is not True:
+            placed, why = None, 'the load did not resolve it: %s' % (res.get('why') or res.get('placed'))
+        elif wwhy is not None:
+            placed, why = None, wwhy
+        elif inv.get('verb') == 'write':
+            placed, why = place_write(i, inv, c[0], res)
+        elif inv.get('verb') == 'cut':
+            placed, why = place_cut(i, inv, c[0], res)
+        else:
+            continue
+        out[of] = {'of': of, 'verb': inv.get('verb'), 'placed': placed, 'why': why}
+        if placed == 'committed':
+            committed.add(of)
+    return out
+
+
+def load_hours(out, rd, mine, load_rate, load_volume=None, covering=()):
     """The load volume hour by hour, reported and never deciding V2: one at
     a time, a slow answer holds the next operation, so a slow hour sheds
     operations instead of overlapping them. Only the load's own operations
@@ -1155,7 +1414,13 @@ def load_hours(out, rd, mine, load_rate):
     (nominal less started) and, below LOAD_FLOOR of nominal, its index in
     load_volume_slow_hours. A load that stopped early (an unknown answer:
     load_summary stopped) ends its window there: the time after it is not
-    counted as shed."""
+    counted as shed. A slot the load shed while a declared fault window
+    held it (a typed load_shed record of the load volume, reason
+    fault_window) is the window's, not the load's: each hour carries them
+    as shed_fault_window, apart from its shed (nominal less started less
+    shed_fault_window), and the floor applies to the nominal less them.
+    Each hour's cuts_covering counts the cuts invoked in it that answered ok
+    or that were placed committed (covering): an unknown cut never by itself."""
     S_ = 1e9
     ops = {seq: x for seq, x in mine.items() if x[1] in LOAD_VERBS}
     done = {of: t for t, of, _, _, _ in rd.v2_completions if of in ops and t is not None}
@@ -1168,10 +1433,18 @@ def load_hours(out, rd, mine, load_rate):
     rel = lambda t: None if rd.first_ns is None else round((t - rd.first_ns) / S_, 3)
     out['load_volume_window'] = {'start_s': rel(t0), 'end_s': rel(t1), 'operations': len(starts)}
     n = int((t1 - t0) // (3600 * S_)) + 1
-    hours = [{'hour': k, 'started': 0, 'longest_wait_s': 0.0} for k in range(n)]
+    hours = [{'hour': k, 'started': 0, 'longest_wait_s': 0.0, 'shed_fault_window': 0, 'cuts_covering': 0} for k in range(n)]
+    fw = 0
+    for t, vol, reason in rd.load_sheds:
+        if vol == load_volume and reason == LOAD_SHED_FAULT_WINDOW and t is not None and t0 <= t <= t1:
+            hours[min(n - 1, int((t - t0) // (3600 * S_)))]['shed_fault_window'] += 1
+            fw += 1
+    out['load_volume_shed_fault_window'] = fw
     for t, seq in starts:
         h = hours[min(n - 1, int((t - t0) // (3600 * S_)))]
         h['started'] += 1
+        if seq in covering:
+            h['cuts_covering'] += 1
         wait = ((done[seq] if seq in done else rd.last_ns) - t) / S_
         if wait > h['longest_wait_s']:
             h['longest_wait_s'] = round(wait, 3)
@@ -1181,15 +1454,15 @@ def load_hours(out, rd, mine, load_rate):
         for h in hours:
             span = min(3600.0, (t1 - t0) / S_ - 3600.0 * h['hour'])
             h['nominal'] = int(round(float(load_rate) * span))
-            h['shed'] = max(0, h['nominal'] - h['started'])
-            if span >= LOAD_HOUR_MIN_S and h['started'] < LOAD_FLOOR * h['nominal']:
+            h['shed'] = max(0, h['nominal'] - h['started'] - h['shed_fault_window'])
+            if span >= LOAD_HOUR_MIN_S and h['started'] < LOAD_FLOOR * (h['nominal'] - h['shed_fault_window']):
                 slow.append(h['hour'])
         out['load_volume_slow_hours'] = slow
         out['load_volume_floor'] = LOAD_FLOOR
     out['load_volume_hours'] = hours
 
 
-def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, load_rate=None):
+def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, load_rate=None, product=None):
     # Exempt positively: only the session's declared volume (its setup and
     # checkpoints) and the steady load's (its setup, writes and cuts) run
     # without rows. Every other product invoke is the generator's and must
@@ -1397,12 +1670,30 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, l
             for a in row.get('action') or []:
                 env.setdefault(a, set()).update(row.get('env') or [])
         mine = {seq: x for seq, x in rd.v2_invokes.items() if x[2] == load_volume}
-        tally, odd, answered, cut_ts = {}, [], set(), []
+        # A load operation that answered unknown inside a fault window and
+        # was resolved after it counts with its placement
+        # (place_load_resolutions); an unresolved one stays a named reason.
+        # The declared windows by the product checks' rows; which rows (the
+        # file, its sha256, the prefixes) is in the output.
+        rows, out['load_window_rows'] = product_window_rows(product)
+        placed = place_load_resolutions(rd, load_volume, load_declared_windows(rd, rows))
+        out['load_volume_resolutions'] = [placed[k] for k in sorted(placed)]
+        tally, odd, answered, cut_ts, covering = {}, [], set(), [], set()
         for t, of, cseq, outcome, code in rd.v2_completions:
             if of not in mine:
                 continue
             answered.add(of)
             verb = mine[of][1]
+            pl = placed.get(of) if outcome == 'unknown' else None
+            if pl is not None and pl['placed']:
+                key = 'unknown resolved %s' % pl['placed']
+                tally.setdefault(verb, {})
+                tally[verb][key] = tally[verb].get(key, 0) + 1
+                if verb == 'cut' and pl['placed'] == 'committed':
+                    covering.add(of)
+                continue
+            if outcome == 'ok' and verb == 'cut':
+                covering.add(of)
             key = outcome if outcome == 'ok' else '%s %s' % (outcome, code or 'uncoded')
             tally.setdefault(verb, {})
             tally[verb][key] = tally[verb].get(key, 0) + 1
@@ -1410,8 +1701,9 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, l
                 if verb == 'cut' and t is not None:
                     cut_ts.append(t)
             elif not (outcome == 'refused' and code in env.get(verb, ())):
-                odd.append('op seq %s (%s %s, invoke seq %s): %s%s' % (cseq, verb, load_volume, of, outcome,
-                                                                     (' code %s' % code) if code else ' with no code'))
+                odd.append('op seq %s (%s %s, invoke seq %s): %s%s%s' % (cseq, verb, load_volume, of, outcome,
+                                                                       (' code %s' % code) if code else ' with no code',
+                                                                       ' (not resolved: %s)' % pl['why'] if pl is not None else ''))
         for of in sorted(set(mine) - answered, key=str):
             odd.append('invoke seq %s (%s %s): never answered' % (of, mine[of][1], load_volume))
         out['load_volume_outcomes'] = tally
@@ -1420,8 +1712,9 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, l
         # over the cuts' own span reads the same for a load that died early).
         rel = lambda t: None if t is None or rd.first_ns is None else round((t - rd.first_ns) / float(S), 3)
         out['load_volume_ran'] = {'ok_cuts': len(cut_ts), 'last_ok_cut_s': rel(max(cut_ts) if cut_ts else None),
-                                  'history_end_s': rel(rd.last_ns)}
-        load_hours(out, rd, mine, load_rate)
+                                  'history_end_s': rel(rd.last_ns),
+                                  'committed_cuts': sum(1 for x in placed.values() if x['placed'] == 'committed')}
+        load_hours(out, rd, mine, load_rate, load_volume, covering)
         if odd:
             out['row_unknowns'].append('the load volume %s: %d answer(s) other than ok or a declared environmental code, UNKNOWN '
                                        '(the first: %s)' % (load_volume, len(odd), '; '.join(odd[:MAX_NAMED])))
@@ -2398,7 +2691,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
     else:
-        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume, load_rate)
+        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume, load_rate, product)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
     conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd, require_daemon_leaf=require_daemon_leaf)
@@ -2538,7 +2831,8 @@ def main(argv):
     p.add_argument('--load-rate', type=float,
                    help='the steady load\'s nominal operations a second (load_rate): V2 reports each hour\'s shed '
                         'operations and flags an hour below %d%% of nominal (reported, never deciding)' % int(LOAD_FLOOR * 100))
-    p.add_argument('--product', help='the product directory RG read (history_check.py --product); default the runner\'s')
+    p.add_argument('--product', help='the product directory RG and V2\'s declared fault windows read (history_check.py --product; '
+                                     'its checks.json unknown_windows); default the runner\'s')
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row: RG reported, not deciding, and required to be UNKNOWN for the span alone '
                         '(refused on a window RG can judge)')
