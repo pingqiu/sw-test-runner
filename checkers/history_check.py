@@ -4364,18 +4364,26 @@ def up(recs):
             return None
 
     def record_writers(vol, a, b):
-        """(kind, invoke, complete, build) of each writer of vol's versioned record between
-        observations a and b (see rule 1's start allowance)."""
+        """(kind, invoke, complete, build) of each writer of vol's versioned
+        record between observations a and b (see rule 1's start allowance):
+        a holder start, or an ok operation of a verb the product declares a
+        writer of the record (RECORD_WRITER_VERBS: a returned gen alone is no
+        evidence of a write), whose answer either has no gen field or shows
+        the gen above the highest seen before it (a's, or an earlier writer's
+        in the bracket)."""
         out = [('start', i, c, start_build(i, c)) for v, i, c in starts if v == vol and a['seq'] < i['seq'] < b['seq']]
-        ga = as_int(gen_of(a))
+        seen = as_int(gen_of(a))
         for i, c in ops_:
             if i.get('volume') != vol or not a['seq'] < i['seq'] < b['seq'] or PRODUCT.launch_key(i) is not None \
-                    or i['verb'] in commits or c is None or c['seq'] > b['seq'] or c['outcome'] != 'ok':
+                    or i['verb'] not in hw_verbs or c is None or c['seq'] > b['seq'] or c['outcome'] != 'ok':
                 continue
             res = c.get('result') or {}
-            hg = as_int(res.get(hg_field)) if hg_field and hg_field in res else None
-            if (hg is not None and ga is not None and hg > ga) or (hg is None and not (hg_field and hg_field in res) and i['verb'] in hw_verbs):
-                out.append((i['verb'], i, c, cli_at.get(i['seq'])))
+            if hg_field in res:
+                hg = as_int(res.get(hg_field))
+                if hg is None or seen is None or hg <= seen:
+                    continue
+                seen = hg
+            out.append((i['verb'], i, c, cli_at.get(i['seq'])))
         return out
 
     def eligible(w):
