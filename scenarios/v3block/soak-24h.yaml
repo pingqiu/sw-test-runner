@@ -253,12 +253,16 @@ env:
   # record lands; until then it is this parameter.
   soak_window_seconds: "86400"
   # The 1 h smoke row only (gen_seconds, plan_seconds and soak_window_seconds
-  # 3600): "true" passes --rg-short to the verdict. RG still runs (checkers
-  # below is unchanged) and must answer UNKNOWN only because each series'
-  # span after its warm-up is below RG_MIN_SPAN_H; it leaves that row's
-  # deciding set and is reported "RG: not judgeable at 1 h (by design;
-  # judged in soak 4)", never PASS. The verdict refuses it on a window RG
-  # can judge (3 h or more), so it cannot shrink the 24 h soak.
+  # 3600): "true" passes --rg-short to both judge steps, the checkers
+  # (history_check.py, with --window) and the verdict. RG still runs
+  # (checkers below is unchanged) and must answer UNKNOWN only because each
+  # series' span after its warm-up is below RG_MIN_SPAN_H (one predicate,
+  # history_check.rg_span_only, in both steps); then the checkers step does
+  # not fail on it and marks RG's line as the 1 h row, and the verdict
+  # leaves RG out of that row's deciding set and reports "RG: not judgeable
+  # at 1 h (by design; judged in soak 4)", never PASS. Any other RG answer
+  # fails both. Both refuse it on a window, or a recorded run, RG can judge
+  # (3 h or more), so it cannot shrink the 24 h soak.
   rg_short: ""
   soak_gap_limit_seconds: "300"
   soak_untyped_share: "0.05"
@@ -816,7 +820,8 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --holder-logs "{{ work }}/log/holders" --checkers "{{ checkers }}"
+        env.RG_SHORT: "{{ rg_short }}"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --holder-logs "{{ work }}/log/holders" --checkers "{{ checkers }}" $([ "$RG_SHORT" = true ] && echo --rg-short --window "{{ soak_window_seconds }}")
       # The soak verdict: the run's class from the history, the checkers'
       # output above, the owned steps' exit statuses (a status file
       # missing is V4 not shown: INVALID) and the expectation table each

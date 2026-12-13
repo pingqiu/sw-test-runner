@@ -3807,6 +3807,14 @@ class MainRgShort(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn('--window', err)
 
+    def test_the_scenario_passes_the_switch_to_the_checkers_step(self):
+        y = Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'soak-24h.yaml'
+        s = y.read_text(encoding='utf-8')
+        step = s[s.index('env.CHECK: "{{ runner_src }}/checkers/history_check.py"'):]
+        step = step[:step.index('- action:')]
+        self.assertIn('env.RG_SHORT: "{{ rg_short }}"', step)
+        self.assertIn('$([ "$RG_SHORT" = true ] && echo --rg-short --window "{{ soak_window_seconds }}")', step)
+
     def test_one_predicate_shared_with_the_verdict(self):
         # soak_verdict.py's 1 h row decides with history_check's predicate,
         # not a copy of it.
