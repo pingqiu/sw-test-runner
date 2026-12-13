@@ -214,10 +214,13 @@ class WindowLossesAndOrder(unittest.TestCase):
             r['mono_ns'] = m
         recs = renumbered(head + recs[RESTORE_OK:])
         self.assertEqual([r['verb'] for r in recs[1:4]], ['fault_apply', 'fault_restore', 'fault_apply'])
-        for judge in (c0, c6):
-            v = judge(recs)
-            self.assertEqual(v['verdict'], 'FAIL', (judge.__name__, text(v)))
-            self.assertTrue(any('snapshot v02' in x for x in violations(v)), text(v))
+        v = c0(recs)
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertTrue(any('snapshot v02' in x and 'never closed' in x for x in violations(v)), text(v))
+        # C6 judges no history whose operations overlap (the apply and the
+        # restore do here): UNKNOWN, never a PASS.
+        v = c6(recs)
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
 
     def test_control_found_after_the_window_then_lost_without_a_delete_fails(self):
         recs = real()
