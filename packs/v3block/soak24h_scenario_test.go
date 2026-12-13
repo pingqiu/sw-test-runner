@@ -359,6 +359,22 @@ func TestSoak24hLoadsOneSteadyVolumeForRG(t *testing.T) {
 // the step before writes, the window, gap limit and untyped share from the
 // env (24 h, 5 min), and the exit status file of every owned start and
 // teardown step, each written by that step whatever it answers.
+// TestSoak24hLoadRunsOneOperationAtATime: the history checkers C1, C2, C3,
+// C5, C6 and DUR judge only one-at-a-time histories; one overlapping pair on
+// any volume makes each of them UNKNOWN for the whole run. The load volume's
+// open loop starts its next operation only while fewer than max_inflight are
+// in flight, so only max_inflight 1 keeps its operations from overlapping
+// when one answers slowly (a soak of record found 69 overlaps at 8).
+func TestSoak24hLoadRunsOneOperationAtATime(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Env["load_max_inflight"]; got != "1" {
+		t.Fatalf("env load_max_inflight %q: the load volume's operations must not overlap (the one-at-a-time checkers refuse any overlap): 1", got)
+	}
+}
+
 func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 	s, err := tr.ParseFile(soak24hScenario)
 	if err != nil {
