@@ -1723,6 +1723,59 @@ class V2Composed(unittest.TestCase):
         self.assertAlmostEqual(ran['last_ok_cut_s'] + min(x['mono_ns'] for x in r.recs) / S, 760.1 + r.base / S, places=3)
         self.assertGreater(ran['history_end_s'], ran['last_ok_cut_s'], ran)
 
+    def steady(self, r, rate_s=1.0, slow=None):
+        """The load at one write a second through the 2 h window; within
+        slow=(start, end, wait) each write takes `wait` seconds to answer
+        and, one at a time, the next starts only after it."""
+        r.op('create', 'ld', {'size_bytes': 4096}, 'ok', {}, -20, opname='VolumeCreate.Create', row=None, generated=False)
+        t = 1.0
+        while t < r.window - 1:
+            dt = 0.01
+            if slow and slow[0] <= t < slow[1]:
+                dt = slow[2]
+            r.op('write', 'ld', {'lba': 1}, 'ok', {}, t, row=None, generated=False, dt=dt)
+            t += max(rate_s, dt)
+
+    def test_green_a_steady_load_has_no_slow_hour(self):
+        r = self.run_()
+        self.steady(r)
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        hours = v2['load_volume_hours']
+        # From the load's first call (its create, 20 s before the window) to
+        # the history's end: two whole hours and a last partial one, under
+        # LOAD_HOUR_MIN_S, reported and never flagged.
+        self.assertEqual([h['hour'] for h in hours], [0, 1, 2], hours)
+        self.assertLess(hours[2]['nominal'], 600, hours)
+        self.assertEqual(v2['load_volume_slow_hours'], [], hours)
+        self.assertLessEqual(max(h['longest_wait_s'] for h in hours), 0.1, hours)
+
+    def test_red_an_hour_of_slow_answers_is_flagged_with_its_shed_and_longest_wait(self):
+        # One at a time, a 9.8 s answer holds the next write: the second hour
+        # runs far below its nominal 3600 (a slow cut sheds writes, it does not
+        # overlap them), and the report names it rather than only a count.
+        r = self.run_()
+        self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))
+        v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(v2['load_volume_slow_hours'], [1], v2['load_volume_hours'])
+        h1 = v2['load_volume_hours'][1]
+        self.assertGreater(h1['shed'], 2500, h1)
+        self.assertAlmostEqual(h1['longest_wait_s'], 9.8, places=2)
+        self.assertEqual(v2['status'], 'met', v2.get('findings'))  # reported, the verdict unchanged
+
+    def test_without_a_load_rate_the_hours_carry_waits_but_no_floor(self):
+        r = self.run_()
+        self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))
+        v2 = r.judge(load_volume='ld')['conditions']['V2']
+        self.assertNotIn('load_volume_slow_hours', v2)
+        self.assertNotIn('shed', v2['load_volume_hours'][1])
+        self.assertAlmostEqual(v2['load_volume_hours'][1]['longest_wait_s'], 9.8, places=2)
+
+    def test_cli_load_rate(self):
+        r = self.run_()
+        self.steady(r, slow=(H + 60, 2 * H - 60, 9.8))
+        v = _run_cli(r, extra=['--load-volume', 'ld', '--load-rate', '1'])
+        self.assertEqual(v['conditions']['V2']['load_volume_slow_hours'], [1])
+
     def test_cli_load_volume(self):
         r = self.run_()
         self.load(r)
