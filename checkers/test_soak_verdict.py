@@ -1966,6 +1966,18 @@ class V2Composed(unittest.TestCase):
         named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
         self.assertTrue(named and 'declared' in named[0], v2['row_unknowns'])
 
+    def test_red_unreadable_product_checks_refuse_the_verdict(self):
+        # The declared windows come from the product checks (--product, by
+        # default the runner tree's): when they cannot be read the verdict
+        # refuses, never placing a load resolution without them.
+        d = tempfile.mkdtemp(prefix='soakv-noproduct-')
+        try:
+            with self.assertRaises(ValueError) as e:
+                self.fw_load().judge(load_volume='ld', load_rate=1, product=d)
+            self.assertIn('product checks', str(e.exception))
+        finally:
+            shutil.rmtree(d)
+
     def test_red_a_window_naming_only_another_volume_places_nothing(self):
         # The store pause's apply names only v99: the window covers v99, not
         # the load volume ld (the checkers' declared_windows), so nothing of

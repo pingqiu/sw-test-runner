@@ -558,7 +558,7 @@ class Reading:
         self.load_resolves = []       # each load_resolve record
         self.fault_invokes = {}       # seq -> (verb, fault_key) of each fault_apply / fault_restore invoke
         self.fault_comps = {}         # invoke seq -> (complete seq, outcome) of those
-        self.fault_comp_of = {}       # complete seq -> invoke seq of those
+        self.fault_args = {}          # seq -> the args of each fault_apply / fault_restore invoke
 
     def _stop(self, t, r):
         if isinstance(t, int) and (self.store_stop is None or t < self.store_stop[0]):
@@ -677,9 +677,9 @@ class Reading:
         if kind == 'invoke' and verb in ('fault_apply', 'fault_restore') and _int(r.get('seq')):
             fargs = r.get('args') if isinstance(r.get('args'), dict) else {}
             self.fault_invokes[r['seq']] = (verb, fargs.get('fault_key'))
+            self.fault_args[r['seq']] = fargs
         if kind == 'complete' and r.get('of') in self.fault_invokes and _int(r.get('seq')):
             self.fault_comps[r['of']] = (r['seq'], r.get('outcome'))
-            self.fault_comp_of[r['seq']] = r['of']
         self._n += 1
         seq = r.get('seq')
         if _int(seq):
@@ -1191,38 +1191,72 @@ def _typed_holder(h):
     return (h['process_id'], n) if _int(n) and n >= 0 else None
 
 
-def load_window_why(rd, res, inv_seq, comp_seq):
-    """Why a load_resolve record's window does not stand, or None: it names
-    its window's fault_apply (window, of its fault_key, answered ok: the
-    proof) and the ok completion of a fault_restore of that key invoked
-    after the proof (restore); the operation overlaps the window (answered
-    after the proof, invoked before the restore's completion); and the
-    observation it rests on (by) comes after the restore's completion."""
-    key, ap, rs, by = res.get('fault_key'), res.get('window'), res.get('restore'), res.get('by')
-    a = rd.fault_invokes.get(ap) if _int(ap) else None
-    if not key or a is None or a != ('fault_apply', key):
-        return 'it names no fault_apply of %r (window %r)' % (key, ap)
-    proof = rd.fault_comps.get(ap)
-    if proof is None or proof[1] != 'ok':
-        return 'its window\'s fault_apply seq %s was not answered ok' % ap
-    of = rd.fault_comp_of.get(rs) if _int(rs) else None
-    if of is None or rd.fault_invokes.get(of) != ('fault_restore', key) or of <= proof[0] or rd.fault_comps[of][1] != 'ok':
-        return 'it names no ok restore of %s invoked after the window\'s proof (restore %r)' % (key, rs)
-    if not (comp_seq > proof[0] and inv_seq < rs):
-        return 'the operation does not overlap the window (proof seq %s, restore seq %s)' % (proof[0], rs)
-    if not _int(by) or by <= rs:
-        return 'its observation seq %r is not after the window\'s restore completion seq %s' % (by, rs)
+def product_window_rows(product=None):
+    """The product checks' unknown_windows rows (checks.json in product, by
+    default the runner tree's own product: history_check DEFAULT_PRODUCT),
+    checked by the checkers' own reader (unknown_window_rows); ValueError
+    (the verdict refuses) when they cannot be read."""
+    path = os.path.join(product or hc.DEFAULT_PRODUCT, 'checks.json')
+    try:
+        with open(path, encoding='utf-8') as fh:
+            checks = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise ValueError('the product checks %s cannot be read: %s' % (path, e))
+    return hc.unknown_window_rows(checks.get('unknown_windows', []))
+
+
+def load_declared_windows(rd, rows):
+    """The declared fault windows of the history, by C0's own reader
+    (history_check declared_windows) over rows."""
+    ops_ = []
+    for seq in sorted(rd.fault_invokes):
+        verb, _ = rd.fault_invokes[seq]
+        c = rd.fault_comps.get(seq)
+        ops_.append(({'seq': seq, 'verb': verb, 'args': rd.fault_args.get(seq, {})},
+                     None if c is None else {'seq': c[0], 'outcome': c[1]}))
+    saved = hc.UNKNOWN_WINDOWS
+    hc.UNKNOWN_WINDOWS = rows
+    try:
+        return hc.declared_windows(ops_)
+    finally:
+        hc.UNKNOWN_WINDOWS = saved
+
+
+def load_window_why(rd, res, inv_seq, comp_seq, vol, windows):
+    """Why a load_resolve record's window does not stand, or None: its
+    window (the fault_apply it names, window, of its fault_key) is one
+    declared_windows returns (a declared row's key, proven by the apply's ok
+    completion); it covers vol (the volumes its apply names; naming none,
+    every volume for a shared_backend row, none for a per_volume one); it
+    closed (declared_windows' end: the first restore invoked after the proof
+    answered ok); the operation overlaps it (answered after the proof,
+    invoked before the end); and the observation it rests on (by) comes
+    after that end."""
+    key, ap, by = res.get('fault_key'), res.get('window'), res.get('by')
+    proof = rd.fault_comps.get(ap) if _int(ap) else None
+    w = next((w for w in windows if proof is not None and w['key'] == key and w['proof_seq'] == proof[0]), None)
+    if w is None:
+        return 'its window (fault_apply seq %r, %r) is no declared window (checks.json unknown_windows)' % (ap, key)
+    covers = vol in w['volumes'] if w['volumes'] else w['scope'] == 'shared_backend'
+    if not covers:
+        return 'its window %s (proven at seq %s) does not cover %s' % (key, w['proof_seq'], vol)
+    if w['end_seq'] is None:
+        return 'its window %s (proven at seq %s) never closed (no restore after its proof answered ok)' % (key, w['proof_seq'])
+    if not (comp_seq > w['proof_seq'] and inv_seq < w['end_seq']):
+        return 'the operation does not overlap the window (proof seq %s, restore seq %s)' % (w['proof_seq'], w['end_seq'])
+    if not _int(by) or by <= w['end_seq']:
+        return 'its observation seq %r is not after the window\'s restore completion seq %s' % (by, w['end_seq'])
     return None
 
 
-def place_load_resolutions(rd, vol):
+def place_load_resolutions(rd, vol, windows=()):
     """The placement of each load operation of vol that answered unknown and
     that a load_resolve record says resolved, from the history's own typed
     records (the record names the operation, of, and the observation it
     rests on, by). {invoke seq: {of, verb, placed, why}}; placed None: not
     placed (why says why), the operation stays unresolved. The record's
-    window must stand first (load_window_why: its apply's proof, a restore
-    after it, and the observation after the restore's completion).
+    window must stand first (load_window_why: a declared window of vol by
+    C0's reader, closed, the observation after its end).
       write: the read-back (by: a read of the write's lba invoked after its
         unknown answer, answered ok) shows the write's own pattern (applied)
         or the lba's last known one before it (not_applied: the last ok
@@ -1329,7 +1363,7 @@ def place_load_resolutions(rd, vol):
         c = comps.get(of)
         if c is None or c[1].get('outcome') != 'unknown':
             continue
-        wwhy = load_window_why(rd, res, of, c[1].get('seq')) if res.get('resolved') is True else None
+        wwhy = load_window_why(rd, res, of, c[1].get('seq'), vol, windows) if res.get('resolved') is True else None
         if res.get('resolved') is not True:
             placed, why = None, 'the load did not resolve it: %s' % (res.get('why') or res.get('placed'))
         elif wwhy is not None:
@@ -1409,7 +1443,7 @@ def load_hours(out, rd, mine, load_rate, load_volume=None, covering=()):
     out['load_volume_hours'] = hours
 
 
-def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, load_rate=None):
+def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, load_rate=None, product=None):
     # Exempt positively: only the session's declared volume (its setup and
     # checkpoints) and the steady load's (its setup, writes and cuts) run
     # without rows. Every other product invoke is the generator's and must
@@ -1620,7 +1654,7 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, l
         # A load operation that answered unknown inside a fault window and
         # was resolved after it counts with its placement
         # (place_load_resolutions); an unresolved one stays a named reason.
-        placed = place_load_resolutions(rd, load_volume)
+        placed = place_load_resolutions(rd, load_volume, load_declared_windows(rd, product_window_rows(product)))
         out['load_volume_resolutions'] = [placed[k] for k in sorted(placed)]
         tally, odd, answered, cut_ts, covering = {}, [], set(), [], set()
         for t, of, cseq, outcome, code in rd.v2_completions:
@@ -2635,7 +2669,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
     else:
-        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume, load_rate)
+        conds['V2'] = judge_v2(rd, expectations, reasons, session_volume, load_volume, load_rate, product)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
     conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons, rd, require_daemon_leaf=require_daemon_leaf)
@@ -2775,7 +2809,8 @@ def main(argv):
     p.add_argument('--load-rate', type=float,
                    help='the steady load\'s nominal operations a second (load_rate): V2 reports each hour\'s shed '
                         'operations and flags an hour below %d%% of nominal (reported, never deciding)' % int(LOAD_FLOOR * 100))
-    p.add_argument('--product', help='the product directory RG read (history_check.py --product); default the runner\'s')
+    p.add_argument('--product', help='the product directory RG and V2\'s declared fault windows read (history_check.py --product; '
+                                     'its checks.json unknown_windows); default the runner\'s')
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row: RG reported, not deciding, and required to be UNKNOWN for the span alone '
                         '(refused on a window RG can judge)')
