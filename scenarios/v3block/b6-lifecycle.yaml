@@ -402,6 +402,15 @@ phases:
     actions:
       - action: v3_history_end
         node: host
+      # Read only the logs of successful holder restarts in this suite.
+      # No restart or cut is issued by this measurement.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.READER: "{{ runner_src }}/scenarios/v3block/b6_maint_restart.py"
+        env.HISTORY: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        cmd: python3 -I "$READER" "$HISTORY" "$WORK/vol" >> "$WORK/b6-rows.jsonl"
       - action: collect_path
         node: host
         path: "{{ work }}/b6-rows.jsonl"
