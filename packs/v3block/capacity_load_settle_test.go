@@ -38,13 +38,14 @@ func (s *slowCut) RunRoot(ctx context.Context, cmd string) (string, string, int,
 
 // settleRun runs the load as the soak does (open loop, max_inflight 1, one
 // volume), its first operation a real v3_op_cut whose command runs for
-// real; the writes are capFake's. The cut's runner deadline is 150 ms: a
+// real; the writes are capFake's. The cut's runner deadline is deadline: a
 // longer command times out through the declared executor's own deadline
-// (the kill, a child that survives it abandoned), never a stub.
-func settleRun(t *testing.T, real time.Duration) (*tr.ActionContext, string, *slowCut, time.Time, map[string]string, error) {
+// (the kill, a child that survives it abandoned), never a stub. window is
+// the load's duration.
+func settleRun(t *testing.T, real, deadline time.Duration, window string) (*tr.ActionContext, string, *slowCut, time.Time, map[string]string, error) {
 	t.Helper()
 	oldD, oldP := blockActions.Deadline, blockActions.Poll
-	blockActions.Deadline, blockActions.Poll = func(time.Duration) time.Duration { return 150 * time.Millisecond }, 5*time.Millisecond
+	blockActions.Deadline, blockActions.Poll = func(time.Duration) time.Duration { return deadline }, 5*time.Millisecond
 	t.Cleanup(func() { blockActions.Deadline, blockActions.Poll = oldD, oldP })
 	sc := &slowCut{real: real, done: make(chan struct{})}
 	actx, p := deadlineCtx(t, &declared.SimHost{Inner: sc, Unkillable: true})
@@ -60,7 +61,7 @@ func settleRun(t *testing.T, real time.Duration) (*tr.ActionContext, string, *sl
 	}
 	t.Cleanup(func() { churnHandler = old })
 	out, err := capRun(t, actx, capParams(map[string]string{"volumes": "v1", "lbas": "0", "cut_every": "100000", "cut_first": "true",
-		"duration": "1200ms", "rate": "20", "max_inflight": "1", "cut_timeout_seconds": "1", "settled_as": "ld_settled"}))
+		"duration": window, "rate": "20", "max_inflight": "1", "cut_timeout_seconds": "1", "settled_as": "ld_settled"}))
 	returned := time.Now()
 	select {
 	case <-sc.done:
@@ -79,7 +80,7 @@ func settleRun(t *testing.T, real time.Duration) (*tr.ActionContext, string, *sl
 // final readback whether it may run: "unresolved" whenever the load
 // returned before the operation's real end.
 func TestCapacityLoadTimedOutOpIsSettledBeforeTheNext(t *testing.T) {
-	actx, p, _, returned, _, err := settleRun(t, 700*time.Millisecond)
+	actx, p, _, returned, _, err := settleRun(t, 700*time.Millisecond, 150*time.Millisecond, "1200ms")
 	if err != nil {
 		t.Fatalf("an unknown answer is a product answer, not a runner error: %v", err)
 	}
@@ -131,9 +132,13 @@ func TestCapacityLoadTimedOutOpIsSettledBeforeTheNext(t *testing.T) {
 }
 
 // The control beside it: a cut that answers within its deadline settles
-// itself; the load goes on after it and says settled.
+// itself; the load goes on after it and says settled. The window is long
+// (6 s, 120 slots at 20/s) for the 10 writes it asks, and the cut's 10 ms
+// command has a 3 s runner deadline: on a busy host every record's sync
+// and every command launch slow down, and the claim is that a cut answered
+// in time leaves the load going on and settled, not how fast.
 func TestCapacityLoadAnsweredOpsLeaveTheLoadSettled(t *testing.T) {
-	actx, p, _, _, _, err := settleRun(t, 10*time.Millisecond)
+	actx, p, _, _, _, err := settleRun(t, 10*time.Millisecond, 3*time.Second, "6s")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +152,7 @@ func TestCapacityLoadAnsweredOpsLeaveTheLoadSettled(t *testing.T) {
 		}
 	}
 	if writes < 10 {
-		t.Errorf("%d writes after an answered cut in 1.2 s at 20/s", writes)
+		t.Errorf("%d writes after an answered cut in 6 s at 20/s", writes)
 	}
 	if got := actx.Vars["ld_settled"]; got != "settled" {
 		t.Errorf("settled_as var %q, want settled", got)
