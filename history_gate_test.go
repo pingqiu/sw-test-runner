@@ -170,3 +170,50 @@ func TestCloseEndsAHeldInvocation(t *testing.T) {
 		}
 	}
 }
+
+// A cancellation that lands after the hold's timer has fired, while the gate
+// is asked again on the wake path, still ends the invocation: the context is
+// read under the history's lock immediately before the append, so the
+// invocation is not recorded and the caller gets the context's error.
+func TestACancelOnTheWakePathRecordsNoInvocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := OpenHistory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	h.SetInvokeGate(func(r HistoryRecord, stamp int64, lastOK func(volume, verb string) (int64, bool)) (time.Duration, *HistoryRecord) {
+		if r.Verb != "attach" {
+			return 0, nil
+		}
+		calls++
+		if calls == 1 {
+			return 10 * time.Millisecond, &HistoryRecord{Client: "gen", Verb: "start_wait", Volume: r.Volume}
+		}
+		cancel() // the timer won; the cancel lands as the gate admits
+		return 0, nil
+	})
+	seq, err := h.InvokeCtx(ctx, HistoryRecord{Op: "X.attach", Verb: "attach", Volume: "v1"})
+	h.SetInvokeGate(nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("the invocation cancelled on the wake path answered seq=%d err=%v, want the context's error", seq, err)
+	}
+	if h.Open() != 0 {
+		t.Errorf("%d invocations left open", h.Open())
+	}
+	h.Close()
+	given := false
+	for _, r := range readHistory(t, path) {
+		if r.Kind == HistoryInvoke && r.Verb == "attach" {
+			t.Fatalf("the invocation cancelled on the wake path was recorded: %+v", r)
+		}
+		if r.Verb == "start_wait" && r.Result["given_up"] == true {
+			given = true
+		}
+	}
+	if !given {
+		t.Errorf("the hold's abandonment is not recorded")
+	}
+}
