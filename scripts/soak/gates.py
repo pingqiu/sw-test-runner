@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """The soak pipeline's own decisions, kept apart from the shell so each has a control.
 
+mid_gate: the mid-run check at about h2 and h7. history_check runs every
+checker on a fresh copy of the history; the run is stopped when any of the
+soak's checkers cannot judge (UNKNOWN or INVALID with nothing judged, or
+with a finding that names the load volume, such as "operations overlap on
+ld"), and at h7 and later also when rg_gate stops. A FAIL is a finding to
+report and does not stop the run; RG before h7 is not gated (its series
+span is below what it needs by design).
+
 rg_gate: the h7 check (a soak must not run on if RG cannot judge its load
 volume). It reads history_check's RG result on a history copy and answers
 'judged' when the load volume's holder has at least one comparable series and
@@ -40,6 +48,34 @@ def rg_gate(rg, load_volume):
     return ('judged' if not why else 'stop'), sorted(set(holder_ok)), why
 
 
+RG_GATE_HOUR = 7
+BLIND = ('UNKNOWN', 'INVALID')
+
+
+def mid_gate(checks, load_volume, checkers, hour):
+    named = re.compile(r'(?<![\w-])%s(?![\w-])' % re.escape(load_volume))
+    why = []
+    for c in checkers:
+        if c == 'RG':
+            continue
+        r = checks.get(c)
+        if r is None:
+            why.append('%s: no result in the checks' % c)
+            continue
+        if r.get('verdict') in BLIND:
+            fs = r.get('findings') or []
+            if not r.get('judged') or any(named.search(f) for f in fs):
+                why.append('%s %s: %s' % (c, r.get('verdict'), fs[0] if fs else 'nothing judged'))
+    rg = {}
+    if 'RG' in checkers and hour >= RG_GATE_HOUR:
+        verdict, kinds, rg_why = rg_gate(checks.get('RG') or {}, load_volume)
+        rg = {'rg': verdict, 'holder_series': kinds}
+        why += ['RG: %s' % w for w in rg_why]
+    out = {'gate': 'stop' if why else 'judged', 'hour': hour, 'why': why}
+    out.update(rg)
+    return out
+
+
 SEQ = re.compile(r'op seq (\d+)')
 
 
@@ -61,7 +97,17 @@ def main(argv=None):
     g = sub.add_parser('rg')
     g.add_argument('checks_json')
     g.add_argument('load_volume')
+    m = sub.add_parser('mid')
+    m.add_argument('checks_json')
+    m.add_argument('load_volume')
+    m.add_argument('checkers')
+    m.add_argument('hour', type=float)
     a = p.parse_args(argv)
+    if a.cmd == 'mid':
+        out = mid_gate(json.load(open(a.checks_json, encoding='utf-8')), a.load_volume,
+                       [c.strip() for c in a.checkers.split(',') if c.strip()], a.hour)
+        print(json.dumps(out, sort_keys=True))
+        return 0 if out['gate'] == 'judged' else 3
     if a.cmd == 'rg':
         rg = json.load(open(a.checks_json, encoding='utf-8'))['RG']
         verdict, kinds, why = rg_gate(rg, a.load_volume)
