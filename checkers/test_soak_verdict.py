@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import soak_verdict as sv  # noqa: E402
@@ -1861,7 +1862,7 @@ class V2Composed(unittest.TestCase):
     # observations they rest on (the read-back, the HEAD observation).
     FW_KEY = 'store_pause:weed-volume'
 
-    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180, key=None, fault_volumes=None):
+    def fw_load(self, cut='committed', write='new', resolve=True, read_at=180, key=None, fault_volumes=None, lsn2=True, writes_before=True):
         """The load volume ld: setup, an observation before the load (HEAD
         gen 5, 3 commit HEAD writes), two ok writes of lba 1 (lsn_after 10,
         20) and an ok cut, then a store pause (H + 100 to H + 175) inside
@@ -1875,7 +1876,10 @@ class V2Composed(unittest.TestCase):
         when the read-back (and 10 s later the observation) is taken, in
         seconds after H (the restore completes at H + 175). key: the pause's
         fault_key (default FW_KEY, the product's store_pause row);
-        fault_volumes: the volumes its apply names (default none)."""
+        fault_volumes: the volumes its apply names (default none). lsn2
+        False: the second ok write (the last acknowledged before the cut)
+        carries no typed LSN; writes_before False: no ok write before the
+        cut at all."""
         key = key or self.FW_KEY
         apply_args = {'fault_key': key, 'process': 'weed-volume', 'bound_seconds': 75}
         if fault_volumes is not None:
@@ -1886,8 +1890,10 @@ class V2Composed(unittest.TestCase):
         r.obs('observe', H, {'head': {'gen': 5}, 'head_diag': {'position': 0}, 'holder_pre': holder(3), 'holder': holder(3)},
               volume='ld')
         sha = lambda k: ('%x' % k) * 64
-        r.op('write', 'ld', {'lba': 1, 'sha256': sha(1), 'round': 'k1'}, 'ok', {'lsn_after': 10}, H + 10, row=None, generated=False)
-        r.op('write', 'ld', {'lba': 1, 'sha256': sha(2), 'round': 'k2'}, 'ok', {'lsn_after': 20}, H + 20, row=None, generated=False)
+        if writes_before:
+            r.op('write', 'ld', {'lba': 1, 'sha256': sha(1), 'round': 'k1'}, 'ok', {'lsn_after': 10}, H + 10, row=None, generated=False)
+            r.op('write', 'ld', {'lba': 1, 'sha256': sha(2), 'round': 'k2'}, 'ok', {'lsn_after': 20} if lsn2 else {}, H + 20,
+                 row=None, generated=False)
         r.op('cut', 'ld', {'timeout_seconds': 60}, 'ok', {'head_gen': 6, 'cut_lsn': 20, 'noop': False}, H + 30,
              opname='HolderInterface.Commit', row=None, generated=False)
         ap = r.runner_op('Env.StorePause', 'fault_apply', apply_args, H + 99, H + 100)
@@ -1996,6 +2002,73 @@ class V2Composed(unittest.TestCase):
         self.assertEqual(self.fw_placed(v2), {uw: None, uc: None}, v2['load_volume_resolutions'])
         named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
         self.assertTrue(named and 'cover' in named[0], v2['row_unknowns'])
+
+    def test_red_an_unread_write_lsn_leaves_the_cut_unplaced_and_uncovering(self):
+        # The last acknowledged write before the cut carries no typed LSN:
+        # the frontier the cut must cover is unproven (never taken as 0), so
+        # the cut is placed neither committed nor subsumed, it does not
+        # count as coverage, and it stays unresolved, named.
+        for cut in ('committed', 'subsumed'):
+            v2 = self.fw_load(cut=cut, lsn2=False).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+            uc = self.fw_seqs[1]
+            self.assertIsNone(self.fw_placed(v2)[uc], (cut, v2['load_volume_resolutions']))
+            named = [x for x in v2['row_unknowns'] if 'load volume ld' in x]
+            self.assertTrue(named and 'LSN unproven' in named[0], (cut, v2['row_unknowns']))
+            ok_cuts = 2 if cut == 'subsumed' else 1
+            self.assertEqual(sum(h['cuts_covering'] for h in v2['load_volume_hours']), ok_cuts, (cut, v2['load_volume_hours']))
+
+    def test_no_acknowledged_write_before_the_cut_is_an_empty_frontier(self):
+        # The control: no ok write on the volume before the cut, the frontier
+        # is legitimately empty (nothing acknowledged to cover): the cut is
+        # still placed committed.
+        v2 = self.fw_load(writes_before=False).judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        self.assertEqual(self.fw_placed(v2)[self.fw_seqs[1]], 'committed', v2['load_volume_resolutions'])
+
+    def test_red_overlapping_window_reads_do_not_swap_each_others_rows(self):
+        # Two load_declared_windows calls with different rows, forced to be
+        # inside the reader at once (two threads meeting at a barrier in it):
+        # each yields its own rows' windows and the module's table is left
+        # as it was (a swap of the module's table would hand one call the
+        # other's rows and leave the wrong table behind).
+        import threading
+        d = os.path.join(os.path.dirname(os.path.abspath(sv.__file__)), 'testdata', 'declared-windows')
+        with open(os.path.join(d, 'rows.json'), encoding='utf-8') as fh:
+            rows = sv.hc.unknown_window_rows(json.load(fh)['unknown_windows'])
+        rd = sv.Reading()
+        with open(os.path.join(d, 'history.jsonl'), encoding='utf-8') as fh:
+            for line in fh:
+                if line.strip():
+                    rd.feed(json.loads(line))
+        store_only = tuple(x for x in rows if x['fault_key_prefix'] == 'store_pause:')
+        before, real = sv.hc.UNKNOWN_WINDOWS, sv.hc.declared_windows
+        meet, lock, order, first_done = threading.Barrier(2, timeout=10), threading.Lock(), [], threading.Event()
+
+        def inside(*a, **k):
+            # Both calls meet inside the reader; the first to arrive reads
+            # while the second waits, then the second reads: the interleaving
+            # a swap of the module's table gets wrong.
+            with lock:
+                order.append(1)
+                me = len(order)
+            meet.wait()
+            if me == 2:
+                first_done.wait(10)
+            try:
+                return real(*a, **k)
+            finally:
+                if me == 1:
+                    first_done.set()
+        out = {}
+        with mock.patch.object(sv.hc, 'declared_windows', inside):
+            ts = [threading.Thread(target=lambda n=n, r=r: out.__setitem__(n, sv.load_declared_windows(rd, r)))
+                  for n, r in (('both', rows), ('store', store_only))]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(20)
+        self.assertIs(sv.hc.UNKNOWN_WINDOWS, before)
+        self.assertTrue(any(w['key'].startswith('vol_pause:') for w in out['both']), out.get('both'))
+        self.assertFalse(any(w['key'].startswith('vol_pause:') for w in out['store']), out.get('store'))
 
     def test_red_a_cut_is_placed_committed_not_committed_or_subsumed(self):
         for cut in ('committed', 'not_committed', 'subsumed'):

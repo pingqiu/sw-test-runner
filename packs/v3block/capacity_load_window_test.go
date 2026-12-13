@@ -38,6 +38,7 @@ type fwFake struct {
 	read        string
 	faultKey    string // the pause's fault_key ("": fwFaultKey)
 	faultVols   string // the volumes its apply names ("": none)
+	noLSN       bool   // an ok write records no typed LSN
 
 	mu       sync.Mutex
 	calls    map[string]int
@@ -142,7 +143,7 @@ func (f *fwFake) handler(name string) tr.ActionHandlerFunc {
 			res["detail"] = "timeout after 150ms"
 		} else {
 			time.Sleep(time.Millisecond)
-			if verb == "write" {
+			if verb == "write" && !f.noLSN {
 				res["lsn_after"] = 10 * n // the durable LSN read after an ok write
 			}
 		}
@@ -674,5 +675,40 @@ func TestLoadWindowEndsAtTheFirstInvokedRestore(t *testing.T) {
 		if len(ws) != 1 || ws[0].closeSeq != tc.end {
 			t.Errorf("first-invoked restore %s: windows %+v, want one ending at seq %d", tc.first, ws, tc.end)
 		}
+	}
+}
+
+// The load's last acknowledged write before a cut with no typed LSN is not
+// LSN 0: the cut's load_resolve marks the frontier unproven
+// (write_lsn_unproven true, write_lsn null, write_lsn_of the write), apart
+// from no acknowledged write at all (write_lsn and write_lsn_of null, not
+// marked unproven).
+func TestCapacityLoadCutResolutionMarksAnUnreadWriteLSNUnproven(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		noLSN    bool
+		over     map[string]string
+		unproven bool
+	}{
+		{"writes without an LSN", true, map[string]string{"cut_every": "2"}, true},
+		{"writes with an LSN", false, map[string]string{"cut_every": "2"}, false},
+		{"no write before the cut", false, map[string]string{"cut_first": "true"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fwFake{unknownVerb: "cut", unknownAt: 1, window: 300 * time.Millisecond, read: "new", noLSN: tc.noLSN}
+			_, p := fwRun(t, f, tc.over)
+			m := fwMark(t, p)
+			if m.resolve < 0 {
+				t.Fatal("no load_resolve record")
+			}
+			z := m.rs[m.resolve].Result
+			got, _ := z["write_lsn_unproven"].(bool)
+			if got != tc.unproven {
+				t.Errorf("load_resolve write_lsn_unproven %v, want %v: %v", z["write_lsn_unproven"], tc.unproven, z)
+			}
+			if tc.unproven && (z["write_lsn"] != nil || z["write_lsn_of"] == nil) {
+				t.Errorf("an unread write LSN recorded as write_lsn %v (of %v): want null, of the write", z["write_lsn"], z["write_lsn_of"])
+			}
+		})
 	}
 }
