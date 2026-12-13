@@ -4,16 +4,21 @@ and an hour never read is recorded as unreadable, never skipped in silence.
 
 The red: a soak's hour 1 line was lost to one "Connection reset by ... port
 22"; the pipeline logged "h1 health line not read" and moved on, and the
-summary counted the hour as missing."""
+summary counted the hour as missing. And a read is a successful health
+payload only (health.sh's success line, "health": "ok" with its fields):
+every error object health.sh prints (no results dir yet, the peek's lock
+held, any other) is a failed attempt, retried, then recorded unreadable."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace(os.sep, '/')
-LINE = '{"unit": "active", "fail_lines": 0, "findings": []}'
+LINE = json.dumps({'health': 'ok', 'unit': 'active', 'fail_lines': 0, 'free_gib': 10, 'records': 5, 'v2': 'met', 'rows': {},
+                   'declared_reruns': 0, 'load_volume_outcomes': {}, 'findings': [], 'recheck': []}, sort_keys=True)
 RESET = 'Connection reset by the-box port 22'
 
 # The stub: each call takes the next line of plan (ok, reset or junk) and
@@ -27,6 +32,7 @@ on() {
   case "$(sed -n "${k}p" "$O/plan")" in
     ok) echo "health.sh: some progress"; echo '%s' ;;
     junk) echo "half a lin" ;;
+    emit:*) l=$(sed -n "${k}p" "$O/plan"); echo "${l#emit:}" ;;
     *) echo "%s" >&2; return 255 ;;
   esac
 }
@@ -79,6 +85,37 @@ class HealthHour(unittest.TestCase):
     def test_red_every_attempt_is_bounded_by_the_budget(self):
         r, health, calls, log, timeouts = run(['reset', 'reset', 'reset'], HEALTH_BUDGET='120')
         self.assertTrue(timeouts and all(t <= 120 for t in timeouts), timeouts)
+        self.assertEqual(health[-1]['health'], 'unreadable')
+
+
+def error_objects():
+    """Every error object box/health.sh prints (its output contract)."""
+    with open(os.path.join(HERE, 'box', 'health.sh'), encoding='utf-8') as f:
+        return re.findall(r"""echo '(\{"error":[^']*\})'""", f.read())
+
+
+class HealthPayload(unittest.TestCase):
+    def test_health_sh_prints_these_error_objects(self):
+        objs = error_objects()
+        self.assertIn('{"error":"no results dir yet"}', objs)
+        self.assertTrue(any('held by another health.sh' in o for o in objs), objs)
+
+    def test_red_every_error_object_is_retried_then_unreadable(self):
+        for obj in error_objects():
+            r, health, calls, log, _ = run(['emit:' + obj] * 3 + ['ok'])
+            self.assertEqual(calls, 3, (obj, log))
+            self.assertEqual(len(health), 1, (obj, health))
+            self.assertEqual((health[0]['hour'], health[0]['health'], health[0]['attempts']), (1, 'unreadable', 3), obj)
+            self.assertIn(json.loads(obj)['error'], health[0]['why'])
+
+    def test_red_an_error_object_then_a_payload_reads_the_payload(self):
+        r, health, calls, log, _ = run(['emit:{"error":"no results dir yet"}', 'ok'])
+        self.assertEqual(calls, 2, log)
+        self.assertEqual(health, [dict(json.loads(LINE), hour=1)])
+
+    def test_red_a_json_object_without_the_success_mark_is_not_a_read(self):
+        r, health, calls, log, _ = run(['emit:{"unit": "active", "findings": []}'] * 3)
+        self.assertEqual(calls, 3, log)
         self.assertEqual(health[-1]['health'], 'unreadable')
 
 
