@@ -624,6 +624,7 @@ REQUIRED_PARTS = ()   # of those, the parts C5 requires in both observations of 
 MASTER = None      # the fault target whose role is master
 MASTER_OUTAGE = None   # MO: (max seconds, cite) of an outage the pages say interrupts nothing, or None
 NET_CUT = None   # FM: checks.json net_cut (the network cut's names and the forced move's), or None
+UNKNOWN_WINDOWS = ()   # C0: checks.json unknown_windows (the declared fault windows an unknown that resolves is excused in)
 HOLDER_PREFIX = None   # a process whose name starts with this is a holder
 PLACED_BY_OBSERVATION = ('write',)   # extended by the product's PLACED_BY_STATUS
 
@@ -645,7 +646,7 @@ def _load_module(name, product_dir):
 def load_product(product_dir):
     """Read checks.json from `product_dir` and load its reader module. The
     tables BOUNDS and RECOVERY are filled in place (a test may patch them)."""
-    global CHECKS, PRODUCT, STATE_PARTS, REQUIRED_PARTS, MASTER, HOLDER_PREFIX, PLACED_BY_OBSERVATION, ZERO, MASTER_OUTAGE, NET_CUT
+    global CHECKS, PRODUCT, STATE_PARTS, REQUIRED_PARTS, MASTER, HOLDER_PREFIX, PLACED_BY_OBSERVATION, ZERO, MASTER_OUTAGE, NET_CUT, UNKNOWN_WINDOWS
     with open(os.path.join(product_dir, 'checks.json'), encoding='utf-8') as fh:
         checks = json.load(fh)
     mod = _load_module(checks['reader']['module'], product_dir)
@@ -688,6 +689,25 @@ def load_product(product_dir):
     mo_row = checks.get('master_outage')
     MASTER_OUTAGE = (mo_row['max_seconds'], mo_row['cite']) if mo_row else None
     NET_CUT = checks.get('net_cut')
+    UNKNOWN_WINDOWS = unknown_window_rows(checks.get('unknown_windows', []))
+
+
+# The scopes of a declared fault window (checks.json unknown_windows scope):
+# shared_backend, the fault's process serves every volume (an apply naming no
+# volumes covers every volume); per_volume, it serves some volumes (its apply
+# must name them: one naming none covers nothing, and says so).
+WINDOW_SCOPES = ('shared_backend', 'per_volume')
+
+
+def unknown_window_rows(rows):
+    """checks.json unknown_windows, checked: each row a non-empty
+    fault_key_prefix, a subjects_arg, a scope of WINDOW_SCOPES and a cite;
+    ValueError otherwise."""
+    if not isinstance(rows, list) or not all(isinstance(w, dict) and isinstance(w.get('fault_key_prefix'), str) and w['fault_key_prefix']
+                                             and isinstance(w.get('subjects_arg'), str) and w['subjects_arg']
+                                             and w.get('scope') in WINDOW_SCOPES and w.get('cite') for w in rows):
+        raise ValueError('unknown_windows: each row a non-empty fault_key_prefix, a subjects_arg, a scope of %s and a cite' % ', '.join(WINDOW_SCOPES))
+    return tuple(rows)
 
 
 class Malformed(ValueError):
@@ -934,12 +954,33 @@ def c0(recs):
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
-    unsettled, or of a verb with no rule fails."""
+    unsettled, or of a verb with no rule fails.
+    A DECLARED FAULT WINDOW (checks.json unknown_windows: a fault the
+    history declares by its fault_apply and fault_restore of one fault_key
+    with a row's prefix, e.g. the generator's store pause; declared_windows)
+    excuses an unknown that C6's resolution leaves unresolved, and only one
+    that resolves: the operation was invoked inside the window's proven
+    span (after the apply's ok completion, before the ok completion of the
+    first fault_restore of its key after it) on a volume it covers (the
+    volumes the apply names in the row's subjects_arg; none named: every
+    volume for a row of scope shared_backend, none for one of scope
+    per_volume, which is then a finding), and the first observation (or read) of its volume after the
+    window's end places it, through the same resolve_unknown and the same
+    placement rules (took effect or did not; nothing changing the volume
+    between), and no later observation of the volume, before a re-issue or
+    a reset of it, shows a "did not" taking effect. The same checks apply
+    when the ordinary placement (a healthy point) resolves an unknown
+    invoked inside a window. Resolved, it is judged
+    and noted ("unknown inside the declared fault window ..., resolved");
+    otherwise ("... not resolved", a window never closed too) it FAILs.
+    Outside every declared window the rule above is unchanged. The rule is
+    window_resolution's, the one C6 applies to the same unknowns."""
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
     declared_recovering = []   # (invoke, complete) of the steps declared expect recovering
     in_band = []   # seqs of the undeclared probes whose interval reaches their cut's band
+    window_excused = []   # notes: the unknowns a declared fault window excused, each resolved
     ops_ = operations(recs)
     cuts = net_cuts(ops_)
     if not ops_:
@@ -1044,10 +1085,21 @@ def c0(recs):
                                      'the restart\'s outcome is the harness\'s, not judged (stall seq %d)'
                                      % (name, res.get('pid'), res.get('start'), stalled['seq']), 'restart_harness_ended'))
                     continue
-            state, why = 'not placed: C6 does not judge this history', []
+            state, why, rnotes, trace = 'not placed: C6 does not judge this history', [], [], {}
             if placing_for(inv):
-                _, state, why, _, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
-            if state == 'resolved':
+                _, state, why, rnotes, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier, trace=trace)
+            # Invoked inside a declared fault window: whichever path placed
+            # it, the one rule C6 applies too (window_resolution).
+            win = window_resolution(recs, ops_, inv, comp, points, earlier, state, rnotes, trace)
+            if win is not None:
+                resolved_, where, lines = win
+                if resolved_:
+                    judged += 1
+                    window_excused.append(Note('unknown inside %s, resolved: %s' % (where, '; '.join(lines) or name)))
+                else:
+                    f.append('outcome unknown inside %s, not resolved: %s: %s: %s' % (
+                        where, name, (comp.get('result') or {}).get('detail', '') or (comp.get('result') or {}).get('code', ''), '; '.join(lines)))
+            elif state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
             else:
                 text = 'outcome unknown: %s: %s' % (name, (comp.get('result') or {}).get('detail', '')) + ('' if state == 'unresolved' else ' (%s)' % state)
@@ -1072,6 +1124,7 @@ def c0(recs):
         excused = sum(1 for i, c in declared_recovering if c is not None and c['outcome'] != 'ok' and not not_recovering(i, ops_, cuts))
         notok_notes.append(Note('declared recovering: %d (%s); answers excused: %d' % (
             len(declared_recovering), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_recovering), excused)))
+    notok_notes += window_excused
     if in_band:
         notok_notes.append(Note('in band, undeclared: %d (seqs %s): not findings, no product evidence either way'
                                 % (len(in_band), ', '.join(str(x) for x in in_band))))
@@ -1145,6 +1198,48 @@ def net_cuts(ops_):
                 and latest[key]['heal_seq'] is None:
             latest[key]['heal_seq'], latest[key]['heal_ns'] = comp['seq'], comp['mono_ns']
     return out
+
+
+def declared_windows(ops_):
+    """Every declared fault window (checks.json unknown_windows: a fault
+    whose fault_key starts with a row's fault_key_prefix), in invocation
+    order: its key, its scope and subjects (the volumes the apply's args
+    name in the row's subjects_arg, space separated; none named: every
+    volume for a shared_backend row, none for a per_volume one), proof_seq (the apply's ok completion: an apply
+    not answered ok proves no window) and end_seq (the ok completion of the
+    first fault_restore of the key invoked after that proof; None while none
+    came: a restore invoked before the proof closes nothing)."""
+    out, open_ = [], {}
+    for inv, comp in ops_:
+        args = inv.get('args') or {}
+        key = str(args.get('fault_key') or '')
+        row = next((w for w in UNKNOWN_WINDOWS if key.startswith(w['fault_key_prefix'])), None)
+        if row is None:
+            continue
+        if inv['verb'] == 'fault_apply':
+            open_.pop(key, None)
+            if comp is not None and comp['outcome'] == 'ok':
+                open_[key] = {'key': key, 'volumes': set(str(args.get(row['subjects_arg']) or '').split()),
+                              'scope': row['scope'], 'arg': row['subjects_arg'], 'proof_seq': comp['seq'], 'end_seq': None}
+                out.append(open_[key])
+        elif inv['verb'] == 'fault_restore' and key in open_ and inv['seq'] > open_[key]['proof_seq'] \
+                and comp is not None and comp['outcome'] == 'ok':
+            # Only a restore INVOKED after the apply's proof closes the
+            # window: one sent before it may have run before the fault.
+            open_.pop(key)['end_seq'] = comp['seq']
+    return out
+
+
+def declared_window(inv, windows):
+    """The declared fault window an operation was invoked inside: after its
+    apply's ok completion and before its end (or with no end yet), on a
+    volume it names, or naming none (window_resolution refuses a per_volume
+    one naming none); None when there is none."""
+    for w in windows:
+        if w['proof_seq'] < inv['seq'] and (w['end_seq'] is None or inv['seq'] < w['end_seq']) \
+                and (not w['volumes'] or inv.get('volume') in w['volumes']):
+            return w
+    return None
 
 
 def host_name(host):
@@ -3254,7 +3349,7 @@ def start_effect(recs, ops_, inv, comp):
     return 'changed', 'I/O served at seq %s (%s)' % (', '.join(map(str, io)), span)
 
 
-def resolve_unknown(recs, ops_, inv, comp, points, earlier):
+def resolve_unknown(recs, ops_, inv, comp, points, earlier, window_end=None, trace=None):
     """Resolve one unknown operation for C0, C5 and C6. A lifecycle verb (NEEDS_SETTLED) by
     its settled record; a write by reading its block; a verb the product
     places by status (PLACED_BY_OBSERVATION) by the observation after it
@@ -3269,13 +3364,21 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     or None when there is only a settlement or no placement. A holder start (attach, restart)
     whose completion records the launcher's exit status is resolved first
     when its bracketing observations show nothing changed (start_effect):
-    it did not take effect; the exit record alone is no such evidence."""
+    it did not take effect; the exit record alone is no such evidence.
+    window_end (window_resolution only): the seq of a declared fault
+    window's end; the operation is then placed by the first observation (or
+    read) after it instead of the next healthy point. trace (a dict, or
+    None): filled with the observation that placed it, its baseline and the
+    placement (obs, base, how) when an observation placed it took effect or
+    did not, so window_resolution can check that placement whichever path
+    made it."""
     name = 'seq %d %s %s' % (inv['seq'], inv['verb'], inv.get('volume', ''))
     replaced = inv['seq'] in earlier
     if replaced:
         name += ' (attempt %s, replaced by a later attempt)' % (inv.get('args') or {}).get('attempt')
     notes = []
     settled_ok = False
+    placed_by = None   # (observation, baseline) of a placement by status
     # A holder start whose completion records the launcher's exit status
     # (the process's own exit record, typed) and whose bracketing
     # observations show nothing changed (start_effect): it did not take
@@ -3322,10 +3425,12 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
         # A typed answer the product's description places by the first
         # observation after it (placed_by_first_observation: it cannot take
         # effect later): that observation, healthy point or not.
-        first = not replaced and getattr(PRODUCT, 'placed_by_first_observation', lambda i, c: False)(inv, comp)
-        due = None if (replaced or first) else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
+        first = window_end is None and not replaced and getattr(PRODUCT, 'placed_by_first_observation', lambda i, c: False)(inv, comp)
+        due = None if (replaced or first or window_end is not None) else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
         after = done if due is None else due
         at = ('its typed %s answer' % (comp.get('result') or {}).get('code') if first else 'its re-issue' if replaced else 'the end')             if due is None else 'healthy point seq %d' % due
+        if window_end is not None:
+            after, at = max(done, window_end), 'the end of its declared fault window, seq %d' % window_end
         if inv['verb'] == 'write':
             how, why = _place_write(recs, inv, done, after)
             unseen = how is None and why.startswith('no ok read of ')
@@ -3342,6 +3447,9 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                 how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
             else:
                 how, why = PRODUCT.place_by_status(inv, obs, base)
+                placed_by = (obs, base)
+                if window_end is not None and how is not None:
+                    why = '%s (observation seq %d)' % (why, obs['seq'])
             if first:
                 if how == 'took effect':
                     how, why = 'third', ('placed took effect after a typed %s answer, which the product description says cannot '
@@ -3361,9 +3469,98 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
                                             'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0, None
     if how == 'third':
         return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0), None
-    if not settled_ok and inv['verb'] in PRODUCT.NOTED:
+    if not settled_ok and (inv['verb'] in PRODUCT.NOTED or window_end is not None):
         notes.append('%s placed %s: %s' % (name, how, why))   # names which rule judged it
+    if trace is not None and placed_by is not None and how in ('took effect', 'did not'):
+        trace.update(obs=placed_by[0], base=placed_by[1], how=how)
     return name, 'resolved', [], notes, 1, how
+
+
+def window_resolution(recs, ops_, inv, comp, points, earlier, state, notes, trace):
+    """THE fault-window rule of every checker that judges unknowns (C0, C6).
+
+    INVARIANT: every path that resolves or places an unknown answer invoked
+    inside a declared fault window -- the ordinary placement (the next
+    healthy point, or any rule of resolve_unknown) or the window fallback --
+    applies the same checks: the window closed by a restore invoked after
+    the apply's proof (declared_windows), the scope covers the volume, and
+    the observation that placed it and every later one up to a re-issue,
+    delete or reset agree with the placement and list it at most once
+    (_contradicted_later). Each checker hands this helper EVERY unknown with
+    its ordinary resolution (state, notes, and the trace resolve_unknown
+    filled); the guard and per-path tests in test_c0_fault_window.py
+    (EveryPathOneRule) hold it.
+
+    None when the operation was not invoked inside a declared window
+    (declared_windows, declared_window), or when its ordinary resolution is
+    neither resolved nor unresolved (a third state, unsettled, unruled or
+    not placed stands as it is). Else (resolved, where, lines): an
+    ordinarily unresolved one is placed by the first observation (or read)
+    of its volume after the window's end, through resolve_unknown's own
+    rules (nothing changing the volume between); then, whichever path
+    placed it by an observation, the checks above. lines are the
+    placement's notes when resolved, otherwise why not. A per_volume window
+    whose apply names no volumes covers nothing: not resolved, said so."""
+    w = declared_window(inv, declared_windows(ops_))
+    if w is None or state not in ('resolved', 'unresolved'):
+        return None
+    where = 'the declared fault window %s (seq %d to %s)' % (w['key'], w['proof_seq'], w['end_seq'] if w['end_seq'] is not None else 'never closed')
+    if w['scope'] == 'per_volume' and not w['volumes']:
+        return False, where, ['its fault targets a per-volume process and its apply names no volumes (args.%s): it covers nothing' % w['arg']]
+    if w['end_seq'] is None:
+        return False, where, ['the window never closed: no fault_restore of its key invoked after the apply\'s proof completed ok']
+    placed, lines = trace, [str(x) for x in notes]
+    if state == 'unresolved':
+        placed = {}
+        name, wstate, findings, wnotes, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier, window_end=w['end_seq'], trace=placed)
+        if wstate != 'resolved':
+            return False, where, [str(x) for x in findings] or ['state %s' % wstate]
+        lines = [str(x) for x in wnotes]
+    elif placed.get('obs') is not None and not lines:
+        lines = ['seq %d %s %s placed %s by the ordinary placement (observation seq %d)'
+                 % (inv['seq'], inv['verb'], inv.get('volume', ''), placed['how'], placed['obs']['seq'])]
+    if placed.get('obs') is not None:
+        bad = _contradicted_later(recs, ops_, inv, placed['obs'], placed['base'], placed['how'])
+        if bad:
+            return False, where, ['placed %s by observation seq %d; then %s' % (placed['how'], placed['obs']['seq'], bad)]
+    return True, where, lines
+
+
+# The verbs after which a volume's later observations no longer speak of an
+# earlier operation on it (the volume itself removed, replaced or made anew).
+RESETTING_VERBS = ('delete', 'restore', 'create')
+
+
+def _contradicted_later(recs, ops_, inv, obs, base, how):
+    """Why the placement `how` (took effect or did not) that observation
+    `obs` made of an unknown operation does not stand, or '': `obs` or a
+    later observation of its volume, before the next operation on the
+    volume naming the same args.name (a re-issue, or one undoing it, such as
+    its delete) or resetting the volume (RESETTING_VERBS), lists it twice
+    (the product reader's placement_duplicates), or the same placement rule,
+    against the same baseline, places it the other way: a "did not" that
+    took effect (it appeared later) or a "took effect" that did not (it was
+    lost later, with nothing in the history removing it)."""
+    vol, nm = inv.get('volume'), (inv.get('args') or {}).get('name')
+    twice = getattr(PRODUCT, 'placement_duplicates', lambda i, o: '')
+    stop = next((i['seq'] for i, c in ops_ if i['seq'] > inv['seq'] and i.get('volume') == vol and not (c is not None and c['outcome'] == 'refused')
+                 and ((nm is not None and (i.get('args') or {}).get('name') == nm) or i['verb'] in RESETTING_VERBS)), None)
+    dup = twice(inv, obs)
+    if dup:
+        return 'it is listed twice: %s (observation seq %d)' % (dup, obs['seq'])
+    for r in recs:
+        if stop is not None and r['seq'] > stop:
+            break
+        if r['seq'] > obs['seq'] and r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
+            dup = twice(inv, r)
+            if dup:
+                return 'it is listed twice: %s (observation seq %d)' % (dup, r['seq'])
+            later, why = PRODUCT.place_by_status(inv, r, base)
+            if how == 'did not' and later == 'took effect':
+                return 'it appeared later: %s (observation seq %d)' % (why, r['seq'])
+            if how == 'took effect' and later == 'did not':
+                return 'it was lost later, with no delete of it or reset of the volume between: %s (observation seq %d)' % (why, r['seq'])
+    return ''
 
 
 @unknown_on_overlap
@@ -3438,7 +3635,18 @@ def c6(recs):
             f.append('third state: %s at healthy seq %d: %s' % (vol, r['seq'], why))
     # None stays unknown.
     for inv, comp in unknowns:
-        name, state, ff, nn, r, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
+        trace = {}
+        name, state, ff, nn, r, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier, trace=trace)
+        # Invoked inside a declared fault window: whichever path placed it,
+        # the one rule C0 applies too (window_resolution).
+        win = window_resolution(recs, ops_, inv, comp, points, earlier, state, nn, trace)
+        if win is not None:
+            resolved_, where, lines = win
+            if resolved_:
+                ff, r, state = [], 1, 'resolved'
+                nn = ['unknown inside %s, resolved: %s' % (where, '; '.join(lines) or name)]
+            else:
+                ff, r, state = ['unknown not resolved inside %s: %s: %s' % (where, name, '; '.join(lines))], 0, 'unresolved'
         f += ff
         notes += nn
         resolved += r
