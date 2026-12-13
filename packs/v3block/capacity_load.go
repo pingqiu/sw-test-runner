@@ -86,7 +86,10 @@ package v3block
 // HEAD read: observed). It records load_resolve (of: the operation's
 // invoke seq, fault_key, window: the apply's seq, restore: the restore's
 // completion seq, by: the read's invoke or the observation's seq, placed,
-// resolved, why when not). Resolved, the load resumes (one at a time, the
+// resolved, why when not; a cut's adds head_gen and position, the HEAD
+// read, and write_lsn / write_lsn_of, the load's last acknowledged write
+// before the cut's invoke: its lsn_after and invoke seq, by which a checker
+// places the cut). Resolved, the load resumes (one at a time, the
 // next operation starts only after the resolution); not resolved (neither,
 // a read not ok, the HEAD not read, a window still open at the window's
 // end), it stops as above, stopped naming the resolution. load_summary

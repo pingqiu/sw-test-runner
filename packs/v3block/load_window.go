@@ -30,8 +30,10 @@ import (
 
 // loadWindowPrefixes are the fault_key prefixes of the windows the load
 // waits out: the store pause (actions.json v3_op_fault_apply_store, its
-// record's fault_key store_pause:<store>). The one place they are listed:
-// the checks.json row naming the declared unknown windows can replace it.
+// record's fault_key store_pause:<store>). The one place they are listed in
+// the runner; the list mirrors the store_pause row of the declared unknown
+// windows (checks.json unknown_windows) and is to be read from that row
+// once it exists there.
 var loadWindowPrefixes = []string{"store_pause:"}
 
 func loadWindowKey(args map[string]any) (string, bool) {
@@ -65,6 +67,18 @@ type loadOp struct {
 	seq                      uint64
 	verb, volume, round, sha string
 	lba                      int // a write's (-1: a cut)
+	// A cut's: the volume's last acknowledged write before its invoke
+	// (ackLSN its lsn_after, nil when none or unread; ackOf its invoke seq).
+	ackLSN any
+	ackOf  uint64
+}
+
+// loadAck is a volume's last acknowledged (ok) write: its durable LSN read
+// after it (the write's typed result lsn_after, else lsn: checks.json
+// net_cut write_lsn_after / write_lsn) and its invoke seq.
+type loadAck struct {
+	lsn any
+	of  uint64
 }
 
 type loadRead struct {
@@ -82,10 +96,11 @@ type loadWindowView struct {
 	pending map[uint64]string // fault_apply invokes of a window key not completed yet
 	windows []*loadWindow
 
-	ops     map[uint64]loadOp // load volume write and cut invokes not completed yet
-	unknown map[uint64]loadOp // those answered unknown, by invoke seq
-	content map[string]string // volume/lba -> the last known pattern
-	mark    uint64            // reads and observations from this seq on are kept
+	ops     map[uint64]loadOp  // load volume write and cut invokes not completed yet
+	unknown map[uint64]loadOp  // those answered unknown, by invoke seq
+	content map[string]string  // volume/lba -> the last known pattern
+	acks    map[string]loadAck // volume -> its last acknowledged write
+	mark    uint64             // reads and observations from this seq on are kept
 	reads   map[uint64]*loadRead
 	obs     map[uint64]tr.HistoryRecord
 }
@@ -98,7 +113,7 @@ func newLoadWindowView(path string, vols []string, mark uint64) (*loadWindowView
 		return nil, err
 	}
 	v := &loadWindowView{tail: historyTail{path: path}, vols: map[string]bool{}, pending: map[uint64]string{},
-		ops: map[uint64]loadOp{}, unknown: map[uint64]loadOp{}, content: map[string]string{},
+		ops: map[uint64]loadOp{}, unknown: map[uint64]loadOp{}, content: map[string]string{}, acks: map[string]loadAck{},
 		mark: mark, reads: map[uint64]*loadRead{}, obs: map[uint64]tr.HistoryRecord{}}
 	for _, x := range vols {
 		v.vols[x] = true
@@ -152,7 +167,12 @@ func (v *loadWindowView) readLocked() error {
 				round, _ := r.Args["round"].(string)
 				v.ops[r.Seq] = loadOp{seq: r.Seq, verb: r.Verb, volume: r.Volume, round: round, sha: sha, lba: lba}
 			case r.Verb == "cut" && v.vols[r.Volume]:
-				v.ops[r.Seq] = loadOp{seq: r.Seq, verb: r.Verb, volume: r.Volume, lba: -1}
+				a, ok := v.acks[r.Volume]
+				o := loadOp{seq: r.Seq, verb: r.Verb, volume: r.Volume, lba: -1}
+				if ok {
+					o.ackLSN, o.ackOf = a.lsn, a.of
+				}
+				v.ops[r.Seq] = o
 			case r.Verb == "read" && v.vols[r.Volume] && r.Seq >= v.mark:
 				if lba, ok := lbaOf(r.Args["lba"]); ok {
 					v.reads[r.Seq] = &loadRead{volume: r.Volume, lba: lba}
@@ -179,6 +199,11 @@ func (v *loadWindowView) readLocked() error {
 				switch {
 				case r.Outcome == tr.OutcomeOK && o.verb == "write":
 					v.content[contentKey(o.volume, o.lba)] = o.sha
+					lsn, ok := r.Result["lsn_after"]
+					if !ok {
+						lsn = r.Result["lsn"]
+					}
+					v.acks[o.volume] = loadAck{lsn: lsn, of: o.seq}
 				case r.Outcome == tr.OutcomeUnknown:
 					v.unknown[o.seq] = o
 				}
@@ -482,12 +507,18 @@ func (c *capLoad) resolveUnknown(ctx context.Context, v *capVol, action string, 
 		return record()
 	}
 	res["by"] = o.Seq
+	// What a checker places the cut by: the load's last acknowledged write
+	// before the cut's invoke (null when none, or its LSN unread).
+	res["write_lsn"], res["write_lsn_of"] = op.ackLSN, nil
+	if op.ackOf != 0 {
+		res["write_lsn_of"] = op.ackOf
+	}
 	head, ok := o.Result["head"].(map[string]any)
 	if !ok {
 		res["placed"], res["why"] = "not_read", "the volume's HEAD was not read"
 		return record()
 	}
-	res["placed"], res["resolved"], res["head_gen"] = "observed", true, head["gen"]
+	res["placed"], res["resolved"], res["head_gen"], res["position"] = "observed", true, head["gen"], nil
 	if d, ok := o.Result["head_diag"].(map[string]any); ok {
 		res["position"] = d["position"]
 	}
