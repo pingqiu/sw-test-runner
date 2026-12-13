@@ -1200,7 +1200,7 @@ def net_cuts(ops_):
     return out
 
 
-def declared_windows(ops_):
+def declared_windows(ops_, rows=None):
     """Every declared fault window (checks.json unknown_windows: a fault
     whose fault_key starts with a row's fault_key_prefix), in invocation
     order: its key, its scope and subjects (the volumes the apply's args
@@ -1208,12 +1208,15 @@ def declared_windows(ops_):
     volume for a shared_backend row, none for a per_volume one), proof_seq (the apply's ok completion: an apply
     not answered ok proves no window) and end_seq (the ok completion of the
     first fault_restore of the key invoked after that proof; None while none
-    came: a restore invoked before the proof closes nothing)."""
+    came: a restore invoked before the proof closes nothing). rows: the
+    unknown_windows rows judged by (unknown_window_rows); None, the
+    module's (UNKNOWN_WINDOWS, as load_product read them): C0 and C6."""
+    rows = UNKNOWN_WINDOWS if rows is None else rows
     out, open_ = [], {}
     for inv, comp in ops_:
         args = inv.get('args') or {}
         key = str(args.get('fault_key') or '')
-        row = next((w for w in UNKNOWN_WINDOWS if key.startswith(w['fault_key_prefix'])), None)
+        row = next((w for w in rows if key.startswith(w['fault_key_prefix'])), None)
         if row is None:
             continue
         if inv['verb'] == 'fault_apply':

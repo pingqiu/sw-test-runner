@@ -1933,6 +1933,15 @@ class V2Composed(unittest.TestCase):
         self.assertEqual(v2['load_volume_outcomes']['cut'].get('unknown resolved committed'), 1, v2['load_volume_outcomes'])
         self.assertEqual(v2['status'], 'met', v2.get('row_unknowns'))
 
+    def test_v2_names_the_rows_its_windows_were_judged_by(self):
+        v2 = self.fw_load().judge(load_volume='ld', load_rate=1)['conditions']['V2']
+        used = v2['load_window_rows']
+        path = os.path.abspath(os.path.join(sv.hc.DEFAULT_PRODUCT, 'checks.json'))
+        with open(path, 'rb') as fh:
+            self.assertEqual(used['sha256'], hashlib.sha256(fh.read()).hexdigest(), used)
+        self.assertEqual(used['checks'], path)
+        self.assertIn('store_pause:', used['prefixes'])
+
     def test_red_a_write_placed_old_is_not_applied(self):
         v2 = self.fw_load(write='old').judge(load_volume='ld', load_rate=1)['conditions']['V2']
         self.assertEqual(self.fw_placed(v2)[self.fw_seqs[0]], 'not_applied', v2['load_volume_resolutions'])

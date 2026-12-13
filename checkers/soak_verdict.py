@@ -1194,15 +1194,19 @@ def _typed_holder(h):
 def product_window_rows(product=None):
     """The product checks' unknown_windows rows (checks.json in product, by
     default the runner tree's own product: history_check DEFAULT_PRODUCT),
-    checked by the checkers' own reader (unknown_window_rows); ValueError
-    (the verdict refuses) when they cannot be read."""
-    path = os.path.join(product or hc.DEFAULT_PRODUCT, 'checks.json')
+    checked by the checkers' own reader (unknown_window_rows), and which
+    they are: {checks: the file's path, sha256: of its bytes, prefixes: the
+    rows' fault_key_prefix}. ValueError (the verdict refuses) when they
+    cannot be read."""
+    path = os.path.abspath(os.path.join(product or hc.DEFAULT_PRODUCT, 'checks.json'))
     try:
-        with open(path, encoding='utf-8') as fh:
-            checks = json.load(fh)
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+        checks = json.loads(raw.decode('utf-8'))
     except (OSError, ValueError) as e:
         raise ValueError('the product checks %s cannot be read: %s' % (path, e))
-    return hc.unknown_window_rows(checks.get('unknown_windows', []))
+    rows = hc.unknown_window_rows(checks.get('unknown_windows', []))
+    return rows, {'checks': path, 'sha256': hashlib.sha256(raw).hexdigest(), 'prefixes': [r['fault_key_prefix'] for r in rows]}
 
 
 def load_declared_windows(rd, rows):
@@ -1214,12 +1218,7 @@ def load_declared_windows(rd, rows):
         c = rd.fault_comps.get(seq)
         ops_.append(({'seq': seq, 'verb': verb, 'args': rd.fault_args.get(seq, {})},
                      None if c is None else {'seq': c[0], 'outcome': c[1]}))
-    saved = hc.UNKNOWN_WINDOWS
-    hc.UNKNOWN_WINDOWS = rows
-    try:
-        return hc.declared_windows(ops_)
-    finally:
-        hc.UNKNOWN_WINDOWS = saved
+    return hc.declared_windows(ops_, rows=rows)
 
 
 def load_window_why(rd, res, inv_seq, comp_seq, vol, windows):
@@ -1654,7 +1653,10 @@ def judge_v2(rd, expectations, reasons, session_volume=None, load_volume=None, l
         # A load operation that answered unknown inside a fault window and
         # was resolved after it counts with its placement
         # (place_load_resolutions); an unresolved one stays a named reason.
-        placed = place_load_resolutions(rd, load_volume, load_declared_windows(rd, product_window_rows(product)))
+        # The declared windows by the product checks' rows; which rows (the
+        # file, its sha256, the prefixes) is in the output.
+        rows, out['load_window_rows'] = product_window_rows(product)
+        placed = place_load_resolutions(rd, load_volume, load_declared_windows(rd, rows))
         out['load_volume_resolutions'] = [placed[k] for k in sorted(placed)]
         tally, odd, answered, cut_ts, covering = {}, [], set(), [], set()
         for t, of, cseq, outcome, code in rd.v2_completions:
