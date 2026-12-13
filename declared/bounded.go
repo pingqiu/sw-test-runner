@@ -159,7 +159,7 @@ func (x *Executor) bounded(s *scope, actx *tr.ActionContext, act tr.Action, a *A
 	if err := Check(s.ctx, s.node, actx.History, false); err != nil {
 		return nil, err
 	}
-	seq, err := actx.History.Invoke(tr.HistoryRecord{Client: s.vals["config."+x.File.Config.Client], Op: a.Op, Verb: a.Verb, Volume: vol, Args: args})
+	seq, err := actx.History.InvokeCtx(s.ctx, tr.HistoryRecord{Client: s.vals["config."+x.File.Config.Client], Op: a.Op, Verb: a.Verb, Volume: vol, Args: args})
 	if err != nil {
 		return nil, err
 	}

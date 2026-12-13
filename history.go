@@ -15,6 +15,7 @@ package testrunner
 // already completed one; an invocation left open is the checkers' finding.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,6 +84,12 @@ type History struct {
 	broken error
 	// onInvoke, when set (OnInvoke), is told of each invocation recorded.
 	onInvoke func(HistoryRecord)
+	// gate, when set (SetInvokeGate), is asked before each invocation is
+	// stamped; okAt is each (volume, verb)'s latest ok completion stamp.
+	gate InvokeGate
+	okAt map[[2]string]int64
+	// closed is closed by Close: a held invocation's wait ends with it.
+	closed chan struct{}
 	// guards are the named flags a driver keeps on this history (Guard):
 	// owned by it, they end with it.
 	guards map[string]*atomic.Int32
@@ -169,6 +176,32 @@ func (h *History) OnInvoke(f func(HistoryRecord)) {
 	h.mu.Unlock()
 }
 
+// InvokeGate decides, at an invocation, whether it is recorded now: called
+// under the history's lock with the record and the clock stamp it would
+// take now, and lastOK, the stamp of the latest ok completion of a verb on a
+// volume (as the records carry it), it answers 0 to record it at that very
+// stamp, or a wait. With a wait it may give an observation to append first
+// (why the invocation waits); the wait is spent outside the lock and the
+// gate is asked again. It must not call the history.
+type InvokeGate func(r HistoryRecord, stamp int64, lastOK func(volume, verb string) (int64, bool)) (wait time.Duration, note *HistoryRecord)
+
+// SetInvokeGate sets the history's invocation gate (nil: none). A runner
+// uses it for a product rule judged on the recorded stamps (a start's
+// invocation relative to an earlier completion): the decision is taken on
+// the stamp the invocation record then takes, after whatever the handler
+// did before invoking.
+func (h *History) SetInvokeGate(g InvokeGate) {
+	h.mu.Lock()
+	h.gate = g
+	h.mu.Unlock()
+}
+
+// lastOKLocked is the stamp of the latest ok completion of verb on volume.
+func (h *History) lastOKLocked(volume, verb string) (int64, bool) {
+	t, ok := h.okAt[[2]string{volume, verb}]
+	return t, ok
+}
+
 // OpenHistory creates the history file; an existing file is refused, so a
 // run never appends to another run's history.
 func OpenHistory(path string) (*History, error) {
@@ -176,7 +209,7 @@ func OpenHistory(path string) (*History, error) {
 	if err != nil {
 		return nil, fmt.Errorf("history: %w", err)
 	}
-	return &History{f: f, path: path, start: time.Now(), next: 1, open: map[uint64]HistoryRecord{}}, nil
+	return &History{f: f, path: path, start: time.Now(), next: 1, open: map[uint64]HistoryRecord{}, closed: make(chan struct{})}, nil
 }
 
 // HistoryFile is the history's name in a run bundle.
@@ -210,12 +243,76 @@ func (h *History) NextSeq() uint64 {
 // concurrent history into a sequential one, and the checkers would judge an
 // order that never happened.
 func (h *History) Invoke(r HistoryRecord) (uint64, error) {
+	return h.InvokeCtx(context.Background(), r)
+}
+
+// InvokeCtx is Invoke for a caller with a context: an invocation the gate
+// holds (SetInvokeGate) waits no longer than ctx. Ended by ctx, it answers
+// ctx's error and records no invocation; the gate's note recorded when the
+// hold began stays (it records the hold), followed by an observation of the
+// same client, verb and volume saying the invocation was given up (given_up) and why.
+// Ended by Close, it answers an error and records nothing.
+// ctx is read under the history's lock immediately before the append, held
+// or not: a caller whose ctx has ended gets its error and no record.
+func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error) {
 	if r.Op == "" || r.Verb == "" {
 		return 0, errors.New("history: an invocation names its op and verb")
 	}
 	h.mu.Lock()
 	r.Kind, r.Of, r.Outcome, r.Result = HistoryInvoke, 0, "", nil
-	if err := h.appendLocked(&r); err != nil {
+	stamp := time.Since(h.start).Nanoseconds()
+	var held *HistoryRecord // the last hold's note, if the gate held this invocation
+	// givenUp, under the lock: records that the held invocation was given up
+	// (nothing more once the history is closed) and answers why.
+	givenUp := func(err error) error {
+		if held != nil && h.f != nil {
+			if aerr := h.appendLocked(&HistoryRecord{Kind: HistoryObserve, Client: held.Client, Verb: held.Verb, Volume: held.Volume,
+				Result: map[string]any{"given_up": true, "why": err.Error(), "op": r.Op, "verb": r.Verb}}); aerr != nil {
+				return errors.Join(err, aerr)
+			}
+		}
+		return err
+	}
+	for h.gate != nil {
+		wait, note := h.gate(r, stamp, h.lastOKLocked)
+		if wait <= 0 {
+			break
+		}
+		if note != nil {
+			note.Kind, note.Of, note.Outcome = HistoryObserve, 0, ""
+			if err := h.appendLocked(note); err != nil {
+				h.mu.Unlock()
+				return 0, err
+			}
+			held = note
+		}
+		closed := h.closed
+		h.mu.Unlock()
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			h.mu.Lock()
+			err := givenUp(ctx.Err())
+			h.mu.Unlock()
+			return 0, err
+		case <-closed:
+			t.Stop()
+			return 0, errors.New("history: closed while an invocation was held")
+		}
+		h.mu.Lock()
+		stamp = time.Since(h.start).Nanoseconds()
+	}
+	// The context is read under the lock immediately before the append: a
+	// cancel that lands after a hold's timer fired, or while the gate was
+	// asked again, ends the invocation unrecorded.
+	if err := ctx.Err(); err != nil {
+		err = givenUp(err)
+		h.mu.Unlock()
+		return 0, err
+	}
+	if err := h.appendAtLocked(&r, stamp); err != nil {
 		h.mu.Unlock()
 		return 0, err
 	}
@@ -252,6 +349,12 @@ func (h *History) Complete(of uint64, outcome string, result map[string]any) err
 		return err
 	}
 	delete(h.open, of)
+	if outcome == OutcomeOK && r.Volume != "" {
+		if h.okAt == nil {
+			h.okAt = map[[2]string]int64{}
+		}
+		h.okAt[[2]string{r.Volume, r.Verb}] = r.MonoNs
+	}
 	return nil
 }
 
@@ -293,19 +396,29 @@ func (h *History) Close() error {
 	}
 	err := h.f.Close()
 	h.f = nil
+	if h.closed != nil {
+		close(h.closed)
+	}
 	return errors.Join(endErr, err)
 }
 
 // appendLocked stamps seq and the clock, writes one line and syncs it. Any
 // write or sync failure latches the history broken.
 func (h *History) appendLocked(r *HistoryRecord) error {
+	return h.appendAtLocked(r, time.Since(h.start).Nanoseconds())
+}
+
+// appendAtLocked is appendLocked with the clock stamp read by the caller
+// under the same lock (no record comes between, so the stamps stay in seq
+// order): an invocation is stamped where its gate decided.
+func (h *History) appendAtLocked(r *HistoryRecord, stamp int64) error {
 	if h.broken != nil {
 		return fmt.Errorf("history: failed to record earlier, refusing every later record: %w", h.broken)
 	}
 	if h.f == nil {
 		return errors.New("history: closed")
 	}
-	r.Seq, r.MonoNs = h.next, time.Since(h.start).Nanoseconds()
+	r.Seq, r.MonoNs = h.next, stamp
 	b, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("history: %w", err) // nothing was written; the file is whole

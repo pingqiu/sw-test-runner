@@ -18,8 +18,10 @@ import (
 // skew margin passed since it.
 func TestMovedVolumeDeleteWaitsForTheLeaseLapse(t *testing.T) {
 	deletable := func(g *Generator) bool { return has(g.ordinary(), "v3_op_delete", "g1", "") }
+	// A generated move is started at once (moveStart): the lease wait is a
+	// never-started moved volume's, so the run opts in (MoveNeverStart).
 	moved := func() *Generator {
-		g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8})
+		g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8, MoveNeverStart: true})
 		drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_move", "g1"))
 		return g
 	}
@@ -50,7 +52,7 @@ func TestMovedVolumeDeleteWaitsForTheLeaseLapse(t *testing.T) {
 	}
 
 	// A lapse seen before the move belongs to the old lease.
-	g, _ = NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8})
+	g, _ = NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(1), Blocks: 8, MoveNeverStart: true})
 	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"))
 	g.m.Observed(leaseRec("g1", "expired"))
 	drive(g, op("v3_op_move", "g1"))

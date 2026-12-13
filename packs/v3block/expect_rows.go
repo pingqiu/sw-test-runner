@@ -128,7 +128,9 @@ func (m *blockModel) row(o GenOp, id string) GenOp {
 var rowSituation = map[string]func(m *blockModel, v *genVol, o GenOp) bool{
 	"create.fresh":   func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stUnborn },
 	"attach.created": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stCreated && !v.held[v.host] },
-	"attach.moved":   func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stMoved && !v.held[v.host] },
+	"attach.moved": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stMoved && !v.held[v.host] && !v.noStart
+	},
 	"delete.free": func(m *blockModel, v *genVol, o GenOp) bool {
 		return m.free(v) && (v.state == stCreated || ((v.state == stMoved || v.state == stStopped) && v.leaseLapsed))
 	},
@@ -253,6 +255,10 @@ func forcedRow(o GenOp) string {
 		return "forced.release_owed"
 	case "pair-attach":
 		return "forced.pair_attach"
+	case "move-start":
+		// The start owed at once after an ok move (moveStart): the moved
+		// row, as an ordinary attach of a moved volume.
+		return "attach.moved"
 	case "inherited":
 		return "forced.read_inherited"
 	case "attach-check", "readback":

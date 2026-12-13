@@ -1600,7 +1600,7 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		args[AttemptParam] = attempt
 	}
 	opCtx := s.ctx
-	seq, err := actx.History.Invoke(tr.HistoryRecord{Client: s.vals["config."+x.File.Config.Client], Op: a.Op, Verb: a.Verb, Volume: vol, Args: args})
+	seq, err := actx.History.InvokeCtx(s.ctx, tr.HistoryRecord{Client: s.vals["config."+x.File.Config.Client], Op: a.Op, Verb: a.Verb, Volume: vol, Args: args})
 	if err != nil {
 		return nil, err
 	}

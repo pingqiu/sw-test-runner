@@ -468,6 +468,18 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 	if err := r.announce(actx); err != nil {
 		return nil, err
 	}
+	// The start guard (StartTimer): the fault run's, or with none the run's
+	// own on the same clock.
+	var starts *startGuard
+	if fr != nil {
+		starts = fr.starts
+	} else {
+		now, sleep := r.clock()
+		starts = newStartGuard(r.Driver, now, sleep)
+	}
+	if starts != nil {
+		defer actx.History.SetInvokeGate(nil) // the gate is this run's
+	}
 	// The planned duration runs from here, the run's start (its header).
 	if g.cfg.PlanSeconds > 0 {
 		now := r.Now
@@ -500,9 +512,17 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		if !ok {
 			break
 		}
+		if fr == nil { // a fault run guards inside its step (after its net cut's guard)
+			if err := starts.before(ctx, actx, o); err != nil {
+				return nil, fmt.Errorf("%s: operation %d (%s %s): %w", r.Name, o.No, o.Action, o.Volume, err)
+			}
+		}
 		outcome, err := fr.stepOp(ctx, actx, r, o)
 		if err != nil {
 			return nil, fmt.Errorf("%s: operation %d (%s %s): %w", r.Name, o.No, o.Action, o.Volume, err)
+		}
+		if fr == nil {
+			starts.learnt(o, outcome)
 		}
 		g.Learn(o, outcome)
 		if err := g.feed(actx.History); err != nil {
@@ -600,10 +620,16 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		if !ok {
 			break
 		}
+		// The end of a fault run (its restart and healthy point) may have
+		// held an owed start: the tail's start is guarded too.
+		if err := starts.before(ctx, actx, o); err != nil {
+			return nil, fmt.Errorf("%s: tail operation %d (%s %s): %w", r.Name, o.No, o.Action, o.Volume, err)
+		}
 		outcome, err := r.Step(ctx, actx, o)
 		if err != nil {
 			return nil, fmt.Errorf("%s: tail operation %d (%s %s): %w", r.Name, o.No, o.Action, o.Volume, err)
 		}
+		starts.learnt(o, outcome)
 		g.Learn(o, outcome)
 		if err := g.feed(actx.History); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Name, err)
@@ -782,6 +808,9 @@ type faultRun struct {
 	// unquiet: a healthy point's wait for no invocation open ran out, and
 	// the history has not been seen idle since (quietStart).
 	unquiet bool
+	// starts guards a start's dispatch by the product's timing rule
+	// (StartTimer; nil: none).
+	starts *startGuard
 }
 
 // stepOp runs one proposed operation: with the in-operation fault it fires
@@ -803,14 +832,24 @@ func (f *faultRun) stepOpN(ctx context.Context, actx *tr.ActionContext, r Runner
 	if err := f.opGuard(ctx, actx, o); err != nil {
 		return "", 0, err
 	}
+	// Last before the dispatch: the net cut's guard above may have waited.
+	if err := f.starts.before(ctx, actx, o); err != nil {
+		return "", 0, err
+	}
 	if e := f.inOpFor(o); e != nil {
 		got, n, fired, err := f.stepInOp(ctx, actx, o, *e)
 		if err != nil || fired {
+			if err == nil {
+				f.starts.learnt(o, got)
+			}
 			return got, n, err
 		}
 	}
 	got, n, took, err := r.stepWith(ctx, actx, o, nil)
 	f.measure(o.Action, took)
+	if err == nil {
+		f.starts.learnt(o, got)
+	}
 	return got, n, err
 }
 
@@ -903,20 +942,9 @@ func (f *faultRun) killDecision(ctx context.Context, actx *tr.ActionContext, e F
 	return target, skipped, err
 }
 
-// newFaultRun takes the header's fault_healthy_wait (absent: "").
-func newFaultRun(r Runner, events []FaultEvent, g *Generator, header map[string]any, outages map[int][]Op) *faultRun {
-	w, _ := header["fault_healthy_wait"].(string)
-	bound, _ := header["fault_store_bound"].(int)
-	if b, ok := header["fault_store_bound"].(float64); ok {
-		bound = int(b)
-	}
-	within, _ := header["fault_restart_within"].(int)
-	if x, ok := header["fault_restart_within"].(float64); ok {
-		within = int(x)
-	}
-	if within == 0 {
-		within = DefaultRestartWithin
-	}
+// clock is the run's clock: Now and Sleep, or the wall clock and a
+// context-bounded sleep.
+func (r Runner) clock() (func() time.Time, func(ctx context.Context, d time.Duration) error) {
 	now, sleep := r.Now, r.Sleep
 	if now == nil {
 		now = time.Now
@@ -933,7 +961,26 @@ func newFaultRun(r Runner, events []FaultEvent, g *Generator, header map[string]
 			}
 		}
 	}
-	return &faultRun{r: r, events: events, gen: g, wait: w, outages: outages, duringOf: map[string]bool{}, fired: map[string]bool{}, storeBound: bound, within: within, now: now, sleep: sleep}
+	return now, sleep
+}
+
+// newFaultRun takes the header's fault_healthy_wait (absent: "").
+func newFaultRun(r Runner, events []FaultEvent, g *Generator, header map[string]any, outages map[int][]Op) *faultRun {
+	w, _ := header["fault_healthy_wait"].(string)
+	bound, _ := header["fault_store_bound"].(int)
+	if b, ok := header["fault_store_bound"].(float64); ok {
+		bound = int(b)
+	}
+	within, _ := header["fault_restart_within"].(int)
+	if x, ok := header["fault_restart_within"].(float64); ok {
+		within = int(x)
+	}
+	if within == 0 {
+		within = DefaultRestartWithin
+	}
+	now, sleep := r.clock()
+	return &faultRun{r: r, events: events, gen: g, wait: w, outages: outages, duringOf: map[string]bool{}, fired: map[string]bool{}, storeBound: bound, within: within, now: now, sleep: sleep,
+		starts: newStartGuard(r.Driver, now, sleep)}
 }
 
 // note takes an operation's outcome: an unknown is pending resolution,

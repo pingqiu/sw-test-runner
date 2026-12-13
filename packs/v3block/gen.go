@@ -108,7 +108,8 @@ import (
 // observes it.
 // m1-gen/23: a window's stop or move first reads back what its volume was
 // written after the window's read-back was planned (readBackFirst).
-const GenVersion = "m1-gen/23"
+// m1-gen/24: TM: a moved volume is started at once (forced move-start).
+const GenVersion = "m1-gen/24"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -136,7 +137,8 @@ const GenVersion = "m1-gen/23"
 // probe's read-back and its stop is read back); and a healthy point is one
 // C6 counts (randomrun: no invocation open at its record), so a store
 // pause's unknown is placed before its follow-ups change the volume.
-const GenVersionFaults = "m2-gen/24"
+// m2-gen/25: as m1-gen/24.
+const GenVersionFaults = "m2-gen/25"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -298,6 +300,10 @@ type genVol struct {
 	// moved: moved since its last attach; its next attach (on the new host)
 	// is followed by a read of its whole content (due).
 	moved bool
+	// noStart: moved in a run with GenConfig.MoveNeverStart (moveStart): no
+	// attach on the new host is proposed (attach.moved never holds for it);
+	// it is deleted once the lease the move issued is seen lapsed.
+	noStart bool
 
 	// killed: the run killed its holder (kill ok or unknown); offered
 	// nothing but observation (no negative either: they assume a live
@@ -455,6 +461,9 @@ type blockModel struct {
 	storeUnreadStop int // that many stop the run (0: never)
 	// storeMaster, storeDir: the run's store, which a sample must name.
 	storeMaster, storeDir string
+
+	// moveNeverStart: GenConfig.MoveNeverStart (moveStart).
+	moveNeverStart bool
 
 	// answerCode is the typed code (result.code) of operation opno's own
 	// answer, verb on volume, in the run's history ("" when none, or no
@@ -618,6 +627,9 @@ func (m *blockModel) Header(h map[string]any) {
 	if len(m.spares) > 0 {
 		h["spares"] = slices.Clone(m.spares)
 	}
+	if m.moveNeverStart {
+		h["move_never_start"] = true
+	}
 }
 
 func (m *blockModel) State(vol string) string { return m.vols[vol].state }
@@ -749,7 +761,9 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			// seal (VL:486-494), once the lease the move issued has lapsed:
 			// the master refuses it "live until" before, as after a stop
 			// (core/authority/workspace.go:485-498).
-			if !v.held[v.host] {
+			// A moved volume is started at once (forced move-start), or, with
+			// MoveNeverStart, never (noStart; moveStart).
+			if !v.held[v.host] && !v.noStart {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
 			if m.free(v) && v.leaseLapsed {
@@ -1197,6 +1211,7 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// workspace.go:504): a lapse seen before it was the old lease's.
 		v.state, v.host, v.moved = stMoved, 1-v.host, true
 		v.leaseLapsed, v.lapseSeenMono, v.leaseObsAt = false, 0, m.drawn
+		m.moveStart(v)
 	case "v3_op_delete":
 		v.state = stDeleted
 		if v.source != "" {
@@ -1219,6 +1234,27 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 			}
 		}
 	}
+}
+
+// moveStart: at v's ok move, its start on the new host is owed at once,
+// its attach first in the owed queue (forced move-start, before any drawn
+// operation and any lease observation: Due). TM (checks.json start_after)
+// wants the start after a clean move within 30 s of it, or not before 65 s,
+// and the generator keeps no clock: a start drawn later lands whenever other
+// volumes' operations finish, so it can fall between the two. Generated runs
+// so exercise only TM's within-30-s branch; the not-before-65-s branch and a
+// move never started are a targeted scenario's
+// (scenarios/v3block/tm-start-after-move.yaml). With MoveNeverStart (a
+// test's explicit opt-in, off in every generated run) no move is started:
+// the volume is deleted once the move's lease lapses (VL:486-494), and a
+// coverage note names it.
+func (m *blockModel) moveStart(v *genVol) {
+	if m.moveNeverStart {
+		v.noStart = true
+		m.notes = append(m.notes, "moved, never started: "+v.name+" (TM's start not judged for it)")
+		return
+	}
+	m.due = append([]GenOp{forced(op("v3_op_attach", v.name, "host", strconv.Itoa(v.host)), "move-start")}, m.due...)
 }
 
 // Cells are the coverage cells, ordinary and negative alike, by the state of
@@ -1315,6 +1351,14 @@ func (m *blockModel) dueState(o GenOp) string {
 			return "drop"
 		case v.state == stUnsettled:
 			return "wait"
+		}
+		return "go"
+	}
+	if o.Action == "v3_op_attach" && o.Forced == "move-start" {
+		// The start owed at a move: at once while the volume is still
+		// moved and not started on its new host; dropped otherwise.
+		if v == nil || v.state != stMoved || v.held[v.host] || v.noStart {
+			return "drop"
 		}
 		return "go"
 	}
@@ -2043,6 +2087,10 @@ type GenConfig struct {
 	// of each InOp.During action, a store pause around one of InOp.StoreAction.
 	InOp       randomrun.InOpFaults
 	StoreBound int
+	// MoveNeverStart: no moved volume is started (moveStart); a test's
+	// explicit opt-in for the moved-and-deleted path, off in every
+	// generated run (v3_gen_run never sets it). Recorded in the header.
+	MoveNeverStart bool
 }
 
 // Generator is the generic generator over the block model; the model's
@@ -2059,7 +2107,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
 	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop,
-		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, skewNs: cfg.WorkspaceMaxClockSkew.Nanoseconds()}
+		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, skewNs: cfg.WorkspaceMaxClockSkew.Nanoseconds(), moveNeverStart: cfg.MoveNeverStart}
 	if math.IsNaN(cfg.StoreFloorDiskGiB) || math.IsInf(cfg.StoreFloorDiskGiB, 0) || cfg.StoreFloorDiskGiB < 0 {
 		return nil, fmt.Errorf("generator: store floor %v GiB is not a finite number of 0 or more", cfg.StoreFloorDiskGiB)
 	}
