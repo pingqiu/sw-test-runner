@@ -242,9 +242,7 @@ func runCmd(args []string) {
 			if scenario.Env == nil {
 				scenario.Env = make(map[string]string)
 			}
-			scenario.Env["run_id"] = bundle.Manifest.RunID
-			scenario.Env["bundle_dir"] = bundle.Dir
-			scenario.Env["artifacts_dir"] = bundle.ArtifactsDir()
+			bundleEnv(scenario.Env, bundle)
 
 			// Initialize the run-control status writer. status.json
 			// + the parent latest pointer are how `swblock status`
@@ -661,9 +659,7 @@ func suiteCmd(args []string) {
 			scenario.Env = make(map[string]string)
 		}
 		if bundle != nil {
-			scenario.Env["run_id"] = bundle.Manifest.RunID
-			scenario.Env["bundle_dir"] = bundle.Dir
-			scenario.Env["artifacts_dir"] = bundle.ArtifactsDir()
+			bundleEnv(scenario.Env, bundle)
 		}
 
 		// Run scenario on the first node via SSH. This is necessary because
@@ -1153,9 +1149,7 @@ func runNativeSuiteChild(ctx context.Context, registry *tr.Registry, suite *tr.S
 	if err != nil {
 		return nil, "", "", fmt.Errorf("create child bundle: %w", err)
 	}
-	scenario.Env["run_id"] = bundle.Manifest.RunID
-	scenario.Env["bundle_dir"] = bundle.Dir
-	scenario.Env["artifacts_dir"] = bundle.ArtifactsDir()
+	bundleEnv(scenario.Env, bundle)
 	_ = os.WriteFile(filepath.Join(childDir, "child-run.txt"), []byte(bundle.Manifest.RunID+"\n"), 0644)
 
 	statusWriter, err := tr.NewStatusWriter(bundle.Dir, resultsRoot, tr.RunStatus{
@@ -2109,4 +2103,17 @@ func cancelCmd(args []string) int {
 	}
 	fmt.Printf("cancel requested for %s\n", runID)
 	return 0
+}
+
+// bundleEnv names the run and the scenario it runs to the scenario's
+// variables: run_id, bundle_dir and artifacts_dir (where its steps write),
+// and scenario_file and scenario_sha256 (the scenario file and the hash of
+// its content, as the bundle's manifest records them), which the run header
+// carries into the history as the run's identity.
+func bundleEnv(env map[string]string, b *tr.RunBundle) {
+	env["run_id"] = b.Manifest.RunID
+	env["bundle_dir"] = b.Dir
+	env["artifacts_dir"] = b.ArtifactsDir()
+	env["scenario_file"] = b.Manifest.ScenarioFile
+	env["scenario_sha256"] = b.Manifest.ScenarioSHA256
 }
