@@ -1,9 +1,9 @@
 """RG and a read inside a declared fault window that covers the store.
 
 RG owes each volume its listing read (and each holder its identity read) in
-at most RG_MAX_UNREAD_FRACTION of its samples. A sample made inside a
-declared fault window (checks.json unknown_windows) whose row covers the
-store is owed nothing: the listing reads the store the fault paused, so it
+at most RG_MAX_UNREAD_FRACTION of its samples. A volume sample (its listing,
+read through the filer: the store) made inside a declared fault window
+(checks.json unknown_windows) whose row covers the store is owed nothing: the listing reads the store the fault paused, so it
 fails by design. It is neither counted unread nor counted as a sample owed,
 and coverage.excused names it with its window. A read outside every window,
 inside an undeclared fault, or inside a window whose row does not cover the
@@ -11,7 +11,9 @@ store still counts. "Covers the store": the row's declared scope is
 shared_backend (its fault's process is the shared backend every volume's
 store is on, the store a volume's listing reads), and its apply names no
 volumes or names the sample's volume; a per_volume row's process is not the
-shared store, so it covers no listing.
+shared store, so it covers no listing. A holder's identity is read from
+the ownership ledger and the holder's status endpoint (proc_peak.py), not
+from the store: a store window excuses no identity read.
 
 The red is a cut of a real 1 h soak (testdata/rg-store-pause-window.jsonl,
 built by testdata/make_rg_store_pause.py): the generator's own 75 s store
@@ -175,10 +177,12 @@ class StillCounted(unittest.TestCase):
 
 
 class HolderIdentity(unittest.TestCase):
-    """A holder's identity read unread inside the same window is excused by
-    the same rule (the lead's: a listing or identity read)."""
+    """A holder's identity is read from the ownership ledger and the
+    holder's status endpoint (sample_resources.go, proc_peak.py), not from
+    the store the window paused: its failure inside the window still counts,
+    as outside it."""
 
-    def test_a_holder_identity_unread_inside_the_window_is_excused_outside_it_counts(self):
+    def test_red_a_holder_identity_unread_inside_the_store_pause_still_counts(self):
         def holder(seq_after, recs):
             src = {r['seq']: r for r in recs}[seq_after]
             rec = {'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v02', 'mono_ns': src['mono_ns'],
@@ -192,8 +196,11 @@ class HolderIdentity(unittest.TestCase):
             return renumbered(out)
         inside = holder(UNREAD['v03'], real())
         v = rg(inside)
-        self.assertEqual(v['coverage']['excused']['blockvolume-a-v02']['read'], 'identity')
-        self.assertNotIn('blockvolume-a-v02', v['coverage']['unread'])
+        self.assertNotIn('blockvolume-a-v02', v['coverage']['excused'])
+        self.assertIn('blockvolume-a-v02', v['coverage']['uncovered'])
+        self.assertEqual(v['coverage']['unread']['blockvolume-a-v02']['identity']['whole']['unread'], 1)
+        # The volumes' listings in the same window stay excused.
+        self.assertEqual(sorted(v['coverage']['excused']), sorted(UNREAD))
         outside = holder(RESTORE_OK, real())
         v = rg(outside)
         self.assertIn('blockvolume-a-v02', v['coverage']['uncovered'])
