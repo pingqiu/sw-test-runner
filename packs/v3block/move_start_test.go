@@ -115,3 +115,15 @@ func TestANeverStartedMovedVolumeIsDeletedNotAttached(t *testing.T) {
 	}
 	t.Fatal("no seed in 1..40 drew never-start for the first move")
 }
+
+// neverStartSeed is the first seed whose first ok move draws never-start.
+func neverStartSeed(t *testing.T) uint64 {
+	t.Helper()
+	for seed := uint64(1); seed <= 100; seed++ {
+		if newMoveRng(seed).IntN(moveNeverOneIn) == 0 {
+			return seed
+		}
+	}
+	t.Fatal("no seed in 1..100 draws never-start for its first move")
+	return 0
+}

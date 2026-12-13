@@ -229,7 +229,11 @@ func TestExpectRowOnEveryProposal(t *testing.T) {
 	// Every limit: a run with a high negative share, and one that mostly
 	// takes snapshots (ten live snapshots); and one that mostly takes and
 	// deletes snapshots.
+	// Two seeds of the high negative share: the restore from a restore
+	// target's snapshot needs a target with a snapshot that has not
+	// rewritten its source's chunk, which one seed's stream may not reach.
 	for i, cfg := range []GenConfig{{Seed: 1, Ops: 4000, Pool: pool(120), Blocks: 8, Negative: 0.3},
+		{Seed: 3, Ops: 4000, Pool: pool(120), Blocks: 8, Negative: 0.3},
 		{Seed: 1, Ops: 400, Pool: pool(4), Blocks: 8, Negative: 0.3, Weights: map[string]int{"v3_op_create": 1, "v3_op_attach": 1, "v3_op_snapshot": 40}},
 		// Snapshot deletes back to back: the pending-intent row.
 		{Seed: 1, Ops: 400, Pool: pool(4), Blocks: 8, Weights: map[string]int{"v3_op_create": 1, "v3_op_attach": 1, "v3_op_snapshot": 20, "v3_op_snapshot_delete": 20}}} {
