@@ -45,19 +45,41 @@ package v3block
 // until ended it) and load "capacity", lbas, load_blocks, cut_every,
 // cut_first, cut_timeout_seconds, min_ok, until, hold_seconds,
 // fill_max_seconds, full ({by: cut | store_sample, seq} or null),
-// fill_seconds (start to the full answer's reading, or null). The action
+// fill_seconds (start to the full answer's reading, or null), stopped
+// (below; duration_seconds then the window run). The action
 // answers, until full: "full" or "not_full" (the scenario's add and the
 // load after it run on full only); otherwise the achieved rate (the
 // baseline's save_as).
 //
 // A runner error of an operation stops new starts; the summary is still
 // written, then the error answered.
+//
+// settled_as (a run var name) makes the load settle each operation before
+// the next. An unknown answer (the operation's runner deadline, or the
+// product's own unknown) then stops new starts, for the rest of the
+// window: the slot is
+// free, but the operation is not settled. Its command may still run (a
+// child that survived the deadline's kill is abandoned, not joined) and a
+// cut may still commit at the holder after its client is gone, so a next
+// operation, or the final readback, could overlap it physically while the
+// records show one at a time. No runner-side wait observes a holder-side
+// commit, so the load does not reconcile: it stops, names the operation in
+// load_summary (stopped: by unknown, action, volume, round for a write; null
+// when none) and sets the settled_as var to "unresolved"
+// ("settled" when every operation it started answered something other than
+// unknown and no runner error came): the final readback runs on settled
+// only. With max_inflight above 1 an operation already in flight still
+// runs to its answer; one at a time (the soak's) none is. Without
+// settled_as an unknown answer stops nothing: the capacity storm's loads
+// overlap by design (max_inflight 8, the overload judge), and its until
+// full holds on past a cut's remote_full, an unknown answer.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -83,6 +105,9 @@ const (
 	capacityCutTimeoutMax = 3600
 )
 
+// runVarName is the form of a run var settled_as names.
+var runVarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 type capConfig struct {
 	churnConfig
 	lbas       []string
@@ -94,6 +119,7 @@ type capConfig struct {
 	until      bool
 	hold       time.Duration
 	fillMax    time.Duration
+	settledAs  string // the run var told settled or unresolved ("": none)
 }
 
 func capacityParse(act tr.Action) (capConfig, error) {
@@ -148,6 +174,9 @@ func capacityParse(act tr.Action) (capConfig, error) {
 		if c.minOK, err = count("min_ok", 1); err != nil {
 			return c, err
 		}
+	}
+	if c.settledAs = get("settled_as"); c.settledAs != "" && !runVarName.MatchString(c.settledAs) {
+		return c, fmt.Errorf("settled_as %q: a run var name", c.settledAs)
 	}
 	switch u := get("until"); u {
 	case "":
@@ -233,13 +262,19 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 
 	ops, lerr := log.ops()
 	sc := cfg.churnConfig
-	if cfg.until || cfg.minOK > 0 {
+	c.mu.Lock()
+	stopped := c.stopped
+	c.mu.Unlock()
+	if cfg.until || cfg.minOK > 0 || stopped != nil {
 		sc.duration = elapsed
 	}
 	res := churnSummary(sc, prefix, ops)
 	res["load"], res["shed"] = "capacity", c.shed.Load()
 	res["lbas"], res["load_blocks"], res["cut_every"], res["cut_first"] = cfg.lbas, cfg.loadBlocks, cfg.cutEvery, cfg.cutFirst
-	res["cut_timeout_seconds"], res["min_ok"], res["until"] = nil, nil, nil
+	res["cut_timeout_seconds"], res["min_ok"], res["until"], res["stopped"] = nil, nil, nil, nil
+	if stopped != nil {
+		res["stopped"] = stopped
+	}
 	res["hold_seconds"], res["fill_max_seconds"], res["full"], res["fill_seconds"] = nil, nil, nil, nil
 	if cfg.cutTimeout > 0 {
 		res["cut_timeout_seconds"] = cfg.cutTimeout
@@ -263,6 +298,12 @@ func v3CapacityLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	if len(errs) > 0 {
 		sort.Strings(errs)
 		res["errors"] = errs
+	}
+	if cfg.settledAs != "" {
+		actx.Vars[cfg.settledAs] = "settled"
+		if stopped != nil || len(errs) > 0 {
+			actx.Vars[cfg.settledAs] = "unresolved"
+		}
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_summary", Result: res}); err != nil {
 		return nil, fmt.Errorf("v3_capacity_load: %w", err)
@@ -329,11 +370,12 @@ type capLoad struct {
 	cancel context.CancelFunc // ends the window
 	loadRun
 
-	mu   sync.Mutex
-	vols []*capVol
-	turn int
-	n    int
-	ok   map[string]int // action -> ok answers
+	mu      sync.Mutex
+	vols    []*capVol
+	turn    int
+	n       int
+	ok      map[string]int // action -> ok answers
+	stopped map[string]any // the first unknown answer, which stopped new starts (nil: none)
 }
 
 type capVol struct {
@@ -390,6 +432,14 @@ func (c *capLoad) do(ctx context.Context, v *capVol, action string, params map[s
 	if err != nil {
 		c.runnerError(fmt.Sprintf("%s %s: %v", action, v.name, err))
 		return
+	}
+	if out["value"] == tr.OutcomeUnknown && c.cfg.settledAs != "" && c.stopped == nil {
+		// Not settled: no new start until the window's end (the header).
+		c.stopped = map[string]any{"by": tr.OutcomeUnknown, "action": action, "volume": v.name}
+		if r := params["round"]; r != "" {
+			c.stopped["round"] = r
+		}
+		c.cancel()
 	}
 	if out["value"] == tr.OutcomeOK {
 		c.ok[action]++

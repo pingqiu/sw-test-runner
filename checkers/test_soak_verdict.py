@@ -1741,11 +1741,12 @@ class V2Composed(unittest.TestCase):
         self.steady(r)
         v2 = r.judge(load_volume='ld', load_rate=1)['conditions']['V2']
         hours = v2['load_volume_hours']
-        # From the load's first call (its create, 20 s before the window) to
-        # the history's end: two whole hours and a last partial one, under
-        # LOAD_HOUR_MIN_S, reported and never flagged.
-        self.assertEqual([h['hour'] for h in hours], [0, 1, 2], hours)
-        self.assertLess(hours[2]['nominal'], 600, hours)
+        # The load's measured window: from its first write (1 s; the create
+        # 20 s before the window is setup, not the load) to its last answer,
+        # about two hours, so two hours each at its nominal rate, none shed.
+        self.assertEqual([h['hour'] for h in hours], [0, 1], hours)
+        self.assertEqual(hours[0]['started'], 3600, hours)
+        self.assertEqual([h['shed'] for h in hours], [0, 0], hours)
         self.assertEqual(v2['load_volume_slow_hours'], [], hours)
         self.assertLessEqual(max(h['longest_wait_s'] for h in hours), 0.1, hours)
 

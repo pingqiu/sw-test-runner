@@ -417,6 +417,12 @@ func (l *loadRun) openLoop(ctx, octx context.Context, cfg churnConfig, window ti
 			due = slots
 		}
 		for ; k < due; k++ {
+			// An operation that ended the window (its answer cancels ctx
+			// before it frees its slot) leaves no start after it, even
+			// within one tick's slots.
+			if ctx.Err() != nil || l.failed() {
+				return
+			}
 			if inflight.Load() >= int64(cfg.maxInflight) {
 				l.shed.Add(1)
 				continue
