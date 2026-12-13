@@ -482,6 +482,23 @@ class StartWritesTheFormat(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(any('with no ok cut or snapshot of v1 between' in f for f in v['findings']), v['findings'])
 
+    def recorded_levels(self, level):
+        # The level as the history records it: each observation's holder
+        # format_level (its latest assignment), no reader patched.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0, assigned=level)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1, assigned=level)
+        return h
+
+    def test_red_the_recorded_level_1_makes_the_start_a_note(self):
+        v = up(self.recorded_levels(1).lines())
+        self.assertTrue(any('a HEAD writer may write HEAD at its format version (0 -> 1, cluster format level 1' in f for f in v['findings']), v['findings'])
+
+    def test_red_the_recorded_level_0_fails_the_start(self):
+        v = up(self.recorded_levels(0).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('at cluster format level 0' in f for f in v['findings']), v['findings'])
+
     def test_red_only_a_refused_start_fails(self):
         # A refused attach wrote nothing: no HEAD writer explains the rise.
         with self.with_level(1):
