@@ -287,11 +287,15 @@ env:
   # a pool name's (16 MiB, durable_blocks 4096), within fixed_local_gib; its
   # store objects (a cut uploads its dirty chunks, the pass removes the
   # superseded) stay within the store budget's 1.5 margin.
+  # max_inflight 1: the history checkers C1, C2, C3, C5, C6 and DUR judge
+  # only one-at-a-time histories, and the open loop starts its next
+  # operation while fewer than max_inflight are in flight, so any higher cap
+  # lets a slowly answered write overlap the next one.
   load_volume: "ld"
   load_size_bytes: "16777216"
   load_durable_blocks: "4096"
   load_rate: "1"
-  load_max_inflight: "8"
+  load_max_inflight: "1"
   load_lbas: "0 1 2 3 4 5 6 7"
   load_blocks: "64"
   load_cut_every: "256"
