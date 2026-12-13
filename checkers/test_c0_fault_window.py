@@ -17,7 +17,6 @@ follow-up snapshot changes the volume before the next healthy point, so the
 healthy-point placement cannot place it.
 """
 import copy
-import inspect
 import json
 import re
 import unittest
@@ -166,33 +165,78 @@ class C6StorePauseWindow(unittest.TestCase):
         self.assertTrue(any('declared fault window' in x and 'appeared' in x for x in violations(v)), text(v))
 
 
+def owner(src, pos):
+    """The top-level function of history_check.py whose text holds pos
+    ('<module>' before the first, or at module level after a def's body
+    is not told apart: a top-level statement between defs counts as the
+    def above it, and only the globals' lines precede every def)."""
+    starts = [(m.start(), m.group(1)) for m in re.finditer(r'^def (\w+)\(', src, re.M)]
+    before = [n for s, n in starts if s <= pos]
+    return before[-1] if before else '<module>'
+
+
 class OneWindowRule(unittest.TestCase):
     """One implementation of the window excuse and its resolution: the
     helper window_resolution, which alone reads the declared windows; C0 and
     C6 both call it."""
 
     def test_both_checkers_call_the_one_helper(self):
-        for fn in (hc.c0, hc.c6):
-            self.assertIn('window_resolution(', inspect.getsource(fn), fn.__name__)
+        src = Path(hc.__file__).read_text(encoding='utf-8')
+        callers = {owner(src, m.start()) for m in re.finditer(r'\bwindow_resolution\(', src)} - {'window_resolution'}
+        self.assertEqual(callers, {'c0', 'c6'})
         # Without it neither excuses the real case.
         with mock.patch.object(hc, 'window_resolution', lambda *a, **k: None):
             self.assertEqual(c0(real())['verdict'], 'FAIL')
             self.assertEqual(c6(real())['verdict'], 'FAIL')
 
     def test_only_the_helper_reads_the_windows_and_places_by_them(self):
-        src = (Path(hc.__file__)).read_text(encoding='utf-8')
-        funcs = {m.group(1): m.start() for m in re.finditer(r'^def (\w+)\(', src, re.M)}
-        starts = sorted(funcs.values())
-
-        def owner(pos):
-            before = [s for s in starts if s <= pos]
-            return next(n for n, s in funcs.items() if s == before[-1]) if before else '<module>'
-        readers = {owner(m.start()) for m in re.finditer(r'\bUNKNOWN_WINDOWS\b', src)}
+        src = Path(hc.__file__).read_text(encoding='utf-8')
+        readers = {owner(src, m.start()) for m in re.finditer(r'\bUNKNOWN_WINDOWS\b', src)}
         self.assertEqual(readers - {'<module>', 'load_product'}, {'declared_windows'})
-        placers = {owner(m.start()) for m in re.finditer(r'window_end=', src)}
+        placers = {owner(src, m.start()) for m in re.finditer(r'window_end=(?!None)', src)}
         self.assertEqual(placers, {'window_resolution'})
-        callers = {owner(m.start()) for m in re.finditer(r'\bdeclared_windows\(', src)} - {'declared_windows'}
+        callers = {owner(src, m.start()) for m in re.finditer(r'\bdeclared_windows\(', src)} - {'declared_windows'}
         self.assertEqual(callers, {'window_resolution'})
+
+
+class WindowLossesAndOrder(unittest.TestCase):
+    """The window rule's own soundness, for C0 and C6 alike: a restore
+    invoked before the apply's proof closes no window; a snapshot the first
+    list after the window shows, lost from a later list with no delete of it
+    or reset of the volume, or shown twice, is no resolution."""
+
+    def test_control_a_restore_invoked_before_the_apply_was_proven_closes_no_window(self):
+        recs = real()
+        order = [1, APPLY, RESTORE, APPLY_OK, SNAP, SNAP + 1, RESTORE_OK]
+        monos = [recs[i - 1]['mono_ns'] for i in range(1, RESTORE_OK + 1)]
+        head = [copy.deepcopy(recs[i - 1]) for i in order]
+        for r, m in zip(head, monos):
+            r['mono_ns'] = m
+        recs = renumbered(head + recs[RESTORE_OK:])
+        self.assertEqual([r['verb'] for r in recs[1:4]], ['fault_apply', 'fault_restore', 'fault_apply'])
+        for judge in (c0, c6):
+            v = judge(recs)
+            self.assertEqual(v['verdict'], 'FAIL', (judge.__name__, text(v)))
+            self.assertTrue(any('snapshot v02' in x for x in violations(v)), text(v))
+
+    def test_control_found_after_the_window_then_lost_without_a_delete_fails(self):
+        recs = real()
+        recs[AFTER - 1]['result']['snapshots'] = ['v02-s11']   # found; the next list (no delete between) lacks it
+        for judge in (c0, c6):
+            v = judge(recs)
+            self.assertEqual(v['verdict'], 'FAIL', (judge.__name__, text(v)))
+            self.assertTrue(any('declared fault window' in x and 'lost' in x for x in violations(v)), text(v))
+
+    def test_control_found_twice_in_the_first_list_after_the_window_fails(self):
+        recs = real()
+        recs[AFTER - 1]['result']['snapshots'] = ['v02-s11', 'v02-s11']
+        for r in recs:
+            if r.get('verb') == 'observe' and r['seq'] > AFTER:
+                r['result']['snapshots'] = sorted(set(r['result']['snapshots']) | {'v02-s11'})   # kept later: only the duplicate is wrong
+        for judge in (c0, c6):
+            v = judge(recs)
+            self.assertEqual(v['verdict'], 'FAIL', (judge.__name__, text(v)))
+            self.assertTrue(any('declared fault window' in x and 'twice' in x for x in violations(v)), text(v))
 
 
 ROW = {'fault_key_prefix': 'store_pause:', 'subjects_arg': 'volumes', 'cite': 'a cite'}
