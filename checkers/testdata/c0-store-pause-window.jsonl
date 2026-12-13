@@ -1,0 +1,47 @@
+{"client": "c1", "kind": "observe", "mono_ns": 1047818911053, "result": {"snapshots": []}, "seq": 1, "verb": "observe", "volume": "v02"}
+{"args": {"bound_seconds": 75, "fault_key": "store_pause:weed-filer"}, "client": "c1", "kind": "invoke", "mono_ns": 1047858088281, "op": "Env.StorePause", "seq": 2, "verb": "fault_apply"}
+{"client": "c1", "kind": "complete", "mono_ns": 1048104934272, "of": 2, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 3, "verb": "fault_apply"}
+{"args": {"attempt": 1, "expect_row": "fault.inop_write", "name": "v02-s11", "request": "v02-v02-s11"}, "client": "c1", "kind": "invoke", "mono_ns": 1048106996783, "op": "SnapshotRemoval.Commit", "seq": 4, "verb": "snapshot", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1108153938931, "of": 4, "op": "SnapshotRemoval.Commit", "outcome": "unknown", "result": {"code": "outcome_unknown"}, "seq": 5, "verb": "snapshot", "volume": "v02"}
+{"args": {"fault_key": "store_pause:weed-filer"}, "client": "c1", "kind": "invoke", "mono_ns": 1108155228943, "op": "Env.StoreContinue", "seq": 6, "verb": "fault_restore"}
+{"client": "c1", "kind": "complete", "mono_ns": 1108398105171, "of": 6, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 7, "verb": "fault_restore"}
+{"client": "c1", "kind": "observe", "mono_ns": 1111138847067, "result": {"snapshots": []}, "seq": 8, "verb": "observe", "volume": "v02"}
+{"client": "c1", "kind": "observe", "mono_ns": 1113383225840, "result": {"snapshots": []}, "seq": 9, "verb": "observe", "volume": "v02"}
+{"args": {"attempt": 1, "expect_row": "fault.after_store_pause", "name": "v02-after798", "request": "v02-v02-after798"}, "client": "c1", "kind": "invoke", "mono_ns": 1113490020725, "op": "SnapshotRemoval.Commit", "seq": 10, "verb": "snapshot", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1113758674462, "of": 10, "op": "SnapshotRemoval.Commit", "outcome": "ok", "seq": 11, "verb": "snapshot", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 1}, "client": "c1", "kind": "invoke", "mono_ns": 1113760985801, "op": "Guest.Read", "seq": 12, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1113887225780, "of": 12, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 13, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 5}, "client": "c1", "kind": "invoke", "mono_ns": 1113888967637, "op": "Guest.Read", "seq": 14, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1113997007555, "of": 14, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 15, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 7}, "client": "c1", "kind": "invoke", "mono_ns": 1113998655717, "op": "Guest.Read", "seq": 16, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114130224340, "of": 16, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 17, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 8}, "client": "c1", "kind": "invoke", "mono_ns": 1114131543743, "op": "Guest.Read", "seq": 18, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114309012126, "of": 18, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 19, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 9}, "client": "c1", "kind": "invoke", "mono_ns": 1114310742832, "op": "Guest.Read", "seq": 20, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114484736032, "of": 20, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 21, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 10}, "client": "c1", "kind": "invoke", "mono_ns": 1114486542451, "op": "Guest.Read", "seq": 22, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114583727927, "of": 22, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 23, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 11}, "client": "c1", "kind": "invoke", "mono_ns": 1114585620137, "op": "Guest.Read", "seq": 24, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114658541188, "of": 24, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 25, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 12}, "client": "c1", "kind": "invoke", "mono_ns": 1114660250812, "op": "Guest.Read", "seq": 26, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114723730297, "of": 26, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 27, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 13}, "client": "c1", "kind": "invoke", "mono_ns": 1114725749865, "op": "Guest.Read", "seq": 28, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114794492372, "of": 28, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 29, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause", "lba": 15}, "client": "c1", "kind": "invoke", "mono_ns": 1114795513903, "op": "Guest.Read", "seq": 30, "verb": "read", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1114866796957, "of": 30, "op": "Guest.Read", "outcome": "ok", "result": {}, "seq": 31, "verb": "read", "volume": "v02"}
+{"args": {"expect_row": "fault.after_store_pause"}, "client": "c1", "kind": "invoke", "mono_ns": 1114869046429, "op": "HolderInterface.StopCommit", "seq": 32, "verb": "stop", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1120244654344, "of": 32, "op": "HolderInterface.StopCommit", "outcome": "ok", "result": {}, "seq": 33, "verb": "stop", "volume": "v02"}
+{"client": "c1", "kind": "observe", "mono_ns": 1137006800887, "result": {"snapshots": ["v02-after798"]}, "seq": 34, "verb": "observe", "volume": "v02"}
+{"client": "c1", "kind": "observe", "mono_ns": 1144298024538, "result": {"snapshots": ["v02-after798"]}, "seq": 35, "verb": "observe", "volume": "v02"}
+{"client": "c1", "kind": "observe", "mono_ns": 1146235544987, "result": {"snapshots": ["v02-after798"]}, "seq": 36, "verb": "observe", "volume": "v02"}
+{"args": {"expect": "refused", "expect_row": "neg.restore_existing", "snapshot": "v03-s5", "source": "v03"}, "client": "c1", "kind": "invoke", "mono_ns": 1146237402554, "op": "RestoreTarget.CreateHead", "seq": 37, "verb": "restore", "volume": "v02"}
+{"client": "c1", "kind": "complete", "mono_ns": 1146476028463, "of": 37, "op": "RestoreTarget.CreateHead", "outcome": "refused", "result": {"code": "target_exists"}, "seq": 38, "verb": "restore", "volume": "v02"}
+{"client": "c1", "kind": "observe", "mono_ns": 1150815785751, "result": {"snapshots": ["v02-after798"]}, "seq": 39, "verb": "observe", "volume": "v02"}
+{"client": "runner", "kind": "observe", "mono_ns": 1154863139741, "result": {"healthy": true}, "seq": 40, "verb": "healthy"}
+{"client": "runner", "kind": "observe", "mono_ns": 1175112029929, "result": {"healthy": true}, "seq": 41, "verb": "healthy"}
+{"client": "runner", "kind": "observe", "mono_ns": 1203956446373, "result": {"healthy": true}, "seq": 42, "verb": "healthy"}
+{"client": "runner", "kind": "observe", "mono_ns": 1212655922645, "result": {"healthy": true}, "seq": 43, "verb": "healthy"}
+{"client": "runner", "kind": "observe", "mono_ns": 1216075912880, "result": {"healthy": true}, "seq": 44, "verb": "healthy"}
+{"client": "runner", "kind": "observe", "mono_ns": 1217750248379, "result": {"healthy": true}, "seq": 45, "verb": "healthy"}
+{"client": "c1", "kind": "observe", "mono_ns": 1219899977430, "result": {"snapshots": ["v02-after798"]}, "seq": 46, "verb": "observe", "volume": "v02"}
+{"kind": "end", "mono_ns": 1219899977431, "seq": 47}

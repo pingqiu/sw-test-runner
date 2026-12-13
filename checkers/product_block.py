@@ -68,6 +68,7 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   PLACED_RIGHT_AFTER            of those, the verbs placed by the observations right around them
   effect_state(part, to, after)   whether a part shows a refused_effect's state: (mismatches, cannot)
   place_by_status(inv, obs, base)   C6's per-verb placement rules
+  placement_duplicates(inv, obs)    why an observation lists an operation's own name twice, or ''
   after_delete_findings(vol, obs)   C7: the tombstone shape after an ok delete
   recreate_finding(vol, comp)       C7: a create of a deleted name must be refused
   process_of(inv)               the process a kill or restart names
@@ -2778,6 +2779,21 @@ def effect_state(part, to, after):
 
 
 # --- C6 placement ----------------------------------------------------------
+
+def placement_duplicates(inv, obs):
+    """Why an observation lists an operation's own name more than once (the
+    verb's list_member placement row: its field, the request's arg), or ''
+    (no such row, no list, or the name at most once). Membership alone
+    cannot see a duplicated snapshot: the fault-window rule reads this."""
+    row = _placement.get(inv.get('verb'))
+    if not row or row.get('by') != 'list_member':
+        return ''
+    names = (obs.get('result') or {}).get(row['field'])
+    name = (inv.get('args') or {}).get(row['arg'])
+    if not isinstance(names, list) or name is None or names.count(name) < 2:
+        return ''
+    return 'by snapshot names: %r listed %d times' % (name, names.count(name))
+
 
 def place_by_names(row, name, bnames, names, base):
     """C6's placement by a placement row (by list_member): the case the
