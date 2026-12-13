@@ -7626,8 +7626,9 @@ def main(argv):
                         'judged (UNKNOWN)')
     p.add_argument('--rg-short', action='store_true',
                    help='the 1 h smoke row (soak_verdict.py --rg-short): an RG that is UNKNOWN for the span alone '
-                        '(rg_span_only) does not fail the run and its line says so; any other RG answer still does; '
-                        'needs --window and is refused on a window, or a recorded run, RG can judge')
+                        '(rg_span_only) does not fail the run and its line says so; any other RG answer fails it, '
+                        'PASS and a blocked RG included; needs --window and RG in --checkers, and is refused on a '
+                        'window, or a recorded run, RG can judge')
     p.add_argument('--window', type=float, help='with --rg-short: the declared window, seconds (soak_verdict.py --window)')
     a = p.parse_args(argv)
     if a.rg_short and a.window is None:
@@ -7667,13 +7668,13 @@ def main(argv):
     if a.rg_short:
         rg_names, rg_series, rg_span = rg_run_series(lines)
         refused = rg_short_refusal(a.window, rg_span)
+        if 'RG' not in required:
+            # The row's switch judges RG: RG must decide the run.
+            refused = 'rg_short: RG is not in the deciding set (--checkers %s): the 1 h row judges RG' % ','.join(required)
         if refused:
             print('history check: refused: %s' % refused, file=sys.stderr)
             return 2
     result = check(lines)
-    if a.rg_short and 'RG' in required and 'RG' not in blocked:
-        # (accepted, why not): the predicate soak_verdict.py's row uses.
-        rg_short = rg_span_only(result.get('RG'), rg_names, rg_series)
     # r2.527: --only marks which checkers GATE the run; it never drops a
     # result. Every checker runs and is written and printed; a violation in a
     # non-gating checker prints "FAIL (non-gating)" and fails the run unless
@@ -7685,6 +7686,11 @@ def main(argv):
                                and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
     for name, why in blocked.items():
         result[name] = dict(result[name], blocked=why)
+    if a.rg_short:
+        # (accepted, why not): the predicate soak_verdict.py's row uses, on
+        # RG's verdict as written (a blocked RG carries 'blocked', which the
+        # predicate rejects). The step passes on RG only when it accepts.
+        rg_short = rg_span_only(result.get('RG'), rg_names, rg_series)
     # Never PASS: the verdict written is NOT_APPLICABLE, the checker's own
     # beside it, so no reader takes a precondition not held for a PASS.
     for name, why in not_applicable.items():
@@ -7719,11 +7725,14 @@ def main(argv):
         print(line)
         print(line, file=sys.stderr)
     failed = ['%s %s' % (name, result[name]['verdict']) for name in required
-              if name not in blocked and result[name]['verdict'] != 'PASS'
-              and not (name == 'RG' and rg_short and rg_short[0])]
+              if name not in blocked and result[name]['verdict'] != 'PASS' and not (name == 'RG' and rg_short)]
     if rg_short and rg_short[0]:
         print(RG_SHORT_LINE)
     elif rg_short:
+        # Every answer the predicate rejects fails the row: PASS and a
+        # blocked RG included.
+        failed.insert(0, 'RG %s (the 1 h row: not UNKNOWN for the span alone)'
+                      % ('BLOCKED' if 'RG' in blocked else result['RG']['verdict']))
         print('RG on the 1 h row: not UNKNOWN for the span alone: ' + '; '.join(rg_short[1][:5]), file=sys.stderr)
     failed += ['%s FAIL (non-gating): a violation' % name for name in unlisted_violations]
     if failed:
