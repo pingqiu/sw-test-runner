@@ -108,8 +108,7 @@ import (
 // observes it.
 // m1-gen/23: a window's stop or move first reads back what its volume was
 // written after the window's read-back was planned (readBackFirst).
-// m1-gen/24: TM: a moved volume is started at once (forced move-start) or
-// never (moveStart).
+// m1-gen/24: TM: a moved volume is started at once (forced move-start).
 const GenVersion = "m1-gen/24"
 
 // GenVersionFaults is the generator version recorded in the header when a
@@ -301,9 +300,9 @@ type genVol struct {
 	// moved: moved since its last attach; its next attach (on the new host)
 	// is followed by a read of its whole content (due).
 	moved bool
-	// noStart: its ok move drew never-start (moveStart): no attach on the
-	// new host is proposed (attach.moved never holds for it); it is
-	// deleted once the lease the move issued is seen lapsed.
+	// noStart: moved in a run with GenConfig.MoveNeverStart (moveStart): no
+	// attach on the new host is proposed (attach.moved never holds for it);
+	// it is deleted once the lease the move issued is seen lapsed.
 	noStart bool
 
 	// killed: the run killed its holder (kill ok or unknown); offered
@@ -463,10 +462,8 @@ type blockModel struct {
 	// storeMaster, storeDir: the run's store, which a sample must name.
 	storeMaster, storeDir string
 
-	// moveRng is the draw at each ok move (moveStart): its own stream from
-	// the run's seed, advanced once per ok move, so a run with no move
-	// proposes what it did before the draw existed.
-	moveRng *rand.Rand
+	// moveNeverStart: GenConfig.MoveNeverStart (moveStart).
+	moveNeverStart bool
 
 	// answerCode is the typed code (result.code) of operation opno's own
 	// answer, verb on volume, in the run's history ("" when none, or no
@@ -630,6 +627,9 @@ func (m *blockModel) Header(h map[string]any) {
 	if len(m.spares) > 0 {
 		h["spares"] = slices.Clone(m.spares)
 	}
+	if m.moveNeverStart {
+		h["move_never_start"] = true
+	}
 }
 
 func (m *blockModel) State(vol string) string { return m.vols[vol].state }
@@ -761,8 +761,8 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			// seal (VL:486-494), once the lease the move issued has lapsed:
 			// the master refuses it "live until" before, as after a stop
 			// (core/authority/workspace.go:485-498).
-			// A moved volume is started at once (forced move-start) or never
-			// (noStart): its start is never drawn here (moveStart).
+			// A moved volume is started at once (forced move-start), or, with
+			// MoveNeverStart, never (noStart; moveStart).
 			if !v.held[v.host] && !v.noStart {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
@@ -1236,38 +1236,25 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	}
 }
 
-// moveNeverOneIn: one ok move in this many draws never-start; the others
-// start at once. TM (checks.json start_after) wants the start after a clean
-// move within 30 s of it, or not before 65 s, and the generator keeps no
-// clock: a start drawn later lands whenever other volumes' operations
-// finish, so it can fall between the two. Most moves start at once, as the
-// page's procedure does and as the moved volume's data check (the
-// attach-check reads) needs; a minority are never started, so the delete of
-// a clean move whose new host never started (VL:486-494, after the lease
-// the move issued lapses) stays exercised. The soak so exercises only TM's
-// within-30-s branch; its not-before-65-s branch needs a targeted run.
-const moveNeverOneIn = 4
-
-// moveStart decides, at v's ok move, when it starts on its new host: at
-// once, its attach first in the owed queue (forced move-start, before any
-// drawn operation and any lease observation: Due), or never (noStart, a
-// coverage note). The draw is from moveRng (the run's seed), once per ok
-// move.
+// moveStart: at v's ok move, its start on the new host is owed at once,
+// its attach first in the owed queue (forced move-start, before any drawn
+// operation and any lease observation: Due). TM (checks.json start_after)
+// wants the start after a clean move within 30 s of it, or not before 65 s,
+// and the generator keeps no clock: a start drawn later lands whenever other
+// volumes' operations finish, so it can fall between the two. Generated runs
+// so exercise only TM's within-30-s branch; the not-before-65-s branch and a
+// move never started are a targeted scenario's
+// (scenarios/v3block/tm-start-after-move.yaml). With MoveNeverStart (a
+// test's explicit opt-in, off in every generated run) no move is started:
+// the volume is deleted once the move's lease lapses (VL:486-494), and a
+// coverage note names it.
 func (m *blockModel) moveStart(v *genVol) {
-	if m.moveRng == nil {
-		m.moveRng = newMoveRng(0)
-	}
-	if m.moveRng.IntN(moveNeverOneIn) == 0 {
+	if m.moveNeverStart {
 		v.noStart = true
 		m.notes = append(m.notes, "moved, never started: "+v.name+" (TM's start not judged for it)")
 		return
 	}
 	m.due = append([]GenOp{forced(op("v3_op_attach", v.name, "host", strconv.Itoa(v.host)), "move-start")}, m.due...)
-}
-
-// newMoveRng is the move draw's stream for a run's seed.
-func newMoveRng(seed uint64) *rand.Rand {
-	return rand.New(rand.NewPCG(seed^0x6d6f76655f737461, seed+0x3c6ef372fe94f82b))
 }
 
 // Cells are the coverage cells, ordinary and negative alike, by the state of
@@ -2100,6 +2087,10 @@ type GenConfig struct {
 	// of each InOp.During action, a store pause around one of InOp.StoreAction.
 	InOp       randomrun.InOpFaults
 	StoreBound int
+	// MoveNeverStart: no moved volume is started (moveStart); a test's
+	// explicit opt-in for the moved-and-deleted path, off in every
+	// generated run (v3_gen_run never sets it). Recorded in the header.
+	MoveNeverStart bool
 }
 
 // Generator is the generic generator over the block model; the model's
@@ -2116,7 +2107,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
 	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop,
-		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, skewNs: cfg.WorkspaceMaxClockSkew.Nanoseconds(), moveRng: newMoveRng(cfg.Seed)}
+		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, skewNs: cfg.WorkspaceMaxClockSkew.Nanoseconds(), moveNeverStart: cfg.MoveNeverStart}
 	if math.IsNaN(cfg.StoreFloorDiskGiB) || math.IsInf(cfg.StoreFloorDiskGiB, 0) || cfg.StoreFloorDiskGiB < 0 {
 		return nil, fmt.Errorf("generator: store floor %v GiB is not a finite number of 0 or more", cfg.StoreFloorDiskGiB)
 	}

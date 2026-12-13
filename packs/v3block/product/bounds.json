@@ -3995,6 +3995,66 @@
     "basis": "unmeasured"
   },
   {
+    "id": "tm-start-after-move.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: build[0] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: build[1] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: env lapse_margin unclassified 32s",
+    "value": "32",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: env start_after unclassified 70s",
+    "value": "70",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/tm-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/tm-probe/\" >/dev/null && exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "tm-start-after-move.yaml: timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "unit.go: (unitPolicy).restartSec p.RestartSec * float64(time.Second)",
     "value": "derived",
     "basis": "unmeasured"

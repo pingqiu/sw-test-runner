@@ -26,15 +26,22 @@ func TestAMovedVolumeIsAlwaysStartedAtOnce(t *testing.T) {
 		}},
 	}
 	for _, cf := range configs {
-		moves := 0
+		moves, back := 0, 0
 		for seed := uint64(1); seed <= 40; seed++ {
 			ops, _ := run(t, cf.conf(seed))
 			for i, o := range ops {
 				if o.Action != "v3_op_move" || o.Negative != "" || answer(o) != "ok" {
 					continue
 				}
-				moves++
 				v := o.Volume
+				if heldBefore(ops[:i+1], v, moveTarget(ops[:i+1], v)) {
+					// Moved back to a host that served it once: an attach
+					// there is against the operator rule (VL:190-192), so
+					// it is never started (no start, nothing for TM).
+					back++
+					continue
+				}
+				moves++
 				if i+1 >= len(ops) {
 					t.Fatalf("%s seed %d: the run ends at the move of %s (op %d) without its start", cf.name, seed, v, o.No)
 				}
@@ -48,11 +55,21 @@ func TestAMovedVolumeIsAlwaysStartedAtOnce(t *testing.T) {
 				}
 			}
 		}
-		t.Logf("%s: %d ok moves over 40 seeds, each started at once", cf.name, moves)
+		t.Logf("%s: %d ok moves over 40 seeds, each started at once (%d more back to a host that served the volume)", cf.name, moves, back)
 		if moves == 0 {
 			t.Fatalf("%s: no ok move over 40 seeds: nothing exercised", cf.name)
 		}
 	}
+}
+
+// heldBefore says an ok attach of v on host h is in ops.
+func heldBefore(ops []GenOp, v string, h int) bool {
+	for _, o := range ops {
+		if o.Action == "v3_op_attach" && o.Volume == v && o.Negative == "" && answer(o) == "ok" && o.Params["host"] == strconv.Itoa(h) {
+			return true
+		}
+	}
+	return false
 }
 
 // moveTarget is the host v's last move in ops took it to: the host of its
@@ -73,14 +90,42 @@ func moveTarget(ops []GenOp, v string) int {
 	return h
 }
 
-// neverStartSeed is the first seed whose first ok move draws never-start.
-func neverStartSeed(t *testing.T) uint64 {
-	t.Helper()
-	for seed := uint64(1); seed <= 100; seed++ {
-		if newMoveRng(seed).IntN(moveNeverOneIn) == 0 {
-			return seed
+// With the explicit opt-in MoveNeverStart (a test's, off in generated
+// runs), a moved volume is never started: no attach on its new host is
+// offered or owed, the moved row's situation no longer holds, and its delete
+// is offered once its lease is seen expired.
+func TestANeverStartedMovedVolumeIsDeletedNotAttached(t *testing.T) {
+	g, err := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(4), Blocks: 8, MoveNeverStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_move", "g1"))
+	for _, d := range g.m.Due() {
+		if d.Action == "v3_op_attach" {
+			t.Fatalf("a start owed for a never-started moved volume: %v", d)
 		}
 	}
-	t.Fatal("no seed in 1..100 draws never-start for its first move")
-	return 0
+	if has(g.ordinary(), "v3_op_attach", "g1", "") {
+		t.Fatal("a never-started moved volume is offered an attach")
+	}
+	if rowSituation["attach.moved"](g.m, g.vols["g1"], op("v3_op_attach", "g1", "host", "1")) {
+		t.Fatal("attach.moved still holds for a never-started moved volume")
+	}
+	if has(g.ordinary(), "v3_op_delete", "g1", "") {
+		t.Fatal("a never-started moved volume is offered for delete with its lease never seen expired")
+	}
+	g.m.Observed(leaseRec("g1", "expired"))
+	if !has(g.ordinary(), "v3_op_delete", "g1", "") {
+		t.Fatal("a never-started moved volume with its lease seen expired is not deleted")
+	}
+	h := map[string]any{}
+	g.m.Header(h)
+	if h["move_never_start"] != true {
+		t.Fatalf("the opt-in is not recorded in the header: %v", h)
+	}
+	h = map[string]any{}
+	(&blockModel{blocks: 8}).Header(h)
+	if _, ok := h["move_never_start"]; ok {
+		t.Fatal("a run without the opt-in records move_never_start")
+	}
 }

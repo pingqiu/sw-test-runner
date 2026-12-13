@@ -52,7 +52,11 @@ func TestTMScenarioStartsPast65sAndDeletesANeverStartedMove(t *testing.T) {
 		return func(a tr.Action) bool { return a.Action == action && a.Params["volume"] == vol }
 	}
 	sleepOf := func(a tr.Action) time.Duration {
-		d, err := time.ParseDuration(a.Params["duration"])
+		v := a.Params["duration"]
+		if name, ok := strings.CutPrefix(v, "{{"); ok {
+			v = s.Env[strings.TrimSpace(strings.TrimSuffix(name, "}}"))]
+		}
+		d, err := time.ParseDuration(v)
 		if err != nil {
 			t.Fatalf("sleep duration %q: %v", a.Params["duration"], err)
 		}
