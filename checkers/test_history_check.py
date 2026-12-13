@@ -3421,7 +3421,7 @@ class C0Resolved(unittest.TestCase):
     def test_c0_and_c6_call_one_resolution(self):
         # A mutant resolution that resolves nothing: C0 and C6 both stop
         # resolving the placed unknown (they cannot disagree).
-        with mock.patch.object(hc, 'resolve_unknown', lambda recs, ops_, inv, comp, points, earlier: ('n', 'unresolved', ['x'], [], 0, None)):
+        with mock.patch.object(hc, 'resolve_unknown', lambda recs, ops_, inv, comp, points, earlier, **kw: ('n', 'unresolved', ['x'], [], 0, None)):
             v = self.snapshot([], [['s1']], ['unknown'])
         self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
