@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -27,17 +28,41 @@ type coverageRun struct {
 }
 
 // coverageAwait is awaitScripted with a context the tries may cancel
-// (cancel is set before the first try).
+// (cancel is set before the first try), on the wall clock.
 func coverageAwait(t *testing.T, tries []func(*tr.ActionContext, context.CancelFunc) error, params map[string]string) coverageRun {
+	t.Helper()
+	return coverageAwaitStepped(t, tries, params, 0)
+}
+
+// probeStep is how long each try of a stepped await takes on the await's
+// clock: at a 1 s window the await dispatches tries at 0, 200 and 400 ms
+// and no fourth (400 ms left is less than twice a probe and 50 ms), so the
+// last try ends 400 ms before the window's end whatever the host's speed.
+const probeStep = 200 * time.Millisecond
+
+// coverageAwaitStepped is coverageAwait with, when step > 0, the await's
+// clock (nowFn) frozen and moved forward only by the probe, step per try
+// (#437): which tries are dispatched, and whether one ended after the
+// bound, is decided by the probe alone, not by how fast the host ran it.
+// Only a host pause longer than a try's whole remaining window (at least
+// 600 ms at probeStep) can still cut a try.
+func coverageAwaitStepped(t *testing.T, tries []func(*tr.ActionContext, context.CancelFunc) error, params map[string]string, step time.Duration) coverageRun {
 	t.Helper()
 	defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	spent := time.Duration(0)
+	if step > 0 {
+		defer func(f func() time.Time) { nowFn = f }(nowFn)
+		base := time.Now()
+		nowFn = func() time.Time { return base.Add(spent) }
+	}
 	i := 0
 	awaitObserve = func(string) tr.ActionHandlerFunc {
 		return func(_ context.Context, actx *tr.ActionContext, _ tr.Action) (map[string]string, error) {
 			f := tries[min(i, len(tries)-1)]
 			i++
+			spent += step
 			return map[string]string{"value": "observed"}, f(actx, cancel)
 		}
 	}
@@ -97,15 +122,54 @@ func tableRow(t *testing.T, hist string) map[string]any {
 }
 
 // The complete-window twin: every try readable and true for the whole
-// window: "stayed true for 1s", coverage complete, the table's "kept".
+// window: "stayed true for 1s", coverage complete, the table's "kept". On
+// the probe's clock (#437): exactly three tries, all read, none cut at the
+// bound, then the window's rest waited out without a dispatch.
 func TestAwaitCoverageCompleteWindowIsKept(t *testing.T) {
-	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("true")}, nil)
+	r := coverageAwaitStepped(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("true")}, nil, probeStep)
 	if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "complete" || r.rec["termination"] != "elapsed" ||
 		!strings.Contains(fmt.Sprint(r.rec["why"]), "stayed true for 1s") {
 		t.Fatalf("complete window: %v coverage %v termination %v why %v", r.out, r.rec["coverage"], r.rec["termination"], r.rec["why"])
 	}
+	if r.rec["tries"] != float64(3) || r.rec["readable"] != float64(3) || r.rec["late_tries"] != float64(0) || r.rec["not_dispatched"] == nil {
+		t.Fatalf("complete window: tries %v readable %v late %v not_dispatched %v, want 3, 3, 0, set", r.rec["tries"], r.rec["readable"], r.rec["late_tries"], r.rec["not_dispatched"])
+	}
 	if row := tableRow(t, r.hist); row["readiness"] != "kept" {
 		t.Fatalf("table: %v", row)
+	}
+}
+
+// The complete-window twin on a slow host (issue #437): every try is
+// readable and true, but the host pauses a probe for 300 ms of real time
+// (scheduling under load, not a product answer). The claim "readable true
+// tries over the whole window give complete" must not depend on the
+// host's speed: the twin's tries must keep off the window's end, so a host
+// pause can never turn one of them into a try cut at the bound. Two
+// shapes: every try paused, and only the tries in the window's last 300 ms
+// on the await's clock (the shape of the failure: 518 of 519 read). On the
+// probe's clock no try is dispatched in the last 300 ms at all (the second
+// shape pauses none: the property itself), and a 300 ms pause of every try
+// is half the least time any try has left.
+func TestAwaitCoverageCompleteWindowIsKeptOnASlowHost(t *testing.T) {
+	const pause = 300 * time.Millisecond
+	for name, from := range map[string]time.Duration{"every try": 0, "the window's last 300 ms": time.Second - pause} {
+		t.Run(name, func(t *testing.T) {
+			var first time.Time
+			slow := func(actx *tr.ActionContext, _ context.CancelFunc) error {
+				if first.IsZero() {
+					first = nowFn()
+				}
+				if nowFn().Sub(first) >= from {
+					time.Sleep(pause)
+				}
+				return readyObs(actx, "true")
+			}
+			r := coverageAwaitStepped(t, []func(*tr.ActionContext, context.CancelFunc) error{slow}, nil, probeStep)
+			if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "complete" || r.rec["termination"] != "elapsed" ||
+				r.rec["tries"] != float64(3) || r.rec["readable"] != float64(3) || r.rec["late_tries"] != float64(0) || !strings.Contains(fmt.Sprint(r.rec["why"]), "stayed true for 1s") {
+				t.Fatalf("slow host: %v coverage %v termination %v tries %v late %v why %v", r.out, r.rec["coverage"], r.rec["termination"], r.rec["tries"], r.rec["late_tries"], r.rec["why"])
+			}
+		})
 	}
 }
 
@@ -146,12 +210,17 @@ func TestAwaitCoverageMixedReadableAndUnreadableIsSampledOnly(t *testing.T) {
 
 // The return's complete-window twin: after the move every return poll is
 // readable and false for the whole return window: "did not come back",
-// coverage complete; the table: not back within the window.
+// coverage complete; the table: not back within the window. On the
+// probe's clock, like its twin (#437): three return polls, all read, none
+// cut at the bound.
 func TestAwaitBackCoverageCompleteWindowIsNotBack(t *testing.T) {
-	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("false")}, map[string]string{"back": "true", "back_within_seconds": "1"})
+	r := coverageAwaitStepped(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("false")}, map[string]string{"back": "true", "back_within_seconds": "1"}, probeStep)
 	b, _ := r.rec["back"].(map[string]any)
 	if r.out["back"] != tr.OutcomeUnknown || b["coverage"] != "complete" || !strings.Contains(fmt.Sprint(b["why"]), "did not come back") {
 		t.Fatalf("back complete: %v %v", r.out, b)
+	}
+	if b["tries"] != float64(3) || b["readable"] != float64(3) || b["late_tries"] != float64(0) || b["not_dispatched"] == nil {
+		t.Fatalf("back complete: tries %v readable %v late %v not_dispatched %v, want 3, 3, 0, set", b["tries"], b["readable"], b["late_tries"], b["not_dispatched"])
 	}
 	if row := tableRow(t, r.hist); row["back"] != "no within 1 s" {
 		t.Fatalf("table: %v", row)
