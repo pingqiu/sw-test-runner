@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -106,6 +107,37 @@ func TestAwaitCoverageCompleteWindowIsKept(t *testing.T) {
 	}
 	if row := tableRow(t, r.hist); row["readiness"] != "kept" {
 		t.Fatalf("table: %v", row)
+	}
+}
+
+// The complete-window twin on a slow host (issue #437): every try is
+// readable and true, but the host pauses a probe for 300 ms of real time
+// (scheduling under load, not a product answer). The claim "readable true
+// tries over the whole window give complete" must not depend on the
+// host's speed: the twin's tries must keep off the window's end, so a host
+// pause can never turn one of them into a try cut at the bound. Two
+// shapes: every try paused, and only the tries in the window's last 300 ms
+// on the await's clock (the shape of the failure: 518 of 519 read).
+func TestAwaitCoverageCompleteWindowIsKeptOnASlowHost(t *testing.T) {
+	const pause = 300 * time.Millisecond
+	for name, from := range map[string]time.Duration{"every try": 0, "the window's last 300 ms": time.Second - pause} {
+		t.Run(name, func(t *testing.T) {
+			var first time.Time
+			slow := func(actx *tr.ActionContext, _ context.CancelFunc) error {
+				if first.IsZero() {
+					first = nowFn()
+				}
+				if nowFn().Sub(first) >= from {
+					time.Sleep(pause)
+				}
+				return readyObs(actx, "true")
+			}
+			r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{slow}, nil)
+			if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "complete" || r.rec["termination"] != "elapsed" ||
+				r.rec["late_tries"] != float64(0) || !strings.Contains(fmt.Sprint(r.rec["why"]), "stayed true for 1s") {
+				t.Fatalf("slow host: %v coverage %v termination %v tries %v late %v why %v", r.out, r.rec["coverage"], r.rec["termination"], r.rec["tries"], r.rec["late_tries"], r.rec["why"])
+			}
+		})
 	}
 }
 
