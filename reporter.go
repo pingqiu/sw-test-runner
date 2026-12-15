@@ -25,16 +25,20 @@ func PrintSummary(w io.Writer, result *ScenarioResult) {
 	fmt.Fprintf(w, "\n=== %s === %s (%s)\n\n",
 		result.Name, result.Status, result.Duration.Round(time.Millisecond))
 
-	passCount, failCount, totalActions := 0, 0, 0
+	passCount, failCount, skipCount, totalActions := 0, 0, 0, 0
 	for _, pr := range result.Phases {
 		status := string(pr.Status)
 		fmt.Fprintf(w, "  %-20s %s  (%s)\n",
 			pr.Name, status, pr.Duration.Round(time.Millisecond))
 		for _, ar := range pr.Actions {
 			totalActions++
-			if ar.Status == StatusPass {
+			// A step skipped by its when (another cell) did not fail.
+			switch ar.Status {
+			case StatusPass:
 				passCount++
-			} else {
+			case StatusSkip:
+				skipCount++
+			default:
 				failCount++
 			}
 			marker := " "
@@ -48,7 +52,11 @@ func PrintSummary(w io.Writer, result *ScenarioResult) {
 		}
 	}
 
-	fmt.Fprintf(w, "\n  %d actions: %d passed, %d failed\n", totalActions, passCount, failCount)
+	fmt.Fprintf(w, "\n  %d actions: %d passed, %d failed", totalActions, passCount, failCount)
+	if skipCount > 0 {
+		fmt.Fprintf(w, ", %d skipped", skipCount)
+	}
+	fmt.Fprintln(w)
 
 	// Render perf stats and metrics tables from result.Vars.
 	if len(result.Vars) > 0 {

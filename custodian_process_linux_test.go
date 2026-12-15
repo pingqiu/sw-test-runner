@@ -61,6 +61,19 @@ func init() {
 
 func nativeCustodyScope(t *testing.T, work ...time.Duration) (*RunScope, *SSHJobs, JobSpec) {
 	t.Helper()
+	a, b, spec := nativeCustodyParts(t, work...)
+	s, err := NewRunScope(t.Context(), a, b, func(context.Context, RunAdmission) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, b, spec
+}
+
+// nativeCustodyParts is the admission, real native backend and job of
+// nativeCustodyScope, for a test that builds its own scope around them.
+func nativeCustodyParts(t *testing.T, work ...time.Duration) (RunAdmission, *SSHJobs, JobSpec) {
+	t.Helper()
 	t.Setenv("S0A_TEST_CUSTODIAN", "")
 	exe, err := os.Executable()
 	if err != nil {
@@ -82,12 +95,7 @@ func nativeCustodyScope(t *testing.T, work ...time.Duration) (*RunScope, *SSHJob
 		t.Fatal(err)
 	}
 	b := &SSHJobs{Nodes: map[string]*infra.Node{"local": {IsNative: true}}, Runner: exe}
-	s, err := NewRunScope(t.Context(), a, b, func(context.Context, RunAdmission) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s, b, JobSpec{Node: "local", Executable: exe, SHA256: hex.EncodeToString(hash[:])}
+	return a, b, JobSpec{Node: "local", Executable: exe, SHA256: hex.EncodeToString(hash[:])}
 }
 
 func TestCustodyNativeWaitReapsEscapedDescendant(t *testing.T) {

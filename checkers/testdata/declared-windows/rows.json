@@ -1,0 +1,20 @@
+{
+ "unknown_windows": [
+  {
+   "fault_key_prefix": "store_pause:",
+   "subjects_arg": "volumes",
+   "scope": "shared_backend",
+   "cite": "synthetic: the product store_pause row's shape"
+  },
+  {
+   "fault_key_prefix": "vol_pause:",
+   "subjects_arg": "volumes",
+   "scope": "per_volume",
+   "cite": "synthetic: a per-volume fault row"
+  }
+ ],
+ "volumes": [
+  "v1",
+  "v2"
+ ]
+}

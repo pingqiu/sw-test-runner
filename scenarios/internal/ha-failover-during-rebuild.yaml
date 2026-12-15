@@ -93,7 +93,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 15s
+        within: 15s
+        timeout: 30s
 
   - name: kill_replica_and_write_more
     actions:
@@ -143,7 +144,8 @@ phases:
       - action: wait_role
         target: replica
         role: rebuilding
-        timeout: 5s
+        within: 5s
+        timeout: 20s
 
   - name: restart_primary_and_complete
     actions:
@@ -169,7 +171,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   - name: verify_data
     actions:

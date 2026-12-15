@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -87,6 +88,12 @@ func TestReviewerRealShapedWindowRecords(t *testing.T) {
 	}
 }
 func TestReviewerTraceReproducedByUnifiedCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("reviewer trace requires select on a Unix pipe")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required to replay the actual CLI trace")
+	}
 	script := `import sys,json
 sys.path.insert(0,'worker')
 import kv_smoke

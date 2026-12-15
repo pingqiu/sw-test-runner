@@ -128,7 +128,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "tax-rf2be"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: lookup_block_volume
         name: "tax-rf2be"
@@ -175,7 +176,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "tax-rf2sa"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: lookup_block_volume
         name: "tax-rf2sa"

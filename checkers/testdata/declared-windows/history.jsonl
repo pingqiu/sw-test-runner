@@ -1,0 +1,52 @@
+{"args": {"fault_key": "store_pause:a", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 1000000, "op": "Env.StorePause", "seq": 1, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 2000000, "of": 1, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 2, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:a", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 3000000, "op": "Env.StoreContinue", "seq": 3, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 4000000, "of": 3, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 4, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:b", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 5000000, "op": "Env.StorePause", "seq": 5, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:b", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 6000000, "op": "Env.StoreContinue", "seq": 6, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 7000000, "of": 5, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 7, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 8000000, "of": 6, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 8, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:c", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 9000000, "op": "Env.StorePause", "seq": 9, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 10000000, "of": 9, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 10, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:c", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 11000000, "op": "Env.StorePause", "seq": 11, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 12000000, "of": 11, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 12, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:c", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 13000000, "op": "Env.StoreContinue", "seq": 13, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 14000000, "of": 13, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 14, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:h", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 15000000, "op": "Env.StorePause", "seq": 15, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 16000000, "of": 15, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 16, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:h", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 17000000, "op": "Env.StorePause", "seq": 17, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 18000000, "of": 17, "op": "Env.StorePause", "outcome": "refused", "result": {}, "seq": 18, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:h", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 19000000, "op": "Env.StoreContinue", "seq": 19, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 20000000, "of": 19, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 20, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:i", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 21000000, "op": "Env.StorePause", "seq": 21, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:i", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 22000000, "op": "Env.StorePause", "seq": 22, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 23000000, "of": 21, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 23, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 24000000, "of": 22, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 24, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:i", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 25000000, "op": "Env.StoreContinue", "seq": 25, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 26000000, "of": 25, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 26, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "vol_pause:d", "process": "p", "volumes": "v2"}, "client": "runner", "kind": "invoke", "mono_ns": 27000000, "op": "Env.StorePause", "seq": 27, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 28000000, "of": 27, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 28, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "vol_pause:d", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 29000000, "op": "Env.StoreContinue", "seq": 29, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 30000000, "of": 29, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 30, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "vol_pause:e", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 31000000, "op": "Env.StorePause", "seq": 31, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 32000000, "of": 31, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 32, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:f", "process": "p", "volumes": "v1"}, "client": "runner", "kind": "invoke", "mono_ns": 33000000, "op": "Env.StorePause", "seq": 33, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 34000000, "of": 33, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 34, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:f", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 35000000, "op": "Env.StoreContinue", "seq": 35, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 36000000, "of": 35, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 36, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:g", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 37000000, "op": "Env.StorePause", "seq": 37, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 38000000, "of": 37, "op": "Env.StorePause", "outcome": "refused", "result": {}, "seq": 38, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "net_cut:host0", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 39000000, "op": "Env.StorePause", "seq": 39, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 40000000, "of": 39, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 40, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:j", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 41000000, "op": "Env.StorePause", "seq": 41, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 42000000, "of": 41, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 42, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:j", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 43000000, "op": "Env.StoreContinue", "seq": 43, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:j", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 44000000, "op": "Env.StoreContinue", "seq": 44, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 45000000, "of": 44, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 45, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 46000000, "of": 43, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 46, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:k", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 47000000, "op": "Env.StorePause", "seq": 47, "verb": "fault_apply", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 48000000, "of": 47, "op": "Env.StorePause", "outcome": "ok", "result": {}, "seq": 48, "verb": "fault_apply", "volume": ""}
+{"args": {"fault_key": "store_pause:k", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 49000000, "op": "Env.StoreContinue", "seq": 49, "verb": "fault_restore", "volume": ""}
+{"args": {"fault_key": "store_pause:k", "process": "p"}, "client": "runner", "kind": "invoke", "mono_ns": 50000000, "op": "Env.StoreContinue", "seq": 50, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 51000000, "of": 50, "op": "Env.StoreContinue", "outcome": "ok", "result": {}, "seq": 51, "verb": "fault_restore", "volume": ""}
+{"client": "runner", "kind": "complete", "mono_ns": 52000000, "of": 49, "op": "Env.StoreContinue", "outcome": "refused", "result": {}, "seq": 52, "verb": "fault_restore", "volume": ""}

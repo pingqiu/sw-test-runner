@@ -141,7 +141,8 @@ phases:
       # NOW wait_volume_healthy is valid: barrier has established DurableLSN > 0.
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: print
         msg: "Volume healthy — bootstrap closure complete"
@@ -208,7 +209,8 @@ phases:
       - action: wait_block_primary
         name: "{{ volume_name }}"
         not: "{{ before_server }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
         save_as: after
 
       # Skip wait_volume_healthy: with RF=2 and only 1 node alive after

@@ -1,0 +1,358 @@
+# T8 network cut, the loss kind: host 0 cut off and its volume force-moved
+# to host 1 (DAG F4, G3b), the seeded local version. Judged by FM
+# (checks.json net_cut).
+#
+# The topology, the cut and the uncut are G3a's (scenarios/v3block/
+# t8-netcut.yaml, whose header says how host 0 lives in its namespace and
+# how the cut drops by port): this scenario reuses them unchanged and adds
+# only the loss steps. The draw (variant, from gen_seed unless given):
+# loss_kill SIGKILLs host 0's holder right after the cut; loss_live leaves
+# it to fence by itself. Then a dry run of the move before the barrier
+# (refused), the wait to the barrier's ceiling, a dry run and the move to
+# host 1 (v3_op_force_move), host 1's holder started at the move's epoch in
+# the root namespace and serving, the uncut, host 0's holder returning
+# (v3_op_host_return: refused, exit 78 reason=moved, its exit recorded), and
+# every block written before the move read back on host 1.
+#
+# DEVIATION (declared, and recorded in the run header): the single-host
+# relay of t8-netcut.yaml, so the holder-host identity check is not
+# exercised. This run is a harness smoke: it never counts as a forced-move
+# result (that is the two-host run, with blockmaster on a real address
+# under mutual TLS).
+#
+# One host, run as root (kernel NVMe/TCP, ip netns). Linux only.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=21000 -env run_tag=t8l \
+#     -env gen_seed=1 scenarios/v3block/t8-netcut-loss.yaml
+
+name: v3block-t8-netcut-loss
+timeout: 2h
+always_timeout: 5m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  prebuilt_bin: ""
+  port_base: "21000"
+  run_tag: ""
+  # The fence and re-grant bounds of the pass line are timing rules: the
+  # host alone.
+  exclusive: "true"
+  work_prefix: "/root/t8-run-"
+  # The pool, and the volumes whose first host is host 0 (in the namespace):
+  # v1 alone; its second host (host 1) in the root namespace.
+  pool: "v1"
+  cut_volumes: "v1"
+  lbas: "0 1 2"
+  # The cut (v3_op_fault_apply_net). Its fail-safe deletes the cut by itself
+  # after cut_failsafe_seconds whatever happens to the run, and must exceed the
+  # longest cut the scenario holds (cut_max_seconds) plus the re-grant barrier
+  # (regrant_seconds: checks.json recovery "regrant", docs/volume-lifecycle.md:
+  # 352-356, held equal to it by TestT8ScenarioCutBounds).
+  # The loss holds the cut through the move and host 1's start: the wait to
+  # the barrier's ceiling, three move calls, an attach (ready_seconds 60), a
+  # write.
+  cut_max_seconds: "240"
+  regrant_seconds: "65"
+  cut_failsafe_seconds: "420"
+  # The wait from the first dry run to the barrier's ceiling: the cut +
+  # regrant (checks.json recovery, docs/volume-lifecycle.md:352-356) plus a
+  # margin; the first dry run is invoked right after the cut (and the kill).
+  move_wait_seconds: "70"
+  # How long host 0's returning holder may run before its exit (refused at
+  # its first master contact after the uncut: exit 78 reason=moved).
+  return_wait_seconds: "120"
+  # The draw: variant loss_kill (host 0's holder SIGKILLed right after the
+  # cut, started again with its old command line after the uncut) or
+  # loss_live (left running: it fences and exits by itself, and is started
+  # again as its unit would). Empty: drawn from gen_seed (odd loss_kill,
+  # even loss_live).
+  gen_seed: "1"
+  variant: ""
+  chunk_path: "/t8"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  # blockmaster on the root's loopback (host 0 dials the relay instead:
+  # v3_op_spec cut_master); the filer on the veth's root end.
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "{{ cut_root_addr }}:{{ weed_filer_grpc_port }}"
+  deviation: "harness smoke only, never a forced-move result: the holder-host identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised; host 0 is registered with the relay's address too"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  # FM: the loss kind's checker (checks.json net_cut). C1 does not gate: the
+  # writes acknowledged after host 0's last publish are an expected loss,
+  # FM's to count.
+  checkers: "C0,FM"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      # The draw, before anything is built; recorded in the run header.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: variant
+        env.V: "{{ variant }}"
+        env.SEED: "{{ gen_seed }}"
+        cmd: |
+          set -eu
+          case "$V" in
+            loss_kill|loss_live) echo "$V" ;;
+            "") case "$SEED" in *[!0-9]*|"") echo "gen_seed is not a number: $SEED" >&2; exit 2 ;; esac
+                if [ $((SEED % 2)) -eq 1 ]; then echo loss_kill; else echo loss_live; fi ;;
+            *) echo "variant is loss_kill or loss_live, not $V" >&2; exit 2 ;;
+          esac
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ pool }}"
+        cut_volumes: "{{ cut_volumes }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The run's declared deviation, in the result (the history's
+      # run_header); the product loop is off.
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        deviation: "{{ deviation }}"
+        variant: "{{ variant }}"
+        gen_seed: "{{ gen_seed }}"
+        # One machine: the master and the runner share a clock (FM).
+        master_same_host: "true"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before anything is built: the root namespace's listeners free, the
+      # ports outside the ephemeral range, no controller of the run's prefix,
+      # and the namespace absent.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      # Host 0: the namespace and the veth pair, refused if any of it, or an
+      # address or route of the /24, already exists; recorded before it is
+      # built, so the teardown removes exactly this run's.
+      - action: exec
+        node: host
+        timeout: 1m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NETNS: "{{ netns_name }}"
+        env.RA: "{{ cut_root_addr }}"
+        env.NA: "{{ cut_ns_addr }}"
+        env.VR: "{{ veth_root }}"
+        env.VN: "{{ veth_ns }}"
+        cmd: bash "$OWN" netns-up "$WORK" "$TOK" "$NETNS" "$RA" "$NA" "$VR" "$VN"
+      # The listeners that exist only with the namespace: the daemons on the
+      # veth's root end, host 0's inside the namespace, each bound where it
+      # will listen.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.LISTENERS: "{{ cut_listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.PREBUILT: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          if [ -n "$PREBUILT" ]; then
+            [ "$(cat "$PREBUILT/product.sha")" = "$(cat "$WORK/product.sha")" ] || { echo "prebuilt_bin was built from another commit" >&2; exit 2; }
+            for b in blockmaster blockvolume sw-block v3ctl; do
+              want=$(awk -v n="$b" '$2 == n || $2 == "*" n { print $1 }' "$PREBUILT/SHA256SUMS")
+              got=$(sha256sum < "$PREBUILT/$b" | cut -c1-64)
+              [ -n "$want" ] && [ "$got" = "$want" ] || { echo "prebuilt_bin $b is not its SHA256SUMS line" >&2; exit 2; }
+              cp "$PREBUILT/$b" "$WORK/bin/$b"
+            done
+          else
+            for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+            d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+            (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          fi
+          (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
+      # FM's HEAD-write causes (checks.json net_cut write_causes and
+      # attach_causes) against the census of the product built above: a list
+      # older or newer than the product under test fails the run here, naming
+      # each cause that is new or gone, before anything starts.
+      - action: v3_census_check
+        node: host
+        product_src: "{{ product_src }}"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          # On the veth's root end: reachable from host 0's namespace (through the link a cut drops) and from the root.
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=$IP -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=$IP -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=$IP:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=$IP -port=$FP -port.grpc=$FG -master=$IP:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://$IP:$FP/t8-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+  - name: master
+    actions:
+      # host 0 of each cut volume in the namespace, on its address.
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+        cut_volumes: "{{ cut_volumes }}"
+        cut_netns: "{{ netns_name }}"
+        cut_addr: "{{ cut_ns_addr }}"
+        cut_master: "{{ cut_master }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.MP: "{{ master_port }}"
+        env.RP: "{{ cut_relay_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.RELAY: "{{ runner_src }}/scenarios/v3block/tcp-relay.py"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          # On the root's loopback: an unauthenticated listener stays there.
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer $IP:$FG --chunk-path "$CP"
+          # Host 0's way to it: the owned relay on the veth's root end (single host only).
+          bash "$OWN" spawn "$WORK" "$TOK" relay-master $RP -- python3 -I "$RELAY" $IP $RP 127.0.0.1 $MP
+  # Host 0's volume served from inside the namespace; host 1 in the root
+  # namespace takes it over by the forced move.
+  - name: sequence
+    actions:
+      - {action: v3_op_create, node: host, volume: v1}
+      - {action: v3_op_attach, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ lbas }}", round: r1}
+      # host 0's last publish: host 1's image is this cut's (or a later one)
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # acknowledged after the publish: FM's expected, counted loss
+      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: r2}
+      # The loss kind (plan r1 event (b)), judged by FM: the cut, proven.
+      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}"}
+      # The draw: host 0's holder SIGKILLed (by its recorded identity), or left.
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: variant, equals: loss_kill}}
+      # Before the barrier's floor: the dry run must be refused (barrier);
+      # its refusal is expected (C0).
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", expect: refused}
+      - action: exec
+        node: host
+        timeout: 3m
+        cmd: sleep {{ move_wait_seconds }}
+      # Past the ceiling: the dry run, then the move (host 1, the next epoch).
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true"}
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "false"}
+      # The guest drops its lost path to host 0 (same NQN: the kernel refuses
+      # a second connect while it exists), then host 1 serves: its holder
+      # started in the root namespace at the move's epoch, the guest
+      # connected to it.
+      - {action: v3_op_guest_disconnect, node: host, volume: v1}
+      - {action: v3_op_attach, node: host, volume: v1, host: "1"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # Every block written before the move read back on host 1 FIRST (its
+      # image, judged by FM), and only then a write there (an overwrite is
+      # no verification: a block rewritten before it was read is coverage).
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "2", round: m1}
+      - {action: v3_op_fault_restore_net, node: host}
+      # Host 0 returns (its waiting holder, or the killed one started again):
+      # refused, exits 78 reason=moved, never serves.
+      - {action: v3_op_host_return, node: host, volume: v1, wait_seconds: "{{ return_wait_seconds }}"}
+      # Every acknowledged block read back on host 1 again (host 1's own
+      # write included, judged by C1).
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_stop, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+
+  # Only what this run acquired: its processes, then its namespace and veth.
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"

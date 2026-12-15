@@ -12,8 +12,9 @@
 //	v3ctl resolve --master ADDR --volume V                the master's layout id
 //
 // Each prints one JSON object on stdout. Exit 0 ok; 1 refused (the master
-// answered with a definite refusal); 3 unknown (unavailable, deadline, or an
-// answer that does not confirm the request); 2 usage.
+// answered with a refusal it gives before any write: refusals below); 3
+// unknown (any other error, a deadline, or an answer that does not confirm
+// the request); 2 usage.
 package main
 
 import (
@@ -22,6 +23,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -38,6 +40,76 @@ type answer struct {
 	CallNs     int64  `json:"call_ns"` // the RPC alone, monotonic, this host
 	Code       string `json:"code,omitempty"`
 	Error      string `json:"error,omitempty"`
+}
+
+// refusal is one master answer that v3ctl reports as refused: a gRPC code,
+// and text the answer's message must contain ("" for any). Every other error
+// is unknown. Each entry is a row of packs/v3block/product/outcomes.json
+// (action "create" or "resolve", path "v3ctl create" or "v3ctl resolve");
+// a runner test keeps the two equal. Citations are product file:line at
+// seaweed-block 14dff69b0f7cc139f9bde7849dec6ab34063c947.
+type refusal struct {
+	code     codes.Code
+	contains string
+}
+
+var refusals = map[string][]refusal{
+	// CreateVolume (core/host/master/services.go:58). Its first write is
+	// the lifecycle record, services.go:166 -> core/lifecycle/store.go
+	// putLocked (:163, :192, :210).
+	"create": {
+		// The interceptor admits the call before the handler runs
+		// (core/auth/authorize.go:141-145, handler at :151): a caller not
+		// in the role file or without a verified certificate
+		// (core/auth/identity.go:185-204).
+		{codes.Unauthenticated, ""},
+		// The same interceptor: CreateVolume needs operator
+		// (core/host/master/authz.go:41; authorize.go:104-116, 58-60).
+		{codes.PermissionDenied, ""},
+		// lifecycleError on ErrInvalidVolumeSpec (services.go:181,
+		// 584-586), which FileStore.CreateVolume returns only before its
+		// putLocked (store.go:144-145, 172-176, 189, 202); services.go:101,
+		// 149 are restore only, before :166. A layout create error is
+		// wrapped as not ready first (services.go:178-179, 253-255).
+		{codes.InvalidArgument, ""},
+		// services.go:90-93 before any write, or lifecycleError on
+		// ErrVolumeConflict (services.go:181, 588-589): store.go:140-148
+		// and :185-186 return before putLocked; :308-309 cannot differ
+		// from the record services.go:208 just wrote, as every writer of
+		// the records holds workspaceMu (services.go:69-70, 305-306, 415-416).
+		{codes.AlreadyExists, ""},
+		// FailedPrecondition only for a reserved name (services.go:71-72,
+		// under workspaceMu, before :166). The same code follows the
+		// record write at :175-176 (layout.ErrExists / ErrVolumeDeleting
+		// from the layout create) and at :262, so any other text is
+		// unknown.
+		{codes.FailedPrecondition, "is being deleted or was deleted; its id is never reused"},
+		// NotFound is unknown: for a create without a source the only path
+		// that answers it, services.go:168-169, follows the record write
+		// (:145 is restore only).
+	},
+	// GetVolume (services.go:286-302) writes nothing ("It never creates a
+	// record", :221-222; lifecycleVolumeResponse :201-219 only reads), so
+	// every answer it gives changed nothing.
+	"resolve": {
+		{codes.Unauthenticated, ""},    // authorize.go:141-145; identity.go:185-204
+		{codes.PermissionDenied, ""},   // authorize.go:141-145; authz.go:19
+		{codes.InvalidArgument, ""},    // services.go:290-291
+		{codes.FailedPrecondition, ""}, // services.go:294-295, 262
+		{codes.NotFound, ""},           // services.go:298-299
+		{codes.AlreadyExists, ""},      // services.go:286-302 (writes nothing)
+	},
+}
+
+// refused says whether the master's error is a refusal of cmd listed above.
+func refused(cmd string, err error) bool {
+	st := status.Convert(err)
+	for _, r := range refusals[cmd] {
+		if st.Code() == r.code && strings.Contains(st.Message(), r.contains) {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
@@ -95,10 +167,9 @@ func main() {
 	switch {
 	case err != nil:
 		a.Code, a.Error = status.Code(err).String(), err.Error()
-		switch status.Code(err) {
-		case codes.InvalidArgument, codes.FailedPrecondition, codes.AlreadyExists, codes.NotFound, codes.PermissionDenied, codes.Unauthenticated:
+		if refused(os.Args[1], err) {
 			a.Outcome, exit = "refused", 1
-		default:
+		} else {
 			a.Outcome, exit = "unknown", 3
 		}
 	case a.Outcome == "unknown":

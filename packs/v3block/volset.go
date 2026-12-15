@@ -49,24 +49,35 @@ type vsVolume struct {
 	Hosts    [2]setVsHost        `json:"hosts"` // [0] the first placement, [1] the move target
 	Cur      int                 `json:"cur"`   // index of the host serving now
 	PID      string              `json:"pid,omitempty"`
+	PIDStart string              `json:"pid_start,omitempty"` // the holder's start time (owned.go): only that process is signalled
 	Epoch    uint64              `json:"epoch,omitempty"`
 	Expect   map[string][]string `json:"expect,omitempty"`  // lba -> the sha256 values the block may hold
 	Deleted  map[string]bool     `json:"deleted,omitempty"` // snapshots deleted by an earlier step
 	Moved    bool                `json:"moved,omitempty"`
+	Log      string              `json:"log,omitempty"` // the running holder's log (attach)
 }
 
 // vsSet is the set and the configuration every action shares.
 type vsSet struct {
-	Bin       string     `json:"bin"`
-	Master    string     `json:"master"`
-	Filer     string     `json:"filer"`
-	ChunkPath string     `json:"chunk_path"`
-	Root      string     `json:"root"`
-	SizeBytes uint64     `json:"size_bytes"`
-	Blocks    uint64     `json:"blocks"`
-	Parallel  int        `json:"parallel"`
-	LockDirs  bool       `json:"lock_dirs_test_only"`
-	Volumes   []vsVolume `json:"volumes"`
+	Bin       string `json:"bin"`
+	Master    string `json:"master"`
+	Filer     string `json:"filer"`
+	ChunkPath string `json:"chunk_path"`
+	Root      string `json:"root"`
+	SizeBytes uint64 `json:"size_bytes"`
+	Blocks    uint64 `json:"blocks"`
+	Parallel  int    `json:"parallel"`
+	LockDirs  bool   `json:"lock_dirs_test_only"`
+	// HolderExtraArgs are appended to every blockvolume's command line
+	// (v3_vs_spec holder_extra_args): flags the set does not pass itself.
+	HolderExtraArgs []string   `json:"holder_extra_args,omitempty"`
+	Volumes         []vsVolume `json:"volumes"`
+	// Spares are placed in the cluster spec but not created: the targets of
+	// restores (v3_vs_storm), each used once.
+	Spares []vsVolume `json:"spares,omitempty"`
+	// builds: the run's build directories (config builds), read at every
+	// action, not saved: a launch's store format by its build (by-build).
+	builds []string
 }
 
 func loadSet(actx *tr.ActionContext) (*vsSet, error) {
@@ -105,7 +116,7 @@ func vsSpecHosts(base, i int, name string) [2]setVsHost {
 // volume is created later by a timed CreateVolume call.
 func vsClusterSpec(s *vsSet) string {
 	var nodes, vols strings.Builder
-	for _, v := range s.Volumes {
+	for _, v := range append(append([]vsVolume(nil), s.Volumes...), s.Spares...) {
 		for _, h := range v.Hosts {
 			fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", h.Server, h.Data, h.Ctrl)
 		}
@@ -118,10 +129,13 @@ func vsClusterSpec(s *vsSet) string {
 //
 // Required: bin_dir (blockmaster, blockvolume, sw-block, v3ctl), master,
 // filer (gRPC), chunk_path, root, count, spec_path.
-// Optional: prefix (default "v"), base_port (default 20000), size_bytes
+// Optional: spares (0: volumes placed but not created, named <prefix>r001..,
+// restore targets), prefix (default "v"), base_port (default 20000), size_bytes
 // (default 16 MiB), parallel (default 16), nqn_prefix, lock_dirs_test_only
 // ("true": pass blockvolume's test-only lock directory flag, for a host
-// without the product's systemd lock directory).
+// without the product's systemd lock directory), holder_extra_args
+// (whitespace-separated --flag or --flag=value tokens appended to every
+// blockvolume's command line; a flag the set already passes is refused).
 func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := actions.GetNode(actx, act.Node)
 	if err != nil {
@@ -141,9 +155,13 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if !regexp.MustCompile(`^[a-z][a-z0-9-]{0,20}$`).MatchString(prefix) {
 		return nil, fmt.Errorf("v3_vs_spec: prefix %q", prefix)
 	}
+	spares := actions.ParseInt(optionalParam(act, "spares"), 0)
+	if spares < 0 || spares > 999 {
+		return nil, fmt.Errorf("v3_vs_spec: spares %d (0..999)", spares)
+	}
 	base := actions.ParseInt(optionalParam(act, "base_port"), 20000)
-	if base < 1024 || base+count*10+10 > 65535 {
-		return nil, fmt.Errorf("v3_vs_spec: base_port %d leaves no room for %d volumes", base, count)
+	if base < 1024 || base+(count+spares)*10+10 > 65535 {
+		return nil, fmt.Errorf("v3_vs_spec: base_port %d leaves no room for %d volumes and %d spares", base, count, spares)
 	}
 	s.SizeBytes = uint64(actions.ParseInt(optionalParam(act, "size_bytes"), 16<<20))
 	if s.SizeBytes%4096 != 0 || s.SizeBytes == 0 {
@@ -152,19 +170,30 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	s.Blocks = s.SizeBytes / 4096
 	s.Parallel = actions.ParseInt(optionalParam(act, "parallel"), 16)
 	s.LockDirs = optionalParam(act, "lock_dirs_test_only") == "true"
+	extra, err := holderExtraArgs(s, optionalParam(act, "holder_extra_args"))
+	if err != nil {
+		return nil, fmt.Errorf("v3_vs_spec: %w", err)
+	}
+	s.HolderExtraArgs = extra
 	nqn := optionalParam(act, "nqn_prefix")
 	if nqn == "" {
-		sum := sha256.Sum256([]byte(s.Root))
-		nqn = "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
+		nqn = vsControllerPrefix(s.Root)
 	}
 	for i := 1; i <= count; i++ {
 		name := fmt.Sprintf("%s%03d", prefix, i)
 		s.Volumes = append(s.Volumes, vsVolume{Name: name, NQN: nqn + name, Hosts: vsSpecHosts(base, i, name)})
 	}
-	cmd := fmt.Sprintf("mkdir -p %s %s && cat > %s <<'V3VS_SPEC_EOF'\n%sV3VS_SPEC_EOF\n",
-		shellQuote(s.Root), shellQuote(setDirOf(specPath)), shellQuote(specPath), vsClusterSpec(s))
-	if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
-		return nil, fmt.Errorf("v3_vs_spec: write %s: code=%d %s %v", specPath, code, stderr, err)
+	for i := 1; i <= spares; i++ {
+		name := fmt.Sprintf("%sr%03d", prefix, i)
+		s.Spares = append(s.Spares, vsVolume{Name: name, NQN: nqn + name, Hosts: vsSpecHosts(base, count+i, name)})
+	}
+	// The spec of several hundred volumes is larger than one shell argument:
+	// written in pieces (specWriteCmds, as v3_op_spec does), whole or not at all.
+	cmds := append([]string{fmt.Sprintf("mkdir -p %s", shellQuote(s.Root))}, specWriteCmds(specPath, vsClusterSpec(s))...)
+	for _, cmd := range cmds {
+		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
+			return nil, fmt.Errorf("v3_vs_spec: write %s: code=%d %s %v", specPath, code, stderr, err)
+		}
 	}
 	s.save(actx)
 	actx.Log("  v3_vs_spec: %d volumes, spec %s", count, specPath)
@@ -184,6 +213,10 @@ type outcome struct {
 	Result string // ok | refused | unknown
 	Detail string
 	Dur    time.Duration
+	// Checked is the store format and version line a blockvolume launch was
+	// checked against (storeFormatValues): nil when nothing was launched or
+	// for a release run.
+	Checked map[string]string
 }
 
 // forEach runs op on every selected volume with s.Parallel workers and
@@ -242,6 +275,10 @@ func report(actx *tr.ActionContext, act tr.Action, name string, outs []outcome) 
 		durs = append(durs, o.Dur)
 	}
 	res := latency(durs)
+	if ev := launchEvidence(outs); ev != "" {
+		res["store_format_launches"] = ev
+		actx.Log("  %s: store format launches %s", name, ev)
+	}
 	res["value"] = strconv.Itoa(len(outs) - len(bad))
 	res["failed"] = strconv.Itoa(len(bad))
 	if act.SaveAs != "" {
@@ -260,6 +297,27 @@ func report(actx *tr.ActionContext, act tr.Action, name string, outs []outcome) 
 		return res, fmt.Errorf("%s: %d of %d volumes not ok: %s", name, len(bad), len(outs), strings.Join(bad, "; "))
 	}
 	return res, nil
+}
+
+// launchEvidence is every checked blockvolume launch, per volume: a JSON
+// object from "<store_format> | <version line>" to the volumes launched so
+// (sorted), ok or not. Empty when no outcome carries a check.
+func launchEvidence(outs []outcome) string {
+	by := map[string][]string{}
+	for _, o := range outs {
+		if o.Checked != nil {
+			k := o.Checked["store_format"] + " | " + o.Checked["version"]
+			by[k] = append(by[k], o.Volume)
+		}
+	}
+	if len(by) == 0 {
+		return ""
+	}
+	for _, v := range by {
+		sort.Strings(v)
+	}
+	b, _ := json.Marshal(by)
+	return string(b)
 }
 
 // latency is p50, p99 (nearest rank) and max in milliseconds.
@@ -283,30 +341,6 @@ type setRunner interface {
 	RunRoot(ctx context.Context, cmd string) (string, string, int, error)
 }
 
-// v3ctlAnswer is v3ctl's JSON answer.
-type setV3ctlAnswer struct {
-	Outcome    string `json:"outcome"`
-	Volume     string `json:"volume"`
-	LayoutID   string `json:"layout_id"`
-	StoreReady bool   `json:"store_ready"`
-	CallNs     int64  `json:"call_ns"`
-	Error      string `json:"error"`
-}
-
-// parseV3ctl maps v3ctl's exit code and answer to an outcome. The exit code
-// and the answer must agree; anything else is unknown.
-func setParseV3ctl(stdout string, code int, volume string) (setV3ctlAnswer, string) {
-	var a setV3ctlAnswer
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &a); err != nil || a.Volume != volume {
-		return a, "unknown"
-	}
-	want := map[string]int{"ok": 0, "refused": 1, "unknown": 3}[a.Outcome]
-	if a.Outcome == "" || want != code || (a.Outcome == "ok" && len(a.LayoutID) != 32) {
-		return a, "unknown"
-	}
-	return a, a.Outcome
-}
-
 // v3VsCreate creates every volume with one timed CreateVolume call each.
 // The latency is the call alone, as v3ctl measures it.
 func v3VsCreate(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -320,7 +354,7 @@ func v3VsCreate(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map
 		if err != nil {
 			return outcome{Result: "unknown", Detail: err.Error()}
 		}
-		a, r := setParseV3ctl(stdout, code, v.Name)
+		a, r := parseV3ctl(stdout, code, v.Name)
 		if r != "ok" {
 			return outcome{Result: r, Detail: setFirstLine(a.Error + " " + stderr)}
 		}
@@ -340,6 +374,7 @@ func vsBegin(actx *tr.ActionContext, act tr.Action, name string) (setRunner, *vs
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", name, err)
 	}
+	s.builds = runBuilds(actx)
 	return node, s, nil
 }
 
@@ -366,7 +401,37 @@ func (s *vsSet) volumeArgs(v *vsVolume, h setVsHost) []string {
 	if s.LockDirs {
 		args = append([]string{"--volume-lock-dir-test-only", s.Root + "/" + h.Server + ".locks"}, args...)
 	}
-	return args
+	return append(args, s.HolderExtraArgs...)
+}
+
+// holderExtraArgs parses v3_vs_spec's holder_extra_args: each token a
+// --flag or --flag=value, none a flag the set passes itself (so a scenario
+// cannot override the set's own launch silently).
+func holderExtraArgs(s *vsSet, raw string) ([]string, error) {
+	tokens := strings.Fields(raw)
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	own := map[string]bool{"--volume-lock-dir-test-only": true}
+	probe := vsVolume{Name: "v000", Hosts: vsSpecHosts(20000, 1, "v000")}
+	for _, a := range (&vsSet{Root: s.Root}).volumeArgs(&probe, probe.Hosts[0]) {
+		if strings.HasPrefix(a, "--") {
+			own[a] = true
+		}
+	}
+	flag := regexp.MustCompile(`^(--[a-z0-9][a-z0-9-]*)(=[^\s]+)?$`)
+	seen := map[string]bool{}
+	for _, t := range tokens {
+		m := flag.FindStringSubmatch(t)
+		if m == nil {
+			return nil, fmt.Errorf("holder_extra_args: %q is not --flag or --flag=value", t)
+		}
+		if own[m[1]] || seen[m[1]] {
+			return nil, fmt.Errorf("holder_extra_args: %s is passed by the set or twice", m[1])
+		}
+		seen[m[1]] = true
+	}
+	return tokens, nil
 }
 
 // vsStatus is the part of blockvolume's /status the actions read.
@@ -428,28 +493,36 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 	if _, _, code, err := node.Run(ctx, mk); err != nil || code != 0 {
 		return outcome{Result: "unknown", Detail: "mkdir"}
 	}
+	// The store format the run asked, against the binary (store_format.go).
+	// Every outcome after the check carries what it checked: the launch's
+	// evidence, also when a later step fails.
+	checked, err := startStoreFormat(ctx, node, s.Bin+"/blockvolume", s.builds)
+	if err != nil {
+		return outcome{Result: "refused", Detail: "not started: " + err.Error()}
+	}
 	// Start in the background and print the child's own pid: no ps grep.
 	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
 	stdout, stderr, code, err := node.Run(ctx, cmd)
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return outcome{Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
+		return outcome{Checked: checked, Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
-	v.PID = pid
+	v.PID, v.PIDStart = pid, ownedStart(ctx, node, pid)
+	v.Log = logPath
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
-		return outcome{Result: r, Detail: d + " (log " + logPath + ")"}
+		return outcome{Checked: checked, Result: r, Detail: d + " (log " + logPath + ")"}
 	}
 	v.Epoch = epoch
 	host, port, _ := strings.Cut(h.NVMe, ":")
 	if why := setNvmeConnect(ctx, node, host, port, v.NQN); why != "" {
-		return outcome{Result: "unknown", Detail: why}
+		return outcome{Checked: checked, Result: "unknown", Detail: why}
 	}
 	if _, why := setDeviceOf(ctx, node, v.NQN, 20*time.Second); why != "" {
-		return outcome{Result: "unknown", Detail: why}
+		return outcome{Checked: checked, Result: "unknown", Detail: why}
 	}
-	return outcome{Result: "ok"}
+	return outcome{Checked: checked, Result: "ok"}
 }
 
 // nvmeConnect connects the kernel NVMe/TCP host to nqn at host:port through
@@ -508,7 +581,7 @@ func v3VsAttach(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map
 			if err != nil {
 				return outcome{Result: "unknown", Detail: err.Error()}
 			}
-			a, r := setParseV3ctl(stdout, code, v.Name)
+			a, r := parseV3ctl(stdout, code, v.Name)
 			if r != "ok" {
 				return outcome{Result: r, Detail: "resolve: " + a.Error}
 			}
@@ -650,39 +723,12 @@ func setContains(set []string, v string) bool {
 	return false
 }
 
-// chunkRefusals are the `sw-block ops chunk` error codes the product states
-// change nothing. The `retryable` flag is about retrying, not about effect
-// (detach_aborted is retryable and applied nothing; outcome_unknown is
-// retryable and may have applied), so it decides nothing here.
-var setChunkRefusals = map[string]bool{
-	// core/host/volume/chunk_control.go chunkErrorCode, ErrDetachAborted:
-	// "nothing was published and serving resumed here".
-	"detach_aborted": true,
-	// cmd/sw-block/chunk.go: bad usage or a local start check, answered
-	// before the operation is sent (chunkFail with VolumeStatusExitInvalid).
-	"bad_request": true,
-}
-
-// chunkOutcome maps an `sw-block ops chunk` exit and its JSON error body to
-// an outcome: exit 0 ok; a code in chunkRefusals refused; every other answer,
-// outcome_unknown included whatever its flag says, unknown, for a read of the
-// state to decide.
+// setChunkOutcome maps an `sw-block ops chunk` exit and its JSON error body
+// for the volume-set actions. The outcome table (product/outcomes.json) does
+// not name them, so only its rows for every action ("*") apply: exit 0 ok; a
+// code those rows refuse, refused; every other answer unknown.
 func setChunkOutcome(stdout string, code int) (string, string) {
-	if code == 0 {
-		return "ok", ""
-	}
-	var e struct {
-		Code      string `json:"code"`
-		Message   string `json:"message"`
-		Retryable bool   `json:"retryable"`
-	}
-	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
-		return "unknown", fmt.Sprintf("exit %d without an error body", code)
-	}
-	if setChunkRefusals[e.Code] {
-		return "refused", e.Code + ": " + e.Message
-	}
-	return "unknown", e.Code + ": " + e.Message
+	return chunkOutcome(opPath{}, stdout, code)
 }
 
 // v3VsSnapshot takes a named snapshot of every volume. Required: name.
@@ -1077,18 +1123,9 @@ func (s *vsSet) headGen(ctx context.Context, node setRunner, vol string) (uint64
 	return body.Head.Gen, ""
 }
 
-// setWsOutcome maps `sw-block ops workspace` exit codes inside v3VsMove, its
-// only caller: 0 ok, anything else unknown. The CLI's 1, 2 and 5 say that
-// one command did nothing (cmd/sw-block/workspace.go:17-22 at the commit
-// pinned in outcome.go), but v3VsMove's revoke and move --clean both come
-// after its detach --plain sealed HEAD, so the move as a whole changed
-// state (see wsRefusals in outcome.go).
-func setWsOutcome(code int) string {
-	if code == 0 {
-		return "ok"
-	}
-	return "unknown"
-}
+// v3VsMove's `sw-block ops workspace` exits map as the move action's in the
+// outcome table (wsOutcome): its revoke and move --clean both come after its
+// detach --plain sealed HEAD, so the move as a whole changed state.
 
 // v3VsMove moves the first n volumes (param first, default 10) to their
 // second host with the planned hand-over: disconnect the guest; detach
@@ -1134,8 +1171,8 @@ func v3VsMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			return node.Run(ctx, shellQuote(s.cli())+" ops workspace "+strings.Join(quoteAll(append(args, "--master", s.Master, "--volume", v.Name)), " "))
 		}
 		stdout, stderr, code, err = ws("revoke", "--replica", "r1", "--epoch", strconv.FormatUint(v.Epoch, 10), "--sealed-gen", strconv.FormatUint(gen, 10))
-		if err != nil || setWsOutcome(code) != "ok" || !reRevoke.MatchString(stdout) {
-			return outcome{Result: wsOutcomeOr(err, code), Detail: "revoke: " + setFirstLine(stdout+" "+stderr)}
+		if r := revokeOutcome(err, code, stdout); r != "ok" {
+			return outcome{Result: r, Detail: "revoke: " + setFirstLine(stdout+" "+stderr)}
 		}
 		if why := setWaitGone(ctx, node, v.PID, 40*time.Second); why != "" {
 			return outcome{Result: "unknown", Detail: "the source did not exit by itself after the revoke: " + why}
@@ -1165,29 +1202,62 @@ func v3VsMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		req := v.Name + "-move-1"
 		stdout, stderr, code, err = ws("move", "--clean", "--replica", "r1", "--epoch", strconv.FormatUint(v.Epoch, 10),
 			"--target-host", dst.Server, "--target-data", dst.Data, "--target-ctrl", dst.Ctrl, "--request-id", req)
-		if err != nil || setWsOutcome(code) != "ok" {
-			return outcome{Result: wsOutcomeOr(err, code), Detail: "move: " + setFirstLine(stdout+" "+stderr)}
+		if err != nil || wsOutcome(wsMove, wsMoveClean, code) != "ok" {
+			return outcome{Result: wsOutcomeOr(err, wsMoveClean, code), Detail: "move: " + setFirstLine(stdout+" "+stderr)}
 		}
 		e2, perr := parseMoved(stdout, v.Name, req, v.Epoch, gen, hg, dst.Server)
 		if perr != nil {
 			return outcome{Result: "unknown", Detail: perr.Error()}
 		}
 		v.Cur, v.Moved = 1, true
-		if o := s.attach(ctx, node, v, e2-1, bound); o.Result != "ok" {
-			return outcome{Result: o.Result, Detail: "target: " + o.Detail}
+		o := s.attach(ctx, node, v, e2-1, bound)
+		if o.Result != "ok" {
+			return outcome{Result: o.Result, Detail: "target: " + o.Detail, Checked: o.Checked}
 		}
 		// The freeze ends when the target serves; the connect after it is the guest's.
-		return outcome{Result: "ok", Dur: time.Since(start)}
+		return outcome{Result: "ok", Dur: time.Since(start), Checked: o.Checked}
 	})
 	s.save(actx)
 	return report(actx, act, "v3_vs_move", outs)
 }
 
-func wsOutcomeOr(err error, code int) string {
+// revokeOutcome is v3VsMove's revoke: ok only with exit 0 and the CLI's
+// "revocation requested" answer. Exit 0 with any other answer is unknown:
+// the runner cannot say what the product did.
+func revokeOutcome(err error, code int, stdout string) string {
+	r := wsOutcomeOr(err, wsRevoke, code)
+	if r == "ok" && !reRevoke.MatchString(stdout) {
+		return "unknown"
+	}
+	return r
+}
+
+func wsOutcomeOr(err error, path string, code int) string {
 	if err != nil {
 		return "unknown"
 	}
-	return setWsOutcome(code)
+	return wsOutcome(wsMove, path, code)
+}
+
+// vsStopOne disconnects v and stops its blockvolume: only the process the
+// run started (its pid and the start time read at its launch). A pid with no
+// recorded start is never signalled: its outcome is unknown.
+func vsStopOne(ctx context.Context, node setRunner, v *vsVolume) outcome {
+	_ = setNvmeDisconnect(ctx, node, v.NQN)
+	if v.PID != "" && v.PIDStart != "" {
+		// Only the process the run started at that time: a reused pid is never signalled.
+		if why := stopOwned(ctx, node, v.PID, v.PIDStart, 15*time.Second); why != "" {
+			return outcome{Result: "unknown", Detail: why}
+		}
+	} else if v.PID != "" {
+		// A pid whose start was never read names no process the run can
+		// prove it owns: nothing is signalled, and the outcome is unknown.
+		return outcome{Result: "unknown", Detail: "pid " + v.PID + " has no recorded start: not signalled (its identity is unknown)"}
+	}
+	if _, why := setDeviceOf(ctx, node, v.NQN, time.Second); why == "" {
+		return outcome{Result: "unknown", Detail: "NVMe connection remains"}
+	}
+	return outcome{Result: "ok"}
 }
 
 // v3VsStop disconnects every volume and stops its blockvolume by its
@@ -1202,46 +1272,131 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
-	outs := s.forEach(ctx, s.selectVolumes(act), func(ctx context.Context, v *vsVolume) outcome {
-		_ = setNvmeDisconnect(ctx, node, v.NQN)
-		if v.PID != "" {
-			if why := stopPID(ctx, node, v.PID, "TERM", 15*time.Second); why != "" {
-				if why = stopPID(ctx, node, v.PID, "KILL", 10*time.Second); why != "" {
-					return outcome{Result: "unknown", Detail: why}
-				}
-			}
+	stop := func(ctx context.Context, v *vsVolume) outcome { return vsStopOne(ctx, node, v) }
+	outs := s.forEach(ctx, s.selectVolumes(act), stop)
+
+	// Every spare a restore started (v3_vs_storm) is the run's too.
+	for i := range s.Spares {
+		if t := &s.Spares[i]; t.PID != "" {
+			o := stop(ctx, t)
+			o.Volume = t.Name
+			outs = append(outs, o)
 		}
-		if _, why := setDeviceOf(ctx, node, v.NQN, time.Second); why == "" {
-			return outcome{Result: "unknown", Detail: "NVMe connection remains"}
-		}
-		return outcome{Result: "ok"}
-	})
+	}
 	// Independently enumerate the whole run, including daemons whose launch
 	// reply was lost before their PID reached the state. Residue is never PASS.
-	sum := sha256.Sum256([]byte(s.Root))
-	prefix := "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
-	stdout, stderr, code, sweepErr := node.RunRoot(ctx, fmt.Sprintf("python3 -I -c %s %s %s", shellQuote(hostAbsenceSweep), shellQuote(s.Bin+"/blockvolume"), shellQuote(prefix)))
+	prefix := vsControllerPrefix(s.Root)
+	cmd := fmt.Sprintf("python3 -I -c %s %s %s", shellQuote(hostAbsenceSweep), shellQuote(s.Bin+"/blockvolume"), shellQuote(prefix))
+	disconnect := optionalParam(act, "disconnect_run_controllers") == "true"
+	if disconnect {
+		cmd += " disconnect"
+		for _, nqn := range s.controllerNQNs() {
+			cmd += " " + shellQuote(nqn)
+		}
+	}
+	stdout, stderr, code, sweepErr := node.RunRoot(ctx, cmd)
+	if disconnect {
+		actx.Log("  v3_vs_stop: run controller census %s", strings.TrimSpace(stdout))
+	}
 	if sweepErr != nil || code != 0 {
 		outs = append(outs, outcome{Volume: "run-sweep", Result: "unknown", Detail: fmt.Sprintf("residue or absence unreadable: %s %s %v", setFirstLine(stdout), setFirstLine(stderr), sweepErr)})
 	}
 	return report(actx, act, "v3_vs_stop", outs)
 }
 
+func vsControllerPrefix(root string) string {
+	sum := sha256.Sum256([]byte(root))
+	return "nqn.2026-11.io.seaweedfs:vs-" + hex.EncodeToString(sum[:8]) + "-"
+}
+
+func (s *vsSet) controllerNQNs() []string {
+	nqns := make([]string, 0, len(s.Volumes)+len(s.Spares))
+	for _, group := range [][]vsVolume{s.Volumes, s.Spares} {
+		for _, volume := range group {
+			nqns = append(nqns, volume.NQN)
+		}
+	}
+	return nqns
+}
+
 // This sweep is independent of recorded PIDs and per-volume connection state.
-const hostAbsenceSweep = `import os,sys,glob,json
-binary,prefix=sys.argv[1:];pids=[];nqns=[]
+const hostAbsenceSweep = `import os,sys,glob,json,time
+binary,prefix,*options=sys.argv[1:];pids=[];nqns=[]
+disconnected=[];errors=[]
+
+def scan(root, disconnect):
+    found=[]
+    for name in sorted(os.listdir(root)):
+        if not name.startswith("nvme") or not name[4:].isdigit(): continue
+        try:
+            ctrl=os.open(name,os.O_RDONLY|os.O_DIRECTORY,dir_fd=root)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            errors.append(str(e))
+            continue
+        try:
+            with os.fdopen(os.open("subsysnqn",os.O_RDONLY,dir_fd=ctrl)) as f:
+                nqn=f.read().strip()
+            if not nqn:
+                errors.append(name+": empty subsystem NQN")
+                continue
+            if nqn not in owned: continue
+            found.append(nqn)
+            if disconnect:
+                # Resolve both attributes through the same open controller
+                # directory. A reused nvme index cannot retarget the write.
+                fd=os.open("delete_controller",os.O_WRONLY,dir_fd=ctrl)
+                try:
+                    if os.write(fd,b"1\n") != 2:
+                        raise OSError(name+": incomplete delete_controller write")
+                finally:
+                    os.close(fd)
+                disconnected.append(dict(controller=name,nqn=nqn))
+        except FileNotFoundError as e:
+            try:
+                os.stat(name,dir_fd=root)
+            except FileNotFoundError:
+                pass # this controller disappeared
+            else:
+                errors.append(str(e))
+        except OSError as e:
+            errors.append(str(e))
+        finally:
+            os.close(ctrl)
+    return found
+
+if options and options[0] == "disconnect":
+    owned=set(options[1:])
+    try:
+        if not owned or "" in owned:
+            raise OSError("disconnect requires configured subsystem NQNs")
+        root=os.open("/sys/class/nvme",os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            scan(root,True)
+            end=time.monotonic()+5
+            while True:
+                nqns=scan(root,False)
+                if not nqns or time.monotonic()>=end: break
+                time.sleep(0.1)
+        finally:
+            os.close(root)
+    except OSError as e:
+        errors.append(str(e))
+else:
+    for path in glob.glob("/sys/class/nvme/nvme*/subsysnqn"):
+        try:
+            nqn=open(path).read().strip()
+            if nqn.startswith(prefix): nqns.append(nqn)
+        except FileNotFoundError: pass
 for p in os.listdir("/proc"):
     if not p.isdigit(): continue
     try:
         if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()==binary: pids.append(p)
     except FileNotFoundError: pass
-for path in glob.glob("/sys/class/nvme/nvme*/subsysnqn"):
-    try:
-        nqn=open(path).read().strip()
-        if nqn.startswith(prefix): nqns.append(nqn)
-    except FileNotFoundError: pass
-print(json.dumps(dict(pids=pids,nqns=nqns)))
-sys.exit(1 if pids or nqns else 0)
+    except (OSError,UnicodeError) as e: errors.append(str(e))
+print(json.dumps(dict(pids=pids,nqns=nqns,disconnected=disconnected,errors=errors)))
+sys.exit(1 if pids or nqns or errors else 0)
 `
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each

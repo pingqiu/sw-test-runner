@@ -1,0 +1,268 @@
+# B6 scenario 13: a blockmaster restart against the number of volume names it
+# holds. One run per name count (names = 50, 150, 300, 600, 817), each on a
+# fresh work directory and its own blockmaster, against SeaweedFS on its own
+# host (b6-store.sh). All `names` volumes are created; only the first
+# `serving` are attached, mounted and written by storm guests (4 KiB fsynced
+# block writes and file replacements), and one more (the control) is attached
+# with no guest, while the master is restarted `restarts` times (b6-restart.sh
+# cycle: SIGTERM, start again, then each serving volume's first renewal
+# answered after the restart, from its lease expiry_ns in `ops workspace
+# show`, every time from the SIGTERM; the holders' fence and failed-renewal
+# lines added). The control's holder is frozen across each restart: no holder
+# can renew it, so its expiry must not rise (detector_valid), which shows the
+# detector sees holder renewals and not an expiry the restarted master set. On v1.1.2+ (#13458) this confirms a restart stays short up to
+# 817 names. Rows in WORK/b6-rows.jsonl; the guests' ledgers are verified after.
+# The spec declares ten ports per volume from base_port for every name; only
+# the serving volumes' ports are bound (12210.. for 5 serving from 12200).
+#
+# One host, run as root (kernel NVMe/TCP, mount).
+#
+#   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
+#     -env runner_src=$PWD -env runner_head=<40hex> -env store_ip=H3 -env names=300 \
+#     -env work=/root/b6-restart-300 scenarios/v3block/b6-restart.yaml
+name: v3block-b6-restart
+timeout: 90m
+always_timeout: 10m
+
+env:
+  product_src: ""
+  product_head: ""
+  runner_src: ""
+  runner_head: ""
+  work: "/root/b6-restart"
+  store_ip: ""
+  weed_filer_grpc_port: "22002"
+  master_port: "12020"
+  base_port: "12200"
+  chunk_path: "/b6restart"
+  names: "50"
+  serving: "5"
+  restarts: "3"
+  # the guests write through every restart: restarts x (cycle bound + pause) + slack
+  pause_seconds: "30"
+  guest_seconds: "900"
+  size_bytes: "1073741824"
+  parallel: "16"
+  lock_dirs_test_only: "false"
+  cgroup_dir: ""
+  seed: "1"
+  block_iops: "20"
+  file_ops: "5"
+  block_mib: "64"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  # No cgroup subtree here: the runner refuses the volume set's actions in a cgroup run (their holders,
+  # started with setsid &, outlive the call); the rows carry "cg": null.
+  - name: build
+    actions:
+      - action: exec
+        node: host
+        timeout: 30m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
+        env.IP: "{{ store_ip }}"
+        env.N: "{{ names }}"
+        env.S: "{{ serving }}"
+        cmd: |
+          set -eu
+          case "$IP" in ''|127.*) echo "store_ip must be the store host's LAN address: '$IP'" >&2; exit 2 ;; esac
+          case "$N$S" in *[!0-9]*) echo "names and serving are whole numbers" >&2; exit 2 ;; esac
+          [ "$S" -ge 1 ] && [ "$S" -lt "$N" ] || { echo "serving $S must be 1..names-1 (one more is the control): names $N" >&2; exit 2; }
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          printf '%s\n' "$PRODUCT_HEAD" "$RUNNER_HEAD" | grep -Ex '[0-9a-f]{40}' | { [ "$(wc -l)" -eq 2 ]; }
+          # nothing is written here: WORK is created by the claim below, which refuses an existing one
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" claim "$WORK"
+      - action: exec
+        node: host
+        timeout: 30m
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PRODUCT_HEAD: "{{ product_head }}"
+        env.RUNNER_HEAD: "{{ runner_head }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/src" "$WORK/runner"
+          git -C "$SRC" archive "$PRODUCT_HEAD" | tar -x -C "$WORK/src"
+          git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
+          mkdir -p "$WORK/bin" "$WORK/log" "$WORK/ledgers" "$WORK/mnt"
+          for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          mkdir "$WORK/src/.runner-v3ctl"
+          tail -n +2 "$WORK/runner/packs/v3block/v3ctl/main.go" > "$WORK/src/.runner-v3ctl/main.go"
+          (cd "$WORK/src" && go build -o "$WORK/bin/v3ctl" ./.runner-v3ctl)
+          (cd "$WORK/runner" && go build -o "$WORK/bin/stormguest" ./cmd/stormguest)
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 1m
+        env.IP: "{{ store_ip }}"
+        env.FGP: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          rc=0; curl -s -m 3 -o /dev/null "http://$IP:$FGP/" || rc=$?
+          [ $rc -ne 7 ] && [ $rc -ne 28 ] || { echo "filer gRPC $IP:$FGP not listening" >&2; exit 1; }
+
+  - name: spec
+    actions:
+      - action: v3_vs_spec
+        node: host
+        bin_dir: "{{ work }}/bin"
+        master: "127.0.0.1:{{ master_port }}"
+        filer: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        chunk_path: "{{ chunk_path }}"
+        root: "{{ work }}/vol"
+        count: "{{ names }}"
+        spares: "0"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        size_bytes: "{{ size_bytes }}"
+        base_port: "{{ base_port }}"
+        parallel: "{{ parallel }}"
+        lock_dirs_test_only: "{{ lock_dirs_test_only }}"
+
+  - name: master
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FILER: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer "$FILER" --chunk-path "$CP"
+
+  - name: volumes
+    actions:
+      - {action: v3_vs_create, node: host, save_as: create}
+      # the serving volumes and the control (the next one), started
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: attached
+        env.S: "{{ serving }}"
+        cmd: echo $(( S + 1 ))
+      - {action: v3_vs_attach, node: host, first: "{{ attached }}", ready_seconds: "120", save_as: attach}
+      - {action: v3_vs_mount, node: host, first: "{{ serving }}", mount_root: "{{ work }}/mnt", save_as: mount}
+
+  # The guests write throughout; beside them, the restarts, one row each.
+  - name: restarts
+    parallel: true
+    actions:
+      - action: v3_vs_guest
+        node: host
+        first: "{{ serving }}"
+        mode: run
+        guest_bin: "{{ work }}/bin/stormguest"
+        mount_root: "{{ work }}/mnt"
+        ledger_dir: "{{ work }}/ledgers"
+        duration_seconds: "{{ guest_seconds }}"
+        seed: "{{ seed }}"
+        block_iops: "{{ block_iops }}"
+        file_ops: "{{ file_ops }}"
+        block_mib: "{{ block_mib }}"
+        save_as: guest
+      - action: exec
+        node: host
+        timeout: 15m
+        env.R: "{{ runner_src }}/scenarios/v3block/b6-restart.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.MP: "{{ master_port }}"
+        env.FILER: "{{ store_ip }}:{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.N: "{{ names }}"
+        env.S: "{{ serving }}"
+        env.K: "{{ restarts }}"
+        env.P: "{{ pause_seconds }}"
+        env.ROWS: "{{ work }}/b6-rows.jsonl"
+        cmd: |
+          set -eu
+          # the serving volumes: the set's first S (v3_vs_spec names them v001, v002, ...); the control: the next
+          vols=$(for i in $(seq 1 "$S"); do printf 'v%03d ' "$i"; done)
+          control=$(printf 'v%03d' "$((S + 1))")
+          sleep "$P"
+          for k in $(seq 1 "$K"); do
+            row=$(bash "$R" cycle "$WORK" "$TOK" "$WORK/bin/sw-block" "127.0.0.1:$MP" "$WORK/vol" "$vols" "$control" -- \
+              "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+              --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+              --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+              --workspace-rpc --chunk-filer "$FILER" --chunk-path "$CP")
+            printf '{"label":{"scenario":"master_restart","names":%s,"serving":%s,"restart":%s},"cycle":%s}\n' "$N" "$S" "$k" "$row" >> "$ROWS"
+            sleep "$P"
+          done
+
+  - name: verify
+    always: true
+    actions:
+      - action: v3_vs_guest
+        node: host
+        first: "{{ serving }}"
+        mode: verify
+        guest_bin: "{{ work }}/bin/stormguest"
+        mount_root: "{{ work }}/mnt"
+        ledger_dir: "{{ work }}/ledgers"
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.MNTP: "{{ work }}/mnt"
+        cmd: |
+          for m in $(awk -v p="$MNTP/" 'index($2, p) == 1 { print $2 }' /proc/mounts); do umount "$m" || true; done
+      - action: v3_vs_stop
+        node: host
+        timeout: 5m
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "nqn.b6-restart-none-"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/b6-rows.jsonl"
+        name: "b6-rows"
+      # the holders' logs only: the volume directory holds their durable roots (GBs)
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/volume-logs"
+          find "$WORK/vol" -maxdepth 1 -name '*.log' -exec cp -p {} "$WORK/volume-logs/" \;
+      - action: collect_path
+        node: host
+        path: "{{ work }}/volume-logs"
+        name: "volume-logs"

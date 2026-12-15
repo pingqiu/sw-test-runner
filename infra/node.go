@@ -3,6 +3,7 @@ package infra
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // Node represents an SSH-accessible (or local WSL2/native) machine.
@@ -95,15 +98,26 @@ func (n *Node) Run(ctx context.Context, cmd string) (stdout, stderr string, exit
 	return n.runSSH(ctx, cmd)
 }
 
+// endedErr is a command's error once its caller's context ended: the
+// context's error, joined after a failed leaf end (a run stop), which is
+// never dropped behind it.
+func endedErr(ctx context.Context, err error) error {
+	cerr := fmt.Errorf("command timed out: %w", ctx.Err())
+	if childcg.EndFailed(err) {
+		return errors.Join(err, cerr)
+	}
+	return cerr
+}
+
 func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, error) {
-	c := exec.CommandContext(ctx, "bash", "-c", cmd)
+	c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
 
 	err := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		return outBuf.String(), errBuf.String(), -1, endedErr(ctx, err)
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -115,11 +129,11 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 }
 
 func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, error) {
-	var c *exec.Cmd
+	var c *childcg.Cmd
 	if runtime.GOOS == "windows" {
-		c = exec.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
+		c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 	} else {
-		c = exec.CommandContext(ctx, "bash", "-c", cmd)
+		c = childcg.CommandContext(ctx, "bash", "-c", cmd)
 	}
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
@@ -127,7 +141,7 @@ func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, e
 
 	err := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		return outBuf.String(), errBuf.String(), -1, endedErr(ctx, err)
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -178,16 +192,31 @@ func (n *Node) runSSH(ctx context.Context, cmd string) (string, string, int, err
 	}
 }
 
-// RunRoot executes a command with sudo -n (non-interactive).
-// Compound commands (containing ; && || |) are wrapped in sh -c '...'
-// to ensure the entire command runs under sudo, not just the first part.
+// RunRoot executes a command as root: with sudo -n (non-interactive), or
+// as it is on a native node already running as root.
 func (n *Node) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return n.Run(ctx, n.rootCommand(cmd))
+}
+
+// geteuid is the runner's effective user id (a test's seam).
+var geteuid = os.Geteuid
+
+// rootCommand is cmd as RunRoot runs it. A native node already running as
+// root runs it as it is: sudo would add nothing but its per-call hostname
+// lookup, which holds every concurrent caller for the resolver's timeout
+// (5 s) when one DNS reply is lost. Otherwise sudo -n, and a compound
+// command (containing ; && || |) is wrapped in sh -c '...' so the whole
+// command runs under sudo, not just its first part.
+func (n *Node) rootCommand(cmd string) string {
+	if n.IsNative && geteuid() == 0 {
+		return cmd
+	}
 	if strings.ContainsAny(cmd, ";|&") {
 		// Escape single quotes in cmd for sh -c wrapping.
 		escaped := strings.ReplaceAll(cmd, "'", "'\"'\"'")
-		return n.Run(ctx, "sudo -n sh -c '"+escaped+"'")
+		return "sudo -n sh -c '" + escaped + "'"
 	}
-	return n.Run(ctx, "sudo -n "+cmd)
+	return "sudo -n " + cmd
 }
 
 // Upload copies a local file to the remote node via SCP.
@@ -343,17 +372,17 @@ func (n *Node) DialTCP(addr string) (net.Conn, error) {
 // StreamRun executes a command and streams stdout to the writer.
 func (n *Node) StreamRun(ctx context.Context, cmd string, w io.Writer) error {
 	if n.IsNative {
-		c := exec.CommandContext(ctx, "bash", "-c", cmd)
+		c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 		c.Stdout = w
 		c.Stderr = w
 		return c.Run()
 	}
 	if n.IsLocal {
-		var c *exec.Cmd
+		var c *childcg.Cmd
 		if runtime.GOOS == "windows" {
-			c = exec.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
+			c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 		} else {
-			c = exec.CommandContext(ctx, "bash", "-c", cmd)
+			c = childcg.CommandContext(ctx, "bash", "-c", cmd)
 		}
 		c.Stdout = w
 		c.Stderr = w

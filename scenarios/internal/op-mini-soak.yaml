@@ -48,7 +48,8 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "{{ operator_ns }}"
-        timeout: "3m"
+        within: 3m
+        timeout: 270s
       - action: kubectl_apply
         node: k8s_node
         file: "/opt/work/seaweedfs/operator/config/samples/csi-only.yaml"
@@ -57,7 +58,8 @@ phases:
         resource: "seaweedblockcluster/{{ cr_name }}"
         namespace: "{{ cr_ns }}"
         condition: "CSIReady=True"
-        timeout: "5m"
+        within: 5m
+        timeout: 450s
 
   # Iteration 1
   - name: pvc_cycle_1
@@ -143,13 +145,15 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "{{ operator_ns }}"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
       - action: kubectl_wait_condition
         node: k8s_node
         resource: "seaweedblockcluster/{{ cr_name }}"
         namespace: "{{ cr_ns }}"
         condition: "CSIReady=True"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
       - action: kubectl_delete
         node: k8s_node
         resource: "pvc/soak-pvc-3"
@@ -231,13 +235,15 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "{{ operator_ns }}"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
       - action: kubectl_wait_condition
         node: k8s_node
         resource: "seaweedblockcluster/{{ cr_name }}"
         namespace: "{{ cr_ns }}"
         condition: "CSIReady=True"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
       - action: kubectl_delete
         node: k8s_node
         resource: "pvc/soak-pvc-6"

@@ -68,7 +68,8 @@ phases:
       - action: wait_cluster_ready
         node: target_node
         master_url: "http://localhost:9433"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: start_weed_volume
         node: target_node
         port: "18180"

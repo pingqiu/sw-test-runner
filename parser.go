@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -207,6 +209,14 @@ func validate(s *Scenario) error {
 			if act.Action == "" {
 				return fmt.Errorf("phase %q, action %d: action type is required", phase.Name, i)
 			}
+			if w := act.When; w != nil {
+				if _, ok := s.Env[w.Var]; !ok || w.Var == "" {
+					return fmt.Errorf("phase %q, action %d (%s): when names the run var %q, which env does not declare", phase.Name, i, act.Action, w.Var)
+				}
+				if w.In != nil && (len(w.In) == 0 || w.Equals != "") {
+					return fmt.Errorf("phase %q, action %d (%s): when gives in with no value, or both in and equals", phase.Name, i, act.Action)
+				}
+			}
 			// Validate target references.
 			if act.Target != "" {
 				if _, ok := s.Targets[act.Target]; !ok {
@@ -288,7 +298,102 @@ func ValidateAgainstRegistry(s *Scenario, r *Registry) []error {
 			}
 		}
 	}
+	return append(problems, ValidateVars(s, r)...)
+}
+
+// ValidateVars also runs the pack's whole-scenario rules (AddScenarioCheck).
+//
+// ValidateVars refuses, at load, a step whose action reads run vars
+// (Registry.SetRequiredVars) none of whose alternatives is set: a var is
+// set when the step's param of that name, or else the scenario's env
+// value, is not blank and every env var it references ({{ name }}) is set
+// in turn. A reference to a name the env does not declare is a var a
+// step sets while the run goes (a plan's work directory): not judged here.
+// Call it after the -env overrides are applied.
+func ValidateVars(s *Scenario, r *Registry) []error {
+	if s == nil || r == nil {
+		return nil
+	}
+	var problems []error
+	names := make([]string, 0, len(s.EnvEnums))
+	for k := range s.EnvEnums {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		v, ok := s.Env[k]
+		if !ok {
+			problems = append(problems, fmt.Errorf("env_enums %q: not an env entry", k))
+			continue
+		}
+		if !slices.Contains(s.EnvEnums[k], v) {
+			problems = append(problems, fmt.Errorf("env %s=%q is not one of %q", k, v, s.EnvEnums[k]))
+		}
+	}
+	for _, phase := range s.Phases {
+		for i, act := range phase.Actions {
+			anyOf := r.RequiredVars(act.Action)
+			if len(anyOf) == 0 || (act.When != nil && !act.When.Holds(s.Env[act.When.Var])) {
+				continue
+			}
+			ok := false
+			var unset []string
+			for _, set := range anyOf {
+				missing := []string{}
+				for _, v := range set {
+					val, given := act.Params[v]
+					if !given {
+						val = s.Env[v]
+					}
+					if !varSet(s.Env, val, 0) {
+						missing = append(missing, v)
+					}
+				}
+				if len(missing) == 0 {
+					ok = true
+					break
+				}
+				unset = append(unset, strings.Join(missing, " and "))
+			}
+			if !ok {
+				problems = append(problems, fmt.Errorf("phase %q, action %d (%s): a run var it reads is unset or empty: %s",
+					phase.Name, i, act.Action, strings.Join(unset, ", or ")))
+			}
+		}
+	}
+	for _, check := range r.scenarioChecks {
+		problems = append(problems, check(s)...)
+	}
 	return problems
+}
+
+// varSet: a value is set when it is not blank and every env var it
+// references is set (depth-bounded, so a cycle is unset).
+func varSet(env map[string]string, val string, depth int) bool {
+	if strings.TrimSpace(varRefsRemoved(val)) == "" && len(extractVarsFromString(val)) == 0 || depth > 8 {
+		return false
+	}
+	for _, ref := range extractVarsFromString(val) {
+		if inner, declared := env[ref]; declared && !varSet(env, inner, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+// varRefsRemoved is s without its {{ name }} references.
+func varRefsRemoved(s string) string {
+	for {
+		start := strings.Index(s, "{{")
+		if start < 0 {
+			return s
+		}
+		end := strings.Index(s[start:], "}}")
+		if end < 0 {
+			return s
+		}
+		s = s[:start] + s[start+end+2:]
+	}
 }
 
 // extractVarRefs finds all {{ var }} references in action fields.

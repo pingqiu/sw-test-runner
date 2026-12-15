@@ -1,6 +1,7 @@
 package testrunner
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -21,6 +22,10 @@ type Scenario struct {
 	Targets       map[string]TargetSpec `yaml:"targets"`
 	Phases        []Phase               `yaml:"phases"`
 	Artifacts     ArtifactSpec          `yaml:"artifacts"`
+
+	// EnvEnums names the values an env entry may take; ValidateVars refuses
+	// any other at load, after the -env overrides.
+	EnvEnums map[string][]string `yaml:"env_enums,omitempty"`
 }
 
 // ClusterSpec declares what cluster the scenario needs.
@@ -144,15 +149,48 @@ type Phase struct {
 
 // Action is a single step within a phase.
 type Action struct {
-	Action      string            `yaml:"action" json:"action"`
-	Target      string            `yaml:"target" json:"target,omitempty"`
-	Replica     string            `yaml:"replica" json:"replica,omitempty"`
-	Node        string            `yaml:"node" json:"node,omitempty"`
-	SaveAs      string            `yaml:"save_as" json:"save_as,omitempty"`
-	IgnoreError bool              `yaml:"ignore_error" json:"ignore_error,omitempty"`
-	Retry       int               `yaml:"retry" json:"retry,omitempty"`
-	Timeout     string            `yaml:"timeout" json:"timeout,omitempty"`
-	Params      map[string]string `yaml:"params,inline" json:"params,omitempty"`
+	Action      string `yaml:"action" json:"action"`
+	Target      string `yaml:"target" json:"target,omitempty"`
+	Replica     string `yaml:"replica" json:"replica,omitempty"`
+	Node        string `yaml:"node" json:"node,omitempty"`
+	SaveAs      string `yaml:"save_as" json:"save_as,omitempty"`
+	IgnoreError bool   `yaml:"ignore_error" json:"ignore_error,omitempty"`
+	Retry       int    `yaml:"retry" json:"retry,omitempty"`
+	Timeout     string `yaml:"timeout" json:"timeout,omitempty"`
+	// When, when set, runs the step only if a run var holds a value: a
+	// variant chosen by a run var. A step it skips is recorded as skipped.
+	When   *StepWhen         `yaml:"when,omitempty" json:"when,omitempty"`
+	Params map[string]string `yaml:"params,inline" json:"params,omitempty"`
+}
+
+// StepWhen is a step's condition: the run var Var (declared in the
+// scenario's env) equals Equals, or, when In is given, is one of In (then
+// Equals is not given).
+type StepWhen struct {
+	Var    string   `yaml:"var" json:"var"`
+	Equals string   `yaml:"equals" json:"equals"`
+	In     []string `yaml:"in,omitempty" json:"in,omitempty"`
+}
+
+// Holds reports whether the run var's value v satisfies the condition.
+func (w *StepWhen) Holds(v string) bool {
+	if w.In != nil {
+		for _, x := range w.In {
+			if x == v {
+				return true
+			}
+		}
+		return false
+	}
+	return v == w.Equals
+}
+
+// String is the condition as a reader writes it.
+func (w *StepWhen) String() string {
+	if w.In != nil {
+		return fmt.Sprintf("%s in %q", w.Var, w.In)
+	}
+	return fmt.Sprintf("%s = %q", w.Var, w.Equals)
 }
 
 // ArtifactSpec configures what to collect on failure.
@@ -165,18 +203,21 @@ type ArtifactSpec struct {
 
 // ScenarioResult is the final output of a scenario run.
 type ScenarioResult struct {
-	RunID      string            `json:"run_id,omitempty"`
-	Name       string            `json:"name"`
-	Status     ResultStatus      `json:"status"`
-	StartedAt  string            `json:"started_at,omitempty"`
-	EndedAt    string            `json:"ended_at,omitempty"`
-	WallClockS float64           `json:"wall_clock_s,omitempty"`
-	Cancelled  bool              `json:"cancelled,omitempty"`
-	Duration   time.Duration     `json:"duration_ms"`
-	Phases     []PhaseResult     `json:"phases"`
-	Error      string            `json:"error,omitempty"`
-	Vars       map[string]string `json:"vars,omitempty"`
-	Artifacts  []ArtifactEntry   `json:"artifacts,omitempty"`
+	RunID      string       `json:"run_id,omitempty"`
+	Name       string       `json:"name"`
+	Status     ResultStatus `json:"status"`
+	StartedAt  string       `json:"started_at,omitempty"`
+	EndedAt    string       `json:"ended_at,omitempty"`
+	WallClockS float64      `json:"wall_clock_s,omitempty"`
+	Cancelled  bool         `json:"cancelled,omitempty"`
+	// Capped: a cap ended the run (the scenario's timeout, or a step's
+	// timeout its action did not answer within); such a run never PASSes.
+	Capped    bool              `json:"capped,omitempty"`
+	Duration  time.Duration     `json:"duration_ms"`
+	Phases    []PhaseResult     `json:"phases"`
+	Error     string            `json:"error,omitempty"`
+	Vars      map[string]string `json:"vars,omitempty"`
+	Artifacts []ArtifactEntry   `json:"artifacts,omitempty"`
 }
 
 // ArtifactEntry records a collected artifact file.
@@ -203,7 +244,24 @@ type ActionResult struct {
 	Output   string        `json:"output,omitempty"`
 	Error    string        `json:"error,omitempty"`
 	YAML     string        `json:"yaml,omitempty"`
+	// Capped: the step's own timeout fired; it FAILs whatever its action answered.
+	Capped bool `json:"capped,omitempty"`
+	// Stopped: the action's error was a RunStopError; it FAILs whatever
+	// its ignore_error, and the run stops.
+	Stopped bool `json:"stopped,omitempty"`
 }
+
+// RunStopError is an action's error that stops the run: its step FAILs
+// whatever its ignore_error, its phase stops, no later normal phase runs
+// (the always phases still do) and the run FAILs. An action returns it
+// when going on would leave a fault of the runner itself unowned (a wait
+// handler's probe that ignored its release and could not be joined): such
+// a fault is never an ignorable step outcome.
+type RunStopError struct{ Err error }
+
+func (e *RunStopError) Error() string { return "run stop: " + e.Err.Error() }
+
+func (e *RunStopError) Unwrap() error { return e.Err }
 
 // ResultStatus is the status of a result.
 type ResultStatus string

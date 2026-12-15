@@ -46,7 +46,8 @@ phases:
       - action: wait_cluster_ready
         node: target_node
         master_url: "http://localhost:9435"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: start_weed_volume
         node: target_node
         port: "18192"
@@ -63,7 +64,8 @@ phases:
         save_as: vs2_pid
       - action: wait_block_servers
         count: "2"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   # Phase 3: Create RF=2 volume, write data
   - name: create_and_write
@@ -138,7 +140,8 @@ phases:
         duration: 10s
       - action: wait_volume_healthy
         name: "promote-test"
-        timeout: 120s
+        within: 120s
+        timeout: 3m
       - action: print
         msg: "promoted to {{ promote_result_server }} epoch={{ promote_result_epoch }} reason={{ promote_result_reason }}"
 

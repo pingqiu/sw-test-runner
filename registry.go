@@ -103,6 +103,9 @@ type actionEntry struct {
 	tier     string
 	mutating bool
 	required []string // required Action.Params keys; checked by ValidateAgainstRegistry
+	// vars: the run vars the action reads, as alternatives (one set of
+	// them all set is enough); checked by ValidateVars at load.
+	vars [][]string
 }
 
 // Registry maps action names to handlers with tier-based gating.
@@ -117,6 +120,18 @@ type Registry struct {
 	AllowMutating bool
 
 	leaseEnvelope LeaseEnvelopeFunc
+
+	// scenarioChecks: a pack's whole-scenario rules (AddScenarioCheck),
+	// run by ValidateVars at load, so every load path refuses a scenario
+	// that breaks one.
+	scenarioChecks []func(*Scenario) []error
+}
+
+// AddScenarioCheck adds a whole-scenario rule a pack states (a step one
+// action needs elsewhere in the scenario, say): ValidateVars runs it at load
+// and refuses the scenario on any problem it returns.
+func (r *Registry) AddScenarioCheck(check func(*Scenario) []error) {
+	r.scenarioChecks = append(r.scenarioChecks, check)
 }
 
 // NewRegistry creates an empty registry.
@@ -176,6 +191,33 @@ func (r *Registry) SetRequiredParams(name string, required []string) {
 		entry.required = append([]string(nil), required...)
 		r.handlers[name] = entry
 	}
+}
+
+// SetRequiredVars records the run vars an action reads that no step
+// param carries: anyOf lists alternatives, and one alternative whose vars
+// are all set is enough. ValidateVars refuses a scenario at load, before
+// any step runs, when none is. Call after Register; last wins.
+func (r *Registry) SetRequiredVars(name string, anyOf [][]string) {
+	if entry, ok := r.handlers[name]; ok {
+		entry.vars = nil
+		for _, set := range anyOf {
+			entry.vars = append(entry.vars, append([]string(nil), set...))
+		}
+		r.handlers[name] = entry
+	}
+}
+
+// RequiredVars returns the registered var alternatives of an action, or nil.
+func (r *Registry) RequiredVars(name string) [][]string {
+	entry, ok := r.handlers[name]
+	if !ok {
+		return nil
+	}
+	var out [][]string
+	for _, set := range entry.vars {
+		out = append(out, append([]string(nil), set...))
+	}
+	return out
 }
 
 // RequiredParams returns the registered required-param list for an

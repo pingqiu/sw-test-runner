@@ -1,0 +1,217 @@
+# TM's targeted run: the pages' timing rule for the start after a clean move
+# (docs/volume-lifecycle.md:307-313; checks.json start_after, checker TM):
+# start the new holder within 30 s of the move, or not before 65 s after it.
+# Generated runs (the soak) start every moved volume at once, so they
+# exercise only the within-30-s branch; this run covers the other branch and
+# a clean move that is never started:
+#
+#   v1: create, attach, write, clean move; sleep past 65 s on the runner's
+#       clock (nothing else on v1 between), then attach on its new host and
+#       read what was written
+#   v2: create, attach, clean move, never attached again: its lease awaited
+#       until an observation shows it expired (v3_op_await on the lease
+#       state), then the lapse margin slept out (1.5 x the master's default
+#       20 s skew + 2 s), then deleted (a clean move to a host that never
+#       started is deleted without a seal, docs/volume-lifecycle.md:486-494)
+#
+# The 32 s lapse margin is tied to the master's default 20 s skew (1.5 x
+# skew + 2 s): a run whose master has another skew must scale lapse_margin
+# with it. The run reuses M0's ports, so it cannot run beside M0 on one box.
+#
+# One host, run as root (kernel NVMe/TCP), as M0. Inputs: product_src (a
+# checkout of the product under test), runner_src (this checkout), weed (the
+# pinned SeaweedFS binary). The checkers judge the history after the run.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env work=/root/tm-run scenarios/v3block/tm-start-after-move.yaml
+
+name: v3block-tm-start-after-move
+timeout: 30m
+always_timeout: 5m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  work: "/root/tm-run"
+  base_port: "21000"
+  weed_master_port: "19533"
+  weed_volume_port: "19580"
+  weed_filer_port: "19588"
+  weed_filer_grpc_port: "29588"   # the filer port + 10000, SeaweedFS's convention
+  master_port: "19600"
+  chunk_path: "/tm"
+  lock_dirs_test_only: "true"
+  lbas: "0 2048 4095"
+  start_after: "70s"     # TM: not before 65 s after the move (with margin)
+  lapse_margin: "32s"    # 1.5 x 20 s skew (the master's default) + 2 s
+  # Every typed operation reads these as vars.
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  # What this run owns (m0-own.sh): its work directory, by token; its processes, by pid and start time;
+  # its kernel NVMe controllers, by an NQN prefix that carries the run id (written out where exec and
+  # v3_op_spec use them: the engine expands one level). The typed operations read own_script and work.
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      # Acquire the work directory exclusively first: every later step, and the
+      # teardown, acts only under the token this returns.
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" claim "$WORK"
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          cat "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          # Each daemon is refused if its ports already listen, and ready only when IT holds them.
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP -- "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/tm-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v1 v2"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ base_port }}"
+        nqn_prefix: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
+      # The master as the store: refused if its port already listens (another
+      # run's master, a leftover), ready only when THIS process holds the port,
+      # and recorded as owned (pid and start time) before anything uses it.
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+  - name: sequence
+    actions:
+      - {action: v3_op_format_level, node: host}
+      # v1: TM's not-before-65-s branch.
+      - {action: v3_op_create, node: host, volume: v1}
+      - {action: v3_op_attach, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ lbas }}", round: r1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: "{{ lbas }}"}
+      - {action: v3_op_move, node: host, volume: v1}
+      # Past 65 s after the move's completion on the runner's clock, with
+      # margin: the start's invoke is then at least 65 s after it (TM).
+      - action: sleep
+        duration: "{{ start_after }}"
+      - {action: v3_op_attach, node: host, volume: v1, host: "1"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # v2: a clean move never started, deleted once its lease lapsed.
+      - {action: v3_op_create, node: host, volume: v2}
+      - {action: v3_op_attach, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_move, node: host, volume: v2}
+      # The move issued the new holder's lease (granted); repeated
+      # observations until its state reads otherwise (expired), within the
+      # bound: the first try runs right after the move, so it reads granted.
+      - {action: v3_op_await, node: host, volume: v2, field: "workspace.lease state", within_seconds: "120", every_seconds: "2"}
+      # The status prints expired from the deadline - skew/2 on, the master
+      # admits the delete from the deadline + skew: 1.5 x skew + 2 s after the
+      # sighting (the generator's lapse margin, at the master's default skew).
+      - action: sleep
+        duration: "{{ lapse_margin }}"
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_delete, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_stop, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+
+  # Only what this run acquired: nothing at all if the claim failed.
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # After teardown, whatever happened: the daemons' logs into the bundle, then
+  # the checkers judge the history alone. Their verdicts decide the run.
+  - name: judge
+    always: true
+    actions:
+      # Close the history first: its end record says it is the whole run.
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers C0,C1,TM

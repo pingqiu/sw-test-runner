@@ -3,12 +3,15 @@ package testrunner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // LocalNode implements NodeRunner by executing commands locally via os/exec.
@@ -47,14 +50,18 @@ const secondDuration = 1_000_000_000 // time.Second
 
 // Run executes a command locally via bash -c.
 func (n *LocalNode) Run(ctx context.Context, cmd string) (stdout, stderr string, exitCode int, err error) {
-	c := exec.CommandContext(ctx, "bash", "-c", cmd)
+	c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
 
 	runErr := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		cerr := fmt.Errorf("command timed out: %w", ctx.Err())
+		if childcg.EndFailed(runErr) {
+			cerr = errors.Join(runErr, cerr) // a failed leaf end is a run stop: never dropped
+		}
+		return outBuf.String(), errBuf.String(), -1, cerr
 	}
 	if runErr != nil {
 		if exitErr, ok := runErr.(*exec.ExitError); ok {

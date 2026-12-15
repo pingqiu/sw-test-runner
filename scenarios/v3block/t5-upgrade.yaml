@@ -1,0 +1,683 @@
+# T5: the v1.0.0 -> v1.0.1 upgrade row, including the interrupted-cut cells.
+#
+# The procedure under test is docs/upgrade-v1.0.1.md as merged on product
+# main (read at 7d00e97); "page" below names its section, never a line.
+# The holder is upgraded IN PLACE by default (holder_path in_place): the
+# page's "2. Each volume host", the restart without a hand-over: a cut, the
+# stop, the binary replaced by an atomic rename where the holder runs it
+# from, the SAME holder started with the same flags; holder_path
+# seal_return is the section's "Optional" move combined with the upgrade. Every process runs its binaries from bin/host (a copy of
+# bin/old at the start); a swap renames the new build's binary over the
+# file there (v3_op_install), and every launch names the build it runs by
+# its executable's hash (config builds: bin/old and bin/new, each with its
+# product.sha and SHA256SUMS, from build-pair.sh).
+#
+# Phases are the row's steps and cells: setup, the master (page "1.
+# blockmaster"), M1 the mixed state (its last paragraph), the holders (page
+# "2. Each volume host") with R1 an unplanned restart after the swap (its
+# step 2: any blockvolume that starts again starts as the new build), the
+# CLI (page "3. The sw-block CLI"), C1 the first cleaning (page "After the
+# upgrade"), procedures 1, 2 and 5, D1 (page "Downgrade"). The crash cells
+# of page "If a step
+# is interrupted" (K1-K4 and S1) and D1 run one per run, selected by the run
+# var cell; K2 and S1 wait for an observed in-flight cut. Nothing here
+# decides a result: the checkers judge the history.
+#
+# One host, run as root (kernel NVMe/TCP). Inputs: product_src_old and
+# product_src_new (or prebuilt_bin_old and prebuilt_bin_new, each checked
+# against its own checkout), runner_src, weed.
+#
+#   swblock run -env product_src_old=/src/v1.0.0 -env product_src_new=/src/v1.0.1 \
+#     -env runner_src=$PWD -env weed=/path/weed -env port_base=21000 \
+#     scenarios/v3block/t5-upgrade.yaml
+name: v3block-t5-upgrade
+timeout: 3h
+always_timeout: 5m
+
+env:
+  product_src_old: ""
+  product_src_new: ""
+  prebuilt_bin_old: ""
+  prebuilt_bin_new: ""
+  runner_src: ""
+  weed: ""
+  port_base: "21000"
+  run_tag: ""
+  # An exclusive scenario has the host alone: its claim is refused while any
+  # other run holds one, and refuses other runs while it runs (m0-own.sh claim).
+  # True by default here: the pass line has timing rules (C6 and TM judge
+  # against seconds), which another run's load on the host would bend.
+  exclusive: "true"
+  work_prefix: "/root/t5-run-"
+  # The volumes' size: the row's is 1 GiB (size_bytes 1073741824,
+  # durable_blocks 262144); the default is small, for the fake and one host.
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  # The blocks written on v1 (a known pattern: each write's round names its
+  # content) and on v2. The row's full fill (R8: every 4 MiB chunk written
+  # once, N = 64 blocks) comes later.
+  v1_lbas: "0 1 2 3 1024 2048 4095"
+  v2_lbas: "0 7 4095"
+  # S1's own volume (v4, used only in the S1 run): its cut must stage long
+  # enough for v1.0.0's counters trigger (StagedChunks rising while CutSeq
+  # is unchanged) to be sampled in flight. A cut of four dirty chunks staged
+  # in about 214 ms and was never sampled; S1 dirties one block in each of
+  # 320 chunks (4 MiB each: the volume 320 chunks, 1.25 GiB), so staging
+  # takes seconds; the kill pauses 5 ms after each sample (s1_sample_ms;
+  # 20 ms by default), so samples are that pause plus one HEAD read and one
+  # status read apart.
+  s1_size_bytes: "1342177280"
+  s1_durable_blocks: "327680"
+  s1_lbas: >-
+    0 1024 2048 3072 4096 5120 6144 7168 8192 9216 10240 11264 12288 13312
+    14336 15360 16384 17408 18432 19456 20480 21504 22528 23552 24576 25600
+    26624 27648 28672 29696 30720 31744 32768 33792 34816 35840 36864 37888
+    38912 39936 40960 41984 43008 44032 45056 46080 47104 48128 49152 50176
+    51200 52224 53248 54272 55296 56320 57344 58368 59392 60416 61440 62464
+    63488 64512 65536 66560 67584 68608 69632 70656 71680 72704 73728 74752
+    75776 76800 77824 78848 79872 80896 81920 82944 83968 84992 86016 87040
+    88064 89088 90112 91136 92160 93184 94208 95232 96256 97280 98304 99328
+    100352 101376 102400 103424 104448 105472 106496 107520 108544 109568
+    110592 111616 112640 113664 114688 115712 116736 117760 118784 119808
+    120832 121856 122880 123904 124928 125952 126976 128000 129024 130048
+    131072 132096 133120 134144 135168 136192 137216 138240 139264 140288
+    141312 142336 143360 144384 145408 146432 147456 148480 149504 150528
+    151552 152576 153600 154624 155648 156672 157696 158720 159744 160768
+    161792 162816 163840 164864 165888 166912 167936 168960 169984 171008
+    172032 173056 174080 175104 176128 177152 178176 179200 180224 181248
+    182272 183296 184320 185344 186368 187392 188416 189440 190464 191488
+    192512 193536 194560 195584 196608 197632 198656 199680 200704 201728
+    202752 203776 204800 205824 206848 207872 208896 209920 210944 211968
+    212992 214016 215040 216064 217088 218112 219136 220160 221184 222208
+    223232 224256 225280 226304 227328 228352 229376 230400 231424 232448
+    233472 234496 235520 236544 237568 238592 239616 240640 241664 242688
+    243712 244736 245760 246784 247808 248832 249856 250880 251904 252928
+    253952 254976 256000 257024 258048 259072 260096 261120 262144 263168
+    264192 265216 266240 267264 268288 269312 270336 271360 272384 273408
+    274432 275456 276480 277504 278528 279552 280576 281600 282624 283648
+    284672 285696 286720 287744 288768 289792 290816 291840 292864 293888
+    294912 295936 296960 297984 299008 300032 301056 302080 303104 304128
+    305152 306176 307200 308224 309248 310272 311296 312320 313344 314368
+    315392 316416 317440 318464 319488 320512 321536 322560 323584 324608
+    325632 326656
+  s1_sample_ms: "5"
+  # The product loop: OFF ("", the v1.0.0 standalone default) or an interval
+  # (for example 30s) for the run with it ON.
+  product_loop_interval: ""
+  # The holders' upgrade path: in_place (the default, r2.489 and the lead's
+  # lean (a): a SIGTERM stop, the binary renamed, the same holder restarted
+  # within its lease, serving from its WAL) or seal_return (page "2. Each volume host", Optional: seal,
+  # revoke and the ACK, the binary renamed, the move back to its own host,
+  # the holder started at the new epoch).
+  holder_path: "in_place"
+  # One crash cell per run (the row: one run per cell; page "If a step is
+  # interrupted"): "" (none), K1, K3, ... Each cell's steps run only in its
+  # run (when: cell).
+  cell: ""
+  # The row's pass line, exactly (the judge writes only these, --only):
+  # C1 and C2 read back exact (the row's "C0: every ACKed block reads back
+  # exact"), C0 every outcome resolved, DUR 0 acknowledged writes lost, C5
+  # every refusal changes nothing, C6 each holder healthy again after its
+  # restart before the next host (row step 2: "the volume serves again
+  # before the next host"), TM and VF the procedures' documented outcomes,
+  # BL the backlog the first new-build cleaning (C1) has to remove, AW M1's
+  # renewal of an old holder under the new master, NB every intended process
+  # (the master, each volume's holder) started on the new build.
+  # C3 exercises both isolation directions after restoring old snapshots;
+  # C7 requires a completed delete; MO requires writes during the outage.
+  checkers: "AW,BL,C0,C1,C2,C3,DUR,C5,C6,C7,MO,NB,TM,VF"
+  # A restarted holder serves again within the re-grant (65 s) and the
+  # start wait (30 s): docs/volume-lifecycle.md:352-356, :368-370.
+  healthy_wait: "95"
+  # The holders' maintenance interval (--chunk-maintenance-interval; the
+  # product's default is 1h, too long for a run): a pass every minute on
+  # both builds, so C1 sees the first new-build passes; the wait for one is
+  # three intervals.
+  chunk_maintenance_interval: "1m"
+  maintenance_wait: "180"
+  # A checker that cannot judge this run is named here ("NAME=why", entries
+  # separated by "|"): it still runs and is written, decides nothing, and the
+  # summary says the run is NOT verified by it. None now, with the new build
+  # at product main 77bc0fd2 or later:
+  # - VF: verify reads the canonical store directory <name>-<id8> (product
+  #   PR #709): core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's
+  #   name and id must match its store directory), cmd/sw-block/chunk_verify.go
+  #   :86 (with --master the name resolves to VolumeDir(name, id)).
+  # - BL: the holder status reports its maintenance passes (product PR #737,
+  #   after #705's cleaning of roots and segments):
+  #   core/frontend/durable/maintenance_status.go:11-31 (passesOk, lastPass
+  #   with removedRoots and removedSegments), core/frontend/durable/provider.go
+  #   :396-398 (Chunk.Maintenance in /status/durable's Volumes[],
+  #   core/host/volume/status_server.go:395, :822).
+  blocked_checkers: ""
+  chunk_path: "/t5"
+  lock_dirs_test_only: "true"
+  # Every process and every CLI call runs from bin/host; the swaps rename
+  # the new build's binaries over its files.
+  bin_dir: "{{ work }}/bin/host"
+  builds: "{{ work }}/bin/old {{ work }}/bin/new"
+  # The checkout of each build, in the same order: the holder's unit file is
+  # read from the build a relaunch would start (bin/host's blockvolume).
+  build_srcs: "{{ product_src_old }} {{ product_src_new }}"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+# The values these env entries may take; any other is refused at load.
+env_enums:
+  holder_path: ["in_place", "seal_return"]
+  cell: ["", "K1", "K2", "K3", "K4", "S1", "D1"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1 v2 v3 v4 v5 v6"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The run's settings a checker reads: whether the product loop is on
+      # (an unknown cut's placement tells a product move from a holder
+      # changed unasked by it).
+      - action: v3_run_header
+        node: host
+        product_loop_interval: "{{ product_loop_interval }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before any daemon starts (DAG F5): refused when a listener of the run
+      # plan cannot be bound, a port lies in the kernel's ephemeral range, a
+      # controller already carries this run's NQN prefix, or the run's
+      # network namespace exists.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      # The two builds, each from its own commit (T5 R1); bin/host starts as
+      # a copy of bin/old.
+      - action: exec
+        node: host
+        timeout: 40m
+        env.PAIR: "{{ runner_src }}/scenarios/v3block/build-pair.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.OLD: "{{ product_src_old }}"
+        env.NEW: "{{ product_src_new }}"
+        env.OLDPRE: "{{ prebuilt_bin_old }}"
+        env.NEWPRE: "{{ prebuilt_bin_new }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log" "$WORK/bin/host"
+          bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE"
+          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/old/$b" "$WORK/bin/host/$b"; done
+          cp "$WORK/bin/old/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/t5-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v1 v2 v3 v4 v5 v6"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      # The blockmaster from bin/host (the old build): loop OFF unless
+      # product_loop_interval is set.
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.LOOP: "{{ product_loop_interval }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            ${LOOP:+--lifecycle-product-loop-interval "$LOOP"}
+          # The stall watch (m0-own.sh spawn --stall): a stall at the first
+          # start fails the step, its facts and the master's stacks in WORK/log.
+          # A log directory that cannot be listed is not "no stall".
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+
+  # The row's setup, on the old build: v1 written; v2 with two snapshots;
+  # v3 a restore of v2's first. Every ACKed block is in the history.
+  # A backlog by construction for the first new-build cleaning (C1, BL):
+  # each cut after a write commits a new root and leaves the one before
+  # unreachable, and a snapshot taken and then deleted leaves its root;
+  # v1.0.0's cleaning removes pool names only
+  # (core/frontend/chunkstore/clean_b.go:23-33), so those roots and their
+  # segments stay. Each cut sits between two observations of its volume.
+  - name: setup
+    actions:
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p2}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p3}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a1}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: s1}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a2}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: s2}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a3}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: tmp}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a4}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_cut, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_snapshot_delete, node: host, volume: v2, name: tmp}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_restore, node: host, volume: v2, snapshot: s1, target_volume: v3}
+      - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_observe, node: host, volume: v3}
+      # page "Before you start": a snapshot of each volume, a recent restore point.
+      - {action: v3_op_snapshot, node: host, volume: v1, name: pre}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: pre}
+      - {action: v3_op_snapshot, node: host, volume: v3, name: pre}
+      # The backlog's size, on the old build (BL): each volume's objects by
+      # kind, from the store listing of its directory.
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v2}
+
+  # page "1. blockmaster", the blockmaster first (page "Order" 1).
+  - name: master-upgrade
+    actions:
+      # page "1. blockmaster" 1: stop it.
+      - {action: v3_op_stop_master, node: host}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: upgrade_outage}
+      - {action: v3_op_healthy, node: host, look: single}
+      # page "1. blockmaster" 2: replace the binary (renamed over bin/host/blockmaster).
+      - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/new"}
+      # K1 (page "If a step is interrupted": blockmaster killed while it
+      # starts): the new blockmaster started and SIGKILLed with its binary
+      # running, its start begun (a store file open or changed) and its
+      # listen port not yet held, so before it answers: stopped at the first
+      # observation of its binary, all observed. An attempt that touched
+      # nothing is a miss; with every attempt a miss the cell is NOT
+      # EXERCISED on this machine (coverage). The start below is then
+      # "start it again".
+      - {action: v3_op_kill_starting, node: host, process: blockmaster, when: {var: cell, equals: K1}}
+      # page "1. blockmaster" 3: start it with the same flags and stores: the same command
+      # line, its running executable the new build's (by its hash).
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
+      # page "1. blockmaster": volumes keep serving through a short restart.
+      # A long one (K1: the kills while it starts, then its start) lapses the
+      # holders' leases: they exit 75, the unit starts them again, and they
+      # wait for the re-grant after the master's barrier. So the healthy
+      # point waits, bounded by the re-grant and the start wait (healthy_wait,
+      # checks.json recovery: regrant + start_wait), and C6 judges the return.
+      # After a short restart it answers at its first look.
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+
+  # M1, the mixed state (page "1. blockmaster", last paragraph): the master is the new build, every
+  # holder still the old one. Real writes, a snapshot and a restore, before
+  # any holder is swapped.
+  - name: M1
+    actions:
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: m1}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: m1}
+      - {action: v3_op_restore, node: host, volume: v2, snapshot: m1, target_volume: v5}
+      - {action: v3_op_attach, node: host, volume: v5, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+      # An observed lease renewal of an old holder under the new master: the
+      # observation repeated until v1's lease expiry moves (page "1. blockmaster": each
+      # holder renews every 10 s or less).
+      # Required (AW): the expiry a number that moved LATER, with the holder
+      # line unchanged (the intended holder renewed, not another).
+      - {action: v3_op_await, node: host, volume: v1, field: "workspace.lease expiry_ns", within_seconds: "60", expect: later, hold: "workspace.holder"}
+
+  # S1: an old holder killed during staging, then the FIRST Start uses new bytes.
+  # v1.0.0 chunk_seam.go:451-485: Stats.StagedChunks rises while Stats.CutSeq
+  # stays unchanged. Only a trigger; coverage also needs equal HEAD Gen and
+  # Position (remote LSN) at the last pre-kill read and before the first Start.
+  # Its own volume v4 (holder blockvolume:3, on the old build here), created
+  # and attached only in this run, with s1_lbas written (one block in each of
+  # 320 chunks) so the cut stages for seconds; v1 and the other cells are
+  # unchanged.
+  - name: S1
+    actions:
+      - {action: v3_op_create, node: host, volume: v4, size_bytes: "{{ s1_size_bytes }}", when: {var: cell, equals: S1}}
+      - {action: v3_op_attach, node: host, volume: v4, durable_blocks: "{{ s1_durable_blocks }}", when: {var: cell, equals: S1}}
+      - {action: v3_op_write, node: host, volume: v4, lbas: "{{ s1_lbas }}", round: s1, when: {var: cell, equals: S1}}
+      - {action: v3_op_observe, node: host, volume: v4, when: {var: cell, equals: S1}}
+      - {action: v3_op_kill_cut, node: host, process: "blockvolume:3", trigger: counters, sample_ms: "{{ s1_sample_ms }}", when: {var: cell, equals: S1}}
+      - {action: v3_op_observe, node: host, volume: v4, when: {var: cell, equals: S1}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new", when: {var: cell, equals: S1}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:3", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: S1}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: S1}}
+      - {action: v3_op_observe, node: host, volume: v4, when: {var: cell, equals: S1}}
+      - {action: v3_op_read, node: host, volume: v4, lbas: written, when: {var: cell, equals: S1}}
+
+  # page "2. Each volume host", one at a time, by holder_path. A cut or a
+  # stop answering refused or unknown does not stop the run: a typed step's
+  # outcome is a history record, not the step's failure (only a runner
+  # error fails a step), so the new binary starts anyway (WAL replay keeps
+  # every ACKed write; K2 proves it).
+  - name: holders
+    actions:
+      # in_place (r2.496): a cut first (ops chunk cut), then the SIGTERM stop
+      # (its exit status the answer).
+      # An observation right before and right after each cut: an unknown cut is
+      # placed by HEAD's Position and Current between the two (C0/C6).
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: holder_path, equals: in_place}}
+      # seal_return (page "2. Each volume host", Optional): seal, revoke, the ACK, the move back to its own host.
+      - {action: v3_op_move_same, node: host, volume: v1, when: {var: holder_path, equals: seal_return}}
+      # page "2. Each volume host" 2: replace the blockvolume binary (once for the host).
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new"}
+      # page "2. Each volume host" 3.1: restart the same holder with the unchanged settings; its
+      # running executable must be the new build's.
+      # K3 (page "If a step is interrupted": the new blockvolume killed while
+      # it starts; its unit starts it again): the new holder started and
+      # stopped when its status answers FrontendPrimaryReady false (still
+      # starting) while its NVMe/TCP port is not held, observed again
+      # unchanged, then SIGKILLed, so before it serves; the restart below
+      # starts it again. With the default holder_path, in_place.
+      - {action: v3_op_kill_starting, node: host, process: "blockvolume:0", when: {var: cell, equals: K3}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: seal_return}}
+      # The volume serves again before the next host (row step 2): a healthy
+      # point after each restart (C6).
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      # page "2. Each volume host" 3.2: check that it serves (the healthy point above), then observe.
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # C1, the first new-build pass on v1's backlog (BL: its count is 1 and it
+      # removes roots and segments): the holder's maintenance loop observed,
+      # and a wait for its first completed pass.
+      - {action: v3_op_maintenance, node: host, volume: v1}
+      - {action: v3_op_await, node: host, volume: v1, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      # K4 (page "If a step is interrupted": a whole host lost power
+      # mid-procedure; start its units again, then resume at the step it had
+      # not finished): mid-way through the host, after v1's holder serves on
+      # the new build and before the others are done, every holder process of
+      # the host SIGKILLed, then all started again as the host's boot starts
+      # its units (as the new build: the binary is already renamed in, page
+      # "2. Each volume host" step 2), one healthy point for the host, and the
+      # procedure resumes. Not a healthy step after each restart: the healthy
+      # step is host-wide, so the holders not yet started would hold it to its
+      # bound and C6 would time each restart to the last one. The row's "the
+      # volume serves again before the next host" belongs to the planned
+      # upgrade steps, not to this whole-host kill.
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: K4}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:1", when: {var: cell, equals: K4}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:2", when: {var: cell, equals: K4}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:4", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:1", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:2", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:4", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K4}}
+
+  # R1 (r2.489): after the host's swap, a second holder there restarts
+  # unplanned (killed, then started again with its command line) and comes
+  # up as the new build, by its hash; it reads back exact.
+  - name: R1
+    actions:
+      - {action: v3_op_kill, node: host, process: "blockvolume:1"}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:1", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_read, node: host, volume: v2, lbas: written}
+      # C1, the first new-build pass on v2's backlog (BL).
+      - {action: v3_op_maintenance, node: host, volume: v2}
+      - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+
+  # page "2. Each volume host" 3: the host's other holders, one at a time, the same way.
+  - name: holders-rest
+    actions:
+      - {action: v3_op_observe, node: host, volume: v3, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_cut, node: host, volume: v3, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_observe, node: host, volume: v3, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:2", when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:2", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_move_same, node: host, volume: v3, when: {var: holder_path, equals: seal_return}}
+      - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: seal_return}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v3}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_observe, node: host, volume: v5, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_cut, node: host, volume: v5, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_observe, node: host, volume: v5, when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:4", when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:4", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
+      - {action: v3_op_move_same, node: host, volume: v5, when: {var: holder_path, equals: seal_return}}
+      - {action: v3_op_attach, node: host, volume: v5, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: seal_return}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v5}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+
+  # K2: the upgraded holder is killed only after Chunk.CurrentCut.phase is
+  # observed. The same two HEAD reads prove publication did not win the race.
+  - name: K2
+    actions:
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: k2, when: {var: cell, equals: K2}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: K2}}
+      - {action: v3_op_kill_cut, node: host, process: "blockvolume:0", trigger: current, when: {var: cell, equals: K2}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: K2}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K2}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K2}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: K2}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: K2}}
+
+  # page "3. The sw-block CLI", last: renamed over bin/host/sw-block; the
+  # record names the new build's directory and product.sha.
+  - name: cli
+    actions:
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new"}
+      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new"}
+
+  # C1, the first cleaning after the upgrade (page "After the upgrade").
+  - name: C1
+    actions:
+      # Right after the upgrade: verify WITHOUT --orphans.
+      - {action: v3_op_verify, node: host, volume: v1}
+      - {action: v3_op_verify, node: host, volume: v2}
+      - {action: v3_op_verify, node: host, volume: v3}
+      # C1's wait (page "After the upgrade": v1.0.1's cleaning removes the
+      # old cuts' roots and segments; run the --orphans check once a pass has
+      # completed without an error and removed nothing). For each volume with
+      # the old build's backlog: the holder's maintenance loop observed from
+      # its status (v3_op_maintenance: Volumes[].Chunk.Maintenance of
+      # /status/durable, product PR #737), a wait for a completed pass
+      # (passesOk moves), a wait for the next one (on this small store the
+      # first removes the backlog, the next removes nothing), then the store
+      # listing: BL judges that the backlog shrank. No log read.
+      - {action: v3_op_maintenance, node: host, volume: v1}
+      - {action: v3_op_await, node: host, volume: v1, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_await, node: host, volume: v1, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_maintenance, node: host, volume: v2}
+      - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v2}
+      # Then verify WITH --orphans (page "After the upgrade"); verify checks every
+      # named snapshot itself (the product refuses --all-snapshots since #779).
+      - {action: v3_op_verify_orphans, node: host, volume: v1}
+      - {action: v3_op_verify_orphans, node: host, volume: v2}
+      - {action: v3_op_verify_orphans, node: host, volume: v3}
+      # page "After the upgrade": a snapshot taken before the upgrade restores, read back exact.
+
+  # New-build commands against a snapshot taken on the old build. C3 checks
+  # every restore in the run: source writes are read on each target, and
+  # distinct target writes are read on the unchanged source at the same LBAs.
+  - name: gate-procedures
+    actions:
+      - {action: v3_op_restore, node: host, volume: v2, snapshot: s1, target_volume: v6}
+      - {action: v3_op_attach, node: host, volume: v6, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: isolation_source}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v3, lbas: "{{ v2_lbas }}", round: isolation_v3}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v5, lbas: "{{ v2_lbas }}", round: isolation_v5}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v6, lbas: "{{ v2_lbas }}", round: isolation_v6}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
+      # The documented stop -> volume-delete -> observe sequence. C7 refuses
+      # coverage unless delete answers ok and the following observation is gone.
+      - {action: v3_op_stop, node: host, volume: v6}
+      - {action: v3_op_delete, node: host, volume: v6}
+      - {action: v3_op_observe, node: host, volume: v6}
+      - {action: v3_op_create, node: host, volume: v6, expect: refused}
+      - {action: v3_op_observe, node: host, volume: v6}
+      # A new-build master outage with a real guest write inside the recorded
+      # kill/restart window. MO checks the observed duration, not a sleep.
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_kill, node: host, process: blockmaster}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: master_outage}
+      - {action: v3_op_healthy, node: host, look: single}
+      - {action: v3_op_restart, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+
+  # The row's procedures 1, 2 and 5, on the new build.
+  - name: procedures
+    actions:
+      # A documented refusal on the new build (C5: a refusal changes
+      # nothing): the release of a live restore target (v3, v2's) is refused
+      # target_live and writes nothing (outcomes.json release row:
+      # core/frontend/chunkstore/layout/delete.go:250-257), observed right
+      # before and after.
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_release, node: host, volume: v2, target_volume: v3, expect: refused}
+      - {action: v3_op_observe, node: host, volume: v2}
+      # 1. A planned handoff to the other host.
+      - {action: v3_op_move, node: host, volume: v1}
+      - {action: v3_op_attach, node: host, volume: v1, host: "1", durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # 2. A layout move to the other host (v2's).
+      - {action: v3_op_move, node: host, volume: v2}
+      - {action: v3_op_attach, node: host, volume: v2, host: "1", durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_read, node: host, volume: v2, lbas: written}
+      # 5. A restore to a new volume, read back exact: C1's v6 above (v2's
+      # first snapshot, taken before the upgrade) and M1's v5.
+
+  # D1 (page "Downgrade": not supported and not a tested procedure; the
+  # hazard is a volume above 256 GiB, which v1.0.0 cannot cut in time): a
+  # MISTAKEN downgrade of a small volume loses nothing. v5's holder (on the
+  # new build since holders-rest) is stopped, the old blockvolume renamed
+  # back where the processes run it from, and the same holder started again
+  # on it, checked against bin/old; it must serve and read back exact (C1,
+  # DUR). A documented refusal is not claimed: the page states no refusal.
+  - name: D1
+    actions:
+      - {action: v3_op_observe, node: host, volume: v5, when: {var: cell, equals: D1}}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:4", when: {var: cell, equals: D1}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old", when: {var: cell, equals: D1}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:4", check_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: D1}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: D1}}
+      - {action: v3_op_observe, node: host, volume: v5, when: {var: cell, equals: D1}}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}", when: {var: cell, equals: D1}}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      # exec runs the command under sh (POSIX, dash on Debian/Ubuntu): no bash syntax.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        env.BLOCKED: "{{ blocked_checkers }}"
+        cmd: |
+          set -f; set --; IFS='|'; for b in $BLOCKED; do if [ -n "$b" ]; then set -- "$@" --blocked "$b"; fi; done; unset IFS; set +f
+          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only "$@"

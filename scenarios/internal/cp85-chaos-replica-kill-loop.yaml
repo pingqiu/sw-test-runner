@@ -115,7 +115,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: primary
         replica: replica
@@ -168,7 +169,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: primary
         replica: replica
@@ -221,7 +223,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: primary
         replica: replica
@@ -274,7 +277,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: primary
         replica: replica

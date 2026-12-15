@@ -92,7 +92,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   - name: record-state-before
     actions:
@@ -148,7 +149,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: discover_primary
         name: "{{ volume_name }}"
@@ -190,7 +192,8 @@ phases:
 
       - action: wait_block_servers
         count: "2"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
 
   - name: verify-state-after
     actions:
@@ -198,7 +201,8 @@ phases:
       # Use longer timeout — primary fast-restart may need full re-assignment cycle.
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 180s
+        within: 180s
+        timeout: 270s
 
       - action: discover_primary
         name: "{{ volume_name }}"
