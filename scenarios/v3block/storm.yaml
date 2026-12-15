@@ -470,7 +470,7 @@ phases:
           left=""; unread=""
           P=${PROC_ROOT:-/proc}
           me=$(id -u)
-          if [ ! -d "$P" ] || [ ! -r "$P" ]; then
+          if [ ! -d "$P" ] || [ ! -r "$P" ] || [ ! -x "$P" ]; then
             echo "the process table could not be read: residue unknown" >&2; rc=1
           else
           for d in "$P"/[0-9]*; do
@@ -480,14 +480,14 @@ phases:
               # whose real uid was read and is another user's is not the run's.
               u=$(awk '/^Uid:/ {print $2; exit}' "$d/status" 2>/dev/null)
               [ -n "$u" ] && [ "$u" != "$me" ] && continue
+              cwd=$(readlink "$d/cwd" 2>/dev/null) || cwd=""
+              case "$cwd" in "$WORK"|"$WORK"/*|"$WORK (deleted)"|"$WORK"/*" (deleted)") owned=1 ;; *) owned=0 ;; esac
               c=""
               if c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null); then
-                [ -n "$c" ] || continue                        # read, and empty: a kernel thread or a zombie
+                [ -n "$c" ] || [ "$owned" -eq 1 ] || continue  # empty argv without ownership: a kernel thread or zombie
               elif [ ! -e "$d" ]; then
                 continue                                       # gone while it was read
               fi
-              cwd=$(readlink "$d/cwd" 2>/dev/null) || cwd=""
-              case "$cwd" in "$WORK"|"$WORK"/*|"$WORK (deleted)"|"$WORK"/*" (deleted)") owned=1 ;; *) owned=0 ;; esac
               case "$c" in *"$WORK"/*) owned=1 ;; esac
               [ "$owned" -eq 1 ] && unread="$unread ${d#"$P"/}"
               continue
