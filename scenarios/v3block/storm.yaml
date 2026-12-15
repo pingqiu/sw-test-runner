@@ -465,12 +465,14 @@ phases:
           stop "$M1_PID" "$M1_START" storm-master || rc=1
           stop "$M0_PID" "$M0_START" first-master || rc=1
           # Residue: no process of the run's binaries, no mount under the work
-          # directory. A process whose executable cannot be read (not gone,
-          # not a kernel thread or zombie, not another user's) leaves the
-          # residue unknown.
+          # directory. An unreadable executable leaves residue unknown only
+          # when the process's cwd or argv identifies it as part of this run.
           left=""; unread=""
           P=${PROC_ROOT:-/proc}
           me=$(id -u)
+          if [ ! -d "$P" ] || [ ! -r "$P" ]; then
+            echo "the process table could not be read: residue unknown" >&2; rc=1
+          else
           for d in "$P"/[0-9]*; do
             exe=$(readlink "$d/exe" 2>/dev/null) || {
               [ -e "$d" ] || continue                          # gone since the listing
@@ -478,15 +480,21 @@ phases:
               # whose real uid was read and is another user's is not the run's.
               u=$(awk '/^Uid:/ {print $2; exit}' "$d/status" 2>/dev/null)
               [ -n "$u" ] && [ "$u" != "$me" ] && continue
+              c=""
               if c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null); then
                 [ -n "$c" ] || continue                        # read, and empty: a kernel thread or a zombie
               elif [ ! -e "$d" ]; then
                 continue                                       # gone while it was read
               fi
-              unread="$unread ${d#"$P"/}"; continue           # neither its executable nor its command line read
+              cwd=$(readlink "$d/cwd" 2>/dev/null) || cwd=""
+              case "$cwd" in "$WORK"|"$WORK"/*|"$WORK (deleted)"|"$WORK"/*" (deleted)") owned=1 ;; *) owned=0 ;; esac
+              case "$c" in *"$WORK"/*) owned=1 ;; esac
+              [ "$owned" -eq 1 ] && unread="$unread ${d#"$P"/}"
+              continue
             }
             case "$exe" in "$WORK"/*) left="$left ${d#"$P"/}:$exe" ;; esac
           done
+          fi
           [ -z "$left" ] || { echo "processes of the run remain:$left" >&2; rc=1; }
           [ -z "$unread" ] || { echo "processes whose executable could not be read (residue unknown):$unread" >&2; rc=1; }
           test -r "$MI" && mounts=$(awk -v w="$WORK/" 'index($5, w) == 1 {print $5}' "$MI") || { echo "the mount table could not be read: mount residue unknown" >&2; rc=1; mounts=""; }

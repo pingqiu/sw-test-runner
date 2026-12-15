@@ -296,10 +296,9 @@ func TestStormScriptHelperOwnsItsProcessGroup(t *testing.T) {
 	}
 }
 
-// The residue sweep against a /proc with an entry whose executable and
-// command line both cannot be read: never clean. One whose command line is
-// read and empty (a kernel thread, a zombie) is exempt; a run's executable is
-// residue.
+// The residue sweep considers only processes of this run. An unreadable
+// executable of an owned process is unknown, while an unrelated process of
+// the same uid must not make an otherwise clean teardown fail.
 func TestStormTeardownSweepNeverReadsAnUnreadProcessAsClean(t *testing.T) {
 	linuxShell(t)
 	td := stormExec(t, stormScenario(t), "teardown", "first-master")
@@ -310,10 +309,13 @@ func TestStormTeardownSweepNeverReadsAnUnreadProcessAsClean(t *testing.T) {
 		os.Symlink("/usr/bin/true", filepath.Join(d, "exe"))
 		os.WriteFile(filepath.Join(d, "cmdline"), []byte("true\x00"), 0o644)
 	})
-	mk("1002", func(d string) { os.MkdirAll(filepath.Join(d, "cmdline"), 0o755) })       // no exe link; a cmdline that cannot be read
+	mk("1002", func(d string) { // no exe or cmdline; cwd proves it belongs to the run
+		os.MkdirAll(filepath.Join(d, "cmdline"), 0o755)
+		os.Symlink(work, filepath.Join(d, "cwd"))
+	})
 	mk("1003", func(d string) { os.WriteFile(filepath.Join(d, "cmdline"), nil, 0o644) }) // no exe link; read and empty
-	// Unreadable like a non-root sweep sees others' processes: another user's
-	// is not the run's; this user's stays unknown.
+	// Non-dumpable processes of the same uid are common in a logged-in systemd
+	// user session. Neither these nor another user's process belongs to the run.
 	status := func(uid int) []byte {
 		return []byte(fmt.Sprintf("Name:\tx\nUid:\t%d\t%d\t%d\t%d\n", uid, uid, uid, uid))
 	}
@@ -325,13 +327,16 @@ func TestStormTeardownSweepNeverReadsAnUnreadProcessAsClean(t *testing.T) {
 		os.MkdirAll(filepath.Join(d, "cmdline"), 0o755)
 		os.WriteFile(filepath.Join(d, "status"), status(os.Getuid()), 0o644)
 	})
+	mk("1007", func(d string) { // readable argv under WORK also proves ownership
+		os.WriteFile(filepath.Join(d, "cmdline"), []byte(filepath.Join(work, "bin", "weed")+"\x00"), 0o644)
+	})
 	env := map[string]string{"WORK": work, "M1_PID": "", "M1_START": "", "M0_PID": "", "M0_START": "", "MOUNTINFO": filepath.Join(work, "mountinfo"), "PROC_ROOT": proc}
 	code, out := runScript(t, td, env)
-	if code == 0 || !strings.Contains(out, "residue unknown): 1002 1006") || strings.Contains(out, "1003") || strings.Contains(out, "1001") || strings.Contains(out, "1005") {
+	if code == 0 || !strings.Contains(out, "residue unknown): 1002 1007") || strings.Contains(out, "1006") || strings.Contains(out, "1003") || strings.Contains(out, "1001") || strings.Contains(out, "1005") {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	os.RemoveAll(filepath.Join(proc, "1002"))
-	os.RemoveAll(filepath.Join(proc, "1006"))
+	os.RemoveAll(filepath.Join(proc, "1007"))
 	mk("1004", func(d string) { os.Symlink(filepath.Join(work, "bin", "blockvolume"), filepath.Join(d, "exe")) })
 	if code, out := runScript(t, td, env); code == 0 || !strings.Contains(out, "processes of the run remain: 1004:") {
 		t.Fatalf("a run's executable: exit %d: %s", code, out)
@@ -339,5 +344,9 @@ func TestStormTeardownSweepNeverReadsAnUnreadProcessAsClean(t *testing.T) {
 	os.RemoveAll(filepath.Join(proc, "1004"))
 	if code, out := runScript(t, td, env); code != 0 {
 		t.Fatalf("an exempt and a foreign process only: exit %d: %s", code, out)
+	}
+	env["PROC_ROOT"] = filepath.Join(work, "missing-proc")
+	if code, out := runScript(t, td, env); code == 0 || !strings.Contains(out, "process table could not be read: residue unknown") {
+		t.Fatalf("an unreadable process table was called clean: exit %d: %s", code, out)
 	}
 }

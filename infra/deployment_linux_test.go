@@ -357,7 +357,9 @@ func TestDeploymentReadbackVerifiesActualProtectedFilesThroughPinnedSSH(t *testi
 
 // Barrier after genuine find output models an independent privileged installation.
 func TestDeploymentReadbackRefusesEntryAddedAfterEnumeration(t *testing.T) {
-	scratch, mkErr := os.MkdirTemp("/opt", "codex01-readback-barrier-")
+	// The wrapper and its handshake are test-owned scratch data, separate from
+	// the protected installation. The SSH child needs to traverse and write it.
+	scratch, mkErr := os.MkdirTemp("/tmp", "codex01-readback-barrier-")
 	if mkErr != nil {
 		t.Fatal(mkErr)
 	}
