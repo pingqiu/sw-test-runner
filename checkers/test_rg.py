@@ -1755,3 +1755,76 @@ class RGIdleVolumeReview(unittest.TestCase):
         v = rg(self.case.history(lambda t: 50, extra=lambda x: x.op(16 * H + 999, 'v02')))
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertEqual(self.case.objects_v02(v)['idle']['judged'], 'net zero growth')
+
+
+class RGIdleTerminalDelete(unittest.TestCase):
+    """RG-IDLE and the delete that ends a volume: an ok delete of V ends V's
+    objects series at the delete's invoke. RG-IDLE judges only V's samples
+    strictly before that invoke (its late window, warm-up, minimum points and
+    span all measured on that truncated series), and that delete is not an
+    operation in V's late window. A delete answered refused or unknown, a
+    delete with any sample of V after its complete, or a second delete of V,
+    is an operation as before. Too few samples before the invoke: not idle
+    (the other rules, UNKNOWN), never a pass."""
+
+    case = RGIdleVolume()
+
+    def history(self, v02_objects, at_h=20.0, outcome='ok', keep_after=False, extra=None):
+        # The delete's invoke 500 ns before the sample at at_h, its complete
+        # 1000 ns after it: that sample lies inside the delete's span. v02's
+        # samples after the complete are dropped (its store is gone), unless
+        # keep_after.
+        inv, comp = int(at_h * H) + 500, int(at_h * H) + 2000
+
+        def more(x):
+            x._add({'kind': 'invoke', 'client': 'gen', 'op': 'Volume.Delete', 'verb': 'delete', 'volume': 'v02', 'mono_ns': inv, 'result': {}})
+            x._add({'kind': 'complete', 'client': 'gen', 'op': 'Volume.Delete', 'verb': 'delete', 'volume': 'v02', 'of': x.recs[-1]['seq'],
+                    'outcome': outcome, 'mono_ns': comp, 'result': {}})
+            return extra(x) if extra else x
+        h = RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1, 'v02': lambda t: 1 if t < 6 else 0},
+                         per_owner={'v02': {'objects': v02_objects}}, **self.case.base)
+        if not keep_after:
+            h.recs = [r for r in h.recs if not (r.get('verb') == 'resource_sample' and r.get('volume') == 'v02' and r['mono_ns'] > comp)]
+        merge_in(h, more(RGHist()).recs)
+        return h.end()
+
+    def test_green_a_sample_inside_an_ok_terminal_delete_leaves_the_volume_idle(self):
+        v = rg(self.history(lambda t: 50))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        idle = self.case.objects_v02(v)['idle']
+        self.assertEqual(idle['judged'], 'net zero growth')
+        self.assertLess(idle['late_window_h'][1], 20.0)
+
+    def test_red_growth_before_an_ok_terminal_delete_fails(self):
+        v = rg(self.history(lambda t: 50 if t < 6 else 50 + int(t - 6)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('IDLE GROWTH: objects v02')], v['findings'])
+
+    def test_red_a_refused_delete_is_an_operation(self):
+        v = rg(self.history(lambda t: 50, outcome='refused'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
+
+    def test_red_an_unknown_delete_is_an_operation(self):
+        v = rg(self.history(lambda t: 50, outcome='unknown'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_an_ok_delete_with_samples_after_it_is_an_operation(self):
+        v = rg(self.history(lambda t: 50, keep_after=True))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
+
+    def test_red_a_second_delete_of_the_volume_is_an_operation(self):
+        # A refused delete at 19 h before the ok one: the ok delete is the
+        # second delete of v02, and the first is an operation either way.
+        def extra(x):
+            return x.op(19 * H, 'v02', verb='delete')
+        v = rg(self.history(lambda t: 50, extra=extra))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_too_few_samples_before_the_invoke_is_not_idle(self):
+        # Load until 6 h, the delete at 7 h: an hour of samples after the
+        # last operation, under RG's 2 h span.
+        v = rg(self.history(lambda t: 50, at_h=7.0))
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
