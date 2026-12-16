@@ -326,6 +326,15 @@ type Model interface {
 	Sweep() []Op
 }
 
+// Clocked is an optional part of a Model: the run's clock, given when the
+// run has a planned duration (Config.PlanSeconds): elapsed is the time since
+// the run's start (the planned duration's own clock), plan the duration. A
+// model may shape what it proposes by them (a product's checkers may judge
+// the run's last hours by the load they carried).
+type Clocked interface {
+	Clock(elapsed func() time.Duration, plan time.Duration)
+}
+
 // FaultCeller is an optional part of a Model: fault cells of its own, each
 // with its count; in a run with holder kills each is possible in
 // principle, and one counted zero is never reached (cells_never_reached).

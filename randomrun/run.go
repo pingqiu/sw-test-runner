@@ -488,6 +488,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		}
 		start, plan := now(), time.Duration(g.cfg.PlanSeconds)*time.Second
 		g.planOver = func() bool { return now().Sub(start) >= plan }
+		if c, ok := g.m.(Clocked); ok {
+			c.Clock(func() time.Duration { return now().Sub(start) }, plan)
+		}
 	}
 	// latch ends the run on the model's own reason once it knows one
 	// (modelStop), recording it once (gen_stop) after operation after.
