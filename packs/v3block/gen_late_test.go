@@ -89,9 +89,17 @@ func rgDryRun(t *testing.T, seed uint64, speed float64) string {
 			g.m.Observed(leaseRec(o.Volume, "expired"))
 			continue
 		}
-		inv := emit(map[string]any{"kind": "invoke", "client": "gen", "op": "Gen." + o.Action, "verb": o.Action, "volume": o.Volume, "mono_ns": ns(), "args": map[string]any{}})
+		// As the typed actions record them: the verb without its action
+		// prefix, the operation's params as its args (a restore names its
+		// source snapshot and its target).
+		verb := strings.TrimPrefix(o.Action, "v3_op_")
+		args := map[string]any{}
+		for k, v := range o.Params {
+			args[k] = v
+		}
+		inv := emit(map[string]any{"kind": "invoke", "client": "gen", "op": "Gen." + o.Action, "verb": verb, "volume": o.Volume, "mono_ns": ns(), "args": args})
 		spent += cost[o.Action] / speed
-		emit(map[string]any{"kind": "complete", "client": "gen", "op": "Gen." + o.Action, "verb": o.Action, "volume": o.Volume, "of": inv, "outcome": out, "mono_ns": ns(), "result": map[string]any{}})
+		emit(map[string]any{"kind": "complete", "client": "gen", "op": "Gen." + o.Action, "verb": verb, "volume": o.Volume, "of": inv, "outcome": out, "mono_ns": ns(), "result": map[string]any{}})
 		g.Learn(o, out)
 		if out == tr.OutcomeOK {
 			switch o.Action {
@@ -106,7 +114,7 @@ func rgDryRun(t *testing.T, seed uint64, speed float64) string {
 	}
 	emit(map[string]any{"kind": "end", "mono_ns": ns() + 1, "result": map[string]any{"open_invocations": 0}})
 	for _, n := range g.m.Notes() {
-		if strings.HasPrefix(n, "RG late window") {
+		if strings.HasPrefix(n, "RG ") {
 			t.Logf("seed %d x%g: %s", seed, speed, n)
 		}
 	}
@@ -118,6 +126,7 @@ func rgDryRun(t *testing.T, seed uint64, speed float64) string {
 // series too short to judge.
 type rgObjects struct {
 	comparable, idle, short int
+	excluded                int // RG's excluded: late delete (a delete in a judged series' late window)
 	notJudged               []string
 }
 
@@ -129,7 +138,12 @@ func judgeRGObjects(t *testing.T, history string) rgObjects {
 			t.Skip("no python: the checker cannot judge the dry run")
 		}
 	}
+	// A fresh result: one an earlier run left is removed first, so a
+	// checker that writes none fails here instead of reading it.
 	out := filepath.Join(filepath.Dir(history), "checks.json")
+	if err := os.Remove(out); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	end, err := checkerEnd(t)
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +165,7 @@ func judgeRGObjects(t *testing.T, history string) rgObjects {
 		Coverage struct {
 			Objects struct {
 				NotJudged int                       `json:"not_judged"`
+				Excluded  *int                      `json:"excluded_late_delete"`
 				Load      map[string]map[string]any `json:"load"`
 			} `json:"objects"`
 		} `json:"coverage"`
@@ -161,6 +176,10 @@ func judgeRGObjects(t *testing.T, history string) rgObjects {
 	rg := all["RG"]
 	var r rgObjects
 	r.short = rg.Coverage.Objects.NotJudged
+	if rg.Coverage.Objects.Excluded == nil {
+		t.Fatalf("RG reports no excluded_late_delete count")
+	}
+	r.excluded = *rg.Coverage.Objects.Excluded
 	for owner, det := range rg.Coverage.Objects.Load {
 		switch {
 		case det["comparable"] == true:
@@ -172,7 +191,7 @@ func judgeRGObjects(t *testing.T, history string) rgObjects {
 		}
 	}
 	for _, f := range rg.Findings {
-		if strings.HasPrefix(f, "objects ") && strings.Contains(f, "its bound not judged") {
+		if (strings.HasPrefix(f, "objects ") && strings.Contains(f, "its bound not judged")) || strings.HasPrefix(f, "excluded: late delete") {
 			t.Logf("%s", f)
 		}
 		if strings.HasPrefix(f, "IDLE GROWTH") || strings.HasPrefix(f, "UNBOUNDED") {
@@ -192,11 +211,11 @@ func TestSoak24hEveryObjectsSeriesIsJudged(t *testing.T) {
 	for _, speed := range []float64{1, 34.0 / 24} {
 		for _, seed := range []uint64{1, 2, 20261216} {
 			r := judgeRGObjects(t, rgDryRun(t, seed, speed))
-			t.Logf("seed %d x%.2f: objects series judged comparable %d, idle %d; too short %d; not judged %d %v",
-				seed, speed, r.comparable, r.idle, r.short, len(r.notJudged), r.notJudged)
-			if len(r.notJudged) != 0 || r.comparable == 0 {
-				t.Errorf("seed %d x%.2f: %d objects series not judged (late window neither comparable nor idle): %v; comparable %d",
-					seed, speed, len(r.notJudged), r.notJudged, r.comparable)
+			t.Logf("seed %d x%.2f: objects series judged comparable %d, idle %d; too short %d; excluded (late delete) %d; not judged %d %v",
+				seed, speed, r.comparable, r.idle, r.short, r.excluded, len(r.notJudged), r.notJudged)
+			if len(r.notJudged) != 0 || r.comparable == 0 || r.excluded != 0 {
+				t.Errorf("seed %d x%.2f: %d objects series not judged (late window neither comparable nor idle): %v; comparable %d; excluded (late delete) %d",
+					seed, speed, len(r.notJudged), r.notJudged, r.comparable, r.excluded)
 			}
 		}
 	}
