@@ -975,9 +975,15 @@ def release_shaped(before, after, released):
     source only by the dependents `released` names (release_on_delete):
     released is [(target, layout_id)] of the ok deletes of its restore
     targets between them. The same snapshot names, every field but
-    Dependents equal, and the dependents removed exactly those whose Target
-    and TargetID (as hex) a release names, each once; nothing added."""
+    Dependents equal, each side's Dependents null or a list of whole
+    dependents (_dependent; anything else: no credit), and the later list
+    the earlier one with exactly the dependents whose Target and TargetID
+    (as hex) a release names removed, each once, the survivors in their
+    order; nothing added."""
     if not released:
+        return False
+    want = [(t, lid.lower()) for t, lid in released if isinstance(t, str) and isinstance(lid, str)]
+    if len(want) != len(released):
         return False
     db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
     if not isinstance(db, dict) or not isinstance(da, dict):
@@ -985,25 +991,26 @@ def release_shaped(before, after, released):
     sb, sa = db.get('snapshots') or {}, da.get('snapshots') or {}
     if not isinstance(sb, dict) or not isinstance(sa, dict) or set(sb) != set(sa):
         return False
-    removed = []
     for name in sb:
         b, a = sb[name], sa[name]
         if not isinstance(b, dict) or not isinstance(a, dict):
             return False
         if {k: v for k, v in b.items() if k != 'Dependents'} != {k: v for k, v in a.items() if k != 'Dependents'}:
             return False
-        left = list(a.get('Dependents') or [])
-        for d in b.get('Dependents') or []:
-            if d in left:
-                left.remove(d)
-            elif isinstance(d, dict) and isinstance(d.get('Target'), str) and _bytes(d.get('TargetID'), 16):
-                removed.append((d['Target'], bytes(d['TargetID']).hex()))
-            else:
-                return False
-        if left:
+        bd, ad = b.get('Dependents'), a.get('Dependents')
+        bd, ad = ([] if bd is None else bd), ([] if ad is None else ad)
+        if not (isinstance(bd, list) and isinstance(ad, list) and all(_dependent(d, True) for d in bd + ad)):
             return False
-    want = [(t, lid.lower()) for t, lid in released if isinstance(lid, str)]
-    return len(want) == len(released) and sorted(removed) == sorted(want)
+        kept = []
+        for d in bd:
+            key = (d['Target'], bytes(d['TargetID']).hex())
+            if key in want:
+                want.remove(key)
+            else:
+                kept.append(d)
+        if kept != ad:
+            return False
+    return not want
 
 
 def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_causes, released=False):

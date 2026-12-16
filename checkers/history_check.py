@@ -2302,6 +2302,7 @@ def c5(recs):
     fit = history_wall_fit(recs)
     levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
+    rel_ok = released_ok(recs, rel)   # the ok ones, with the request's layout_id (rule 1 takes them as the baseline does)
     # An observation that contradicts itself (a lease printed expired while
     # still valid) is a product result, whatever the refusals show.
     of = [x for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' for x in PRODUCT.observation_findings(r)]
@@ -2398,7 +2399,9 @@ def c5(recs):
         # the judged state: the refusal changed nothing, the limit printed.
         if effect is None and diff and hasattr(PRODUCT, 'background_attribution') and not any(
                 r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs):
-            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff)
+            freed = [(t, lid) for i, c, s, t, lid in rel_ok if s == vol and before['seq'] < i and c < after['seq']]
+            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff, freed) if freed else \
+                PRODUCT.background_attribution(before, after, b[0], a[0], diff)
             if bg is not None:
                 notes.append('%s (%s) %s: changed nothing: maintenance between observations: %s; %s' % (name, lim, comp['outcome'], bg, PRODUCT.maintenance_limit()))
                 maintained += 1
