@@ -8466,6 +8466,53 @@ class C5ReleaseOnTargetDelete(unittest.TestCase):
     def test_a_rise_the_count_and_the_release_do_not_cover_is_still_a_change(self):
         self.assertTrue(self.flagged(self.c5(self.DELETE, gen=25)))   # 2 counted + 1 released, risen 5
 
+    def refusal_pair(self, *between, gen=23):
+        """The same release inside a refused write's own observation pair (rule 1, not the baseline)."""
+        before = self.obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5), [dep()])
+        after = self.obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6), [])
+        steps = (self.RESTORE, ('obs', 'v1', 20, POOL, before), ('write', 'v1', NEG, 'refused')) + tuple(between) \
+            + (('obs', 'v1', gen, FILES, after),)
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def test_red_the_release_inside_a_refusal_pair_is_no_violation(self):
+        v = self.refusal_pair(self.DELETE)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn('VIOLATION', ' '.join(map(str, v['findings'])), v)
+        self.assertIn('changed nothing: maintenance between observations', ' '.join(v.get('notes', []) + list(map(str, v['findings']))), v)
+
+    def test_a_refusal_pair_the_count_and_the_release_do_not_cover_still_fails(self):
+        v = self.refusal_pair(self.DELETE, gen=25)   # 2 counted + 1 released, risen 5
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('VIOLATION', ' '.join(map(str, v['findings'])), v)
+        for outcome in ('refused', 'unknown'):   # no ok release: no credit
+            args = dict({'layout_id': T_LAYOUT}, **(NEG if outcome == 'refused' else {}))
+            v = self.refusal_pair(('delete', 'v2', args, outcome))
+            self.assertNotEqual(v['verdict'], 'PASS', (outcome, v))
+        v = self.refusal_pair()   # no delete at all
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    def test_red_a_malformed_dependents_field_is_no_credit_and_no_exception(self):
+        post = holder_rec(passes=2, clean=6)
+        for bad in (123, 'v2', [123], [None], {'Target': 'v2'}):
+            after = self.obs(post, post, [])
+            after['head_diag']['snapshots']['v1-s1']['Dependents'] = bad
+            v = self.c5(self.DELETE, after=after)
+            self.assertNotIn('TypeError', ' '.join(map(str, v['findings'])), (bad, v))
+            self.assertTrue(self.flagged(v), (bad, v))
+            before = self.obs(post, post, [])
+            before['head_diag']['snapshots']['v1-s1']['Dependents'] = bad
+            self.assertFalse(pb.release_shaped({'result': before}, {'result': self.obs(post, post, [])}, [('v2', T_LAYOUT)]), bad)
+            self.assertFalse(pb.release_shaped({'result': self.obs(post, post, [dep()])}, {'result': after}, [('v2', T_LAYOUT)]), bad)
+
+    def test_red_the_survivors_reordered_is_no_credit(self):
+        post = holder_rec(passes=2, clean=6)
+        left, right = dep('v3', [3] * 16), dep('v4', [4] * 16)
+        v = self.c5(self.DELETE, deps=[dep(), left, right], after=self.obs(post, post, [right, left]))
+        self.assertTrue(self.flagged(v), v)
+        # green twin: the survivors in their order
+        v = self.c5(self.DELETE, deps=[left, dep(), right], after=self.obs(post, post, [left, right]))
+        self.assertFalse(self.flagged(v), v)
+
 
 # The C5 background form r0.3, rule 3: a show that failed resolving its volume at the master never reached
 # the volume; such an observation recorded no state. Soak 4d's session volume: seq 18588 (readable: gen 573,
