@@ -998,6 +998,56 @@ func TestFiveSeedHoldComparisonLog(t *testing.T) {
 
 }
 
+// One fake night run at the seed C3_SEED names (a soak's seed, say): C3
+// passes and judges, in the whole history and by construction (only the
+// reads the model forced kept). A run takes minutes, so it runs only when
+// C3_SEED is set:
+//
+//	C3_SEED=20261216 go test -p 1 ./packs/v3block -run TestNightRunAtASeed -v -timeout 30m
+func TestNightRunAtASeed(t *testing.T) {
+	env := os.Getenv("C3_SEED")
+	if env == "" {
+		t.Skip("one seed's night run: set C3_SEED (a few minutes)")
+	}
+	seed, err := strconv.ParseUint(env, 10, 64)
+	if err != nil {
+		t.Fatalf("C3_SEED %q: %v", env, err)
+	}
+	p := nightRun(t, seed)
+	full, forced := judgeC3(t, p), judgeC3(t, forcedOnly(t, p))
+	cov := runCoverage(t, p)
+	proposed, ok := restoresOf(t, p)
+	ph, _ := cov["pair_hold"].(map[string]any)
+	t.Logf("seed %d: restores proposed %d, ok %d; pairs %v; dependent snapshot deletes %v", seed, proposed, ok, ph["pairs"], snapDelDependentAnswers(t, p))
+	t.Logf("seed %d: C3 %s judged %d exempt %d; forced reads only: %s judged %d exempt %d %v", seed, full.Verdict, full.Judged, full.Exempt, forced.Verdict, forced.Judged, forced.Exempt, forced.Findings)
+	failed := full.Verdict != "PASS" || full.Judged == 0 || forced.Verdict != "PASS" || forced.Judged == 0
+	keepFailed(t, failed, seed, p)
+	if full.Verdict != "PASS" || full.Judged == 0 {
+		t.Errorf("seed %d: C3 %s judged %d: %v", seed, full.Verdict, full.Judged, full.Findings)
+	}
+	if forced.Verdict != "PASS" || forced.Judged == 0 {
+		t.Errorf("seed %d: by construction: C3 %s judged %d: %v", seed, forced.Verdict, forced.Judged, forced.Findings)
+	}
+}
+
+// snapDelDependentAnswers counts a history's negative snapshot deletes (the
+// delete of a snapshot a restore target depends on) by their answer.
+func snapDelDependentAnswers(t *testing.T, history string) map[string]int {
+	t.Helper()
+	out := map[string]int{}
+	neg := false
+	for _, r := range records(t, history) {
+		switch {
+		case r.Verb == "gen_step":
+			neg = r.Result["action"] == "v3_op_snapshot_delete" && r.Result["negative"] == limDeleteSnapDep
+		case neg && r.Kind == tr.HistoryComplete:
+			out[r.Outcome]++
+			neg = false
+		}
+	}
+	return out
+}
+
 // keepFailed copies a failing run's history and coverage into the
 // directory C3_KEEP_DIR names, when it is set, so the cause is read from
 // the history's records, not from the code (a test's temp dir is removed).
