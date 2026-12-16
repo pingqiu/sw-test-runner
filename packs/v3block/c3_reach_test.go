@@ -1292,3 +1292,33 @@ func TestADependentSnapshotDeleteIsWithheldFromTheProbeSource(t *testing.T) {
 		t.Fatalf("after its pair settled, %s is not offered the dependent snapshot delete", src)
 	}
 }
+
+// An ordinary pending pair (not the probe's) loses its source the same way:
+// the dependent snapshot delete, answered unknown as declared, drawn on the
+// source after source -> target and before target -> source takes the source
+// out of the run. It is withheld until both directions are exercised (the
+// pair settled). Red control (from review): one pair, no probe, the negative
+// still offered in the window.
+func TestAnOrdinaryPendingPairKeepsItsSource(t *testing.T) {
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 50, Pool: pool(6), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"),
+		op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"),
+		op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"))
+	for i := 0; i < 20; i++ {
+		c := g.m.c3["g1|g2"]
+		src := g.m.vols["g1"]
+		if c != nil && c.ex[0] && !c.ex[1] && g.m.held(src) && !g.m.probeSource(src) {
+			if slices.ContainsFunc(g.m.Negatives(), func(o GenOp) bool { return o.Volume == "g1" && o.Negative == limDeleteSnapDep }) {
+				t.Fatal("the dependent snapshot delete is offered on an ordinary pair's source before target -> source")
+			}
+			return
+		}
+		due := g.m.Due()
+		if len(due) == 0 {
+			break
+		}
+		g.Learn(due[0], answer(due[0]))
+	}
+	t.Fatal("did not reach the window between the pair's two directions")
+}
