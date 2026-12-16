@@ -2175,6 +2175,16 @@ def limits_of(recs):
     return out
 
 
+def released_ok(recs, rel):
+    """[(invoke seq, complete seq, source, target, layout_id)] of the ok
+    deletes among the product reader's releases (rel): an ok delete of a
+    restore target released it from its source's snapshot by the target's
+    layout identity, the request's layout_id (None when it carries none)."""
+    inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+    ok = {r['seq'] for r in recs if r['kind'] == 'complete' and r['outcome'] == 'ok'}
+    return [(i, c, s, t, (inv_of[i].get('args') or {}).get('layout_id')) for i, c, s, t in rel if c in ok]
+
+
 def baseline(recs, compared=None, cleaned=None, attributed=None, unread=None):
     """(pairs checked, findings): every two consecutive observations of a
     volume with no operation touching it invoked between them. compared:
@@ -2201,6 +2211,7 @@ def baseline(recs, compared=None, cleaned=None, attributed=None, unread=None):
     fit = history_wall_fit(recs)
     levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
+    rel_ok = released_ok(recs, rel)
     builds = PRODUCT.holder_builds(recs) if hasattr(PRODUCT, 'holder_builds') else {}
     for r in recs:
         if r['kind'] == 'invoke':
@@ -2224,7 +2235,10 @@ def baseline(recs, compared=None, cleaned=None, attributed=None, unread=None):
                     line = PRODUCT.cleaning_pass(last[vol], r, sa[0], sb[0], diff, builds)[0] if diff and hasattr(PRODUCT, 'cleaning_pass') else None
                     bg, bg_why = (None, None)
                     if line is None and diff and hasattr(PRODUCT, 'background_attribution'):
-                        bg, bg_why = PRODUCT.background_attribution(last[vol], r, sa[0], sb[0], diff)
+                        lo = last[vol]['seq']
+                        freed = [(t, lid) for i, c, s, t, lid in rel_ok if s == vol and lo < i and c < r['seq']]
+                        bg, bg_why = PRODUCT.background_attribution(last[vol], r, sa[0], sb[0], diff, freed) if freed else \
+                            PRODUCT.background_attribution(last[vol], r, sa[0], sb[0], diff)
                     # The pass explains the other changes, but a lease expiry
                     # only the format level would decide stays open: the pair
                     # is not established, as an expiry-only pair (no
@@ -2288,6 +2302,7 @@ def c5(recs):
     fit = history_wall_fit(recs)
     levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
+    rel_ok = released_ok(recs, rel)   # the ok ones, with the request's layout_id (rule 1 takes them as the baseline does)
     # An observation that contradicts itself (a lease printed expired while
     # still valid) is a product result, whatever the refusals show.
     of = [x for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' for x in PRODUCT.observation_findings(r)]
@@ -2384,7 +2399,9 @@ def c5(recs):
         # the judged state: the refusal changed nothing, the limit printed.
         if effect is None and diff and hasattr(PRODUCT, 'background_attribution') and not any(
                 r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs):
-            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff)
+            freed = [(t, lid) for i, c, s, t, lid in rel_ok if s == vol and before['seq'] < i and c < after['seq']]
+            bg, _ = PRODUCT.background_attribution(before, after, b[0], a[0], diff, freed) if freed else \
+                PRODUCT.background_attribution(before, after, b[0], a[0], diff)
             if bg is not None:
                 notes.append('%s (%s) %s: changed nothing: maintenance between observations: %s; %s' % (name, lim, comp['outcome'], bg, PRODUCT.maintenance_limit()))
                 maintained += 1

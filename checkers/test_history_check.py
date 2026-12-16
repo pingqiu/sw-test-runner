@@ -8383,6 +8383,137 @@ class C5BackgroundForm(unittest.TestCase):
         self.assertNotIn(MAINT_LIMIT, self.text(v))
 
 
+T_ID = list(range(16))   # the restore target's layout identity (TargetID, 16 bytes)
+T_LAYOUT = bytes(T_ID).hex()
+
+
+def dep(target='v2', target_id=T_ID):
+    """A whole Dependent of a snapshot: the restore target's name, identity and root."""
+    return {'Target': target, 'TargetID': list(target_id), 'Root': {'Hash': [9] * 32}}
+
+
+def snap(dependents, position=5):
+    """A whole snapshot of v1 (v1.0.0's fields) with its dependents."""
+    return {'Root': {'Hash': [7] * 32}, 'Position': position, 'Dependents': dependents,
+            'Meta': {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': None}}
+
+
+class C5ReleaseOnTargetDelete(unittest.TestCase):
+    """An ok delete of a restore target releases it from its source's snapshot (the product's DeleteVolume
+    releases the deleted target from each source snapshot it depends on, by the target's layout identity,
+    before the target is swept): the source's HEAD generation rises by one and its snapshot loses exactly
+    that dependent. A soak's 24 h history: v1 restored into v2 from v1-s1, later an ok delete of v2 (its
+    layout_id the dependent's TargetID); the pair of v1's observations around it rose by the maintenance
+    writes counted plus one, its snapshot's dependents lost v2, and C5 reported "baseline: v1 changed with no
+    operation on it ... not maintenance-shaped: HEAD snapshots changed". The credit is narrow: an ok delete,
+    of a volume an ok restore named v1 as the source of, between the pair, its layout_id the removed
+    dependent's TargetID, the dependents the only snapshot field changed, the rest maintenance-shaped."""
+
+    RESTORE = ('restore', 'v2', {'source': 'v1', 'snapshot': 'v1-s1'}, 'ok')
+    DELETE = ('delete', 'v2', {'layout_id': T_LAYOUT}, 'ok')
+
+    def obs(self, pre, post, dependents, position=5):
+        o = mobs(pre, post)
+        o['head_diag']['snapshots'] = {'v1-s1': snap(dependents, position)}
+        o['snapshots'] = ['v1-s1']
+        return o
+
+    def c5(self, *between, restore=RESTORE, gen=23, after=None, deps=None):
+        before = self.obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5), deps or [dep()])
+        if after is None:   # one maintenance pass (clean-begin +1, clean-end +1) and the release
+            after = self.obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6), [])
+        steps = (restore, ('obs', 'v1', 20, POOL, before), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 20, POOL, before)) \
+            + tuple(between) + (('obs', 'v1', gen, FILES, after),)
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def flagged(self, v):
+        return any(str(x).startswith('baseline: v1 changed with no operation on it') for x in v['findings'])
+
+    def test_red_an_ok_delete_of_the_restore_target_releases_the_source(self):
+        v = self.c5(self.DELETE)
+        self.assertFalse(self.flagged(v), v)
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_no_delete_between_is_still_a_change(self):
+        self.assertTrue(self.flagged(self.c5()))
+
+    def test_a_delete_of_another_volume_is_still_a_change(self):
+        self.assertTrue(self.flagged(self.c5(('delete', 'v9', {'layout_id': T_LAYOUT}, 'ok'))))
+
+    def test_a_delete_of_the_target_not_ok_is_still_a_change(self):
+        for outcome in ('refused', 'unknown'):
+            args = dict({'layout_id': T_LAYOUT}, **(NEG if outcome == 'refused' else {}))
+            self.assertTrue(self.flagged(self.c5(('delete', 'v2', args, outcome))), outcome)
+
+    def test_a_target_restored_from_another_source_is_still_a_change(self):
+        other = ('restore', 'v2', {'source': 'v5', 'snapshot': 'v5-s1'}, 'ok')
+        self.assertTrue(self.flagged(self.c5(self.DELETE, restore=other)))
+
+    def test_a_delete_of_another_layout_identity_is_still_a_change(self):
+        self.assertTrue(self.flagged(self.c5(('delete', 'v2', {'layout_id': 'f' * 32}, 'ok'))))
+        self.assertTrue(self.flagged(self.c5(('delete', 'v2', {}, 'ok'))))   # no identity in the request
+
+    def test_another_dependent_removed_or_another_field_changed_is_still_a_change(self):
+        post = holder_rec(passes=2, clean=6)
+        # v2 still a dependent, another one (v3) gone
+        two = [dep(), dep('v3', [1] * 16)]
+        self.assertTrue(self.flagged(self.c5(self.DELETE, deps=two, after=self.obs(post, post, [dep()]))))
+        # both gone: one more than the release names
+        self.assertTrue(self.flagged(self.c5(self.DELETE, deps=two)))
+        # the dependent removed, and the snapshot's position moved too
+        self.assertTrue(self.flagged(self.c5(self.DELETE, after=self.obs(post, post, [], position=6))))
+
+    def test_a_rise_the_count_and_the_release_do_not_cover_is_still_a_change(self):
+        self.assertTrue(self.flagged(self.c5(self.DELETE, gen=25)))   # 2 counted + 1 released, risen 5
+
+    def refusal_pair(self, *between, gen=23):
+        """The same release inside a refused write's own observation pair (rule 1, not the baseline)."""
+        before = self.obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5), [dep()])
+        after = self.obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6), [])
+        steps = (self.RESTORE, ('obs', 'v1', 20, POOL, before), ('write', 'v1', NEG, 'refused')) + tuple(between) \
+            + (('obs', 'v1', gen, FILES, after),)
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def test_red_the_release_inside_a_refusal_pair_is_no_violation(self):
+        v = self.refusal_pair(self.DELETE)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn('VIOLATION', ' '.join(map(str, v['findings'])), v)
+        self.assertIn('changed nothing: maintenance between observations', ' '.join(v.get('notes', []) + list(map(str, v['findings']))), v)
+
+    def test_a_refusal_pair_the_count_and_the_release_do_not_cover_still_fails(self):
+        v = self.refusal_pair(self.DELETE, gen=25)   # 2 counted + 1 released, risen 5
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('VIOLATION', ' '.join(map(str, v['findings'])), v)
+        for outcome in ('refused', 'unknown'):   # no ok release: no credit
+            args = dict({'layout_id': T_LAYOUT}, **(NEG if outcome == 'refused' else {}))
+            v = self.refusal_pair(('delete', 'v2', args, outcome))
+            self.assertNotEqual(v['verdict'], 'PASS', (outcome, v))
+        v = self.refusal_pair()   # no delete at all
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    def test_red_a_malformed_dependents_field_is_no_credit_and_no_exception(self):
+        post = holder_rec(passes=2, clean=6)
+        for bad in (123, 'v2', [123], [None], {'Target': 'v2'}):
+            after = self.obs(post, post, [])
+            after['head_diag']['snapshots']['v1-s1']['Dependents'] = bad
+            v = self.c5(self.DELETE, after=after)
+            self.assertNotIn('TypeError', ' '.join(map(str, v['findings'])), (bad, v))
+            self.assertTrue(self.flagged(v), (bad, v))
+            before = self.obs(post, post, [])
+            before['head_diag']['snapshots']['v1-s1']['Dependents'] = bad
+            self.assertFalse(pb.release_shaped({'result': before}, {'result': self.obs(post, post, [])}, [('v2', T_LAYOUT)]), bad)
+            self.assertFalse(pb.release_shaped({'result': self.obs(post, post, [dep()])}, {'result': after}, [('v2', T_LAYOUT)]), bad)
+
+    def test_red_the_survivors_reordered_is_no_credit(self):
+        post = holder_rec(passes=2, clean=6)
+        left, right = dep('v3', [3] * 16), dep('v4', [4] * 16)
+        v = self.c5(self.DELETE, deps=[dep(), left, right], after=self.obs(post, post, [right, left]))
+        self.assertTrue(self.flagged(v), v)
+        # green twin: the survivors in their order
+        v = self.c5(self.DELETE, deps=[left, dep(), right], after=self.obs(post, post, [left, right]))
+        self.assertFalse(self.flagged(v), v)
+
+
 # The C5 background form r0.3, rule 3: a show that failed resolving its volume at the master never reached
 # the volume; such an observation recorded no state. Soak 4d's session volume: seq 18588 (readable: gen 573,
 # cp52-59), the snapshot cp60 (18590, ok), the retain (18598, unknown: not sent), seq 18643 (show_error
