@@ -1848,6 +1848,23 @@ class RGLateDeleteExcluded(unittest.TestCase):
         self.assertEqual(self.excluded(v), [])
 
 
+    def test_red_a_short_series_with_a_late_delete_is_excluded(self):
+        # The review's fixture: v02's samples to 2 h (a full warm-up hour,
+        # one hour after it: under RG's 2 h minimum), an ok delete spanning
+        # its last sample. The scan runs before every early exit: excluded,
+        # counted, RG UNKNOWN.
+        h = RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1, 'v02': lambda t: 1 if t < 0.25 else 0},
+                         per_owner={'v02': {'objects': lambda t: 50}}, **self.case.base)
+        sample = 2 * H + 1000
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'resource_sample' and r.get('volume') == 'v02' and r['mono_ns'] > sample)]
+        delete = RGHist().op(sample - 1, 'v02', verb='delete')
+        delete.recs[-1]['mono_ns'] = sample + 1
+        merge_in(h, delete.recs)
+        v = rg(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual(v['coverage']['objects']['excluded_late_delete'], 1, v['coverage']['objects'])
+        self.assertEqual(len(self.excluded(v)), 1, v['findings'])
+
 class RGReceiptOrder(unittest.TestCase):
     """The receipts subtracted from an objects sample are the ok receipt
     requests whose complete was recorded before the sample: by clock, and at
