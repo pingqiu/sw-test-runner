@@ -946,11 +946,13 @@ func (m *blockModel) Negatives() []GenOp {
 		// not written since its restore).
 		// The snapshot delete is declared answered unknown (outcomes.json:
 		// snapshot_has_dependents, layout_refused), and an unknown answer takes
-		// its volume out of the run: withheld from the source of the pair set
-		// aside for the release probe until its probe has run, whose release
-		// it would otherwise never let issue (target -> source owed).
+		// its volume out of the run: withheld while the source is on a side of
+		// a pending restore pair (until both its C3 directions are exercised
+		// or given up; the release probe's stopped source included, whose
+		// release it would otherwise never let issue), and offered again once
+		// the pair is settled, so the refusal keeps its coverage.
 		if v.state == stServing || v.state == stStopped || v.state == stReserved {
-			hold := m.probeSource(v)
+			hold := !oldPairs && (m.held(v) || m.probeSource(v))
 			for s, t := range v.targets {
 				if hold {
 					withheld++

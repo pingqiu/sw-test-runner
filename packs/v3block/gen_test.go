@@ -821,6 +821,15 @@ func TestGeneratorShadowFollowsTheDocumentedRefusals(t *testing.T) {
 		t.Error("a source delete probed within the lease horizon (the horizon refuses first)")
 	}
 	g.m.Observed(leaseRec("g1", "expired"))
+	// The store-direct snapshot delete is declared answered unknown and takes
+	// its source out of the run: withheld while the pair is pending (C3),
+	// offered once the pair is settled.
+	if has(g.negatives(), "v3_op_snapshot_delete", "g1", limDeleteSnapDep) && g.m.held(g.vols["g1"]) {
+		t.Error("the store-direct snapshot delete is offered while the source's pair is pending")
+	}
+	for _, tgt := range g.vols["g1"].targets {
+		g.vols["g1"].pairDone[pairKey(g.vols["g1"], g.vols[tgt])] = true
+	}
 	if !has(g.negatives(), "v3_op_delete", "g1", limDeleteSource) || !has(g.negatives(), "v3_op_snapshot_delete", "g1", limDeleteSnapDep) {
 		t.Error("no negative source delete or store-direct snapshot delete for a stopped source with a target")
 	}

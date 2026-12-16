@@ -82,12 +82,12 @@ invoke  write g2  null null
 complete  write g2 ok null null
 invoke  write g2  null null
 complete  write g2 ok null null
-observe gen gen_step g2  null {"action":"v3_op_delete","negative":"delete while attached","opno":21,"params":{"expect":"refused","expect_row":"neg.delete_attached","volume":"g2"}}
-observe  observe g2  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g2  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  delete g2  null null
-complete  delete g2 refused null null
-observe  observe g2  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g1  null {"action":"v3_op_delete","negative":"delete while attached","opno":21,"params":{"expect":"refused","expect_row":"neg.delete_attached","volume":"g1"}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  delete g1  null null
+complete  delete g1 refused null null
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe gen gen_step g1  null {"action":"v3_op_read","opno":22,"params":{"expect_row":"read.attached","lbas":"1 5","volume":"g1"}}
 invoke  read g1  null null
 complete  read g1 ok null null
@@ -1549,5 +1549,5 @@ complete  read f007 ok null null
 invoke  read f007  null null
 complete  read f007 ok null null
 observe  observe f007  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_coverage   null {"actions":{"v3_op_attach":12,"v3_op_create":30,"v3_op_delete":19,"v3_op_move":2,"v3_op_observe":9,"v3_op_read":113,"v3_op_release":1,"v3_op_restore":3,"v3_op_snapshot":15,"v3_op_snapshot_delete":1,"v3_op_stop":8,"v3_op_write":125},"cells":{"v3_op_attach|created":10,"v3_op_attach|moved":2,"v3_op_create|deleted":20,"v3_op_create|unborn":10,"v3_op_delete|created":1,"v3_op_delete|serving":10,"v3_op_delete|stopped":8,"v3_op_move|serving":2,"v3_op_observe|deleted":1,"v3_op_observe|stopped":8,"v3_op_read|serving":113,"v3_op_release|stopped":1,"v3_op_restore|serving":3,"v3_op_snapshot_delete|serving":1,"v3_op_snapshot|serving":15,"v3_op_stop|serving":8,"v3_op_write|serving":125},"cells_never_reached":["v3_op_delete|moved","v3_op_delete|reserved","v3_op_release|serving","v3_op_snapshot_delete|stopped"],"drawn":300,"ended":"ops","estimated_ops_per_hour":697,"forced":38,"notes":["fresh names: 8 of 100 spares taken, for names out of the run for good"],"ordinary_never_ran":["v3_op_snapshot_delete"],"pair_hold":{"deflected_fault_targets":0,"deflected_store_pause_detaches":0,"dependency_kills_in_hold":0,"dependency_kills_outside_hold":0,"held_ops":18,"learnt_ops":338,"longest_hold_ops":18,"pairs":1,"withheld_draws":9,"withheld_ops":18},"pairs_c3":[{"pair":"g1|g4","source_to_target":true,"target_to_source":true}],"proposed":338}
+observe gen gen_coverage   null {"actions":{"v3_op_attach":12,"v3_op_create":30,"v3_op_delete":19,"v3_op_move":2,"v3_op_observe":9,"v3_op_read":113,"v3_op_release":1,"v3_op_restore":3,"v3_op_snapshot":15,"v3_op_snapshot_delete":1,"v3_op_stop":8,"v3_op_write":125},"cells":{"v3_op_attach|created":10,"v3_op_attach|moved":2,"v3_op_create|deleted":20,"v3_op_create|unborn":10,"v3_op_delete|created":1,"v3_op_delete|serving":10,"v3_op_delete|stopped":8,"v3_op_move|serving":2,"v3_op_observe|deleted":1,"v3_op_observe|stopped":8,"v3_op_read|serving":113,"v3_op_release|stopped":1,"v3_op_restore|serving":3,"v3_op_snapshot_delete|serving":1,"v3_op_snapshot|serving":15,"v3_op_stop|serving":8,"v3_op_write|serving":125},"cells_never_reached":["v3_op_delete|moved","v3_op_delete|reserved","v3_op_release|serving","v3_op_snapshot_delete|stopped"],"drawn":300,"ended":"ops","estimated_ops_per_hour":697,"forced":38,"notes":["fresh names: 8 of 100 spares taken, for names out of the run for good"],"ordinary_never_ran":["v3_op_snapshot_delete"],"pair_hold":{"deflected_fault_targets":0,"deflected_store_pause_detaches":0,"dependency_kills_in_hold":0,"dependency_kills_outside_hold":0,"held_ops":18,"learnt_ops":338,"longest_hold_ops":18,"pairs":1,"withheld_draws":10,"withheld_ops":19},"pairs_c3":[{"pair":"g1|g4","source_to_target":true,"target_to_source":true}],"proposed":338}
 end     null {"open_invocations":0}
