@@ -1165,8 +1165,43 @@
     "basis": "unmeasured"
   },
   {
-    "id": "gen_late.go: (*blockModel).latePhase time.Second",
+    "id": "gen_late.go: (*blockModel).keepQuota now / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateLearn now / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateLearn time.Second",
     "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).phase time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).settleEnter now / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).settleEnter time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow time.Hour",
+    "value": "1h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow time.Hour #2",
+    "value": "1h0m0s",
     "basis": "unmeasured"
   },
   {

@@ -874,7 +874,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 		}
 		return probes
 	}
-	return cs
+	return m.lateFocus(cs) // RG's late phase: the kept volume furthest behind its quota (gen_late.go)
 }
 
 // Negatives lists operations that must be refused now, each tagged with the
@@ -884,8 +884,8 @@ func (m *blockModel) Negatives() []GenOp {
 	if m.probesOnly() || m.cutOpening() {
 		return nil // only fence probes run inside a cut; nothing else in a net-cut run's opening
 	}
-	if m.latePhase() {
-		return nil // RG's late window: no negative (gen_late.go)
+	if m.lateNegatives() {
+		return nil // RG's settle hour and late window: no negative (gen_late.go)
 	}
 	var cs []GenOp
 	withheld := 0 // held candidates, counted once per enumeration
@@ -1437,6 +1437,11 @@ func (m *blockModel) Due() []GenOp {
 	if o, ok := m.winNext(); ok {
 		return []GenOp{o}
 	}
+	// RG's settle (gen_late.go): the other volumes' stops and the coverage
+	// tail, before the late window.
+	if o, ok := m.settleNext(); ok {
+		return []GenOp{o}
+	}
 	// The lease horizon is learnt from observations, never from the clock: a
 	// stopped or moved volume whose lease is not seen expired is observed
 	// every leaseObserveEvery drawn operations.
@@ -1740,11 +1745,20 @@ func (m *blockModel) Tail() (GenOp, bool) {
 	// content is observed; if that observation shows it still serving, its
 	// content is read (read only, never written), so C1 is not left with
 	// unread blocks.
+	if m.late.earlyTail == 1 && !m.late.inSettle && !m.late.endTail {
+		// The tail ran early in RG's settle (gen_late.go): at the run's end
+		// the volumes out of the run since are observed too.
+		m.late.endTail, t.outInit = true, false
+	}
 	if !t.outInit {
 		t.outInit = true
 		for _, n := range m.order {
-			if v := m.vols[n]; (v.state == stUnknown || v.state == stUnsettled) && len(v.lbas) > 0 {
+			if v := m.vols[n]; (v.state == stUnknown || v.state == stUnsettled) && len(v.lbas) > 0 && !m.late.outSeen[n] {
 				t.outVols = append(t.outVols, n)
+				if m.late.outSeen == nil {
+					m.late.outSeen = map[string]bool{}
+				}
+				m.late.outSeen[n] = true
 			}
 		}
 	}
@@ -1798,13 +1812,13 @@ func (m *blockModel) Tail() (GenOp, bool) {
 		case 0:
 			t.stage = 1
 			if n := m.firstName(func(v *genVol) bool {
-				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == ""
+				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == "" && m.tailQuiet(v.name)
 			}); n != "" {
 				t.deleted = append(t.deleted, n)
 				return withRow(op("v3_op_delete", n), "tail.delete"), true
 			}
 		case 1:
-			stopped := func(v *genVol) bool { return v.state == stStopped && m.free(v) }
+			stopped := func(v *genVol) bool { return v.state == stStopped && m.free(v) && m.tailQuiet(v.name) }
 			if n := m.firstName(func(v *genVol) bool { return stopped(v) && v.leaseLapsed }); n != "" {
 				t.stage = 3
 				t.deleted = append(t.deleted, n)

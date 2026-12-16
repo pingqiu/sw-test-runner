@@ -271,6 +271,10 @@ func forcedRow(o GenOp) string {
 		// The observation a typed busy snapshot delete owes its volume
 		// before any other operation on it (observeAfterBusy).
 		return "observe.volume"
+	case "rg-wait":
+		// RG's settle or late phase with no volume to draw on: an
+		// observation while it waits (gen_late.go settleNext).
+		return "observe.volume"
 	case "intent-retry":
 		return "snapdel.intent_pending"
 	case "tail":
