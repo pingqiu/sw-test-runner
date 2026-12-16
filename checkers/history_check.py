@@ -6645,6 +6645,37 @@ def _rg_idle_spans(recs, reads, snapshot_verbs=()):
     return spans
 
 
+def _rg_idle_deletes(recs, verb):
+    """Each volume's deletes (invokes of verb naming it in their volume
+    field), in record order: [(invoke_ns, complete_ns or None, outcome or
+    None)]."""
+    done = {r['of']: (r['mono_ns'], r.get('outcome')) for r in recs if r['kind'] == 'complete' and 'of' in r}
+    out = {}
+    for r in recs:
+        if r['kind'] == 'invoke' and r.get('verb') == verb and r.get('volume'):
+            c, o = done.get(r['seq'], (None, None))
+            out.setdefault(r['volume'], []).append((r['mono_ns'], c, o))
+    return out
+
+
+def _rg_terminal_delete(dels, pts_ns):
+    """The ok delete that ends a volume's objects series pts_ns, as
+    (invoke_ns, complete_ns), or None: its last delete, answered ok, with no
+    sample of the volume after its complete, and not a second delete of the
+    same store (the delete before it, if any, has samples after its
+    complete: an earlier lifetime's)."""
+    if not dels or not pts_ns:
+        return None
+    inv, comp, outcome = dels[-1]
+    if outcome != 'ok' or comp is None or pts_ns[-1][0] > comp:
+        return None
+    if len(dels) > 1:
+        prev = dels[-2][1]
+        if prev is None or pts_ns[-1][0] <= prev:
+            return None
+    return inv, comp
+
+
 def _rg_idle(pts_ns, spans):
     """RG-IDLE's classification of a volume's objects series pts_ns
     ([(mono_ns, value)], sorted) on its volume's operation spans, in integer
@@ -7047,6 +7078,7 @@ def rg(recs, rows=None):
     load_run, load_vol, amb_run, amb_vol = _rg_load(recs, load_times)
     idle_cfg = getattr(PRODUCT, 'RESOURCE_IDLE', None)
     idle_spans = _rg_idle_spans(recs, idle_cfg['reads'], idle_cfg.get('snapshot_verbs', ())) if idle_cfg else {}
+    idle_dels = _rg_idle_deletes(recs, idle_cfg['delete_verb']) if idle_cfg and idle_cfg.get('delete_verb') else {}
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -7114,7 +7146,19 @@ def rg(recs, rows=None):
         ivol = series_vol.get((name, owner))
         if (idle_cfg and rule == 'slope' and name == idle_cfg['series'] and ivol is not None and (name, owner) not in vol_conflict
                 and idle_spans.get(ivol) and pts_ns):
-            idle = _rg_idle(pts_ns, idle_spans[ivol])
+            # An ok delete that ends the volume ends its series at the
+            # delete's invoke: RG-IDLE judges the samples strictly before
+            # it, and that delete is not an operation in its late window.
+            end = _rg_terminal_delete(idle_dels.get(ivol), pts_ns)
+            if end is not None:
+                spans = list(idle_spans[ivol])
+                spans.remove(end)
+                before = [p for p in pts_ns if p[0] < end[0]]
+                idle = _rg_idle(before, spans) if before else None
+                if idle is not None:
+                    idle['ended_by_delete_h'] = round(end[0] / 3.6e12, 4)
+            else:
+                idle = _rg_idle(pts_ns, idle_spans[ivol])
             if idle is not None:
                 load_cov.setdefault(name, {})[str(owner)] = {'attributed': 'volume %s' % ivol, 'comparable': False, 'idle': idle}
                 judged[name].append(owner)

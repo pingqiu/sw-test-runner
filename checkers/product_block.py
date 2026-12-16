@@ -1898,8 +1898,11 @@ RESOURCE_LOAD_KINDS = (
 # directories and files, read only). A record names a volume in any role
 # (history_check _rg_idle_spans): its volume field, an argument that is the
 # volume's name, or one naming a snapshot the volume's snapshot invoke took
-# (snapshot_verbs, args name), as a restore names its source.
-RESOURCE_IDLE = {'series': 'objects', 'reads': ('resource_sample', 'gen_step', 'observe'), 'snapshot_verbs': ('snapshot',)}
+# (snapshot_verbs, args name), as a restore names its source. An ok delete
+# (delete_verb) that ends the volume ends its series at its invoke
+# (history_check _rg_terminal_delete): RG-IDLE judges the samples before it,
+# and that delete is not an operation in the late window.
+RESOURCE_IDLE = {'series': 'objects', 'reads': ('resource_sample', 'gen_step', 'observe'), 'snapshot_verbs': ('snapshot',), 'delete_verb': 'delete'}
 # A session on a volume: the observe verbs of its records there (their
 # span, first to last, is its activity on that volume). Its invokes there
 # are told by what the records carry, never by the volume alone: a
