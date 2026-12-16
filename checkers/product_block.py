@@ -970,13 +970,51 @@ def stable_head_read(obs):
     return isinstance(hr, dict) and _int(hr.get('attempts')) is not None and hr['attempts'] >= 1 and hr.get('unstable') is not True
 
 
-def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_causes):
+def release_shaped(before, after, released):
+    """Whether head_diag's snapshots differ between two observations of a
+    source only by the dependents `released` names (release_on_delete):
+    released is [(target, layout_id)] of the ok deletes of its restore
+    targets between them. The same snapshot names, every field but
+    Dependents equal, and the dependents removed exactly those whose Target
+    and TargetID (as hex) a release names, each once; nothing added."""
+    if not released:
+        return False
+    db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
+    if not isinstance(db, dict) or not isinstance(da, dict):
+        return False
+    sb, sa = db.get('snapshots') or {}, da.get('snapshots') or {}
+    if not isinstance(sb, dict) or not isinstance(sa, dict) or set(sb) != set(sa):
+        return False
+    removed = []
+    for name in sb:
+        b, a = sb[name], sa[name]
+        if not isinstance(b, dict) or not isinstance(a, dict):
+            return False
+        if {k: v for k, v in b.items() if k != 'Dependents'} != {k: v for k, v in a.items() if k != 'Dependents'}:
+            return False
+        left = list(a.get('Dependents') or [])
+        for d in b.get('Dependents') or []:
+            if d in left:
+                left.remove(d)
+            elif isinstance(d, dict) and isinstance(d.get('Target'), str) and _bytes(d.get('TargetID'), 16):
+                removed.append((d['Target'], bytes(d['TargetID']).hex()))
+            else:
+                return False
+        if left:
+            return False
+    want = [(t, lid.lower()) for t, lid in released if isinstance(lid, str)]
+    return len(want) == len(released) and sorted(removed) == sorted(want)
+
+
+def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_causes, released=False):
     """Why the difference between two observations is not maintenance-shaped
     (checks.json observation.maintenance_pass), or None when it is, past the
     checks background_attribution makes first (one holder process, the
     generation risen with epoch, holder and state equal, unknown_outcome
     unmoved, the count covered). maintenance: a pass proven between them;
-    counted_causes: every cause a counter moved in, inner and outer."""
+    counted_causes: every cause a counter moved in, inner and outer.
+    released: head_diag's snapshots differ only by the dependents the ok
+    deletes of restore targets between them released (release_shaped)."""
     if _maintenance is None:
         return 'no maintenance_pass row'
     if 'head' not in diff or set(diff) - {'head', 'files'}:
@@ -991,7 +1029,7 @@ def maintenance_unshaped(before, after, sa, sb, diff, maintenance, counted_cause
         if why is not None:
             return 'the %s observation (seq %d): %s' % (side, obs['seq'], why)
     db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
-    changed = sorted(k for k in HEAD_DIAG_KEYS if k != 'activity' and db.get(k) != da.get(k))
+    changed = sorted(k for k in HEAD_DIAG_KEYS if k != 'activity' and db.get(k) != da.get(k) and not (k == 'snapshots' and released))
     if changed:
         return 'HEAD %s changed' % ', '.join(changed)
     if 'files' in diff:
@@ -1032,7 +1070,7 @@ def maintenance_limit():
     return _maintenance['limit'] if _maintenance else ''
 
 
-def background_attribution(before, after, sa, sb, diff):
+def background_attribution(before, after, sa, sb, diff, released=()):
     """C5's baseline: whether the change between two observations of a volume
     with no runner operation on it between them (before, after; compared
     parts sa, sb; changed parts diff) is the holder's own background work,
@@ -1076,7 +1114,12 @@ def background_attribution(before, after, sa, sb, diff):
         which another writer's write could hide: with an inner read missing
         it only says "covered at least", UNKNOWN, never credit. Every added
         snapshot name scheduled; every removed one counted by
-        snapshot-retire (retention) with maintenance proven."""
+        snapshot-retire (retention) with maintenance proven.
+    released: [(target, layout_id)] of the ok deletes of this volume's
+    restore targets between the two (release_on_delete): when head_diag's
+    snapshots differ by exactly those dependents (release_shaped), each
+    accounts for one generation (per_release) of the rise and the
+    dependents' change is not a maintenance-shape difference."""
     if set(diff) - {'head', 'files', 'snapshots'}:
         return None, 'changed parts %s: not only HEAD, the listing and the snapshot names' % ', '.join(diff)
     hb, ha = sa.get('head'), sb.get('head')
@@ -1176,7 +1219,11 @@ def background_attribution(before, after, sa, sb, diff):
         # bind, so the binding is not the cause; the listing change is unexplained.
         return None, 'unexplained listing change: HEAD generation unchanged (%d), the listing changed; %s proven; %s and %s' % (
             ha[1] if isinstance(ha, tuple) else (hb[1] if isinstance(hb, tuple) else -1), '; '.join(actors), inner_txt, outer)
-    if not inner <= d <= inner + 1:
+    rel_n = len(released) * _release['per_release'] if _release is not None and release_shaped(before, after, released) else 0
+    if rel_n:
+        inner_txt += '; %d generation(s) the release of %s from its snapshot (an ok delete of the restore target)' % (
+            rel_n, ', '.join(t for t, _ in released))
+    if not inner <= d - rel_n <= inner + 1:
         return None, ('not covered: %s proven; %s and %s, for a generation rise of %d (and no publication-bound evidence credits it either)'
                       % ('; '.join(actors), inner_txt, outer, d))
     # Even a count that covers the rise credits nothing: the holder applies a HEAD write before it counts
@@ -1188,7 +1235,7 @@ def background_attribution(before, after, sa, sb, diff):
     # The maintenance form (r0): a covered rise whose whole difference is
     # maintenance-shaped is no change of the judged state; which writer made
     # each generation stays unrecorded (the row's limit, printed).
-    unshaped = maintenance_unshaped(before, after, sa, sb, diff, maintenance, set(writes) | set(inner_w))
+    unshaped = maintenance_unshaped(before, after, sa, sb, diff, maintenance, set(writes) | set(inner_w), bool(rel_n))
     if unshaped is None:
         removed = len(set(sa.get('files') or ()) - set(sb.get('files') or ())) if 'files' in diff else 0
         return ('observations seq %d, %d: HEAD generation +%d, %d name(s) removed; %s; %s' % (
