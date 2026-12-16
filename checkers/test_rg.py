@@ -1506,3 +1506,88 @@ class RGSteadyLoadVolume(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue([f for f in v['findings'] if 'late window lighter than the early hours' in f and 'blockvolume-a-ld' in f],
                         v['findings'])
+
+
+class RGSetupBeforeSession(unittest.TestCase):
+    """A session volume set up by the scenario inside its holder's warm-up
+    (create, attach, cut, retain policy: four invokes, gen_ops, at about
+    0.01 h), then a session whose own load (checkpoint cycles and session
+    steps) is steady to the end. The warm-up is not judged, so the setup
+    invokes there are no load that ended: the series are comparable."""
+
+    base = RGRefined.base
+    owner = 'blockvolume-a-v01 pid 4242 start 777'
+
+    def history(self, cycles=lambda t: 1):
+        h = RGHist().start()
+        for k, verb in enumerate(('create', 'attach', 'cut', 'retain_policy')):
+            h.op(int(0.01 * H) + k, 'v01', verb=verb)
+        return h.run(24, t0_h=0.02, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': cycles},
+                     **self.base).end()
+
+    def test_setup_invokes_in_the_warm_up_only_are_comparable(self):
+        steady = {h: 12 for h in range(24)}
+        ok, why, det = hc._rg_load_matched(0.02, 24.0, {'gen_ops': {0: 4}, 'checkpoint_cycles': steady, 'session_steps': steady},
+                                           times={'gen_ops': [int(0.01 * H) + k for k in range(4)]})
+        self.assertTrue(ok, (why, det))
+        self.assertNotIn('ended', det)
+
+    def test_green_setup_in_the_warm_up_then_a_steady_session_passes(self):
+        v = rg(self.history())
+        self.assertEqual(v['coverage']['load']['volumes']['v01']['gen_ops'][0], 4, v['coverage']['load'])
+        self.assertEqual(v['verdict'], 'PASS', v)
+        for name in ('rss', 'heap_inuse', 'fds', 'threads'):
+            self.assertTrue(v['coverage'][name]['load'][self.owner]['comparable'], (name, v['coverage'][name]['load']))
+
+    # The negative controls: load inside the series' own interval still
+    # decides, the warm-up included; only load before its first sample does not.
+    def assertLighter(self, v, *words):
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertFalse(v['coverage']['rss']['load'][self.owner]['comparable'], v['coverage']['rss']['load'])
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'late window lighter' in f and all(w in f for w in words)],
+                        v['findings'])
+
+    def session_and_gen(self, gen, cycles=lambda t: 1):
+        return RGHist().run(24, t0_h=0.02, load=gen, activity={'session_step': lambda t: 1, 'checkpoint_cycle': cycles},
+                            **self.base).end()
+
+    def test_red_a_kind_in_hours_2_to_5_then_none_ended(self):
+        # (a) gen_ops in hours 2-5 only: under the early median (0), ended.
+        self.assertLighter(rg(self.session_and_gen(lambda t: 1 if 2 <= t < 6 else 0)), 'gen_ops ended')
+
+    def test_red_a_kind_in_the_early_median_then_none_is_lighter(self):
+        # (a) gen_ops in hours 2-7: in the early median (12), none late.
+        self.assertLighter(rg(self.session_and_gen(lambda t: 1 if 2 <= t < 8 else 0)), 'gen_ops 0 in hour')
+
+    def test_red_a_driving_kind_under_half_late_is_lighter(self):
+        # (b) the session's cycles at 2 a tick early, 0 or 1 late (under half).
+        v = rg(self.session_and_gen(lambda t: 0, cycles=lambda t: 2 if t < 12 else int(round(t * 12)) % 2))
+        self.assertLighter(v, 'checkpoint_cycles')
+
+    def test_red_load_only_before_the_first_sample_is_never_comparable(self):
+        # (c) the setup invokes and nothing after: no load in the series' hours.
+        h = RGHist().start()
+        for k, verb in enumerate(('create', 'attach', 'cut', 'retain_policy')):
+            h.op(int(0.01 * H) + k, 'v01', verb=verb)
+        v = rg(h.run(24, t0_h=0.02, load=lambda t: 0, **self.base).end())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        d = v['coverage']['rss']['load'][self.owner]
+        self.assertFalse(d['comparable'], d)
+
+    def test_red_load_after_the_first_sample_in_its_hour_still_ended(self):
+        # (d) gen_ops after t0 (0.02 h) inside hour 0 (at 0.5 h), none later:
+        # the series' own load, warm-up or not: ended.
+        e = RGHist()
+        for k in range(4):
+            e.op(int(0.5 * H) + k, 'v01', verb='create')
+        h = merge_in(RGHist().run(24, t0_h=0.02, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1},
+                                  **self.base), e.recs).end()
+        self.assertLighter(rg(h), 'gen_ops ended: 4')
+
+    def test_red_load_after_t0_in_its_hour_still_ended_given_the_clocks(self):
+        # (d) on _rg_load_matched with the records' clocks.
+        steady = {h: 12 for h in range(24)}
+        ok, why, det = hc._rg_load_matched(0.02, 24.0, {'gen_ops': {0: 4}, 'checkpoint_cycles': steady, 'session_steps': steady},
+                                           times={'gen_ops': [int(0.5 * H) + k for k in range(4)]})
+        self.assertFalse(ok, det)
+        self.assertEqual(det['ended'], {'gen_ops': 4}, det)
