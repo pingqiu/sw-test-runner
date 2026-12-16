@@ -609,7 +609,6 @@ stays possible beside every later one (the runner cannot know that the write
 can no longer land). A restore target starts as its snapshot's sets.
 """
 import argparse
-import bisect
 import hashlib
 import importlib.util
 import json
@@ -6625,7 +6624,7 @@ def _rg_idle_spans(recs, reads, snapshot_verbs=()):
                         out.add(x)
                     out |= snaps_of.get(x, set())
         return out
-    done = {r['of']: (r['mono_ns'], r['seq']) for r in recs if r['kind'] == 'complete' and 'of' in r}
+    done = {r['of']: r['mono_ns'] for r in recs if r['kind'] == 'complete' and 'of' in r}
     invoked = set()
     spans = {}
     for r in recs:
@@ -6638,85 +6637,39 @@ def _rg_idle_spans(recs, reads, snapshot_verbs=()):
             continue
         if r['kind'] == 'invoke':
             invoked.add(r['seq'])
-            span = ((r['mono_ns'], r['seq']), done.get(r['seq'], RG_NEVER))
+            span = (r['mono_ns'], done.get(r['seq'], float('inf')))
         else:
-            span = ((r['mono_ns'], r['seq']), (r['mono_ns'], r['seq']))
+            span = (r['mono_ns'], r['mono_ns'])
         for vol in vols:
             spans.setdefault(vol, []).append(span)
     return spans
 
 
-def _rg_idle_deletes(recs, verb):
-    """Each volume's deletes (invokes of verb naming it in their volume
-    field), in record order: [((invoke_ns, seq), (complete_ns, seq) or
-    None, outcome or None)], each place a record's clock and seq."""
-    done = {r['of']: ((r['mono_ns'], r['seq']), r.get('outcome')) for r in recs if r['kind'] == 'complete' and 'of' in r}
-    out = {}
-    for r in recs:
-        if r['kind'] == 'invoke' and r.get('verb') == verb and r.get('volume'):
-            c, o = done.get(r['seq'], (None, None))
-            out.setdefault(r['volume'], []).append(((r['mono_ns'], r['seq']), c, o))
-    return out
-
-
-def _rg_terminal_delete(dels, last):
-    """The ok delete that ends a volume's objects series whose last sample
-    is at last ((mono_ns, seq)), as its invoke's and its complete's places,
-    or None: its last delete, answered ok, with no sample of the volume
-    after its complete (in record order: a sample at the complete's instant
-    recorded after it is after it), and not a second delete of the same
-    store (the delete before it, if any, has samples after its complete: an
-    earlier lifetime's)."""
-    if not dels or last is None:
-        return None
-    inv, comp, outcome = dels[-1]
-    if outcome != 'ok' or comp is None or last > comp:
-        return None
-    if len(dels) > 1:
-        prev = dels[-2][1]
-        if prev is None or last <= prev:
-            return None
-    return inv, comp
-
-
-RG_NEVER = (float('inf'), float('inf'))   # the place of a completion never recorded
-
-
-def _rg_idle(samples, spans):
-    """RG-IDLE's classification of a volume's objects series samples
-    ([(mono_ns, seq, value)]) on its volume's operation spans
-    ([(invoke place, complete place)]), every place a record's (mono_ns,
-    seq): records at one clock tick are ordered as the history recorded
-    them. None when an operation lies in the series' late window (recorded
-    before its last sample, ending at or after the window's first
-    nanosecond: the late slope's, its last RG_LATE_H after the warm-up), or
-    the volume had no operation before it, or the series itself is under
-    RG's warm-up, points and span, or too few samples follow its last
-    operation; else the series is idle, judged by net zero growth: the last
-    sample's objects must not exceed those of the first sample recorded
-    after the last operation's complete and after the series' warm-up (RG
-    judges no series in its warm-up)."""
+def _rg_idle(pts_ns, spans):
+    """RG-IDLE's classification of a volume's objects series pts_ns
+    ([(mono_ns, value)], sorted) on its volume's operation spans, in integer
+    nanoseconds: None when its whole late window (the late slope's: its last
+    RG_LATE_H, after the warm-up; its first nanosecond inside) holds an
+    operation, or the volume had no operation before it, or too few samples
+    follow its last operation; else the series is idle, judged by net zero
+    growth: the last sample's objects must not exceed those of the first
+    sample after the last operation's end."""
     hour = 3600 * 10 ** 9
-    samples = sorted(samples, key=lambda s: (s[0], s[1]))
-    t0, t1 = samples[0][0], samples[-1][0]
-    post = [t for t, _, _ in samples if t >= t0 + int(round(RG_WARMUP_H * hour))]
-    if len(post) < RG_MIN_POINTS or post[-1] - post[0] < int(round(RG_MIN_SPAN_H * hour)):
-        return None   # the series itself under RG's warm-up, points and span (a truncated one)
+    t0, t1 = pts_ns[0][0], pts_ns[-1][0]
     lw = max(t1 - int(round(RG_LATE_H * hour)), t0 + int(round(RG_WARMUP_H * hour)))
-    end, start = samples[-1][:2], (lw, -1)
-    if any(a < end and b >= start for a, b in spans):
+    if any(a <= t1 and b >= lw for a, b in spans):
         return None
-    before = [b for a, b in spans if b < start]
+    before = [b for a, b in spans if b < lw]
     if not before:
         return None
     last = max(before)
-    idle = [s for s in samples if s[:2] > last and s[0] >= t0 + int(round(RG_WARMUP_H * hour))]
+    idle = [(t, v) for t, v in pts_ns if t > last]
     if len(idle) < RG_MIN_POINTS or idle[-1][0] - idle[0][0] < int(round(RG_MIN_SPAN_H * hour)):
         return None
     h = lambda ns: round(ns / float(hour), 4)
-    return {'judged': 'net zero growth', 'last_operation_h': h(last[0]), 'late_window_h': [h(lw), h(t1)],
-            'baseline_h': h(idle[0][0]), 'baseline': idle[0][2], 'last': idle[-1][2], 'max': max(v for _, _, v in idle),
-            'grew': idle[-1][2] > idle[0][2]}
+    return {'judged': 'net zero growth', 'last_operation_h': h(last), 'late_window_h': [h(lw), h(t1)],
+            'baseline_h': h(idle[0][0]), 'baseline': idle[0][1], 'last': idle[-1][1], 'max': max(v for _, v in idle),
+            'grew': idle[-1][1] > idle[0][1]}
 
 
 def _rg_load_matched(t0, t1, counts, ambiguous=None, times=None):
@@ -7033,7 +6986,6 @@ def rg(recs, rows=None):
     f, notes, short = [], [], []
     series = {}   # (name, owner) -> [(hours, value)]
     series_ns = {}   # (name, owner) -> [(mono_ns, value)]: RG-IDLE's windows, in integer nanoseconds
-    series_at = {}   # (name, owner) -> [(mono_ns, seq, value)]: each sample with its place in the history (RG-IDLE's terminal delete)
     series_vol = {}   # (name, owner) -> the first volume its load is attributed to
     vol_conflict = {}   # (name, owner) -> the other volumes later samples named
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
@@ -7050,7 +7002,6 @@ def rg(recs, rows=None):
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
                 series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
                 series_ns.setdefault((name, _rg_owner(res, owner_f)), []).append((r['mono_ns'], v))
-                series_at.setdefault((name, _rg_owner(res, owner_f)), []).append((r['mono_ns'], r['seq'], v))
             # The volume is the lifetime's identity evidence, whatever metric
             # the sample read: every identity-bound sample of the kind (its
             # lifetime fields all read, not stopped or unread) establishes it
@@ -7096,7 +7047,6 @@ def rg(recs, rows=None):
     load_run, load_vol, amb_run, amb_vol = _rg_load(recs, load_times)
     idle_cfg = getattr(PRODUCT, 'RESOURCE_IDLE', None)
     idle_spans = _rg_idle_spans(recs, idle_cfg['reads'], idle_cfg.get('snapshot_verbs', ())) if idle_cfg else {}
-    idle_dels = _rg_idle_deletes(recs, idle_cfg['delete_verb']) if idle_cfg and idle_cfg.get('delete_verb') else {}
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -7104,7 +7054,6 @@ def rg(recs, rows=None):
     for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
         _, _, _, _, rule, bound, unit = spec[name]
         pts_ns = sorted(series_ns.get((name, owner), ()))
-        adjust = None   # the receipts subtracted from a sample at a clock (the maintenance pass on), else none
         if cons and name == cons['series'] and owner in conserved:
             # The pass is off: the objects grow by design, judged by
             # conservation (RESOURCE_CONSERVED), never by the slope.
@@ -7144,7 +7093,6 @@ def rg(recs, rows=None):
                 adj = _rg_minus_receipts(raw, done, cons['receipt_trim'])
                 pts = [(ns / 3.6e12, v) for ns, v in adj]
                 pts_ns = sorted(adj)
-                adjust = lambda ns, done=sorted(done), trim=cons['receipt_trim']: min(bisect.bisect_right(done, ns), trim)
                 last = sum(1 for d in done if d <= raw[-1][0]) if raw else 0
                 notes.append(Note('%s %s: receipts subtracted: %d (one per ok %s request; the product trims at %d%s)' % (
                     name, owner, min(last, cons['receipt_trim']), ' or '.join(cons['receipt_verbs']), cons['receipt_trim'],
@@ -7166,23 +7114,7 @@ def rg(recs, rows=None):
         ivol = series_vol.get((name, owner))
         if (idle_cfg and rule == 'slope' and name == idle_cfg['series'] and ivol is not None and (name, owner) not in vol_conflict
                 and idle_spans.get(ivol) and pts_ns):
-            # An ok delete that ends the volume ends its series at the
-            # delete's invoke: RG-IDLE judges the samples strictly before
-            # it, and that delete is not an operation in its late window.
-            # Each sample with its own place and value (less its receipts,
-            # as the judged series).
-            at = sorted((t, q, v - (adjust(t) if adjust else 0)) for t, q, v in series_at.get((name, owner), ()))
-            end = _rg_terminal_delete(idle_dels.get(ivol), at[-1][:2] if at else None)
-            if end is not None:
-                spans = list(idle_spans[ivol])
-                spans.remove(end)
-                # The samples recorded before the invoke.
-                before = [s for s in at if s[:2] < end[0]]
-                idle = _rg_idle(before, spans) if before else None
-                if idle is not None:
-                    idle['ended_by_delete_h'] = round(end[0][0] / 3.6e12, 4)
-            else:
-                idle = _rg_idle(at, idle_spans[ivol]) if at else None
+            idle = _rg_idle(pts_ns, idle_spans[ivol])
             if idle is not None:
                 load_cov.setdefault(name, {})[str(owner)] = {'attributed': 'volume %s' % ivol, 'comparable': False, 'idle': idle}
                 judged[name].append(owner)
@@ -7225,7 +7157,7 @@ def rg(recs, rows=None):
                 # held to its own windows (zeros where it counted no load
                 # kind), never to the run-wide load.
                 held_own = bool(idle_cfg and name == idle_cfg['series'] and pts_ns
-                                and any(a[0] <= pts_ns[-1][0] and b[0] >= pts_ns[0][0] for a, b in idle_spans.get(vol, ())))
+                                and any(a <= pts_ns[-1][0] and b >= pts_ns[0][0] for a, b in idle_spans.get(vol, ())))
                 counts = own if any(own.values()) or held_own else load_run
                 ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run,
                                                 load_times.get(vol if counts is own else None, {}))
