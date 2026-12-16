@@ -6478,7 +6478,7 @@ def _rg_windows(pts):
     return out
 
 
-def _rg_load(recs):
+def _rg_load(recs, times=None):
     """The run's load per hour, by kind (the reader's RESOURCE_LOAD_KINDS):
     ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}, {hour: n}
     ambiguous run-wide, {volume: {hour: n}} ambiguous). The hour is the
@@ -6488,7 +6488,10 @@ def _rg_load(recs):
     its checkpoint work, counted in its cycles, not gen_ops; every other invoke
     is gen_ops, on a session's volume too (before, during or after the
     session); an invoke whose owner cannot be told is ambiguous, never
-    dropped silently."""
+    dropped silently. times, when given ({}), is filled with each counted
+    record's clock (mono_ns), run-wide under None and per volume:
+    {None or volume: {kind: [mono_ns]}}, for the stopped-kind evidence's
+    first hour (_rg_load_matched)."""
     kinds = getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())
     sverbs = getattr(PRODUCT, 'RESOURCE_SESSION_VERBS', ())
     named_ops = getattr(PRODUCT, 'RESOURCE_SESSION_NAMED_OPS', ())
@@ -6586,13 +6589,17 @@ def _rg_load(recs):
                     amb_vol.setdefault(vol, {})[h] = amb_vol.get(vol, {}).get(h, 0) + 1
                     continue
             run[k][h] = run[k].get(h, 0) + 1
+            if times is not None:
+                times.setdefault(None, {}).setdefault(k, []).append(r['mono_ns'])
             if vol:
                 d = per_vol.setdefault(vol, {kk: {} for kk, _, _ in kinds})[k]
                 d[h] = d.get(h, 0) + 1
+                if times is not None:
+                    times.setdefault(vol, {}).setdefault(k, []).append(r['mono_ns'])
     return run, per_vol, amb_run, amb_vol
 
 
-def _rg_load_matched(t0, t1, counts, ambiguous=None):
+def _rg_load_matched(t0, t1, counts, ambiguous=None, times=None):
     """Whether a series spanning hours t0..t1 had, in its late window, load
     comparable to its early hours, on counts ({kind: {hour: n}}): (ok, why,
     detail). The early hours are the full hours after its warm-up up to its
@@ -6607,7 +6614,10 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
     window, drove none of the early hours' median and has none in the late
     window ended, and the late window is lighter whatever another kind
     does. Load whose owner cannot be told (ambiguous: {hour: n}) in the
-    early or late hours leaves it not comparable."""
+    early or late hours leaves it not comparable. times ({kind: [mono_ns]},
+    the counted records' clocks) narrows the stopped-kind evidence to the
+    series' own interval exactly: load in t0's hour before t0 is dropped
+    from it; without times that hour counts whole."""
     early = list(range(int(math.ceil(t0 + RG_WARMUP_H)), int(math.floor(t0 + (t1 - t0) / 2.0))))
     late = list(range(int(math.ceil(max(t1 - RG_LATE_H, t0 + RG_WARMUP_H))), int(math.floor(t1))))
     detail = {'early_hours': [early[0], early[-1]] if early else [], 'late_hours': [late[0], late[-1]] if late else [],
@@ -6624,13 +6634,23 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
         if med > 0:
             detail['early_median'][k] = med
             detail['late_min'][k] = min(by_h.get(h, 0) for h in late)
-    # The stopped-kind evidence is this series' own interval: from the hour
-    # its first sample is in, never an earlier lifetime's load.
+    # The stopped-kind evidence is this series' own interval: from its first
+    # sample (t0), never an earlier lifetime's load nor the setup before it
+    # (a volume's create, attach, cut: invokes before its holder's first
+    # sample, in the same hour). Counted hourly from t0's hour, less that
+    # hour's load before t0 when the records' clocks are given; load after
+    # t0 inside the warm-up still counts.
     lo = int(math.floor(t0))
+
+    def before_late(k, by_h):
+        n = sum(c for h, c in by_h.items() if lo <= h < late[0])
+        if times is not None and lo < late[0]:
+            n -= sum(1 for ns in times.get(k, ()) if int(ns // 3600000000000) == lo and ns / 3.6e12 < t0)
+        return n
     if not detail['early_median']:
         # The series' load before the late window, if any: a load that ended
         # (before or within the early hours) leaves the late window lighter.
-        before = {k: sum(n for h, n in by_h.items() if lo <= h < late[0]) for k, by_h in counts.items()}
+        before = {k: before_late(k, by_h) for k, by_h in counts.items()}
         if any(before.values()):
             return False, ('late window lighter than the early hours: no load in its early hours (hours %d-%d), the load before its '
                            'late window (%s) ended' % (early[0], early[-1] + 1,
@@ -6643,7 +6663,7 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
     for k, by_h in sorted(counts.items()):
         if k in detail['early_median']:
             continue
-        before = sum(n for h, n in by_h.items() if lo <= h < late[0])
+        before = before_late(k, by_h)
         if before and not any(by_h.get(h, 0) for h in late):
             detail.setdefault('ended', {})[k] = before
             light.insert(0, '%s ended: %d before its late window, none in it' % (k, before))
@@ -6948,7 +6968,8 @@ def rg(recs, rows=None):
     # attributed its volume's load (a holder's: the volume it serves; a
     # volume's: its own) when that volume has any load of its own, else the
     # run-wide load.
-    load_run, load_vol, amb_run, amb_vol = _rg_load(recs)
+    load_times = {}
+    load_run, load_vol, amb_run, amb_vol = _rg_load(recs, load_times)
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -7031,7 +7052,8 @@ def rg(recs, rows=None):
                     continue
                 own = load_vol.get(vol)
                 counts = own if own and any(own.values()) else load_run
-                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run)
+                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run,
+                                                load_times.get(vol if counts is own else None, {}))
                 det['attributed'] = 'volume %s' % vol if counts is own else 'run-wide'
                 det['comparable'] = ok
                 load_cov.setdefault(name, {})[str(owner)] = det
