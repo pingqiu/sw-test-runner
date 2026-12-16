@@ -6599,6 +6599,52 @@ def _rg_load(recs, times=None):
     return run, per_vol, amb_run, amb_vol
 
 
+def _rg_idle_spans(recs, reads):
+    """Every operation on each volume, as (start_ns, end_ns): an invoke from
+    itself to its completion (to the end of time when it has none: its
+    effect may still land); any other record naming the volume a point,
+    except an observe whose verb is one of reads (RESOURCE_IDLE)."""
+    done = {r['of']: r['mono_ns'] for r in recs if r['kind'] == 'complete' and 'of' in r}
+    invoked = set()
+    spans = {}
+    for r in recs:
+        vol = r.get('volume')
+        if not vol or (r['kind'] == 'observe' and r.get('verb') in reads):
+            continue
+        if r['kind'] == 'invoke':
+            invoked.add(r['seq'])
+            spans.setdefault(vol, []).append((r['mono_ns'], done.get(r['seq'], float('inf'))))
+        elif r['kind'] == 'complete' and r.get('of') in invoked:
+            continue   # inside its invoke's span
+        else:
+            spans.setdefault(vol, []).append((r['mono_ns'], r['mono_ns']))
+    return spans
+
+
+def _rg_idle(pts, spans):
+    """RG-IDLE on a volume's objects series pts ([(hours, value)], sorted)
+    and its volume's operations spans: None when its whole late window (the
+    late slope's: its last RG_LATE_H, after the warm-up) is not free of
+    operations, or the volume had no operation before it; else its detail,
+    judged by net zero growth: the last sample's objects must not exceed
+    those of the first sample after the last operation's end."""
+    t0, t1 = pts[0][0], pts[-1][0]
+    lw = max(t1 - RG_LATE_H, t0 + RG_WARMUP_H)
+    lw_ns, t1_ns = lw * 3.6e12, t1 * 3.6e12
+    if any(a <= t1_ns and b >= lw_ns for a, b in spans):
+        return None
+    before = [b for a, b in spans if b < lw_ns]
+    if not before:
+        return None
+    last_h = max(before) / 3.6e12
+    idle = [(t, v) for t, v in pts if t > last_h]
+    if len(idle) < RG_MIN_POINTS or idle[-1][0] - idle[0][0] < RG_MIN_SPAN_H - 1e-9:
+        return None
+    return {'judged': 'net zero growth', 'last_operation_h': round(last_h, 4), 'late_window_h': [round(lw, 4), round(t1, 4)],
+            'baseline_h': round(idle[0][0], 4), 'baseline': idle[0][1], 'last': idle[-1][1], 'max': max(v for _, v in idle),
+            'grew': idle[-1][1] > idle[0][1]}
+
+
 def _rg_load_matched(t0, t1, counts, ambiguous=None, times=None):
     """Whether a series spanning hours t0..t1 had, in its late window, load
     comparable to its early hours, on counts ({kind: {hour: n}}): (ok, why,
@@ -6970,6 +7016,8 @@ def rg(recs, rows=None):
     # run-wide load.
     load_times = {}
     load_run, load_vol, amb_run, amb_vol = _rg_load(recs, load_times)
+    idle_cfg = getattr(PRODUCT, 'RESOURCE_IDLE', None)
+    idle_spans = _rg_idle_spans(recs, idle_cfg['reads']) if idle_cfg else {}
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -7058,7 +7106,27 @@ def rg(recs, rows=None):
                 det['comparable'] = ok
                 load_cov.setdefault(name, {})[str(owner)] = det
                 if not ok:
-                    lighter.append('%s: %s (load %s): its bound not judged' % (what, why, det['attributed']))
+                    # RG-IDLE: a volume's objects whose volume had no
+                    # operation across its whole late window (its load
+                    # moved elsewhere) is judged by net zero growth; a late
+                    # window neither comparable nor idle stays not judged.
+                    idle = (_rg_idle(pts, idle_spans.get(vol, ())) if idle_cfg and name == idle_cfg['series'] and counts is own
+                            else None)
+                    if idle is None:
+                        lighter.append('%s: %s (load %s): its bound not judged' % (what, why, det['attributed']))
+                        continue
+                    det['idle'] = idle
+                    judged[name].append(owner)
+                    lw = idle['late_window_h']
+                    if idle['grew']:
+                        f.append('IDLE GROWTH: %s: no operation on its volume after hour %.2f (its whole late window, hours %.1f-%.1f, '
+                                 'idle): rose from %s (the first sample after its last operation, hour %.2f) to %s at its last sample '
+                                 '(hour %.2f), max %s' % (what, idle['last_operation_h'], lw[0], lw[1], idle['baseline'],
+                                                          idle['baseline_h'], idle['last'], lw[1], idle['max']))
+                    else:
+                        notes.append(Note('%s: idle after hour %.2f (no operation in its late window, hours %.1f-%.1f): net zero growth, '
+                                          '%s at the first sample after its last operation, %s at its last, max %s'
+                                          % (what, idle['last_operation_h'], lw[0], lw[1], idle['baseline'], idle['last'], idle['max'])))
                     continue
                 # A growth that follows the operations shows in a lighter late
                 # window at that window's share of its rate: the late slope is
