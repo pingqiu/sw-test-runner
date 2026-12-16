@@ -7047,6 +7047,15 @@ def rg(recs, rows=None):
     load_run, load_vol, amb_run, amb_vol = _rg_load(recs, load_times)
     idle_cfg = getattr(PRODUCT, 'RESOURCE_IDLE', None)
     idle_spans = _rg_idle_spans(recs, idle_cfg['reads'], idle_cfg.get('snapshot_verbs', ())) if idle_cfg else {}
+    # Each volume's deletes (invokes of the delete verb naming it), as
+    # (invoke_ns, complete_ns; inf with none), whatever their answer.
+    late_dels = {}
+    if idle_cfg and idle_cfg.get('delete_verb'):
+        del_done = {r['of']: r['mono_ns'] for r in recs if r['kind'] == 'complete' and 'of' in r}
+        for r in recs:
+            if r['kind'] == 'invoke' and r.get('verb') == idle_cfg['delete_verb'] and r.get('volume'):
+                late_dels.setdefault(r['volume'], []).append((r['mono_ns'], del_done.get(r['seq'], float('inf'))))
+    excluded_late_delete = 0
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -7107,6 +7116,22 @@ def rg(recs, rows=None):
                          % (what, len(post), span, RG_WARMUP_H, RG_MIN_POINTS, RG_MIN_SPAN_H))
             continue
         hours = 'hours %.1f-%.1f' % (post[0][0], post[-1][0])
+        # Excluded: a volume's objects series whose volume has a delete
+        # record (any answer) in the series' late window (its last
+        # RG_LATE_H after the warm-up, in integer ns) is not judged, and
+        # counted: RG is then UNKNOWN, never PASS. The soak's generator
+        # never deletes a volume whose series RG judges (expected 0).
+        dvol = series_vol.get((name, owner))
+        if idle_cfg and name == idle_cfg['series'] and dvol is not None and pts_ns and late_dels.get(dvol):
+            hour_ns = 3600 * 10 ** 9
+            t0n, t1n = pts_ns[0][0], pts_ns[-1][0]
+            lwn = max(t1n - int(round(RG_LATE_H * hour_ns)), t0n + int(round(RG_WARMUP_H * hour_ns)))
+            late = [a for a, b in late_dels[dvol] if a <= t1n and b >= lwn]
+            if late:
+                excluded_late_delete += 1
+                lighter.append('excluded: late delete: %s: a delete of %s at hour %.2f in its late window (hours %.1f-%.1f): not judged'
+                               % (what, dvol, late[0] / float(hour_ns), lwn / float(hour_ns), t1n / float(hour_ns)))
+                continue
         # RG-IDLE, classification first: a volume's objects series whose
         # volume had no operation across its whole late window is judged by
         # net zero growth alone (a spike that returns passes; the slope rule
@@ -7216,6 +7241,8 @@ def rg(recs, rows=None):
     coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
                 for name in spec}
     coverage['not_covered'] = not_covered
+    if idle_cfg and idle_cfg['series'] in coverage:
+        coverage[idle_cfg['series']]['excluded_late_delete'] = excluded_late_delete
     # Reported, never judged: the series' slopes in coverage and notes only.
     coverage['reported'], reported_notes = _rg_reported(samples)
     for name, per in load_cov.items():

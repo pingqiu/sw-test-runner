@@ -356,7 +356,7 @@ class RGRefined(unittest.TestCase):
         # Each judged series also carries its load comparison (coverage.load).
         drop = lambda c: {k: v for k, v in c.items() if k != 'load'}
         self.assertEqual(drop(cov['rss']), {'judged': 1, 'owners': ['blockvolume-a-sv pid 4242 start 777'], 'not_judged': 1})
-        self.assertEqual(drop(cov['objects']), {'judged': 2, 'owners': ['sv', 'v01'], 'not_judged': 0})
+        self.assertEqual(drop(cov['objects']), {'judged': 2, 'owners': ['sv', 'v01'], 'not_judged': 0, 'excluded_late_delete': 0})
         self.assertTrue(all(d['comparable'] for d in cov['rss']['load'].values()), cov['rss'])
         text = ' '.join(v['findings'])
         self.assertIn('coverage: rss judged on 1 series (blockvolume-a-sv pid 4242 start 777)', text)
@@ -1846,3 +1846,4 @@ class RGLateDeleteExcluded(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertNotIn('idle', self.case.objects_v02(v))
         self.assertEqual(self.excluded(v), [])
+
