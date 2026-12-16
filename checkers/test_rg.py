@@ -1506,3 +1506,34 @@ class RGSteadyLoadVolume(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue([f for f in v['findings'] if 'late window lighter than the early hours' in f and 'blockvolume-a-ld' in f],
                         v['findings'])
+
+
+class RGSetupBeforeSession(unittest.TestCase):
+    """A session volume set up by the scenario inside its holder's warm-up
+    (create, attach, cut, retain policy: four invokes, gen_ops, at about
+    0.01 h), then a session whose own load (checkpoint cycles and session
+    steps) is steady to the end. The warm-up is not judged, so the setup
+    invokes there are no load that ended: the series are comparable."""
+
+    base = RGRefined.base
+    owner = 'blockvolume-a-v01 pid 4242 start 777'
+
+    def history(self, cycles=lambda t: 1):
+        h = RGHist().start()
+        for k, verb in enumerate(('create', 'attach', 'cut', 'retain_policy')):
+            h.op(int(0.01 * H) + k, 'v01', verb=verb)
+        return h.run(24, t0_h=0.02, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': cycles},
+                     **self.base).end()
+
+    def test_setup_invokes_in_the_warm_up_only_are_comparable(self):
+        steady = {h: 12 for h in range(24)}
+        ok, why, det = hc._rg_load_matched(0.02, 24.0, {'gen_ops': {0: 4}, 'checkpoint_cycles': steady, 'session_steps': steady})
+        self.assertTrue(ok, (why, det))
+        self.assertNotIn('ended', det)
+
+    def test_green_setup_in_the_warm_up_then_a_steady_session_passes(self):
+        v = rg(self.history())
+        self.assertEqual(v['coverage']['load']['volumes']['v01']['gen_ops'][0], 4, v['coverage']['load'])
+        self.assertEqual(v['verdict'], 'PASS', v)
+        for name in ('rss', 'heap_inuse', 'fds', 'threads'):
+            self.assertTrue(v['coverage'][name]['load'][self.owner]['comparable'], (name, v['coverage'][name]['load']))
