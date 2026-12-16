@@ -727,7 +727,9 @@ func TestABoundedCheckerThatHangsEndsCleanly(t *testing.T) {
 
 // One enumeration of the negatives counts one withheld draw, whatever the
 // number of candidates the hold withheld in it: two held volumes at the
-// snapshot cap are 2 candidates in 1 draw.
+// snapshot cap are 2 candidates, and the source's dependent snapshot delete
+// (declared answered unknown, held while its pair is pending) a third, in 1
+// draw.
 func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
 	g := pairReady(t, false) // g1|g2 pending, both serving
 	for _, n := range []string{"g1", "g2"} {
@@ -738,8 +740,8 @@ func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
 	}
 	before := g.m.hold
 	g.m.Negatives()
-	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2 {
-		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and 2", d, w)
+	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2+len(g.m.vols["g1"].targets) {
+		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and %d", d, w, 2+len(g.m.vols["g1"].targets))
 	}
 }
 
