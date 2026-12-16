@@ -727,9 +727,7 @@ func TestABoundedCheckerThatHangsEndsCleanly(t *testing.T) {
 
 // One enumeration of the negatives counts one withheld draw, whatever the
 // number of candidates the hold withheld in it: two held volumes at the
-// snapshot cap are 2 candidates, and the source's dependent snapshot delete
-// (declared answered unknown, held while its pair is pending) a third, in 1
-// draw.
+// snapshot cap are 2 candidates in 1 draw.
 func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
 	g := pairReady(t, false) // g1|g2 pending, both serving
 	for _, n := range []string{"g1", "g2"} {
@@ -740,8 +738,8 @@ func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
 	}
 	before := g.m.hold
 	g.m.Negatives()
-	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2+len(g.m.vols["g1"].targets) {
-		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and %d", d, w, 2+len(g.m.vols["g1"].targets))
+	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2 {
+		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and 2", d, w)
 	}
 }
 
@@ -1246,11 +1244,10 @@ func TestAWriteBetweenTheProbeReadBackAndItsStopIsReadBack(t *testing.T) {
 // it ends the pair's C3 directions: in a 24 h soak it was drawn on the
 // release probe's source after the probe's stop and before its release, the
 // source left the run, the release was never issued and target -> source
-// stayed owed (C3 coverage FAIL). It is withheld while the source's pair is
-// pending, as the eleventh snapshot is, and proposed again once the pair is
-// settled. Red control: before the hold, the stopped probe source is offered
-// it.
-func TestADependentSnapshotDeleteIsWithheldWhileItsPairIsPending(t *testing.T) {
+// stayed owed (C3 coverage FAIL). It is withheld from the probe's source
+// until the probe has run, and proposed again after. Red control: before the
+// hold, the stopped probe source is offered it.
+func TestADependentSnapshotDeleteIsWithheldFromTheProbeSource(t *testing.T) {
 	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 50, Pool: pool(6), Blocks: 8})
 	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
 		op("v3_op_snapshot", "g1", "name", "g1-s1"), op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"),
