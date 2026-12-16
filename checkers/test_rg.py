@@ -1856,3 +1856,26 @@ class RGIdleTerminalDelete(unittest.TestCase):
         v = self.lifetime(20 * H, 20 * H + 1000, lambda t: 1 if t < 6 else 0, 20 * H + 1000, sample_after_complete=True)
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertNotIn('idle', self.case.objects_v02(v))
+
+    def test_red_tied_samples_keep_their_own_values_across_the_invoke(self):
+        # At one clock tick: v02's sample 51 recorded before the delete's
+        # invoke, its sample 50 recorded during the delete. The series
+        # before the invoke ends at 51 (from a baseline 50): growth, FAIL;
+        # the during-delete 50 must not stand in for it.
+        h = RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1, 'v02': lambda t: 1 if t < 6 else 0},
+                         per_owner={'v02': {'objects': lambda t: 50}}, **self.case.base)
+        tick = 20 * H + 1000
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'resource_sample' and r.get('volume') == 'v02' and r['mono_ns'] > tick)]
+        sample = max((r for r in h.recs if r.get('verb') == 'resource_sample' and r.get('volume') == 'v02'), key=lambda r: r['mono_ns'])
+        self.assertEqual(sample['mono_ns'], tick)
+        sample['result']['objects'] = 51
+        delete = RGHist().op(tick, 'v02', verb='delete')
+        delete.recs[-1]['mono_ns'] = tick + 1
+        completion = delete.recs.pop()
+        delete._add(dict(sample, result=dict(sample['result'], objects=50)))
+        delete._add(completion)
+        merge_in(h, delete.recs)
+        v = rg(h.end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        idle = self.case.objects_v02(v)['idle']
+        self.assertEqual((idle['baseline'], idle['last'], idle['grew']), (50, 51, True))
