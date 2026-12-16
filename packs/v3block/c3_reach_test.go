@@ -1236,3 +1236,60 @@ func TestAWriteBetweenTheProbeReadBackAndItsStopIsReadBack(t *testing.T) {
 		}
 	}
 }
+
+// The negative "delete a snapshot that has a restore target" is declared
+// answered unknown (outcomes.json: snapshot_has_dependents on the store
+// path, layout_refused on the holder's), and an unknown answer takes its
+// volume out of the run (Learn). Drawn on a side of a pending restore pair
+// it ends the pair's C3 directions: in a 24 h soak it was drawn on the
+// release probe's source after the probe's stop and before its release, the
+// source left the run, the release was never issued and target -> source
+// stayed owed (C3 coverage FAIL). It is withheld while the source's pair is
+// pending, as the eleventh snapshot is, and proposed again once the pair is
+// settled. Red control: before the hold, the stopped probe source is offered
+// it.
+func TestADependentSnapshotDeleteIsWithheldWhileItsPairIsPending(t *testing.T) {
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 50, Pool: pool(6), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"), op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"),
+		op("v3_op_write", "g3", "lbas", "1", "round", "r"), op("v3_op_snapshot", "g3", "name", "g3-s1"),
+		op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"), op("v3_op_restore", "g3", "snapshot", "g3-s1", "target_volume", "g4"))
+	dependent := func(vol string) bool {
+		return slices.ContainsFunc(g.m.Negatives(), func(o GenOp) bool { return o.Volume == vol && o.Negative == limDeleteSnapDep })
+	}
+	// Run until the probe's stop has run on its source.
+	var src string
+	for i := 0; i < 80 && src == ""; i++ {
+		d := g.m.Due()
+		if len(d) == 0 {
+			g.Learn(op("v3_op_read", "g1", "lbas", "2"), tr.OutcomeOK)
+			continue
+		}
+		g.Learn(d[0], answer(d[0]))
+		if d[0].Forced == "probe" && d[0].Action == "v3_op_stop" {
+			src = d[0].Volume
+		}
+	}
+	if src == "" {
+		t.Fatal("the probe's stop never ran")
+	}
+	if !g.m.held(g.m.vols[src]) {
+		t.Fatalf("the probe source %s is not held after its stop", src)
+	}
+	if dependent(src) {
+		t.Fatalf("the stopped probe source %s is offered the dependent snapshot delete (answered unknown, it ends the probe)", src)
+	}
+	// Once the pair is settled the negative is proposed again: its coverage
+	// is kept.
+	for k := range g.m.vols[src].targets {
+		g.m.vols[src].pairDone[pairKey(g.m.vols[src], g.m.vols[g.m.vols[src].targets[k]])] = true
+	}
+	for _, c := range g.m.c3 {
+		if c.src == src {
+			c.aside, c.probed = false, true
+		}
+	}
+	if !dependent(src) {
+		t.Fatalf("after its pair settled, %s is not offered the dependent snapshot delete", src)
+	}
+}
