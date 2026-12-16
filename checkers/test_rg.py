@@ -1704,3 +1704,54 @@ class RGIdleVolume(unittest.TestCase):
         det = self.objects_v02(v)
         self.assertEqual(det['attributed'], 'run-wide', det)
         self.assertNotIn('idle', det)
+
+
+class RGIdleVolumeReview(unittest.TestCase):
+    """RG-IDLE, review round 1. An operation on a volume is any record that
+    names it in any role: its volume field, or an argument naming it or one
+    of its snapshots (a restore names its source in args). Classification
+    comes first: an idle late window is judged by RG-IDLE alone (a spike
+    that returns to its baseline passes), every other series keeps the slope
+    rule. A volume with any operation of its own is held to its own windows,
+    never to the run-wide load. Window boundaries are integer nanoseconds."""
+
+    case = RGIdleVolume()
+
+    def test_red_a_late_restore_naming_the_volume_only_as_its_source_is_not_idle(self):
+        v = rg(self.case.history(lambda t: 50, extra=lambda x: x.op(20 * H, 'v03', verb='restore', args={'source': 'v02', 'snapshot': 's1'})))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
+
+    def test_red_a_restore_naming_one_of_its_snapshots_is_not_idle(self):
+        def extra(x):
+            x.op(2 * H, 'v02', verb='snapshot', args={'name': 'v02-s1'})
+            return x.op(20 * H, 'v03', verb='restore', args={'snapshot': 'v02-s1'})
+        v = rg(self.case.history(lambda t: 50, extra=extra))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_green_an_idle_spike_that_returns_to_its_baseline_passes(self):
+        v = rg(self.case.history(lambda t: 10050 if 22 <= t < 24 else 50))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertFalse([f for f in v['findings'] if f.startswith('UNBOUNDED')], v['findings'])
+        self.assertEqual(self.case.objects_v02(v)['idle']['judged'], 'net zero growth')
+
+    def test_red_early_activity_without_a_load_count_is_held_to_its_own_windows(self):
+        # A non-read record on v02 at hour 5 and no load-kind count: v02 is
+        # idle after it, and +1 object while idle FAILs (not the run-wide
+        # load's PASS).
+        v = rg(self.case.history(lambda t: 50 if t < 10 else 51, v02_load=lambda t: 0,
+                                 extra=lambda x: x.activity(5 * H, 'disconnect', 'v02')))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('IDLE GROWTH: objects v02')], v['findings'])
+
+    def test_red_an_operation_at_the_late_windows_first_nanosecond_is_not_idle(self):
+        # The series' samples run from 1000 ns to 24 h + 1000 ns: its late
+        # window opens at 16 h + 1000 ns exactly.
+        v = rg(self.case.history(lambda t: 50, extra=lambda x: x.op(16 * H + 1000, 'v02')))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
+
+    def test_an_operation_one_nanosecond_before_the_late_window_leaves_it_idle(self):
+        v = rg(self.case.history(lambda t: 50, extra=lambda x: x.op(16 * H + 999, 'v02')))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(self.case.objects_v02(v)['idle']['judged'], 'net zero growth')
