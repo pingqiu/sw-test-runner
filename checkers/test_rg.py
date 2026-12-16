@@ -1847,3 +1847,18 @@ class RGLateDeleteExcluded(unittest.TestCase):
         self.assertNotIn('idle', self.case.objects_v02(v))
         self.assertEqual(self.excluded(v), [])
 
+
+class RGReceiptOrder(unittest.TestCase):
+    """The receipts subtracted from an objects sample are the ok receipt
+    requests whose complete was recorded before the sample: by clock, and at
+    one clock tick by record order (the complete's seq below the sample's).
+    A receipt completed after the sample at its tick is not yet in it."""
+
+    def test_red_a_receipt_completed_after_the_sample_at_its_tick_is_not_subtracted(self):
+        # Samples at one tick, seq 5 and 7; a receipt completed there at seq 6.
+        got = hc._rg_minus_receipts([(100, 5, 10), (100, 7, 10)], [(100, 6)], 9)
+        self.assertEqual(got, [(100, 10), (100, 9)])
+
+    def test_receipts_by_clock_and_the_trim_cap(self):
+        got = hc._rg_minus_receipts([(50, 1, 10), (150, 9, 12), (250, 20, 13)], [(100, 3), (120, 4), (200, 12)], 2)
+        self.assertEqual(got, [(50, 10), (150, 10), (250, 11)])
