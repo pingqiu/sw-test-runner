@@ -6935,7 +6935,7 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
 
 
 def _rg_receipts(recs, vol, cons):
-    """The completion times (mono_ns, sorted) of the receipt requests on vol
+    """The completions' places ((mono_ns, seq), sorted) of the receipt requests on vol
     answered ok (RESOURCE_CONSERVED receipt_verbs): each wrote one operation
     receipt the product keeps until the volume holds receipt_trim of them. A
     verb in receipt_min_version counts only when the volume's latest
@@ -6955,16 +6955,18 @@ def _rg_receipts(recs, vol, cons):
             # version (none observed: not counted).
             if r['verb'] not in need or (version is not None and version >= need[r['verb']]):
                 inv.add(r['seq'])
-    return sorted(r['mono_ns'] for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
+    return sorted((r['mono_ns'], r['seq']) for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
 
 
-def _rg_minus_receipts(pts_ns, done, trim):
-    """[(mono_ns, objects - receipts)]: each sample less the ok receipt
-    requests completed at or before it, capped at trim (from the trim-th the
-    product deletes old receipts, so the subtraction stops growing)."""
+def _rg_minus_receipts(pts, done, trim):
+    """[(mono_ns, objects - receipts)]: each sample ((mono_ns, seq, objects))
+    less the ok receipt requests whose complete (done: (mono_ns, seq)
+    places, sorted) was recorded before it (by clock, and at one tick by
+    record order), capped at trim (from the trim-th the product deletes old
+    receipts, so the subtraction stops growing)."""
     out, k = [], 0
-    for ns, v in sorted(pts_ns):
-        while k < len(done) and done[k] <= ns:
+    for ns, seq, v in sorted(pts):
+        while k < len(done) and done[k] < (ns, seq):
             k += 1
         out.append((ns, v - min(k, trim)))
     return out
@@ -7096,13 +7098,13 @@ def rg(recs, rows=None):
             # trims them; they are not judged as growth.
             done = _rg_receipts(recs, owner, cons)
             if done:
-                raw = sorted((r['mono_ns'], (r.get('result') or {}).get(cons['series'])) for r in samples
+                raw = sorted((r['mono_ns'], r['seq'], (r.get('result') or {}).get(cons['series'])) for r in samples
                              if (r.get('result') or {}).get('kind') == 'volume' and (r.get('result') or {}).get('volume') == owner
                              and isinstance((r.get('result') or {}).get(cons['series']), int))
                 adj = _rg_minus_receipts(raw, done, cons['receipt_trim'])
                 pts = [(ns / 3.6e12, v) for ns, v in adj]
                 pts_ns = sorted(adj)
-                last = sum(1 for d in done if d <= raw[-1][0]) if raw else 0
+                last = sum(1 for d in done if d < raw[-1][:2]) if raw else 0
                 notes.append(Note('%s %s: receipts subtracted: %d (one per ok %s request; the product trims at %d%s)' % (
                     name, owner, min(last, cons['receipt_trim']), ' or '.join(cons['receipt_verbs']), cons['receipt_trim'],
                     ': capped' if last > cons['receipt_trim'] else '')))
