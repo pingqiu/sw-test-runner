@@ -1591,3 +1591,116 @@ class RGSetupBeforeSession(unittest.TestCase):
                                            times={'gen_ops': [int(0.5 * H) + k for k in range(4)]})
         self.assertFalse(ok, det)
         self.assertEqual(det['ended'], {'gen_ops': 4}, det)
+
+
+class RGIdleVolume(unittest.TestCase):
+    """RG-IDLE: a pool volume's objects series whose volume had no operation
+    at all across its whole late window (the random run moved its load to
+    other volumes) is judged by net zero growth: its objects at the last
+    sample must not exceed its objects at the first sample after its last
+    operation. A maintenance spike in between is allowed when it returns. An
+    operation is any record naming the volume other than the reads the
+    product names (RESOURCE_IDLE reads: the sample, the generator's step
+    record, a store observation); an invoke is an operation from its invoke
+    to its completion, to the end of the history when it has none. A late
+    window that is neither comparable to the early hours nor fully idle stays
+    UNKNOWN, and only the objects series is judged this way."""
+
+    base = RGRefined.base
+
+    def history(self, v02_objects, v02_load=lambda t: 1 if t < 6 else 0, extra=None):
+        # v01 (the holder's volume) under steady load: every holder series
+        # and v01's objects PASS, so the verdict is v02's objects alone.
+        h = RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1, 'v02': v02_load},
+                         per_owner={'v02': {'objects': v02_objects}}, **self.base)
+        if extra:
+            merge_in(h, extra(RGHist()).recs)
+        return h.end()
+
+    def objects_v02(self, v):
+        return v['coverage']['objects'].get('load', {}).get('v02', {})
+
+    # The ruling's red control: an idle volume rising by one object an hour.
+    def test_red_an_idle_volume_rising_one_object_an_hour_fails(self):
+        v = rg(self.history(lambda t: 50 if t < 6 else 50 + int(t - 6)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('IDLE GROWTH: objects v02') and 'rose from 50' in f], v['findings'])
+
+    # The ruling's green control: a maintenance spike that returns.
+    def test_green_an_idle_volume_with_a_returning_spike_passes(self):
+        v = rg(self.history(lambda t: 50 + (30 if 15 <= t < 15.5 else 0) if t >= 6 else 50))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        det = self.objects_v02(v)
+        self.assertEqual(det.get('idle', {}).get('judged'), 'net zero growth', det)
+        self.assertIn('v02', v['coverage']['objects']['owners'], v['coverage']['objects'])
+
+    def test_green_an_idle_volume_flat_passes(self):
+        v = rg(self.history(lambda t: 50))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_an_idle_volume_that_ends_lower_passes(self):
+        v = rg(self.history(lambda t: 50 if t < 12 else 40))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    # Neither class: a partial late window stays UNKNOWN.
+    def test_red_a_partial_late_window_stays_unknown(self):
+        # Two ops an hour late against an early median of 12: lighter, not idle.
+        v = rg(self.history(lambda t: 50, v02_load=lambda t: 1 if t < 12 else (1 if int(t * 12) % 6 == 0 else 0)))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'objects v02' in f and 'late window lighter' in f], v['findings'])
+
+    def test_red_one_operation_inside_the_late_window_is_not_idle(self):
+        v = rg(self.history(lambda t: 50, extra=lambda x: x.op(int(20 * H), 'v02')))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'objects v02' in f and 'its bound not judged' in f], v['findings'])
+
+    def test_red_an_operation_completing_inside_the_late_window_is_not_idle(self):
+        def extra(x):
+            x._add({'kind': 'invoke', 'client': 'gen', 'verb': 'v3_op_write', 'volume': 'v02', 'mono_ns': int(10 * H), 'result': {}})
+            x._add({'kind': 'complete', 'client': 'gen', 'verb': 'v3_op_write', 'volume': 'v02', 'of': x.recs[-1]['seq'],
+                    'outcome': 'unknown', 'mono_ns': int(18 * H), 'result': {}})
+            return x
+        v = rg(self.history(lambda t: 50, extra=extra))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_an_invoke_never_completed_is_not_idle(self):
+        def extra(x):
+            x._add({'kind': 'invoke', 'client': 'gen', 'verb': 'v3_op_write', 'volume': 'v02', 'mono_ns': int(10 * H), 'result': {}})
+            return x
+        v = rg(self.history(lambda t: 50, extra=extra))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_a_record_other_than_a_read_inside_the_late_window_is_not_idle(self):
+        v = rg(self.history(lambda t: 50, extra=lambda x: x.activity(int(20 * H), 'disconnect', 'v02')))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_reads_inside_the_late_window_keep_it_idle(self):
+        def extra(x):
+            for hh in range(7, 24):
+                x.activity(int(hh * H) + 7, 'gen_step', 'v02', {'action': 'v3_op_observe'})
+                x.activity(int(hh * H) + 8, 'observe', 'v02', {'files': ['HEAD']})
+            return x
+        v = rg(self.history(lambda t: 50, extra=extra))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_the_baseline_is_the_first_sample_after_the_last_operation(self):
+        # The last operation's object lands with it (hour 6): 50 -> 51, then
+        # flat: net zero from the first sample after it.
+        v = rg(self.history(lambda t: 50 if t < 6 else 51))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(self.objects_v02(v)['idle']['baseline'], 51, self.objects_v02(v))
+
+    def test_red_a_holder_series_on_an_idle_volume_is_not_judged_by_it(self):
+        # Only objects: the holder of an idle volume keeps the load rule.
+        v = rg(RGHist().run(24, load=lambda t: 1 if t < 6 else 0, **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'late window lighter' in f], v['findings'])
+        self.assertIn('v01', v['coverage']['objects']['owners'], v['coverage']['objects'])
+
+    def test_a_volume_with_no_operation_of_its_own_keeps_the_run_wide_load(self):
+        # No operation on v02 anywhere: its series is held to the run-wide
+        # load, as before, never to RG-IDLE (no last operation to measure from).
+        v = rg(self.history(lambda t: 50, v02_load=lambda t: 0))
+        det = self.objects_v02(v)
+        self.assertEqual(det['attributed'], 'run-wide', det)
+        self.assertNotIn('idle', det)
