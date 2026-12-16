@@ -727,7 +727,9 @@ func TestABoundedCheckerThatHangsEndsCleanly(t *testing.T) {
 
 // One enumeration of the negatives counts one withheld draw, whatever the
 // number of candidates the hold withheld in it: two held volumes at the
-// snapshot cap are 2 candidates in 1 draw.
+// snapshot cap are 2 candidates, and the source's dependent snapshot delete
+// (declared answered unknown, held while its pair is pending) a third, in 1
+// draw.
 func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
 	g := pairReady(t, false) // g1|g2 pending, both serving
 	for _, n := range []string{"g1", "g2"} {
@@ -738,8 +740,8 @@ func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
 	}
 	before := g.m.hold
 	g.m.Negatives()
-	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2 {
-		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and 2", d, w)
+	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2+len(g.m.vols["g1"].targets) {
+		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and %d", d, w, 2+len(g.m.vols["g1"].targets))
 	}
 }
 
@@ -1235,4 +1237,90 @@ func TestAWriteBetweenTheProbeReadBackAndItsStopIsReadBack(t *testing.T) {
 			t.Fatalf("no write after the read-back: the probe ran %q, want only its stop", after)
 		}
 	}
+}
+
+// The negative "delete a snapshot that has a restore target" is declared
+// answered unknown (outcomes.json: snapshot_has_dependents on the store
+// path, layout_refused on the holder's), and an unknown answer takes its
+// volume out of the run (Learn). Drawn on a side of a pending restore pair
+// it ends the pair's C3 directions: in a 24 h soak it was drawn on the
+// release probe's source after the probe's stop and before its release, the
+// source left the run, the release was never issued and target -> source
+// stayed owed (C3 coverage FAIL). It is withheld from the probe's source
+// until the probe has run, and proposed again after. Red control: before the
+// hold, the stopped probe source is offered it.
+func TestADependentSnapshotDeleteIsWithheldFromTheProbeSource(t *testing.T) {
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 50, Pool: pool(6), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"), op("v3_op_create", "g3"), op("v3_op_attach", "g3", "host", "0"),
+		op("v3_op_write", "g3", "lbas", "1", "round", "r"), op("v3_op_snapshot", "g3", "name", "g3-s1"),
+		op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"), op("v3_op_restore", "g3", "snapshot", "g3-s1", "target_volume", "g4"))
+	dependent := func(vol string) bool {
+		return slices.ContainsFunc(g.m.Negatives(), func(o GenOp) bool { return o.Volume == vol && o.Negative == limDeleteSnapDep })
+	}
+	// Run until the probe's stop has run on its source.
+	var src string
+	for i := 0; i < 80 && src == ""; i++ {
+		d := g.m.Due()
+		if len(d) == 0 {
+			g.Learn(op("v3_op_read", "g1", "lbas", "2"), tr.OutcomeOK)
+			continue
+		}
+		g.Learn(d[0], answer(d[0]))
+		if d[0].Forced == "probe" && d[0].Action == "v3_op_stop" {
+			src = d[0].Volume
+		}
+	}
+	if src == "" {
+		t.Fatal("the probe's stop never ran")
+	}
+	if !g.m.held(g.m.vols[src]) {
+		t.Fatalf("the probe source %s is not held after its stop", src)
+	}
+	if dependent(src) {
+		t.Fatalf("the stopped probe source %s is offered the dependent snapshot delete (answered unknown, it ends the probe)", src)
+	}
+	// Once the pair is settled the negative is proposed again: its coverage
+	// is kept.
+	for k := range g.m.vols[src].targets {
+		g.m.vols[src].pairDone[pairKey(g.m.vols[src], g.m.vols[g.m.vols[src].targets[k]])] = true
+	}
+	for _, c := range g.m.c3 {
+		if c.src == src {
+			c.aside, c.probed = false, true
+		}
+	}
+	if !dependent(src) {
+		t.Fatalf("after its pair settled, %s is not offered the dependent snapshot delete", src)
+	}
+}
+
+// An ordinary pending pair (not the probe's) loses its source the same way:
+// the dependent snapshot delete, answered unknown as declared, drawn on the
+// source after source -> target and before target -> source takes the source
+// out of the run. It is withheld until both directions are exercised (the
+// pair settled). Red control (from review): one pair, no probe, the negative
+// still offered in the window.
+func TestAnOrdinaryPendingPairKeepsItsSource(t *testing.T) {
+	g, _ := NewGenerator(GenConfig{Seed: 1, Ops: 50, Pool: pool(6), Blocks: 8})
+	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"),
+		op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"),
+		op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"))
+	for i := 0; i < 20; i++ {
+		c := g.m.c3["g1|g2"]
+		src := g.m.vols["g1"]
+		if c != nil && c.ex[0] && !c.ex[1] && g.m.held(src) && !g.m.probeSource(src) {
+			if slices.ContainsFunc(g.m.Negatives(), func(o GenOp) bool { return o.Volume == "g1" && o.Negative == limDeleteSnapDep }) {
+				t.Fatal("the dependent snapshot delete is offered on an ordinary pair's source before target -> source")
+			}
+			return
+		}
+		due := g.m.Due()
+		if len(due) == 0 {
+			break
+		}
+		g.Learn(due[0], answer(due[0]))
+	}
+	t.Fatal("did not reach the window between the pair's two directions")
 }

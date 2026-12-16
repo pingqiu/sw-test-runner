@@ -944,9 +944,21 @@ func (m *blockModel) Negatives() []GenOp {
 		// the holder while it serves, store direct otherwise; a live target is
 		// not released while it names a source chunk (it inherited one and has
 		// not written since its restore).
+		// The snapshot delete is declared answered unknown (outcomes.json:
+		// snapshot_has_dependents, layout_refused), and an unknown answer takes
+		// its volume out of the run: withheld while the source is on a side of
+		// a pending restore pair (until both its C3 directions are exercised
+		// or given up; the release probe's stopped source included, whose
+		// release it would otherwise never let issue), and offered again once
+		// the pair is settled, so the refusal keeps its coverage.
 		if v.state == stServing || v.state == stStopped || v.state == stReserved {
+			hold := !oldPairs && (m.held(v) || m.probeSource(v))
 			for s, t := range v.targets {
-				add(op("v3_op_snapshot_delete", n, "name", s), limDeleteSnapDep)
+				if hold {
+					withheld++
+				} else {
+					add(op("v3_op_snapshot_delete", n, "name", s), limDeleteSnapDep)
+				}
 				tv := m.vols[t]
 				if ts := tv.state; (ts == stCreated || ts == stServing || ts == stStopped) && tv.inherited && !tv.rewrote {
 					add(op("v3_op_release", n, "target_volume", t), limReleaseLive)
