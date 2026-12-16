@@ -1889,6 +1889,19 @@ RESOURCE_LOAD_KINDS = (
     ('session_steps', 'observe', 'session_step'),
     ('checkpoint_cycles', 'observe', 'checkpoint_cycle'),
 )
+# RG-IDLE: a volume's objects series whose volume had no operation across
+# its whole late window is judged by net zero growth (history_check
+# _rg_idle). An operation is any record naming the volume except these
+# reads, which never change its store: the sampler's own sample, the
+# generator's step record (the action it draws writes its own records,
+# which count) and a store observation (v3_op_observe lists the store's
+# directories and files, read only). A record names a volume in any role
+# (history_check _rg_idle_spans): its volume field, an argument that is the
+# volume's name, or one naming a snapshot the volume's snapshot invoke took
+# (snapshot_verbs, args name), as a restore names its source. A volume's
+# objects series with a delete (delete_verb, any answer) in its late window
+# is excluded from RG and counted (history_check rg: excluded: late delete).
+RESOURCE_IDLE = {'series': 'objects', 'reads': ('resource_sample', 'gen_step', 'observe'), 'snapshot_verbs': ('snapshot',), 'delete_verb': 'delete'}
 # A session on a volume: the observe verbs of its records there (their
 # span, first to last, is its activity on that volume). Its invokes there
 # are told by what the records carry, never by the volume alone: a
