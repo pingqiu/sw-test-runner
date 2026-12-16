@@ -1684,9 +1684,10 @@ class RGIdleVolume(unittest.TestCase):
         self.assertEqual(v['verdict'], 'PASS', v)
 
     def test_the_baseline_is_the_first_sample_after_the_last_operation(self):
-        # The last operation's object lands with it (hour 6): 50 -> 51, then
-        # flat: net zero from the first sample after it.
-        v = rg(self.history(lambda t: 50 if t < 6 else 51))
+        # The last operation's object lands with it (its tick at 5.92 h, the
+        # sample recorded after its complete): 50 -> 51, then flat: net zero
+        # from the first sample after it.
+        v = rg(self.history(lambda t: 50 if t < 5.9 else 51))
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertEqual(self.objects_v02(v)['idle']['baseline'], 51, self.objects_v02(v))
 
