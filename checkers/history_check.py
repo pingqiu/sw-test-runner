@@ -7065,6 +7065,31 @@ def rg(recs, rows=None):
     for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
         _, _, _, _, rule, bound, unit = spec[name]
         pts_ns = sorted(series_ns.get((name, owner), ()))
+        # Excluded, before the conservation dispatch: every objects series RG
+        # would otherwise judge (by the slope, RG-IDLE or conservation)
+        # whose volume has a delete record (any answer) in the series' late
+        # window (its last RG_LATE_H after the warm-up, in integer ns) is
+        # not judged, and counted: RG is then UNKNOWN, never PASS. A series
+        # too short for RG to judge (RG's own test below, on the whole
+        # series) and not conserved stays a not-judged note: judged by
+        # nothing, a delete there hides nothing. The soak's generator
+        # deletes only volumes too young for RG to judge (0).
+        dvol = series_vol.get((name, owner))
+        whole = sorted(pts)
+        post_w = [t for t, _ in whole if t >= whole[0][0] + RG_WARMUP_H]
+        too_short = len(post_w) < RG_MIN_POINTS or (post_w[-1] - post_w[0] if post_w else 0.0) < RG_MIN_SPAN_H - 1e-9
+        conserved_here = bool(cons and name == cons['series'] and owner in conserved)
+        if (idle_cfg and name == idle_cfg['series'] and dvol is not None and pts_ns and late_dels.get(dvol)
+                and (conserved_here or not too_short)):
+            hour_ns = 3600 * 10 ** 9
+            t0n, t1n = pts_ns[0][0], pts_ns[-1][0]
+            lwn = max(t1n - int(round(RG_LATE_H * hour_ns)), t0n + int(round(RG_WARMUP_H * hour_ns)))
+            late = [a for a, b in late_dels[dvol] if a <= t1n and b >= lwn]
+            if late:
+                excluded_late_delete += 1
+                lighter.append('excluded: late delete: %s %s: a delete of %s at hour %.2f in its late window (hours %.1f-%.1f): not judged'
+                               % (name, owner, dvol, late[0] / float(hour_ns), lwn / float(hour_ns), t1n / float(hour_ns)))
+                continue
         if cons and name == cons['series'] and owner in conserved:
             # The pass is off: the objects grow by design, judged by
             # conservation (RESOURCE_CONSERVED), never by the slope.
@@ -7118,22 +7143,6 @@ def rg(recs, rows=None):
                          % (what, len(post), span, RG_WARMUP_H, RG_MIN_POINTS, RG_MIN_SPAN_H))
             continue
         hours = 'hours %.1f-%.1f' % (post[0][0], post[-1][0])
-        # Excluded: a volume's objects series whose volume has a delete
-        # record (any answer) in the series' late window (its last
-        # RG_LATE_H after the warm-up, in integer ns) is not judged, and
-        # counted: RG is then UNKNOWN, never PASS. The soak's generator
-        # never deletes a volume whose series RG judges (expected 0).
-        dvol = series_vol.get((name, owner))
-        if idle_cfg and name == idle_cfg['series'] and dvol is not None and pts_ns and late_dels.get(dvol):
-            hour_ns = 3600 * 10 ** 9
-            t0n, t1n = pts_ns[0][0], pts_ns[-1][0]
-            lwn = max(t1n - int(round(RG_LATE_H * hour_ns)), t0n + int(round(RG_WARMUP_H * hour_ns)))
-            late = [a for a, b in late_dels[dvol] if a <= t1n and b >= lwn]
-            if late:
-                excluded_late_delete += 1
-                lighter.append('excluded: late delete: %s: a delete of %s at hour %.2f in its late window (hours %.1f-%.1f): not judged'
-                               % (what, dvol, late[0] / float(hour_ns), lwn / float(hour_ns), t1n / float(hour_ns)))
-                continue
         # RG-IDLE, classification first: a volume's objects series whose
         # volume had no operation across its whole late window is judged by
         # net zero growth alone (a spike that returns passes; the slope rule
