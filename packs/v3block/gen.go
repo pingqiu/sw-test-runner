@@ -389,6 +389,12 @@ const leaseObserveEvery = 10
 // blockModel is the block product's randomrun.Model. Its zero value is a
 // Driver (replay needs no state).
 type blockModel struct {
+	// elapsed, plan: the run's clock and planned duration (Clock; nil and 0
+	// without a plan); late: RG's late window kept by them (gen_late.go).
+	elapsed   func() time.Duration
+	plan      time.Duration
+	lateNoted bool
+	late      lateState
 	// coverRestored, coverStopped: an ordinary restore, an ordinary stop
 	// answered ok in this run (the tail owes one of each otherwise).
 	coverRestored, coverStopped bool
@@ -724,6 +730,15 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			withheld++
 			return
 		}
+		// RG's late window (gen_late.go): only writes and reads in the run's
+		// late phase; a delete before it once its volume is quiet.
+		if m.lateHeld(o) {
+			return
+		}
+		if o.Action == "v3_op_delete" && !m.quiet(o.Volume) {
+			m.late.quietHeld++
+			return
+		}
 		cs = append(cs, o)
 	}
 	unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
@@ -869,6 +884,9 @@ func (m *blockModel) Negatives() []GenOp {
 	if m.probesOnly() || m.cutOpening() {
 		return nil // only fence probes run inside a cut; nothing else in a net-cut run's opening
 	}
+	if m.latePhase() {
+		return nil // RG's late window: no negative (gen_late.go)
+	}
 	var cs []GenOp
 	withheld := 0 // held candidates, counted once per enumeration
 	defer func() { m.hold.withhold(withheld) }()
@@ -1000,6 +1018,7 @@ func (m *blockModel) Negatives() []GenOp {
 // read at a healthy point resolves it.
 func (m *blockModel) Learn(o GenOp, outcome string) {
 	defer m.refill()
+	m.lateLearn(o)
 	v := m.vols[o.Volume]
 	if o.Action == "v3_op_attach" && m.cutVols[o.Volume] {
 		m.cutOpened = true // the opening's attach answered, whatever its outcome (cutOpening)
@@ -1439,7 +1458,7 @@ func (m *blockModel) Notes() []string {
 	if len(m.spares) > 0 {
 		out = append(out, fmt.Sprintf("fresh names: %d of %d spares taken, for names out of the run for good", m.nextSpare, len(m.spares)))
 	}
-	return out
+	return append(out, m.lateNotes()...)
 }
 
 // Sweep is the end-of-run sweep (C1, C2/C3, C7 need it): for every serving
