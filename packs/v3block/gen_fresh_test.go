@@ -221,10 +221,12 @@ func TestSoak24hDeclaresItsSpares(t *testing.T) {
 	}
 	// The declared set stays small: a blockmaster restart reads every
 	// declared volume before it serves (about 34 ms each), so the cluster
-	// spec holds at most 150 (the pool, the spares, the session's volume).
+	// spec holds at most 152 (the pool, the spares, the session's volume):
+	// the 119 spares the names budget needs once a dependent snapshot
+	// delete's unknown answer takes its volume out, about 5.2 s a restart.
 	spares := len(strings.Fields(actx.Vars["spare_volumes"]))
-	if n := len(strings.Fields(vols)) + spares; n > 150 || spares < 100 {
-		t.Errorf("%d declared volumes (%d spares): want at most 150, with at least 100 spares", n, spares)
+	if n := len(strings.Fields(vols)) + spares; n > 152 || spares < 100 {
+		t.Errorf("%d declared volumes (%d spares): want at most 152, with at least 100 spares", n, spares)
 	}
 	// One bind test per listener (8 a volume and the run's 7).
 	if d, err := time.ParseDuration(preflight.Timeout); err != nil || d < 5*time.Minute {
