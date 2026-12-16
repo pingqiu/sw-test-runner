@@ -266,13 +266,20 @@ func unexercised(v c3Verdict) []string {
 // derives them.
 var nightSeeds = randomrun.NightlySeeds(20261127, 5)
 
+// c3ExtraSeeds are night-run seeds kept beside the nightly ones for a pair
+// they once lost: on seed 8 the delete of a snapshot a restore target
+// depends on (answered unknown, as declared) was drawn on a pending pair's
+// source between its two directions and took the source out of the run,
+// before that negative was withheld until the pair is settled.
+var c3ExtraSeeds = []uint64{8}
+
 // Every restore pair of a fake M2 night run is exercised in both
-// directions, and C3 judges, on every nightly seed: in the whole history,
-// and BY CONSTRUCTION (only the reads the model forced kept). Red: the pair
-// policy before (oldPairs) leaves a pair unexercised by construction on at
-// least one of the same seeds.
+// directions, and C3 judges, on every nightly seed and every extra seed: in
+// the whole history, and BY CONSTRUCTION (only the reads the model forced
+// kept). Red: the pair policy before (oldPairs) leaves a pair unexercised
+// by construction on at least one of the same seeds.
 func TestEveryRestorePairIsExercisedByConstruction(t *testing.T) {
-	for _, seed := range nightSeeds {
+	for _, seed := range append(slices.Clone(nightSeeds), c3ExtraSeeds...) {
 		p := nightRun(t, seed)
 		full, forced := judgeC3(t, p), judgeC3(t, forcedOnly(t, p))
 		t.Logf("seed %d: C3 %s judged %d exempt %d; forced reads only: %s judged %d exempt %d %v", seed, full.Verdict, full.Judged, full.Exempt, forced.Verdict, forced.Judged, forced.Exempt, forced.Findings)
