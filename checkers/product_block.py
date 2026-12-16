@@ -1895,8 +1895,11 @@ RESOURCE_LOAD_KINDS = (
 # reads, which never change its store: the sampler's own sample, the
 # generator's step record (the action it draws writes its own records,
 # which count) and a store observation (v3_op_observe lists the store's
-# directories and files, read only).
-RESOURCE_IDLE = {'series': 'objects', 'reads': ('resource_sample', 'gen_step', 'observe')}
+# directories and files, read only). A record names a volume in any role
+# (history_check _rg_idle_spans): its volume field, an argument that is the
+# volume's name, or one naming a snapshot the volume's snapshot invoke took
+# (snapshot_verbs, args name), as a restore names its source.
+RESOURCE_IDLE = {'series': 'objects', 'reads': ('resource_sample', 'gen_step', 'observe'), 'snapshot_verbs': ('snapshot',)}
 # A session on a volume: the observe verbs of its records there (their
 # span, first to last, is its activity on that volume). Its invokes there
 # are told by what the records carry, never by the volume alone: a
