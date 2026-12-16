@@ -1224,7 +1224,7 @@ class RGConserved(unittest.TestCase):
         self.addCleanup(setattr, hc, 'HOLDER_LOGS', getattr(hc, 'HOLDER_LOGS', None))
 
     def history(self, hours=8, extra_at=None, missing_at=None, maint='0', snapshot_every=1, logs=True, delete_at=None, uploaded=3, flat_at=None, changed=True, retain=False,
-                per_retain=0, receipts_before=0):
+                per_retain=0, receipts_before=0, late_delete_at=None):
         """sv: attached with the pass off (maint), each 5 min tick one
         session snapshot (a receipt) and one cut-phase line logged a minute
         before the sample (uploaded + 1 root + 1 segment); its listed
@@ -1270,6 +1270,12 @@ class RGConserved(unittest.TestCase):
                          'settle_ms=0.000 total_ms=1.000 err=""' % (stamp, i, uploaded, uploaded, manifest, manifest))
         scratch = RGHist().run(hours, volumes=('v01', 'sv'), per_owner={'sv': {'objects': objects}}, **self.base)
         merge_in(h, [r for r in scratch.recs if r['verb'] == 'resource_sample'])
+        if late_delete_at is not None:   # a delete of sv, refused, at that hour
+            d = RGHist()
+            d._add({'kind': 'invoke', 'client': 'gen', 'op': 'Volume.Delete', 'verb': 'delete', 'volume': 'sv', 'mono_ns': int(late_delete_at * H), 'result': {}})
+            d._add({'kind': 'complete', 'client': 'gen', 'op': 'Volume.Delete', 'verb': 'delete', 'volume': 'sv', 'of': d.recs[-1]['seq'],
+                    'outcome': 'refused', 'mono_ns': int(late_delete_at * H) + 1000, 'result': {}})
+            merge_in(h, d.recs)
         for r in h.recs:
             if r.get('verb') == 'resource_sample':
                 r['from_wall_ns'] = WALL0 + r['mono_ns']
@@ -1288,6 +1294,14 @@ class RGConserved(unittest.TestCase):
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertIn('sv', v['coverage']['objects']['owners'])
         self.assertTrue([f for f in self.sv_findings(v) if 'conserved' in f], v['findings'])
+
+    def test_red_a_late_delete_excludes_a_conserved_series(self):
+        # The exclusion is checked before the conservation dispatch: a delete
+        # of sv (refused) in its late window excludes it, RG UNKNOWN.
+        v = rg(self.history(late_delete_at=6))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if f.startswith('excluded: late delete: objects sv')], v['findings'])
+        self.assertEqual(v['coverage']['objects']['excluded_late_delete'], 1)
 
     def test_red_planted_extra_object_fails_as_a_leak(self):
         v = rg(self.history(extra_at=5))
@@ -1848,22 +1862,38 @@ class RGLateDeleteExcluded(unittest.TestCase):
         self.assertEqual(self.excluded(v), [])
 
 
-    def test_red_a_short_series_with_a_late_delete_is_excluded(self):
-        # The review's fixture: v02's samples to 2 h (a full warm-up hour,
-        # one hour after it: under RG's 2 h minimum), an ok delete spanning
-        # its last sample. The scan runs before every early exit: excluded,
-        # counted, RG UNKNOWN.
+    def short_delete(self, last_sample_h, delete_h):
+        # v02 under load for its first 15 minutes, its samples to
+        # last_sample_h, an ok delete invoked at delete_h and completed
+        # just after its last sample.
         h = RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1, 'v02': lambda t: 1 if t < 0.25 else 0},
                          per_owner={'v02': {'objects': lambda t: 50}}, **self.case.base)
-        sample = 2 * H + 1000
-        h.recs = [r for r in h.recs if not (r.get('verb') == 'resource_sample' and r.get('volume') == 'v02' and r['mono_ns'] > sample)]
-        delete = RGHist().op(sample - 1, 'v02', verb='delete')
-        delete.recs[-1]['mono_ns'] = sample + 1
+        last = int(last_sample_h * H) + 1000
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'resource_sample' and r.get('volume') == 'v02' and r['mono_ns'] > last)]
+        delete = RGHist().op(int(delete_h * H) + 999, 'v02', verb='delete')
+        delete.recs[-1]['mono_ns'] = last + 1
         merge_in(h, delete.recs)
-        v = rg(h.end())
+        return rg(h.end())
+
+    def test_a_short_series_with_a_late_delete_stays_a_not_judged_note(self):
+        # The review's fixture: samples to 2 h (one hour after the warm-up,
+        # under RG's 2 h), an ok delete spanning its last sample. Too short
+        # for RG to judge (RG's own test, on the whole series): a not-judged
+        # note, not excluded, not counted.
+        v = self.short_delete(2.0, 2.0)
+        self.assertEqual(v['coverage']['objects']['excluded_late_delete'], 0, v['coverage']['objects'])
+        self.assertEqual(self.excluded(v), [])
+        self.assertTrue([f for f in v['findings'] if f.startswith('objects v02') and 'fewer than RG judges' in f], v['findings'])
+        self.assertNotIn('v02', v['coverage']['objects']['owners'])
+
+    def test_red_the_short_test_is_on_the_whole_series_not_cut_at_the_delete(self):
+        # Samples to 3.5 h (2.5 h after the warm-up: RG judges it), the ok
+        # delete invoked at 2 h (cut there, under RG's 2 h): judged by RG's
+        # test on the whole series, so excluded, never a short note.
+        v = self.short_delete(3.5, 2.0)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertEqual(v['coverage']['objects']['excluded_late_delete'], 1, v['coverage']['objects'])
         self.assertEqual(len(self.excluded(v)), 1, v['findings'])
+        self.assertEqual(v['coverage']['objects']['excluded_late_delete'], 1)
 
 class RGReceiptOrder(unittest.TestCase):
     """The receipts subtracted from an objects sample are the ok receipt
