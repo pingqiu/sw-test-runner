@@ -234,8 +234,14 @@ func TestGenRunRecordsHeaderStepsObservationsAndCoverage(t *testing.T) {
 				}
 				j++
 			}
-			// invoke, complete(refused), then the observations after it
-			if recs[j].Kind != tr.HistoryInvoke || recs[j+1].Outcome != tr.OutcomeRefused {
+			// invoke, complete(its declared answer: refused, unknown for the
+			// delete of a snapshot a restore target depends on), then the
+			// observations after it
+			want := tr.OutcomeRefused
+			if r.Result["negative"] == limDeleteSnapDep {
+				want = tr.OutcomeUnknown
+			}
+			if recs[j].Kind != tr.HistoryInvoke || recs[j+1].Outcome != want {
 				t.Fatalf("negative step %v: %+v %+v", r.Result, recs[j], recs[j+1])
 			}
 			for k, s := range subjects {
