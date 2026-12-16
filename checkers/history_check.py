@@ -6647,31 +6647,33 @@ def _rg_idle_spans(recs, reads, snapshot_verbs=()):
 
 def _rg_idle_deletes(recs, verb):
     """Each volume's deletes (invokes of verb naming it in their volume
-    field), in record order: [(invoke_ns, complete_ns or None, outcome or
-    None)]."""
-    done = {r['of']: (r['mono_ns'], r.get('outcome')) for r in recs if r['kind'] == 'complete' and 'of' in r}
+    field), in record order: [((invoke_ns, seq), (complete_ns, seq) or
+    None, outcome or None)], each place a record's clock and seq."""
+    done = {r['of']: ((r['mono_ns'], r['seq']), r.get('outcome')) for r in recs if r['kind'] == 'complete' and 'of' in r}
     out = {}
     for r in recs:
         if r['kind'] == 'invoke' and r.get('verb') == verb and r.get('volume'):
             c, o = done.get(r['seq'], (None, None))
-            out.setdefault(r['volume'], []).append((r['mono_ns'], c, o))
+            out.setdefault(r['volume'], []).append(((r['mono_ns'], r['seq']), c, o))
     return out
 
 
-def _rg_terminal_delete(dels, pts_ns):
-    """The ok delete that ends a volume's objects series pts_ns, as
-    (invoke_ns, complete_ns), or None: its last delete, answered ok, with no
-    sample of the volume after its complete, and not a second delete of the
-    same store (the delete before it, if any, has samples after its
-    complete: an earlier lifetime's)."""
-    if not dels or not pts_ns:
+def _rg_terminal_delete(dels, last):
+    """The ok delete that ends a volume's objects series whose last sample
+    is at last ((mono_ns, seq)), as its invoke's and its complete's places,
+    or None: its last delete, answered ok, with no sample of the volume
+    after its complete (in record order: a sample at the complete's instant
+    recorded after it is after it), and not a second delete of the same
+    store (the delete before it, if any, has samples after its complete: an
+    earlier lifetime's)."""
+    if not dels or last is None:
         return None
     inv, comp, outcome = dels[-1]
-    if outcome != 'ok' or comp is None or pts_ns[-1][0] > comp:
+    if outcome != 'ok' or comp is None or last > comp:
         return None
     if len(dels) > 1:
         prev = dels[-2][1]
-        if prev is None or pts_ns[-1][0] <= prev:
+        if prev is None or last <= prev:
             return None
     return inv, comp
 
@@ -6687,6 +6689,9 @@ def _rg_idle(pts_ns, spans):
     sample after the last operation's end."""
     hour = 3600 * 10 ** 9
     t0, t1 = pts_ns[0][0], pts_ns[-1][0]
+    post = [t for t, _ in pts_ns if t >= t0 + int(round(RG_WARMUP_H * hour))]
+    if len(post) < RG_MIN_POINTS or post[-1] - post[0] < int(round(RG_MIN_SPAN_H * hour)):
+        return None   # the series itself under RG's warm-up, points and span (a truncated one)
     lw = max(t1 - int(round(RG_LATE_H * hour)), t0 + int(round(RG_WARMUP_H * hour)))
     if any(a <= t1 and b >= lw for a, b in spans):
         return None
@@ -7017,6 +7022,7 @@ def rg(recs, rows=None):
     f, notes, short = [], [], []
     series = {}   # (name, owner) -> [(hours, value)]
     series_ns = {}   # (name, owner) -> [(mono_ns, value)]: RG-IDLE's windows, in integer nanoseconds
+    series_at = {}   # (name, owner) -> [(mono_ns, seq)]: its samples' places in the history (RG-IDLE's terminal delete)
     series_vol = {}   # (name, owner) -> the first volume its load is attributed to
     vol_conflict = {}   # (name, owner) -> the other volumes later samples named
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
@@ -7033,6 +7039,7 @@ def rg(recs, rows=None):
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
                 series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
                 series_ns.setdefault((name, _rg_owner(res, owner_f)), []).append((r['mono_ns'], v))
+                series_at.setdefault((name, _rg_owner(res, owner_f)), []).append((r['mono_ns'], r['seq']))
             # The volume is the lifetime's identity evidence, whatever metric
             # the sample read: every identity-bound sample of the kind (its
             # lifetime fields all read, not stopped or unread) establishes it
@@ -7149,14 +7156,20 @@ def rg(recs, rows=None):
             # An ok delete that ends the volume ends its series at the
             # delete's invoke: RG-IDLE judges the samples strictly before
             # it, and that delete is not an operation in its late window.
-            end = _rg_terminal_delete(idle_dels.get(ivol), pts_ns)
+            at = sorted(series_at.get((name, owner), ()))
+            end = _rg_terminal_delete(idle_dels.get(ivol), at[-1] if at else None)
             if end is not None:
+                (inv_ns, inv_seq), (comp_ns, _) = end
                 spans = list(idle_spans[ivol])
-                spans.remove(end)
-                before = [p for p in pts_ns if p[0] < end[0]]
+                spans.remove((inv_ns, comp_ns))
+                # The samples strictly before the invoke, in record order (a
+                # sample at the invoke's instant recorded before it is
+                # before it).
+                tied = sum(1 for t, q in at if t == inv_ns and q < inv_seq)
+                before = [p for p in pts_ns if p[0] < inv_ns] + [p for p in pts_ns if p[0] == inv_ns][:tied]
                 idle = _rg_idle(before, spans) if before else None
                 if idle is not None:
-                    idle['ended_by_delete_h'] = round(end[0] / 3.6e12, 4)
+                    idle['ended_by_delete_h'] = round(inv_ns / 3.6e12, 4)
             else:
                 idle = _rg_idle(pts_ns, idle_spans[ivol])
             if idle is not None:
