@@ -1828,3 +1828,31 @@ class RGIdleTerminalDelete(unittest.TestCase):
         v = rg(self.history(lambda t: 50, at_h=7.0))
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertNotIn('idle', self.case.objects_v02(v))
+
+    # Review controls: the truncated series is held to RG's warm-up, points
+    # and span, and a sample tied with the delete's complete on the clock
+    # but recorded after it is a sample after the complete (record order).
+    def lifetime(self, invoke, complete, early_load, final_sample, sample_after_complete=False):
+        h = RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1, 'v02': early_load},
+                         per_owner={'v02': {'objects': lambda t: 50}}, **self.case.base)
+        h.recs = [r for r in h.recs if not (r.get('verb') == 'resource_sample' and r.get('volume') == 'v02' and r['mono_ns'] > final_sample)]
+        delete = RGHist().op(invoke, 'v02', verb='delete')
+        delete.recs[-1]['mono_ns'] = complete
+        if sample_after_complete:
+            sample = max((r for r in h.recs if r.get('verb') == 'resource_sample' and r.get('volume') == 'v02'), key=lambda r: r['mono_ns'])
+            h.recs.remove(sample)
+            delete._add(dict(sample, mono_ns=complete))
+        merge_in(h, delete.recs)
+        return rg(h.end())
+
+    def test_red_a_truncated_series_under_rgs_span_is_not_idle(self):
+        # Invoked at 2.6 h, completed at 4 h, samples through the complete:
+        # 1.58 h after the warm-up before the invoke.
+        v = self.lifetime(int(2.6 * H), 4 * H + 2000, lambda t: 1 if t < 0.25 else 0, 4 * H + 1000)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
+
+    def test_red_a_sample_recorded_after_the_complete_at_its_instant_is_after_it(self):
+        v = self.lifetime(20 * H, 20 * H + 1000, lambda t: 1 if t < 6 else 0, 20 * H + 1000, sample_after_complete=True)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertNotIn('idle', self.case.objects_v02(v))
