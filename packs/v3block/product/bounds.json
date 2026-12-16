@@ -1165,6 +1165,26 @@
     "basis": "unmeasured"
   },
   {
+    "id": "gen_late.go: (*blockModel).latePhase time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow 2 * time.Hour + 30 * time.Minute",
+    "value": "2h30m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow 8 * time.Hour",
+    "value": "8h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow rgLateWindow + time.Hour",
+    "value": "9h0m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "gotest.go: goTestEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
     "value": "derived",
     "basis": "param: group_grace_seconds"
