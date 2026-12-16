@@ -24,17 +24,23 @@ import (
 //     operation for rgQuiet, or while it is too young for RG to judge
 //     (rgShortLife: RG judges 8 samples over 2 h after a 1 h warm-up).
 //
-// Without a planned duration (gen_ops alone, the seeded pins) none of this
-// applies: the run is the run as before.
+// Without a planned duration (gen_ops alone, the seeded pins), or with one
+// shorter than rgMinPlan (no early hours left before the late phase for a
+// late window to be compared with), none of this applies: the run is the
+// run as before.
 const (
 	rgLateWindow = 8 * time.Hour                // checkers RG_LATE_H
 	rgQuiet      = rgLateWindow + time.Hour     // the late window, and a margin for the clocks' offset and the run's tail
 	rgShortLife  = 2*time.Hour + 30*time.Minute // under RG's 1 h warm-up and 2 h span
+	rgMinPlan    = 2 * rgQuiet                  // a plan with as long an early part as its late phase
 )
 
 // Clock is randomrun.Clocked: the run's elapsed time since its start and
 // its planned duration (gen_seconds), given only when the run has one.
 func (m *blockModel) Clock(elapsed func() time.Duration, plan time.Duration) {
+	if plan < rgMinPlan {
+		return // a plan shorter than rgMinPlan is kept as before: no late window
+	}
 	m.elapsed, m.plan = elapsed, plan
 }
 
