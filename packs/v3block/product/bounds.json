@@ -1165,28 +1165,8 @@
     "basis": "unmeasured"
   },
   {
-    "id": "gen_late.go: (*blockModel).keepQuota now / time.Hour",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "gen_late.go: (*blockModel).lateLearn now / time.Hour",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
     "id": "gen_late.go: (*blockModel).lateLearn time.Second",
     "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "gen_late.go: (*blockModel).phase time.Second",
-    "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "gen_late.go: (*blockModel).settleEnter now / time.Hour",
-    "value": "derived",
     "basis": "unmeasured"
   },
   {
@@ -1217,6 +1197,91 @@
   {
     "id": "gen_late.go: rgLateWindow rgLateWindow + time.Hour",
     "value": "9h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).Pace time.Duration(k + 1) * time.Hour + rgGuard - (now - (m.plan - rgQuiet))",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).Pace time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).freeze time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).keeperNext m.elapsed() + rgWarmup + time.Duration(rgMinEarlyHours + 1) * time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateHour off / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateHour time.Hour",
+    "value": "1h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateNotes time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateOut time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateStep late / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).lateStep t / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).settleHour (m.plan - rgQuiet - rgSettle - m.late.e0) / time.Hour",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: (*blockModel).steadyDue time.Hour - rgGuard",
+    "value": "59m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow 2 * time.Hour",
+    "value": "2h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow 5 * time.Minute",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow const rgMinEarlyHours",
+    "value": "2h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow time.Minute #2",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gen_late.go: rgLateWindow time.Minute",
+    "value": "1m0s",
     "basis": "unmeasured"
   },
   {

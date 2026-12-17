@@ -409,7 +409,9 @@ func (m *blockModel) HolderOf(o GenOp) (string, bool) {
 			continue
 		}
 		v := m.vols[n]
-		if v.state != stServing || v.fenced || v.killed {
+		// RG's late window (gen_late.go): a kill during an operation only on
+		// POOL's.
+		if v.state != stServing || v.fenced || v.killed || !m.tailScope(n) {
 			return "", false
 		}
 		return "blockvolume:" + strconv.Itoa(k), true
