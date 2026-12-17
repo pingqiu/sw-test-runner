@@ -89,6 +89,18 @@ def manifest(recs):
     return None
 
 
+def late_start_ns(recs):
+    """The late window's start on the history's clock, from the generator's
+    RG manifest (its origin, the first generator step that is not an
+    observation, plus late_start_ns); None without a manifest or a step."""
+    man = manifest(recs)
+    if man is None or 'late_start_ns' not in man:
+        return None
+    steps = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'gen_step' and r.get('client') == 'gen'
+             and (r.get('result') or {}).get('action') not in OBSERVATIONS]
+    return steps[0]['mono_ns'] + man['late_start_ns'] if steps else None
+
+
 def median(c):
     c = sorted(c)
     if not c:

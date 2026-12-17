@@ -2696,6 +2696,87 @@ def with_values(r):
     return r
 
 
+def rg_bounded(r, late_s=3600, card_bound=None):
+    """Give the run the generator's RG manifest (late_start_ns, late_s after
+    its first step) and the checkers' RG bounded there (history_check.py
+    --rg-until's rg_until); card_bound: the bound the receipt claims
+    instead. Returns the bound the manifest names."""
+    cov = [x for x in r.recs if x.get('verb') == 'gen_coverage']
+    cov[0]['result'] = dict(cov[0]['result'], notes=['RG manifest: ' + json.dumps({'late_start_ns': late_s * S})])
+    origin = min(x['mono_ns'] for x in r.recs if x.get('verb') == 'gen_step')
+    bound = origin + late_s * S
+    run_end = max(x['mono_ns'] for x in r.recs)
+    got = bound if card_bound is None else card_bound
+    r.checks['RG'] = dict(r.checks['RG'], rg_until={
+        'bound_ns': got, 'run_end_ns': run_end, 'from': "the generator's RG manifest (late_start_ns)",
+        'not_judged': 'late window NOT judged by RG: mono_ns %d to the run end %d' % (got, run_end)})
+    return bound
+
+
+class RgUntilDeclared(unittest.TestCase):
+    """The card declares RG bounded at the late window's start (--rg-until):
+    the checkers' RG must carry exactly the bound the card names on this
+    history (late: the generator's RG manifest, read here from the history
+    itself), and the verdict names the late window not judged. An RG bounded
+    without the card's word, the card's bound missing from the checkers' RG,
+    or a bound other than the card's, fails RG."""
+
+    def test_green_a_declared_bound_passes_and_names_the_gap(self):
+        r = Run()
+        rg_bounded(r)
+        v = r.judge(rg_until='late')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('NOT judged', v['checker_set']['reported_not_judged']['RG'])
+        self.assertTrue(any('NOT judged' in x for x in v['reasons']), text(v))
+
+    def test_green_a_numeric_card_bound_that_matches_passes(self):
+        r = Run()
+        bound = rg_bounded(r)
+        v = r.judge(rg_until=str(bound))
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_the_card_bound_missing_from_the_checkers_rg_fails(self):
+        v = Run().judge(rg_until='late')
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+        self.assertTrue(any('--rg-until' in x for x in v['reasons']), text(v))
+
+    def test_red_an_rg_bounded_without_the_cards_word_fails(self):
+        r = Run()
+        rg_bounded(r)
+        v = r.judge()
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+        self.assertTrue(any('--rg-until' in x for x in v['reasons']), text(v))
+
+    def test_red_a_numeric_card_bound_the_receipt_does_not_carry_fails(self):
+        r = Run()
+        rg_bounded(r)
+        v = r.judge(rg_until='123')
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+        self.assertTrue(any('--rg-until' in x and '123' in x for x in v['reasons']), text(v))
+
+    def test_red_late_with_a_receipt_bound_other_than_the_manifests_fails(self):
+        r = Run()
+        bound = rg_bounded(r, card_bound=None)
+        r.checks['RG']['rg_until']['bound_ns'] = bound + 3600 * S
+        v = r.judge(rg_until='late')
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_late_on_a_history_without_a_manifest_fails(self):
+        r = Run()
+        rg_bounded(r)
+        for x in r.recs:
+            if x.get('verb') == 'gen_coverage':
+                x['result'].pop('notes', None)
+        v = r.judge(rg_until='late')
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_a_card_bound_that_is_not_a_time_fails(self):
+        r = Run()
+        rg_bounded(r)
+        v = r.judge(rg_until='soon')
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+
+
 class RgShortRow(unittest.TestCase):
     """Smoke row 9 (the 1 h soak): RG reported, never deciding, never PASS."""
 

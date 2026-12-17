@@ -612,3 +612,37 @@ func TestSoak24hSessionVolumeRunsItsMaintenancePass(t *testing.T) {
 		t.Fatalf("%d session volume attaches, want 1", found)
 	}
 }
+
+// RG's scope bound (rg_until) is opt-in: the shared card judges RG on the
+// whole run, and a card that bounds it (the S1 soak) sets rg_until itself.
+// A shortened profile (the 1 h row) never inherits a bound whose late
+// window its generator does not plan. Both judge steps pass --rg-until only
+// when rg_until is set.
+func TestSoak24hRGBoundIsOptIn(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := s.Env["rg_until"]; !ok || v != "" {
+		t.Fatalf("rg_until = %q (declared %v), want declared and empty: the bound is the card's opt-in", v, ok)
+	}
+	steps := 0
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			cmd := a.Params["cmd"]
+			if !strings.Contains(cmd, "history_check.py") && !strings.Contains(cmd, "$CHECK\"") && !strings.Contains(cmd, "$VERDICT\"") {
+				continue
+			}
+			if a.Params["env.CHECK"] == "" && a.Params["env.VERDICT"] == "" {
+				continue
+			}
+			steps++
+			if a.Params["env.RG_UNTIL"] != "{{ rg_until }}" || !strings.Contains(cmd, `$([ -n "$RG_UNTIL" ] && echo --rg-until "$RG_UNTIL")`) {
+				t.Errorf("judge step %q does not pass --rg-until only when rg_until is set: %q", a.Params["env.CHECK"]+a.Params["env.VERDICT"], cmd)
+			}
+		}
+	}
+	if steps != 2 {
+		t.Errorf("found %d judge steps, want 2 (checkers and verdict)", steps)
+	}
+}

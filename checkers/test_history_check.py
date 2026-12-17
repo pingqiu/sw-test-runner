@@ -3743,6 +3743,134 @@ def rg_1h_history(unread_listing=False, end_s=3701):
     return recs
 
 
+def rg_late_growth_history(hours=12, grow_from_h=8.0, end=True, manifest_late_h=None):
+    """A soak's resource samples, every minute for hours: one holder flat
+    until grow_from_h, then its rss grows 200 MiB/h to the end (RG FAIL on
+    the whole run). end: the writer's end record. manifest_late_h: a
+    generator step at the sampler's start and its RG manifest naming the
+    late window's start that many hours after it."""
+    recs, base, sec = [], 100 * 10 ** 9, 10 ** 9
+
+    def add(r, t):
+        recs.append(dict(r, seq=len(recs) + 1, mono_ns=base + int(t * sec)))
+    add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start',
+         'result': {'interval_seconds': 60, 'start_token': 't1'}}, 0)
+    if manifest_late_h is not None:
+        add({'kind': 'observe', 'client': 'gen', 'verb': 'gen_step', 'volume': 'v01',
+             'result': {'action': 'v3_op_write', 'params': {}}}, 0)
+    n = int(hours * 60)
+    for i in range(n + 1):
+        t = i * 60
+        h = t / 3600.0
+        rss = (50 << 20) + (int((h - grow_from_h) * (200 << 20)) if h > grow_from_h else 0)
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+             'result': {'kind': 'holder', 'state': 'active', 'holder': 'blockvolume-h1', 'server': 'h1', 'pid': 11,
+                        'start': '22', 'volume': 'v01', 'rss_bytes': rss, 'heap_inuse_bytes': 10 << 20, 'fds': 20,
+                        'threads': 12, 'wal_retained_lsns': 5, 'store_allocated_bytes': 4096,
+                        'store_apparent_bytes': 4096, 'store_block_bytes': 4096, 'tick': i + 1}}, t)
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
+             'result': {'kind': 'volume', 'state': 'active', 'volume': 'v01', 'objects': 100, 'tick': i + 1}}, t + 0.1)
+        # the steady load: one write a minute on v01
+        add({'kind': 'invoke', 'client': 'c1', 'op': 'HolderInterface.Write', 'verb': 'write', 'volume': 'v01',
+             'args': {'lba': i, 'sha256': '00'}}, t + 0.2)
+        add({'kind': 'complete', 'client': 'c1', 'op': 'HolderInterface.Write', 'verb': 'write', 'volume': 'v01',
+             'of': len(recs), 'outcome': 'ok', 'result': {}}, t + 0.3)
+    if manifest_late_h is not None:
+        man = {'late_start_ns': int(manifest_late_h * 3600 * sec)}
+        add({'kind': 'observe', 'client': 'gen', 'verb': 'gen_coverage',
+             'result': {'notes': ['RG manifest: ' + json.dumps(man)]}}, n * 60 + 0.5)
+    add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end',
+         'result': {'stopped_by': 'until', 'samples': 2 * (n + 1), 'start_token': 't1'}}, n * 60 + 1)
+    if end:
+        add({'kind': 'end', 'result': {'open_invocations': 0}}, n * 60 + 2)
+    return recs
+
+
+class MainRgUntil(unittest.TestCase):
+    """--rg-until: the soak judged with RG bounded at the late window's start.
+    The whole history is checked for completeness (its genuine end record)
+    and every other checker reads it whole; RG judges only the records before
+    the bound, and its verdict and the summary name the late window, from the
+    bound to the run's end, as NOT judged."""
+
+    def run_main(self, recs, *flags, checkers='RG'):
+        with tempfile.TemporaryDirectory() as d:
+            hist, out = Path(d) / 'h.jsonl', Path(d) / 'v.json'
+            hist.write_text('\n'.join(json.dumps(r) for r in recs) + '\n', encoding='utf-8')
+            err, std = io.StringIO(), io.StringIO()
+            with mock.patch('sys.stdout', std), mock.patch('sys.stderr', err):
+                try:
+                    code = hc.main([str(hist), '--json', str(out), '--checkers', checkers] + list(flags))
+                except SystemExit as e:
+                    code = e.code
+            self.stdout = std.getvalue()
+            v = json.loads(out.read_text(encoding='utf-8')) if out.exists() else None
+            return code, v, err.getvalue()
+
+    BOUND = str(100 * 10 ** 9 + 8 * 3600 * 10 ** 9)   # 8 h after the sampler's start
+
+    def test_red_growth_in_the_late_window_fails_rg_on_the_whole_run(self):
+        code, v, err = self.run_main(rg_late_growth_history())
+        self.assertEqual(code, 1)
+        self.assertEqual(v['RG']['verdict'], 'FAIL')
+
+    def test_rg_judges_up_to_the_bound_and_names_the_late_window_not_judged(self):
+        code, v, err = self.run_main(rg_late_growth_history(), '--rg-until', self.BOUND)
+        self.assertEqual(code, 0, (err, self.stdout))
+        self.assertEqual(v['RG']['verdict'], 'PASS', v['RG'])
+        self.assertEqual(v['RG']['rg_until']['bound_ns'], int(self.BOUND))
+        self.assertEqual(v['RG']['rg_until']['run_end_ns'], max(r['mono_ns'] for r in rg_late_growth_history()))
+        self.assertIn('NOT judged', v['RG']['rg_until']['not_judged'])
+        self.assertTrue(any('NOT judged' in l and l.startswith('RG ') for l in self.stdout.splitlines()), self.stdout)
+
+    def test_red_growth_before_the_bound_still_fails(self):
+        code, v, err = self.run_main(rg_late_growth_history(grow_from_h=3.0), '--rg-until', self.BOUND)
+        self.assertEqual(code, 1)
+        self.assertEqual(v['RG']['verdict'], 'FAIL')
+
+    def test_red_a_history_without_its_end_record_still_refuses(self):
+        code, v, err = self.run_main(rg_late_growth_history(end=False), '--rg-until', self.BOUND)
+        self.assertEqual(code, 1)
+        self.assertEqual(v['RG']['verdict'], 'FAIL')
+        self.assertIn('the history has no end record', v['RG']['findings'][0])
+        self.assertNotIn('rg_until', v['RG'])
+
+    def test_the_other_checkers_read_the_whole_history(self):
+        recs = rg_late_growth_history()
+        _, whole, _ = self.run_main(recs, checkers='RG,C0')
+        _, bounded, _ = self.run_main(recs, '--rg-until', self.BOUND, checkers='RG,C0')
+        self.assertEqual({k: x for k, x in whole.items() if k != 'RG'}, {k: x for k, x in bounded.items() if k != 'RG'})
+
+    def test_late_reads_the_generators_manifest(self):
+        code, v, err = self.run_main(rg_late_growth_history(manifest_late_h=8.0), '--rg-until', 'late')
+        self.assertEqual(code, 0, (err, self.stdout))
+        self.assertEqual(v['RG']['rg_until']['bound_ns'], int(self.BOUND))
+        self.assertEqual(v['RG']['rg_until']['from'], 'the generator\'s RG manifest (late_start_ns)')
+
+    def test_red_late_without_a_manifest_is_refused(self):
+        code, v, err = self.run_main(rg_late_growth_history(), '--rg-until', 'late')
+        self.assertEqual(code, 2, err)
+        self.assertIn('refused', err)
+        self.assertIn('RG manifest', err)
+
+    def test_bounded_rg_runs_once_in_the_checkers_dispatch(self):
+        calls = []
+        real = hc.CHECKERS['RG']
+
+        def counted(recs, **kw):
+            calls.append(kw.get('until_ns'))
+            return real(recs, **kw)
+        with mock.patch.dict(hc.CHECKERS, {'RG': counted}):
+            code, v, err = self.run_main(rg_late_growth_history(), '--rg-until', self.BOUND)
+        self.assertEqual(calls, [int(self.BOUND)], 'RG must run once, bounded, in check()')
+        self.assertEqual(v['RG']['verdict'], 'PASS')
+
+    def test_red_a_bound_that_is_not_a_time_is_refused(self):
+        for bad in ('soon', '-5', '0'):
+            code, v, err = self.run_main(rg_late_growth_history(), '--rg-until', bad)
+            self.assertEqual(code, 2, (bad, err))
+
+
 class MainRgShort(unittest.TestCase):
     """The 1 h smoke row (soak-24h.yaml rg_short): --rg-short with the
     declared --window. An RG that is UNKNOWN for the span alone (the same

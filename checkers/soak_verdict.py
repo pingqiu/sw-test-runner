@@ -2398,6 +2398,52 @@ def judge_v5(rd, share, reasons):
     return out
 
 
+def judge_rg_until(history, checks, rg_until, table, fails, unknowns, reasons, checker_set):
+    """The card's RG bound (--rg-until, history_check.py's): the checkers'
+    RG must carry it (rg_until) exactly when the card declares it, and carry
+    the bound the card names on this history, resolved here from the history
+    itself by history_check.rg_until_bound (late: the generator's RG
+    manifest). A bounded RG names the late window it did not judge in the
+    verdict; a bound the card did not declare, a declared bound the
+    checkers' RG lacks, or one other than the card's, fails RG."""
+    try:
+        with open(checks, encoding='utf-8') as fh:
+            got = json.load(fh)
+    except (OSError, ValueError):
+        return   # judge_checkers already reported the unreadable output
+    v = got.get('RG') if isinstance(got, dict) else None
+    bound = v.get('rg_until') if isinstance(v, dict) else None
+    bounded = isinstance(bound, dict) and isinstance(bound.get('not_judged'), str)
+
+    def fail(why):
+        table['RG'] = 'FAIL'
+        if 'RG' in unknowns:
+            unknowns.remove('RG')
+        if 'RG' not in fails:
+            fails.append('RG')
+        reasons.append(why)
+    if rg_until and not bounded:
+        fail('RG: the card declares RG bounded (--rg-until %s) but the checkers\' RG carries no bound: RG was not '
+             'judged as the card says' % rg_until)
+    elif bounded and not rg_until:
+        fail('RG: the checkers\' RG is bounded (--rg-until: %s) but the card declares no bound: a bounded RG is not '
+             'the soak\'s RG' % bound['not_judged'])
+    elif bounded:
+        try:
+            with open_history(history) as fh:
+                recs = sorted((json.loads(ln) for ln in fh if ln.strip()), key=lambda r: (r['mono_ns'], r['seq']))
+            want, _ = hc.rg_until_bound(recs, rg_until)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            fail('RG: the card\'s bound (--rg-until %s) names no bound on this history: %s' % (rg_until, e))
+            return
+        if bound.get('bound_ns') != want:
+            fail('RG: the checkers\' RG is bounded at mono_ns %r, the card\'s bound (--rg-until %s) on this history is '
+                 '%d: RG was not judged as the card says' % (bound.get('bound_ns'), rg_until, want))
+            return
+        checker_set['reported_not_judged'] = {'RG': bound['not_judged']}
+        reasons.append('RG judged only before the late window (--rg-until %s): %s' % (rg_until, bound['not_judged']))
+
+
 def judge_checkers(checks, names, reasons):
     try:
         with open(checks, encoding='utf-8') as fh:
@@ -2560,7 +2606,7 @@ def judge_ck(rd, supplied=None):
 
 def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
           expectations=None, sampler_streams=None, session_volume=None, rg_short=False, product=None,
-          require_daemon_leaf=False, ck_cycle_bound=None, load_volume=None, load_rate=None):
+          require_daemon_leaf=False, ck_cycle_bound=None, load_volume=None, load_rate=None, rg_until=None):
     if load_volume and load_volume == session_volume:
         raise ValueError('the load volume %s is the session\'s volume' % load_volume)
     reasons = []
@@ -2598,6 +2644,8 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         reasons.append('checkers: the list (%s) is not the soak\'s deciding set: it lacks %s, so the run would judge less '
                        'than the soak claims' % (','.join(names) or 'none', ', '.join(short)))
     table, fails, unknowns, findings = judge_checkers(checks, names, reasons)
+    if 'RG' in names:
+        judge_rg_until(history, checks, rg_until, table, fails, unknowns, reasons, checker_set)
     rg_row = None
     if rg_short:
         ok, why = judge_rg_short(checks, rg_names, rg_series)
@@ -2697,6 +2745,9 @@ def main(argv):
     p.add_argument('--checks', required=True, help="history_check.py's --json output")
     p.add_argument('--checkers', required=True, help='the scenario\'s deciding checkers, comma-separated')
     p.add_argument('--window', type=float, required=True, help='the declared window, seconds')
+    p.add_argument('--rg-until', help="the card's RG bound (history_check.py --rg-until, e.g. late): the checkers' RG must "
+                                      'carry it, and the verdict names the late window not judged; absent: an RG bounded '
+                                      'without it fails')
     p.add_argument('--gap-limit', type=float, required=True, help='the largest observation gap allowed, seconds')
     p.add_argument('--untyped-share', type=float, required=True, help='the largest share of untyped terminal states')
     p.add_argument('--start-rc', action='append', default=[], help='an owned start step\'s exit status file (repeatable)')
@@ -2729,7 +2780,7 @@ def main(argv):
         p.error('--session-cycle-bound and --session-cycle-bound-commit go together')
     try:
         v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
-                  a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short,
+                  a.start_rc, a.teardown_rc, a.expectations, a.sampler_streams.split(), a.session_volume, rg_short=a.rg_short, rg_until=a.rg_until or None,
                   product=a.product, require_daemon_leaf=a.require_daemon_leaf, load_volume=a.load_volume, load_rate=a.load_rate,
                   ck_cycle_bound=None if a.session_cycle_bound is None else (a.session_cycle_bound, a.session_cycle_bound_commit))
     except ValueError as e:

@@ -6972,8 +6972,10 @@ def _rg_minus_receipts(pts, done, trim):
     return out
 
 
-def rg(recs, rows=None):
-    """RG, resource growth over a soak's samples (see RG above). rows: the
+def rg(recs, rows=None, until_ns=None):
+    """RG, resource growth over a soak's samples (see RG above). until_ns:
+    judge only the records before it (--rg-until); whether the sampler ended
+    its run is still read from the whole history. rows: the
     unknown_windows rows a declared window is read by (None: the product's,
     as load_product read them), passed to declared_windows. For a
     volume with its maintenance pass on, the objects series judged by the
@@ -6981,6 +6983,9 @@ def rg(recs, rows=None):
     (_rg_minus_receipts): one per receipt request answered ok before the
     sample, capped at receipt_trim. Answered ok, not invoked: any other
     receipt stays in the judged series, the conservative side."""
+    every_rec = recs
+    if until_ns is not None:
+        recs = [r for r in recs if r['mono_ns'] < until_ns]
     need = ('RESOURCE_SAMPLE_VERB', 'RESOURCE_SERIES', 'RESOURCE_CAP')
     if not all(hasattr(PRODUCT, n) for n in need):
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('the product names no resource sample reader: RG not judged')]}
@@ -7278,7 +7283,7 @@ def rg(recs, rows=None):
     cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
     cov_notes += [Note(n) for n in reported_notes]
     notes = cov_notes + notes + [Note(s) for s in short]
-    capped = _rg_capped(recs)
+    capped = _rg_capped(every_rec)
     coverage['capped'] = capped
     # The read-gap disclosure is computed before any verdict and travels
     # with every one: a FAIL keeps its precedence and its disclosure.
@@ -7551,7 +7556,12 @@ NAMED_ONLY = ('GT', 'UP', 'WP', 'RG', 'C0S')
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
 
-def check(lines):
+def check(lines, rg_until=None):
+    """Every checker's verdict on the history. rg_until (--rg-until): RG
+    judged only before that bound, resolved on the whole history once it is
+    known to be whole; raises RgUntilRefused when it names no bound."""
+    if rg_until is not None:
+        rg_until_parse(rg_until)
     try:
         recs = read_history(lines)
     except Malformed as e:
@@ -7570,10 +7580,13 @@ def check(lines):
     if reread:
         recs = [dict(r, outcome='unknown', result=dict(r.get('result') or {}, reread_unknown=reread[r['seq']]))
                 if r['kind'] == 'complete' and r['seq'] in reread else r for r in recs]
+    bound = None
+    if rg_until is not None:
+        bound, source = rg_until_bound(recs, rg_until)
     out = {}
     for name, fn in CHECKERS.items():
         try:
-            out[name] = fn(recs)
+            out[name] = fn(recs, until_ns=bound) if name == 'RG' and bound is not None else fn(recs)
         except (KeyError, TypeError) as e:
             out[name] = {'verdict': 'UNKNOWN', 'findings': ['record without a field the checker needs: %r' % (e,)]}
         # Every verdict carries its own count ("judged": the items the checker
@@ -7585,6 +7598,8 @@ def check(lines):
             # checker cannot PASS on nothing.
             out[name] = {'verdict': 'FAIL', 'judged': 0,
                          'findings': [Coverage('PASS with nothing judged: %s not exercised' % name)] + notes_of(out[name]['findings'])}
+    if bound is not None and 'RG' in out:
+        rg_until_note(out['RG'], bound, source, recs[-1]['mono_ns'])
     for v in out.values():
         mark(v)
     return out
@@ -7689,6 +7704,51 @@ def rg_short_refusal(window_s, span_s):
         return ('rg_short: the run\'s samples span %g s, long enough for RG to judge (%g s), whatever the '
                 'window given (%g s): RG stays deciding' % (span_s, RG_SHORT_MAX_WINDOW_S, window_s))
     return None
+
+
+class RgUntilRefused(ValueError):
+    """--rg-until names no usable bound (exit 2)."""
+
+
+RG_UNTIL_FROM_MANIFEST = "the generator's RG manifest (late_start_ns)"
+
+
+def rg_until_parse(until):
+    """--rg-until's value: 'late', or a positive time on the history's clock
+    (mono_ns) as an int. Raises RgUntilRefused otherwise."""
+    if until == 'late':
+        return 'late'
+    try:
+        bound = int(until)
+    except (TypeError, ValueError):
+        raise RgUntilRefused("--rg-until %r: a time on the history's clock (mono_ns) or late" % (until,))
+    if bound <= 0:
+        raise RgUntilRefused("--rg-until %r: a positive time on the history's clock (mono_ns)" % (until,))
+    return bound
+
+
+def rg_until_bound(recs, until):
+    """The bound --rg-until names on this history: (bound_ns, source). late:
+    the late window's start from the generator's RG manifest (rg_late_receipt
+    late_start_ns, one definition with the receipt and soak_verdict.py).
+    Raises RgUntilRefused without one."""
+    until = rg_until_parse(until)
+    if until != 'late':
+        return until, 'given (mono_ns)'
+    rlr = _load_module('rg_late_receipt', os.path.dirname(os.path.abspath(__file__)))
+    bound = rlr.late_start_ns(recs)
+    if bound is None:
+        raise RgUntilRefused("--rg-until late: the history holds no generator RG manifest naming the late window's start")
+    return bound, RG_UNTIL_FROM_MANIFEST
+
+
+def rg_until_note(v, bound, source, run_end):
+    """RG's bounded verdict names the late window it did not judge."""
+    gap = ('late window NOT judged by RG: mono_ns %d to the run end %d (%.2f h)'
+           % (bound, run_end, max(0, run_end - bound) / 3.6e12))
+    v['findings'] = list(v['findings']) + [Note('RG judged only before the bound (--rg-until, %s): %s' % (source, gap))]
+    v['rg_until'] = {'bound_ns': bound, 'run_end_ns': run_end, 'from': source, 'not_judged': gap}
+    return v
 
 
 def rg_span_only(v, names, series):
@@ -7797,6 +7857,11 @@ def main(argv):
                         'PASS and a blocked RG included; needs --window and RG in --checkers, and is refused on a '
                         'window, or a recorded run, RG can judge')
     p.add_argument('--window', type=float, help='with --rg-short: the declared window, seconds (soak_verdict.py --window)')
+    p.add_argument('--rg-until', metavar='NS|late',
+                   help="RG judged only on the records before this time (mono_ns), or 'late': the late window's start "
+                        "from the generator's RG manifest. The whole history is still checked for its end record and "
+                        'every other checker reads it whole; RG\'s verdict and the summary name the late window, from '
+                        'the bound to the run\'s end, as NOT judged')
     a = p.parse_args(argv)
     if a.rg_short and a.window is None:
         p.error('--rg-short needs --window (the declared window, seconds)')
@@ -7841,7 +7906,11 @@ def main(argv):
         if refused:
             print('history check: refused: %s' % refused, file=sys.stderr)
             return 2
-    result = check(lines)
+    try:
+        result = check(lines, rg_until=a.rg_until)
+    except RgUntilRefused as e:
+        print('history check: refused: %s' % e, file=sys.stderr)
+        return 2
     # r2.527: --only marks which checkers GATE the run; it never drops a
     # result. Every checker runs and is written and printed; a violation in a
     # non-gating checker prints "FAIL (non-gating)" and fails the run unless
@@ -7882,6 +7951,8 @@ def main(argv):
         shown = v['verdict'] + (' (coverage)' if v.get('fail_kind') == 'coverage' else '')
         if name == 'RG' and rg_short and rg_short[0]:
             shown += ' (the 1 h row: not judgeable at 1 h)'
+        if name == 'RG' and v.get('rg_until'):
+            shown += ' (' + v['rg_until']['not_judged'] + ')'
         unnamed = ' (not named)' if name in NAMED_ONLY else (' (non-gating)' if a.only else ' (not required)')
         print('%s %s%s%s' % (name, shown, '' if name in required else unnamed,
                              (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
