@@ -64,7 +64,7 @@ func TestTheAdmittedAssessorPassRowDecodes(t *testing.T) {
 	}
 }
 
-// Runner #119 (Ping 2026-11-06), the Go bridge control: the real assessor on a split version (VID 20 rotated, VID 3
+// Runner #119 (owner decision 2026-11-06), the Go bridge control: the real assessor on a split version (VID 20 rotated, VID 3
 // never), its miss inside rule A's bracket on VID 20, decodes as a PASS whose undecidable row names the witness VID
 // only, with finite offsets: never the unrotated sibling (no B, no None arithmetic).
 func TestTheAdmittedAssessorSplitWitnessRowDecodes(t *testing.T) {

@@ -30,7 +30,7 @@ lands on the OS disk. Go goes to `/opt/GO_VERSION` (OS disk) from the official t
 marker an SSH-less run would look idle.
 
 For a shared, existing RG set `create_resource_group = false` and tag the box with `extra_tags` (for example
-`{ owner = "claude04", purpose = "az1-standing" }`); teardown removes only this module's resources.
+`{ owner = "worker-c", purpose = "box-standing" }`); teardown removes only this module's resources.
 
 ## Idle guard
 A systemd timer (every 5 min; the idle clock lives in `/run`, so it restarts at each boot; any inspection failure means "do not stop") treats the box as active while an SSH connection is established or a job marker
@@ -99,7 +99,7 @@ go test ./cmd/seaweed-cloud/ -run 'Standing|ClassifyPower|PlanAddresses'
   and any ALERT; a stamp older than 15 min means the reaper is not running.
 - **Switching priority replaces the VM:** `priority` is force-new; flipping an existing box between Spot and Regular
   destroys and recreates it (the OS disk and everything on it are lost). Destroy and re-plan deliberately instead.
-- **No server-side backstop for Regular (decision B, Claude01 2026-11-21):** there is no Azure-side shutdown
+- **No server-side backstop for Regular (decision B, the lead 2026-11-21):** there is no Azure-side shutdown
   schedule (Microsoft.DevTestLab is not registered and was removed on purpose). A **dead controller means a stopped
   Regular box keeps billing** at the full on-demand rate (about USD 0.8/h per D16ads_v5) until the reaper runs again.
   Therefore Regular boxes run only while the reaper runs; every launch notice states a planned end date (at most 48 h,

@@ -785,7 +785,7 @@ class FC8(Case):
         self.assertEqual(v['cases'], 0, v)
 
     def test_8a_judged_without_the_after_uncut_steps(self):
-        # 6aac8fdb R4: the after-uncut steps are 8b's precondition only
+        # FUSE-JUDGE r3 R4: the after-uncut steps are 8b's precondition only
         for kw in ({'write': False}, {'unlock': False}, {'write': False, 'unlock': False}):
             x = self.arm(fc8_case(arm='fresh', b_lock='pending', **kw), 'fresh')
             self.assertEqual((x['verdict'], x['cases']), ('FAIL', 1), (kw, x))
@@ -952,11 +952,11 @@ class FC11(Case):
                 self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), (kw, grant, v))
 
     def test_B_without_dlm_is_not_fc11s(self):
-        # 6aac8fdb R1: a lock on a mount without -dlm is local; its grant says nothing
+        # FUSE-JUDGE r3 R1: a lock on a mount without -dlm is local; its grant says nothing
         self.verdict(fc11_case(b_flags=(), grant_at=0), 'FC11', 'UNKNOWN', 'not exercised')
 
     def test_B_attempts_must_cover_the_sweep(self):
-        # 6aac8fdb R2: unless one is ok, the first within 0.5 s of A's second lock, at most 0.5 s apart, the last >= 5 s after it
+        # FUSE-JUDGE r3 R2: unless one is ok, the first within 0.5 s of A's second lock, at most 0.5 s apart, the last >= 5 s after it
         for kw in ({'attempts': 1}, {'attempts': 19}, {'first_delay': 0.6}, {'gap': 0.6}):
             v = fc11_case(**kw).check('FC11')
             self.assertEqual((v['verdict'], v['cases']), ('UNKNOWN', 0), (kw, v))
@@ -970,7 +970,7 @@ class FC11(Case):
         self.verdict(fc11_case(grant_at=5, err='EIO'), 'FC11', 'FAIL', 'two holders')
 
     def test_only_EAGAIN_or_EACCES_says_held(self):
-        # 6aac8fdb R3
+        # FUSE-JUDGE r3 R3
         self.verdict(fc11_case(err='EIO'), 'FC11', 'UNKNOWN', 'failed with EIO')
         self.verdict(fc11_case(err='EACCES'), 'FC11', 'PASS')
 

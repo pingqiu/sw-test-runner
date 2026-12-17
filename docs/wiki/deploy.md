@@ -18,20 +18,20 @@ and it drives the nodes over SSH.
 
 ```mermaid
 flowchart LR
-  WS["workstation / agent<br/>runs swblock"] -- SSH --> M01
-  WS -- SSH --> M02
-  subgraph LAB["m01 / m02 lab"]
-    M01["M01 192.168.1.181<br/>kernel/VFS client · dashboard · RDMA 10.0.0.1"]
-    M02["M02 192.168.1.184<br/>SeaweedFS · block · k3s · RDMA 10.0.0.3"]
-    M01 <-- "25 Gbps RoCE" --> M02
+  WS["workstation / agent<br/>runs swblock"] -- SSH --> HA
+  WS -- SSH --> HB
+  subgraph LAB["lab: client host + server host"]
+    HA["client host 198.51.100.181<br/>kernel/VFS client · dashboard · RDMA 203.0.113.1"]
+    HB["server host 198.51.100.184<br/>SeaweedFS · block · k3s · RDMA 203.0.113.3"]
+    HA <-- "25 Gbps RoCE" --> HB
   end
-  WS -- writes bundles --> SMB[("SMB //192.168.1.34/Work<br/>testops/results + docs")]
-  M01 -- serves --> DASH["dashboard/controller :9099<br/>reads SMB results · submits RDMA queue"]
+  WS -- writes bundles --> SMB[("SMB //198.51.100.34/Work<br/>testops/results + docs")]
+  HA -- serves --> DASH["dashboard/controller :9099<br/>reads SMB results · submits RDMA queue"]
   SMB --> DASH
 ```
 
 The runner writes each run **bundle** to the shared SMB results root; the
-dashboard on M01 reads that root. Bundles live on SMB, **not** on m01/m02 local
+dashboard on the client host reads that root. Bundles live on SMB, **not** on the lab hosts' local
 disk.
 
 ## Nodes (how the runner reaches machines)
@@ -42,8 +42,8 @@ name and the runner runs the command there via **`infra.Node`** (SSH or local):
 ```yaml
 topology:
   nodes:
-    m02: { host: 192.168.1.184, user: testdev, key: ~/.ssh/testdev_key }
-    m01: { host: 192.168.1.181, user: testdev, key: ~/.ssh/testdev_key, alt_ips: [10.0.0.1] }
+    node-b: { host: 198.51.100.184, user: testuser, key: ~/.ssh/id_ed25519 }
+    node-a: { host: 198.51.100.181, user: testuser, key: ~/.ssh/id_ed25519, alt_ips: [203.0.113.1] }
 ```
 
 ```bash
@@ -121,11 +121,10 @@ only by env (`TESTOPS_QUEUE_DIR`, `TESTOPS_RESULTS_DIR`, `TESTOPS_LOCK_FILE`,
 They share one lab lease (`locks/rdma-lab.lock`) so lab gates serialize. Submit any
 via `POST /api/<suite>/submit`. rdma/s3/vfs are self-contained in this repo; block's
 run script stages its harness (scenario + scripts + charts) from SMB into
-product_root on m02 (the block gate lives in the seaweed_block repo).
+product_root on the server host (the block gate lives in the seaweed_block repo).
 
-On M01 the wrapper defaults to `TESTOPS_SSH_KEY=/home/testdev/.ssh/id_ed25519`
-so the scenario can SSH back into M01. Override `TESTOPS_SSH_KEY` when running
-from another controller host.
+On the client host, set `TESTOPS_SSH_KEY` to the SSH private-key path for your
+deployment, so the scenario can SSH back into the client host.
 
 Optional notifications:
 
@@ -173,7 +172,7 @@ ExecStart=/usr/local/bin/testops-controller \
   -queue /mnt/smb/work/share/testops/queue/rdma-ci \
   -state /mnt/smb/work/share/testops/state/rdma-ci \
   -logs /mnt/smb/work/share/testops/logs/rdma-ci \
-  -dashboard http://192.168.1.181:9099/ \
+  -dashboard http://198.51.100.181:9099/ \
   -port 9109
 Restart=always
 ```
@@ -187,7 +186,8 @@ TESTOPS_CONTROLLER_TOKEN=<token> testops-dashboard -controller -port 9099
 Submit by API:
 
 ```bash
-curl -X POST http://m01:9099/api/rdma/submit \
+CLIENT_HOST=198.51.100.181   # example; your client host's address
+curl -X POST "http://${CLIENT_HOST}:9099/api/rdma/submit" \
   -H 'Content-Type: application/json' \
   -H 'X-TestOps-Token: <token>' \
   -d '{"mono_ref":"rdma/my-branch","run_by":"dev-agent"}'
@@ -196,8 +196,8 @@ curl -X POST http://m01:9099/api/rdma/submit \
 Check status:
 
 ```bash
-curl http://m01:9099/api/controller/status?suite=rdma
-curl http://m01:9099/api/controller/status?suite=block
+curl "http://${CLIENT_HOST}:9099/api/controller/status?suite=rdma"
+curl "http://${CLIENT_HOST}:9099/api/controller/status?suite=block"
 ```
 
 The legacy `-controller-queue`, `-controller-state`, and `-controller-logs`

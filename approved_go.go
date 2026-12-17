@@ -41,7 +41,7 @@ type ApprovedGO struct {
 }
 
 // ReadApprovedGO requires the service's independent pin and protected local
-// approval export. A Huly ID or a request-provided manifest is not authority.
+// approval export. A chat message ID or a request-provided manifest is not authority.
 // OpenApprovedRun subsequently binds every run input and the existing lease.
 func ReadApprovedGO(pin FilePin, cancelFile string, owner uint32) (ApprovedGO, error) {
 	var approval ApprovedGO

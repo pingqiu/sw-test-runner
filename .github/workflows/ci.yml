@@ -21,6 +21,17 @@ jobs:
       - name: build
         run: go build ./cmd/sw-test-runner
 
+  public-text:
+    # Catches configured generic patterns: lab LAN addresses outside the paths
+    # runs dial, drive-letter share paths, chat message ids and ruling ids.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-test of the check
+        run: bash scripts/tests/test_public_text_check.sh
+      - name: public-text check
+        run: bash scripts/public-text-check.sh HEAD
+
   build-matrix:
     strategy:
       matrix:

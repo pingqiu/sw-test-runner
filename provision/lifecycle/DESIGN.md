@@ -1,6 +1,6 @@
 # One-VM smoke lifecycle (supersedes the outer-S0b proposal)
 
-Ruling 6ae4d9fb: dedicated test RG, one lease/run at a time, one Linux command.
+Ruling: dedicated test RG, one lease/run at a time, one Linux command.
 No outer S0b run, second admission or delete-identity fence.
 
 `cmd/seaweed-cloud` uses the pinned Azure module/lock, saves a Terraform plan,

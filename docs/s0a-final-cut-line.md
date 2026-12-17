@@ -1,12 +1,12 @@
 # S0a Final 1,150-Line Cut Line
 
-Historical stop record. Ruling 6ae3c15b9c9fd1ba9ca52868 subsequently released
+Historical stop record. A later ruling subsequently released
 the exact 559-line custody trial for commit and independent review only,
 without TierChaos witnesses or lab use. See s0a-custody-review.md. The final
-cap remains 1,150; the wider program decision is with Ping.
+cap remains 1,150; the wider program decision is with the owner.
 
 Status: BLOCKED at the explicit final-cap stop, not S0a delivery or acceptance.
-Owner ruling 6ae3bd579c9fd1ba9ca52816 supersedes the earlier 900-line cap.
+An owner ruling supersedes the earlier 900-line cap.
 The existing Scope correction remains production head 298b0e0, with 567
 conservatively charged Go additions. This document adds no production code.
 
@@ -60,7 +60,7 @@ Scope contracts and this cut-line record. No launcher can select this draft.
 ## Evidence And Next Owner Decision
 
 Source inventory, hashes, compile captures and draft CLI diff are preserved at
-`V:/share/rdma/codex01-s0a-final-cut-20261029/`. Native execution and SSH tests
+`/mnt/share/s0a-final-cut-20261029/`. Native execution and SSH tests
 are NOT_RUN. Local Windows compilation and the scoped fake tests are only
 regression checks, not custody qualification.
 
@@ -68,8 +68,8 @@ The earlier 470-570 remainder estimate was low: concrete custody alone consumes
 559 in this shape. That estimation error is mine. I stopped rather than spend
 the remaining 24 lines on partial fault machinery or request another cap rise.
 
-Claude01 owns disposition: resequence the still-mandatory concrete custody and
+The lead owns disposition: resequence the still-mandatory concrete custody and
 witnessed fault slice, or identify a smaller reviewed primitive to reuse. The
 final 1,150 cap remains binding, no further implementation is released by this
-document. Claude02 remains the independent reviewer; S1/S3 dependent activation
+document. The independent reviewer stays in that role; S1/S3 dependent activation
 is blocked, and S2/S3/S0b still require the stated whole-program owner review.
