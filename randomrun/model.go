@@ -335,6 +335,16 @@ type Clocked interface {
 	Clock(elapsed func() time.Duration, plan time.Duration)
 }
 
+// Pacer is an optional part of a Model: with no operation to offer now
+// (nothing queued, due or drawable), the time the model waits before it can
+// offer one; ok false: none will come (the pool is exhausted). The run then
+// waits on its clock (Runner.Now and Sleep) and asks again; its planned
+// duration still ends it. A model paces only on a run's clock (Clocked):
+// without one it answers ok false, or the run would wait for ever.
+type Pacer interface {
+	Pace() (wait time.Duration, ok bool)
+}
+
 // FaultCeller is an optional part of a Model: fault cells of its own, each
 // with its count; in a run with holder kills each is possible in
 // principle, and one counted zero is never reached (cells_never_reached).

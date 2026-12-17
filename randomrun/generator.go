@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -82,6 +83,9 @@ type Generator struct {
 	planOver func() bool
 	// stoppedBy is the model's reason the run ended on (modelStop).
 	stoppedBy string
+	// pause is the model's wait (Pacer) when Next had nothing to offer:
+	// the run waits it and asks again (Pause).
+	pause time.Duration
 	// gated: the feed reads past records until the run's own header
 	// (Runner.Run sets it just before appending the header).
 	gated bool
@@ -438,6 +442,12 @@ func (g *Generator) Next() (Op, bool) {
 		cs = g.Candidates(false)
 	}
 	if len(cs) == 0 {
+		if p, ok := g.m.(Pacer); ok {
+			if d, ok := p.Pace(); ok && d > 0 {
+				g.pause = d // nothing now: the run waits d and asks again
+				return Op{}, false
+			}
+		}
 		g.ended = "pool exhausted"
 		return Op{}, false
 	}
@@ -463,6 +473,14 @@ func (g *Generator) Next() (Op, bool) {
 		return g.propose(before[0]), true
 	}
 	return g.propose(chosen.Op), true
+}
+
+// Pause is the wait the model asked for when Next last returned nothing
+// (Pacer), once: zero when the run ended instead.
+func (g *Generator) Pause() time.Duration {
+	d := g.pause
+	g.pause = 0
+	return d
 }
 
 // queued is an operation waiting in the forced queue; a drawn one keeps its

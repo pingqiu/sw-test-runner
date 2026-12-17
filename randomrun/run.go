@@ -513,6 +513,14 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		}
 		o, ok := g.Next()
 		if !ok {
+			if d := g.Pause(); d > 0 {
+				// The model has nothing now and paces (Pacer): the run
+				// waits on its clock and asks again.
+				if _, sleep := r.clock(); sleep(ctx, d) != nil {
+					return nil, fmt.Errorf("%s: %w after %d operations", r.Name, ctx.Err(), g.no)
+				}
+				continue
+			}
 			break
 		}
 		if fr == nil { // a fault run guards inside its step (after its net cut's guard)
