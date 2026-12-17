@@ -123,9 +123,8 @@ via `POST /api/<suite>/submit`. rdma/s3/vfs are self-contained in this repo; blo
 run script stages its harness (scenario + scripts + charts) from SMB into
 product_root on the server host (the block gate lives in the seaweed_block repo).
 
-On the client host the wrapper defaults to `TESTOPS_SSH_KEY=/home/testdev/.ssh/id_ed25519`
-so the scenario can SSH back into M01. Override `TESTOPS_SSH_KEY` when running
-from another controller host.
+On the client host, set `TESTOPS_SSH_KEY` to the SSH private-key path for your
+deployment, so the scenario can SSH back into the client host.
 
 Optional notifications:
 
@@ -187,7 +186,8 @@ TESTOPS_CONTROLLER_TOKEN=<token> testops-dashboard -controller -port 9099
 Submit by API:
 
 ```bash
-curl -X POST http://<client-host>:9099/api/rdma/submit \
+CLIENT_HOST=198.51.100.181   # example; your client host's address
+curl -X POST "http://${CLIENT_HOST}:9099/api/rdma/submit" \
   -H 'Content-Type: application/json' \
   -H 'X-TestOps-Token: <token>' \
   -d '{"mono_ref":"rdma/my-branch","run_by":"dev-agent"}'
@@ -196,8 +196,8 @@ curl -X POST http://<client-host>:9099/api/rdma/submit \
 Check status:
 
 ```bash
-curl http://<client-host>:9099/api/controller/status?suite=rdma
-curl http://<client-host>:9099/api/controller/status?suite=block
+curl "http://${CLIENT_HOST}:9099/api/controller/status?suite=rdma"
+curl "http://${CLIENT_HOST}:9099/api/controller/status?suite=block"
 ```
 
 The legacy `-controller-queue`, `-controller-state`, and `-controller-logs`
