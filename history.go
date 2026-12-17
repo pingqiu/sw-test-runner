@@ -48,10 +48,14 @@ const (
 
 // HistoryRecord is one line of the history file.
 type HistoryRecord struct {
-	Seq    uint64         `json:"seq"`
-	Kind   string         `json:"kind"`
-	Of     uint64         `json:"of,omitempty"` // a completion: the seq of its invocation
-	Client string         `json:"client,omitempty"`
+	Seq    uint64 `json:"seq"`
+	Kind   string `json:"kind"`
+	Of     uint64 `json:"of,omitempty"` // a completion: the seq of its invocation
+	Client string `json:"client,omitempty"`
+	// Actor, on an invocation: the actor that issued it, the declared
+	// "actor" of the scenario step that ran it (the generator, the session,
+	// the steady load). Absent: the step declared none.
+	Actor  string         `json:"actor,omitempty"`
 	Op     string         `json:"op,omitempty"`   // Module.Action of the model-to-code trace
 	Verb   string         `json:"verb,omitempty"` // the operator verb (create, write, ...)
 	Volume string         `json:"volume,omitempty"`
@@ -76,6 +80,7 @@ type History struct {
 	f     *os.File
 	path  string
 	start time.Time
+	clock func() int64 // OpenHistoryClock's clock; nil: time since start
 	next  uint64
 	open  map[uint64]HistoryRecord
 	// broken latches the first failed append: the file may end in a torn
@@ -212,6 +217,26 @@ func OpenHistory(path string) (*History, error) {
 	return &History{f: f, path: path, start: time.Now(), next: 1, open: map[uint64]HistoryRecord{}, closed: make(chan struct{})}, nil
 }
 
+// OpenHistoryClock is OpenHistory with records stamped by clock (ns, never
+// decreasing) instead of this process's monotonic clock: a dry run on a
+// modeled clock records the times its model sees.
+func OpenHistoryClock(path string, clock func() int64) (*History, error) {
+	h, err := OpenHistory(path)
+	if err != nil {
+		return nil, err
+	}
+	h.clock = clock
+	return h, nil
+}
+
+// stamp reads the history's clock.
+func (h *History) stamp() int64 {
+	if h.clock != nil {
+		return h.clock()
+	}
+	return time.Since(h.start).Nanoseconds()
+}
+
 // HistoryFile is the history's name in a run bundle.
 const HistoryFile = "history.jsonl"
 
@@ -224,7 +249,7 @@ func (b *RunBundle) OpenHistory() (*History, error) {
 func (h *History) Path() string { return h.path }
 
 // Now reads the history's clock, as a record's MonoNs would be stamped now.
-func (h *History) Now() int64 { return time.Since(h.start).Nanoseconds() }
+func (h *History) Now() int64 { return h.stamp() }
 
 // NextSeq is the seq the next record will take: the records appended
 // between two reads of it are exactly those whose seq lies from the first
@@ -260,7 +285,7 @@ func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error
 	}
 	h.mu.Lock()
 	r.Kind, r.Of, r.Outcome, r.Result = HistoryInvoke, 0, "", nil
-	stamp := time.Since(h.start).Nanoseconds()
+	stamp := h.stamp()
 	var held *HistoryRecord // the last hold's note, if the gate held this invocation
 	// givenUp, under the lock: records that the held invocation was given up
 	// (nothing more once the history is closed) and answers why.
@@ -302,7 +327,7 @@ func (h *History) InvokeCtx(ctx context.Context, r HistoryRecord) (uint64, error
 			return 0, errors.New("history: closed while an invocation was held")
 		}
 		h.mu.Lock()
-		stamp = time.Since(h.start).Nanoseconds()
+		stamp = h.stamp()
 	}
 	// The context is read under the lock immediately before the append: a
 	// cancel that lands after a hold's timer fired, or while the gate was
@@ -405,7 +430,7 @@ func (h *History) Close() error {
 // appendLocked stamps seq and the clock, writes one line and syncs it. Any
 // write or sync failure latches the history broken.
 func (h *History) appendLocked(r *HistoryRecord) error {
-	return h.appendAtLocked(r, time.Since(h.start).Nanoseconds())
+	return h.appendAtLocked(r, h.stamp())
 }
 
 // appendAtLocked is appendLocked with the clock stamp read by the caller

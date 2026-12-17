@@ -389,6 +389,12 @@ const leaseObserveEvery = 10
 // blockModel is the block product's randomrun.Model. Its zero value is a
 // Driver (replay needs no state).
 type blockModel struct {
+	// elapsed, plan: the run's clock and planned duration (Clock; nil and 0
+	// without a plan); late: RG's late window kept by them (gen_late.go).
+	elapsed   func() time.Duration
+	plan      time.Duration
+	lateNoted bool
+	late      lateState
 	// coverRestored, coverStopped: an ordinary restore, an ordinary stop
 	// answered ok in this run (the tail owes one of each otherwise).
 	coverRestored, coverStopped bool
@@ -724,6 +730,15 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			withheld++
 			return
 		}
+		// RG's late window (gen_late.go): only writes and reads in the run's
+		// late phase; a delete before it once its volume is quiet.
+		if m.lateHeld(o) {
+			return
+		}
+		if o.Action == "v3_op_delete" && !m.quiet(o.Volume) {
+			m.late.quietHeld++
+			return
+		}
 		cs = append(cs, o)
 	}
 	unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
@@ -859,7 +874,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 		}
 		return probes
 	}
-	return cs
+	return m.lateFocus(cs) // RG's late phase: the kept volume furthest behind its quota (gen_late.go)
 }
 
 // Negatives lists operations that must be refused now, each tagged with the
@@ -868,6 +883,9 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 func (m *blockModel) Negatives() []GenOp {
 	if m.probesOnly() || m.cutOpening() {
 		return nil // only fence probes run inside a cut; nothing else in a net-cut run's opening
+	}
+	if m.lateNegatives() {
+		return nil // RG's settle hour and late window: no negative (gen_late.go)
 	}
 	var cs []GenOp
 	withheld := 0 // held candidates, counted once per enumeration
@@ -1000,6 +1018,7 @@ func (m *blockModel) Negatives() []GenOp {
 // read at a healthy point resolves it.
 func (m *blockModel) Learn(o GenOp, outcome string) {
 	defer m.refill()
+	m.lateLearn(o, outcome)
 	v := m.vols[o.Volume]
 	if o.Action == "v3_op_attach" && m.cutVols[o.Volume] {
 		m.cutOpened = true // the opening's attach answered, whatever its outcome (cutOpening)
@@ -1402,6 +1421,7 @@ func (m *blockModel) dueState(o GenOp) string {
 // unsettled, and are dropped when it left for good. Then the lease
 // observations.
 func (m *blockModel) Due() []GenOp {
+	m.lateOrigin()
 	if m.probesOnly() {
 		return nil // owed operations wait for the uncut's heal
 	}
@@ -1409,13 +1429,24 @@ func (m *blockModel) Due() []GenOp {
 	for i := 0; i < len(m.due); i++ {
 		switch m.dueState(m.due[i]) {
 		case "go":
+			if m.lateOut(m.due[i]) {
+				continue // RG's late window: out of scope, withheld (gen_late.go)
+			}
 			return []GenOp{m.due[i]}
 		case "drop":
 			m.due = slices.Delete(m.due, i, i+1)
 			i--
 		}
 	}
-	if o, ok := m.winNext(); ok {
+	if o, ok := m.winNext(); ok && !m.lateOut(o) {
+		return []GenOp{o}
+	}
+	// RG (gen_late.go): the keepers' creates and attaches early; the
+	// settle's stops and the coverage tail before the late window.
+	if o, ok := m.keeperNext(); ok {
+		return []GenOp{o}
+	}
+	if o, ok := m.settleNext(); ok {
 		return []GenOp{o}
 	}
 	// The lease horizon is learnt from observations, never from the clock: a
@@ -1423,6 +1454,9 @@ func (m *blockModel) Due() []GenOp {
 	// every leaseObserveEvery drawn operations.
 	for _, n := range m.order {
 		v := m.vols[n]
+		if !m.tailScope(n) {
+			continue // RG's late window: only POOL's leases matter now (gen_late.go)
+		}
 		if (v.state == stStopped || v.state == stMoved) && !v.leaseLapsed && v.lapseSeenMono == 0 && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
 			return []GenOp{forced(m.Observe(n), "lease")}
 		}
@@ -1439,7 +1473,7 @@ func (m *blockModel) Notes() []string {
 	if len(m.spares) > 0 {
 		out = append(out, fmt.Sprintf("fresh names: %d of %d spares taken, for names out of the run for good", m.nextSpare, len(m.spares)))
 	}
-	return out
+	return append(out, m.lateNotes()...)
 }
 
 // Sweep is the end-of-run sweep (C1, C2/C3, C7 need it): for every serving
@@ -1454,7 +1488,8 @@ func (m *blockModel) Sweep() []GenOp {
 		v := m.vols[n]
 		switch v.state {
 		case stServing:
-			if v.fenced || v.killed {
+			// RG's late window (gen_late.go): an IDLE volume is observed only.
+			if v.fenced || v.killed || m.late.idle[n] {
 				out = append(out, withRow(m.Observe(n), "observe.sweep"))
 				continue
 			}
@@ -1493,6 +1528,8 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 	}
 	defer m.leaseSettle()
 	switch r.Verb {
+	case "gen_step":
+		m.lateStep(r) // RG's late window: the history's operations, by its clock (gen_late.go)
 	case "resource_sample":
 		m.storeCapacity(r)
 	case "master_answering":
@@ -1711,7 +1748,7 @@ const VerbHealthyRecord = randomrun.VerbHealthy
 //     and delete it if that observation shows it expired;
 //  3. observe each volume the tail deleted;
 //  4. create a deleted name (the first in pool order): a negative, refused.
-func (m *blockModel) Tail() (GenOp, bool) {
+func (m *blockModel) tailOps() (GenOp, bool) {
 	t := &m.tail
 	// First the owed operations, with every pending pair window queued now
 	// (the budget is spent: no drawn operation will start the delay's end).
@@ -1721,11 +1758,20 @@ func (m *blockModel) Tail() (GenOp, bool) {
 	// content is observed; if that observation shows it still serving, its
 	// content is read (read only, never written), so C1 is not left with
 	// unread blocks.
+	if m.late.earlyTail == 1 && !m.late.inSettle && !m.late.endTail {
+		// The tail ran early in RG's settle (gen_late.go): at the run's end
+		// the volumes out of the run since are observed too.
+		m.late.endTail, t.outInit = true, false
+	}
 	if !t.outInit {
 		t.outInit = true
 		for _, n := range m.order {
-			if v := m.vols[n]; (v.state == stUnknown || v.state == stUnsettled) && len(v.lbas) > 0 {
+			if v := m.vols[n]; (v.state == stUnknown || v.state == stUnsettled) && len(v.lbas) > 0 && !m.late.outSeen[n] && m.tailScope(n) {
 				t.outVols = append(t.outVols, n)
+				if m.late.outSeen == nil {
+					m.late.outSeen = map[string]bool{}
+				}
+				m.late.outSeen[n] = true
 			}
 		}
 	}
@@ -1779,13 +1825,15 @@ func (m *blockModel) Tail() (GenOp, bool) {
 		case 0:
 			t.stage = 1
 			if n := m.firstName(func(v *genVol) bool {
-				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == ""
+				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == "" && m.tailScope(v.name) && m.tailQuiet(v.name)
 			}); n != "" {
 				t.deleted = append(t.deleted, n)
 				return withRow(op("v3_op_delete", n), "tail.delete"), true
 			}
 		case 1:
-			stopped := func(v *genVol) bool { return v.state == stStopped && m.free(v) }
+			stopped := func(v *genVol) bool {
+				return v.state == stStopped && m.free(v) && m.tailScope(v.name) && m.tailQuiet(v.name)
+			}
 			if n := m.firstName(func(v *genVol) bool { return stopped(v) && v.leaseLapsed }); n != "" {
 				t.stage = 3
 				t.deleted = append(t.deleted, n)
@@ -1806,7 +1854,9 @@ func (m *blockModel) Tail() (GenOp, bool) {
 				return withRow(m.Observe(v.name), "observe.tail"), true
 			}
 			t.stage = 3
-			if v.state == stStopped && v.leaseLapsed {
+			// Its age again now: the looks took time, and a delete runs only
+			// while its volume is too young for RG to judge (gen_late.go).
+			if v.state == stStopped && v.leaseLapsed && m.tailQuiet(v.name) {
 				t.deleted = append(t.deleted, v.name)
 				return withRow(op("v3_op_delete", v.name), "tail.delete"), true
 			}
@@ -1871,6 +1921,10 @@ func (m *blockModel) ObserveBefore(o GenOp) bool {
 var observeBeforeDelete = true
 
 var _ randomrun.BeforeObserver = (*blockModel)(nil)
+
+// RG's late window waits with nothing to draw (gen_late.go Pace).
+var _ randomrun.Pacer = (*blockModel)(nil)
+var _ randomrun.FaultHolder = (*blockModel)(nil)
 
 // Calls issues a write over several lbas one lba per call (the handler
 // records one operation per lba either way), so that every lba's outcome
@@ -2029,7 +2083,8 @@ func (m *blockModel) KillTarget(scheduled string) (string, bool) {
 	}
 	var holding []int
 	for k, n := range m.order {
-		if v := m.vols[n]; v.state == stServing && !v.fenced && !v.killed {
+		// RG's late window (gen_late.go): only POOL's holders.
+		if v := m.vols[n]; v.state == stServing && !v.fenced && !v.killed && m.tailScope(n) {
 			holding = append(holding, k)
 		}
 	}
@@ -2042,6 +2097,12 @@ func (m *blockModel) KillTarget(scheduled string) (string, bool) {
 // OutageWrites is one write on every serving volume, of one lba (after mod
 // blocks: no draw from the run's random stream), in pool order.
 func (m *blockModel) OutageWrites(after int) []GenOp {
+	if m.scoped() {
+		// RG's late window (gen_late.go): a master outage is shared (the
+		// master, not a POOL volume): none, so the run skips it.
+		m.late.outageSkipped++
+		return nil
+	}
 	var out []GenOp
 	for _, n := range m.order {
 		if v := m.vols[n]; v.state == stServing && !v.killed && !m.probeTarget(v) {

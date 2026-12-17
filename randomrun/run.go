@@ -488,6 +488,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		}
 		start, plan := now(), time.Duration(g.cfg.PlanSeconds)*time.Second
 		g.planOver = func() bool { return now().Sub(start) >= plan }
+		if c, ok := g.m.(Clocked); ok {
+			c.Clock(func() time.Duration { return now().Sub(start) }, plan)
+		}
 	}
 	// latch ends the run on the model's own reason once it knows one
 	// (modelStop), recording it once (gen_stop) after operation after.
@@ -510,6 +513,14 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		}
 		o, ok := g.Next()
 		if !ok {
+			if d := g.Pause(); d > 0 {
+				// The model has nothing now and paces (Pacer): the run
+				// waits on its clock and asks again.
+				if _, sleep := r.clock(); sleep(ctx, d) != nil {
+					return nil, fmt.Errorf("%s: %w after %d operations", r.Name, ctx.Err(), g.no)
+				}
+				continue
+			}
 			break
 		}
 		if fr == nil { // a fault run guards inside its step (after its net cut's guard)
@@ -997,6 +1008,9 @@ func (f *faultRun) note(o Op, outcome string) {
 // afterOp runs the events scheduled after operation opno (and closes the
 // window of an armed store pause).
 func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int) error {
+	if h, ok := f.holder(); ok && h.HoldFaults() {
+		return f.hold(ctx, actx, opno)
+	}
 	if err := f.expire(actx, opno); err != nil {
 		return err
 	}
@@ -1018,6 +1032,56 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 			if st, ok := f.gen.m.(Stopper); ok && st.StopReason() != "" {
 				return nil
 			}
+		}
+	}
+	return nil
+}
+
+// FaultHolder is an optional part of a Model: while HoldFaults says so, the
+// run starts no fault (a quiet stretch the model's checkers judge with no
+// fault in it). Each event due then is recorded held (a fault_held record)
+// and dropped, and so is each in-operation fault armed before; only what
+// ends a fault already under way still runs: the restart of the process
+// down, the uncut of the cut.
+type FaultHolder interface {
+	HoldFaults() bool
+}
+
+func (f *faultRun) holder() (FaultHolder, bool) {
+	if f.gen == nil {
+		return nil, false
+	}
+	h, ok := f.gen.m.(FaultHolder)
+	return h, ok
+}
+
+// hold is afterOp while the model holds faults (FaultHolder).
+func (f *faultRun) hold(ctx context.Context, actx *tr.ActionContext, opno int) error {
+	held := func(e FaultEvent) error {
+		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "fault_held", Result: map[string]any{
+			"after_op": e.AfterOp, "action": e.Action, "process": e.Process, "target": e.Target, "at_op": opno,
+			"why": "held: the model holds faults"}})
+	}
+	for _, a := range slices.Clone(f.armed) {
+		f.disarm(a)
+		delete(f.duringOf, a.Process)
+		if err := held(a); err != nil {
+			return err
+		}
+	}
+	for f.next < len(f.events) && f.events[f.next].AfterOp <= opno {
+		e := f.events[f.next]
+		f.next++
+		if (e.Action == FaultRestart && f.down == e.Process) || (e.Action == FaultNetUncut && f.cut != "") {
+			if err := f.run(ctx, actx, e); err != nil {
+				return err
+			}
+			continue
+		}
+		// Every other event is held, an in-operation one before it is armed
+		// (a kill during's restart then finds nothing down: held too).
+		if err := held(e); err != nil {
+			return err
 		}
 	}
 	return nil

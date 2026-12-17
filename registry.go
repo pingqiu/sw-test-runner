@@ -35,6 +35,10 @@ type ActionContext struct {
 	Safety *RunScope
 	// FaultPlans are immutable, manifest-bound providers supplied by the pack.
 	FaultPlans map[string]WitnessedFault
+	// Actor is the running step's declared actor (its "actor" param), set
+	// by the engine for the step's duration: the provenance its invocations
+	// record. Empty: the step declared none.
+	Actor string
 }
 
 // NodeRunner abstracts remote command execution (implemented by infra.Node).

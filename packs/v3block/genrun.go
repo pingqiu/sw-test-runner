@@ -409,7 +409,9 @@ func (m *blockModel) HolderOf(o GenOp) (string, bool) {
 			continue
 		}
 		v := m.vols[n]
-		if v.state != stServing || v.fenced || v.killed {
+		// RG's late window (gen_late.go): a kill during an operation only on
+		// POOL's.
+		if v.state != stServing || v.fenced || v.killed || !m.tailScope(n) {
 			return "", false
 		}
 		return "blockvolume:" + strconv.Itoa(k), true
@@ -434,6 +436,10 @@ func (m *blockModel) StorePause(e randomrun.FaultEvent, boundSeconds int) (GenOp
 func (m *blockModel) AfterStorePause(o GenOp) []GenOp {
 	v := m.vols[o.Volume]
 	if v == nil || v.awaitObs { // a kept busy delete's volume: observed first (observeAfterBusy)
+		return nil
+	}
+	if !m.tailScope(o.Volume) { // RG's late window (gen_late.go): POOL's only
+		m.late.faultHeld++
 		return nil
 	}
 	var out []GenOp
@@ -465,6 +471,9 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 	for _, n := range m.order {
 		v := m.vols[n]
 		if v.state != stServing || v.fenced || v.killed || v.awaitObs {
+			continue
+		}
+		if !m.tailScope(n) { // RG's late window (gen_late.go): POOL's only
 			continue
 		}
 		if m.held(v) {

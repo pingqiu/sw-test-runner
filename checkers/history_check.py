@@ -6478,7 +6478,7 @@ def _rg_windows(pts):
     return out
 
 
-def _rg_load(recs):
+def _rg_load(recs, times=None):
     """The run's load per hour, by kind (the reader's RESOURCE_LOAD_KINDS):
     ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}, {hour: n}
     ambiguous run-wide, {volume: {hour: n}} ambiguous). The hour is the
@@ -6488,7 +6488,10 @@ def _rg_load(recs):
     its checkpoint work, counted in its cycles, not gen_ops; every other invoke
     is gen_ops, on a session's volume too (before, during or after the
     session); an invoke whose owner cannot be told is ambiguous, never
-    dropped silently."""
+    dropped silently. times, when given ({}), is filled with each counted
+    record's clock (mono_ns), run-wide under None and per volume:
+    {None or volume: {kind: [mono_ns]}}, for the stopped-kind evidence's
+    first hour (_rg_load_matched)."""
     kinds = getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())
     sverbs = getattr(PRODUCT, 'RESOURCE_SESSION_VERBS', ())
     named_ops = getattr(PRODUCT, 'RESOURCE_SESSION_NAMED_OPS', ())
@@ -6586,13 +6589,90 @@ def _rg_load(recs):
                     amb_vol.setdefault(vol, {})[h] = amb_vol.get(vol, {}).get(h, 0) + 1
                     continue
             run[k][h] = run[k].get(h, 0) + 1
+            if times is not None:
+                times.setdefault(None, {}).setdefault(k, []).append(r['mono_ns'])
             if vol:
                 d = per_vol.setdefault(vol, {kk: {} for kk, _, _ in kinds})[k]
                 d[h] = d.get(h, 0) + 1
+                if times is not None:
+                    times.setdefault(vol, {}).setdefault(k, []).append(r['mono_ns'])
     return run, per_vol, amb_run, amb_vol
 
 
-def _rg_load_matched(t0, t1, counts, ambiguous=None):
+def _rg_idle_spans(recs, reads, snapshot_verbs=()):
+    """Every operation on each volume, as (start_ns, end_ns). A record is an
+    operation on each volume it names in any role: its volume field, an
+    argument whose value is a volume's name, or one naming a snapshot of a
+    volume (taken by an invoke of snapshot_verbs, args name), as a restore
+    names its source. An invoke spans from itself to its completion (to the
+    end of time when it has none: its effect may still land); any other
+    record is a point, except an observe whose verb is one of reads
+    (RESOURCE_IDLE)."""
+    known = set(r['volume'] for r in recs if r.get('volume'))
+    snaps_of = {}
+    for r in recs:
+        nm = (r.get('args') or {}).get('name')
+        if r['kind'] == 'invoke' and r.get('verb') in snapshot_verbs and r.get('volume') and isinstance(nm, str):
+            snaps_of.setdefault(nm, set()).add(r['volume'])
+
+    def named(r):
+        out = {r['volume']} if r.get('volume') else set()
+        for val in (r.get('args') or {}).values():
+            for x in (val if isinstance(val, list) else [val]):
+                if isinstance(x, str):
+                    if x in known:
+                        out.add(x)
+                    out |= snaps_of.get(x, set())
+        return out
+    done = {r['of']: r['mono_ns'] for r in recs if r['kind'] == 'complete' and 'of' in r}
+    invoked = set()
+    spans = {}
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') in reads:
+            continue
+        if r['kind'] == 'complete' and r.get('of') in invoked:
+            continue   # inside its invoke's span
+        vols = named(r)
+        if not vols:
+            continue
+        if r['kind'] == 'invoke':
+            invoked.add(r['seq'])
+            span = (r['mono_ns'], done.get(r['seq'], float('inf')))
+        else:
+            span = (r['mono_ns'], r['mono_ns'])
+        for vol in vols:
+            spans.setdefault(vol, []).append(span)
+    return spans
+
+
+def _rg_idle(pts_ns, spans):
+    """RG-IDLE's classification of a volume's objects series pts_ns
+    ([(mono_ns, value)], sorted) on its volume's operation spans, in integer
+    nanoseconds: None when its whole late window (the late slope's: its last
+    RG_LATE_H, after the warm-up; its first nanosecond inside) holds an
+    operation, or the volume had no operation before it, or too few samples
+    follow its last operation; else the series is idle, judged by net zero
+    growth: the last sample's objects must not exceed those of the first
+    sample after the last operation's end."""
+    hour = 3600 * 10 ** 9
+    t0, t1 = pts_ns[0][0], pts_ns[-1][0]
+    lw = max(t1 - int(round(RG_LATE_H * hour)), t0 + int(round(RG_WARMUP_H * hour)))
+    if any(a <= t1 and b >= lw for a, b in spans):
+        return None
+    before = [b for a, b in spans if b < lw]
+    if not before:
+        return None
+    last = max(before)
+    idle = [(t, v) for t, v in pts_ns if t > last]
+    if len(idle) < RG_MIN_POINTS or idle[-1][0] - idle[0][0] < int(round(RG_MIN_SPAN_H * hour)):
+        return None
+    h = lambda ns: round(ns / float(hour), 4)
+    return {'judged': 'net zero growth', 'last_operation_h': h(last), 'late_window_h': [h(lw), h(t1)],
+            'baseline_h': h(idle[0][0]), 'baseline': idle[0][1], 'last': idle[-1][1], 'max': max(v for _, v in idle),
+            'grew': idle[-1][1] > idle[0][1]}
+
+
+def _rg_load_matched(t0, t1, counts, ambiguous=None, times=None):
     """Whether a series spanning hours t0..t1 had, in its late window, load
     comparable to its early hours, on counts ({kind: {hour: n}}): (ok, why,
     detail). The early hours are the full hours after its warm-up up to its
@@ -6607,7 +6687,10 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
     window, drove none of the early hours' median and has none in the late
     window ended, and the late window is lighter whatever another kind
     does. Load whose owner cannot be told (ambiguous: {hour: n}) in the
-    early or late hours leaves it not comparable."""
+    early or late hours leaves it not comparable. times ({kind: [mono_ns]},
+    the counted records' clocks) narrows the stopped-kind evidence to the
+    series' own interval exactly: load in t0's hour before t0 is dropped
+    from it; without times that hour counts whole."""
     early = list(range(int(math.ceil(t0 + RG_WARMUP_H)), int(math.floor(t0 + (t1 - t0) / 2.0))))
     late = list(range(int(math.ceil(max(t1 - RG_LATE_H, t0 + RG_WARMUP_H))), int(math.floor(t1))))
     detail = {'early_hours': [early[0], early[-1]] if early else [], 'late_hours': [late[0], late[-1]] if late else [],
@@ -6624,13 +6707,23 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
         if med > 0:
             detail['early_median'][k] = med
             detail['late_min'][k] = min(by_h.get(h, 0) for h in late)
-    # The stopped-kind evidence is this series' own interval: from the hour
-    # its first sample is in, never an earlier lifetime's load.
+    # The stopped-kind evidence is this series' own interval: from its first
+    # sample (t0), never an earlier lifetime's load nor the setup before it
+    # (a volume's create, attach, cut: invokes before its holder's first
+    # sample, in the same hour). Counted hourly from t0's hour, less that
+    # hour's load before t0 when the records' clocks are given; load after
+    # t0 inside the warm-up still counts.
     lo = int(math.floor(t0))
+
+    def before_late(k, by_h):
+        n = sum(c for h, c in by_h.items() if lo <= h < late[0])
+        if times is not None and lo < late[0]:
+            n -= sum(1 for ns in times.get(k, ()) if int(ns // 3600000000000) == lo and ns / 3.6e12 < t0)
+        return n
     if not detail['early_median']:
         # The series' load before the late window, if any: a load that ended
         # (before or within the early hours) leaves the late window lighter.
-        before = {k: sum(n for h, n in by_h.items() if lo <= h < late[0]) for k, by_h in counts.items()}
+        before = {k: before_late(k, by_h) for k, by_h in counts.items()}
         if any(before.values()):
             return False, ('late window lighter than the early hours: no load in its early hours (hours %d-%d), the load before its '
                            'late window (%s) ended' % (early[0], early[-1] + 1,
@@ -6643,7 +6736,7 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
     for k, by_h in sorted(counts.items()):
         if k in detail['early_median']:
             continue
-        before = sum(n for h, n in by_h.items() if lo <= h < late[0])
+        before = before_late(k, by_h)
         if before and not any(by_h.get(h, 0) for h in late):
             detail.setdefault('ended', {})[k] = before
             light.insert(0, '%s ended: %d before its late window, none in it' % (k, before))
@@ -6842,7 +6935,7 @@ def _rg_conserve(vol, pts, recs, writes, budget_ns, cons):
 
 
 def _rg_receipts(recs, vol, cons):
-    """The completion times (mono_ns, sorted) of the receipt requests on vol
+    """The completions' places ((mono_ns, seq), sorted) of the receipt requests on vol
     answered ok (RESOURCE_CONSERVED receipt_verbs): each wrote one operation
     receipt the product keeps until the volume holds receipt_trim of them. A
     verb in receipt_min_version counts only when the volume's latest
@@ -6862,16 +6955,18 @@ def _rg_receipts(recs, vol, cons):
             # version (none observed: not counted).
             if r['verb'] not in need or (version is not None and version >= need[r['verb']]):
                 inv.add(r['seq'])
-    return sorted(r['mono_ns'] for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
+    return sorted((r['mono_ns'], r['seq']) for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('of') in inv)
 
 
-def _rg_minus_receipts(pts_ns, done, trim):
-    """[(mono_ns, objects - receipts)]: each sample less the ok receipt
-    requests completed at or before it, capped at trim (from the trim-th the
-    product deletes old receipts, so the subtraction stops growing)."""
+def _rg_minus_receipts(pts, done, trim):
+    """[(mono_ns, objects - receipts)]: each sample ((mono_ns, seq, objects))
+    less the ok receipt requests whose complete (done: (mono_ns, seq)
+    places, sorted) was recorded before it (by clock, and at one tick by
+    record order), capped at trim (from the trim-th the product deletes old
+    receipts, so the subtraction stops growing)."""
     out, k = [], 0
-    for ns, v in sorted(pts_ns):
-        while k < len(done) and done[k] <= ns:
+    for ns, seq, v in sorted(pts):
+        while k < len(done) and done[k] < (ns, seq):
             k += 1
         out.append((ns, v - min(k, trim)))
     return out
@@ -6892,6 +6987,7 @@ def rg(recs, rows=None):
     samples = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == PRODUCT.RESOURCE_SAMPLE_VERB]
     f, notes, short = [], [], []
     series = {}   # (name, owner) -> [(hours, value)]
+    series_ns = {}   # (name, owner) -> [(mono_ns, value)]: RG-IDLE's windows, in integer nanoseconds
     series_vol = {}   # (name, owner) -> the first volume its load is attributed to
     vol_conflict = {}   # (name, owner) -> the other volumes later samples named
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
@@ -6907,6 +7003,7 @@ def rg(recs, rows=None):
             v = res.get(field)
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
                 series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
+                series_ns.setdefault((name, _rg_owner(res, owner_f)), []).append((r['mono_ns'], v))
             # The volume is the lifetime's identity evidence, whatever metric
             # the sample read: every identity-bound sample of the kind (its
             # lifetime fields all read, not stopped or unread) establishes it
@@ -6948,13 +7045,51 @@ def rg(recs, rows=None):
     # attributed its volume's load (a holder's: the volume it serves; a
     # volume's: its own) when that volume has any load of its own, else the
     # run-wide load.
-    load_run, load_vol, amb_run, amb_vol = _rg_load(recs)
+    load_times = {}
+    load_run, load_vol, amb_run, amb_vol = _rg_load(recs, load_times)
+    idle_cfg = getattr(PRODUCT, 'RESOURCE_IDLE', None)
+    idle_spans = _rg_idle_spans(recs, idle_cfg['reads'], idle_cfg.get('snapshot_verbs', ())) if idle_cfg else {}
+    # Each volume's deletes (invokes of the delete verb naming it), as
+    # (invoke_ns, complete_ns; inf with none), whatever their answer.
+    late_dels = {}
+    if idle_cfg and idle_cfg.get('delete_verb'):
+        del_done = {r['of']: r['mono_ns'] for r in recs if r['kind'] == 'complete' and 'of' in r}
+        for r in recs:
+            if r['kind'] == 'invoke' and r.get('verb') == idle_cfg['delete_verb'] and r.get('volume'):
+                late_dels.setdefault(r['volume'], []).append((r['mono_ns'], del_done.get(r['seq'], float('inf'))))
+    excluded_late_delete = 0
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
     cons_writes = None
     for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
         _, _, _, _, rule, bound, unit = spec[name]
+        pts_ns = sorted(series_ns.get((name, owner), ()))
+        # Excluded, before the conservation dispatch: every objects series RG
+        # would otherwise judge (by the slope, RG-IDLE or conservation)
+        # whose volume has a delete record (any answer) in the series' late
+        # window (its last RG_LATE_H after the warm-up, in integer ns) is
+        # not judged, and counted: RG is then UNKNOWN, never PASS. A series
+        # too short for RG to judge (RG's own test below, on the whole
+        # series) and not conserved stays a not-judged note: judged by
+        # nothing, a delete there hides nothing. The soak's generator
+        # deletes only volumes too young for RG to judge (0).
+        dvol = series_vol.get((name, owner))
+        whole = sorted(pts)
+        post_w = [t for t, _ in whole if t >= whole[0][0] + RG_WARMUP_H]
+        too_short = len(post_w) < RG_MIN_POINTS or (post_w[-1] - post_w[0] if post_w else 0.0) < RG_MIN_SPAN_H - 1e-9
+        conserved_here = bool(cons and name == cons['series'] and owner in conserved)
+        if (idle_cfg and name == idle_cfg['series'] and dvol is not None and pts_ns and late_dels.get(dvol)
+                and (conserved_here or not too_short)):
+            hour_ns = 3600 * 10 ** 9
+            t0n, t1n = pts_ns[0][0], pts_ns[-1][0]
+            lwn = max(t1n - int(round(RG_LATE_H * hour_ns)), t0n + int(round(RG_WARMUP_H * hour_ns)))
+            late = [a for a, b in late_dels[dvol] if a <= t1n and b >= lwn]
+            if late:
+                excluded_late_delete += 1
+                lighter.append('excluded: late delete: %s %s: a delete of %s at hour %.2f in its late window (hours %.1f-%.1f): not judged'
+                               % (name, owner, dvol, late[0] / float(hour_ns), lwn / float(hour_ns), t1n / float(hour_ns)))
+                continue
         if cons and name == cons['series'] and owner in conserved:
             # The pass is off: the objects grow by design, judged by
             # conservation (RESOURCE_CONSERVED), never by the slope.
@@ -6988,12 +7123,13 @@ def rg(recs, rows=None):
             # trims them; they are not judged as growth.
             done = _rg_receipts(recs, owner, cons)
             if done:
-                raw = sorted((r['mono_ns'], (r.get('result') or {}).get(cons['series'])) for r in samples
+                raw = sorted((r['mono_ns'], r['seq'], (r.get('result') or {}).get(cons['series'])) for r in samples
                              if (r.get('result') or {}).get('kind') == 'volume' and (r.get('result') or {}).get('volume') == owner
                              and isinstance((r.get('result') or {}).get(cons['series']), int))
                 adj = _rg_minus_receipts(raw, done, cons['receipt_trim'])
                 pts = [(ns / 3.6e12, v) for ns, v in adj]
-                last = sum(1 for d in done if d <= raw[-1][0]) if raw else 0
+                pts_ns = sorted(adj)
+                last = sum(1 for d in done if d < raw[-1][:2]) if raw else 0
                 notes.append(Note('%s %s: receipts subtracted: %d (one per ok %s request; the product trims at %d%s)' % (
                     name, owner, min(last, cons['receipt_trim']), ' or '.join(cons['receipt_verbs']), cons['receipt_trim'],
                     ': capped' if last > cons['receipt_trim'] else '')))
@@ -7007,6 +7143,28 @@ def rg(recs, rows=None):
                          % (what, len(post), span, RG_WARMUP_H, RG_MIN_POINTS, RG_MIN_SPAN_H))
             continue
         hours = 'hours %.1f-%.1f' % (post[0][0], post[-1][0])
+        # RG-IDLE, classification first: a volume's objects series whose
+        # volume had no operation across its whole late window is judged by
+        # net zero growth alone (a spike that returns passes; the slope rule
+        # does not judge it); every other series keeps the rules below.
+        ivol = series_vol.get((name, owner))
+        if (idle_cfg and rule == 'slope' and name == idle_cfg['series'] and ivol is not None and (name, owner) not in vol_conflict
+                and idle_spans.get(ivol) and pts_ns):
+            idle = _rg_idle(pts_ns, idle_spans[ivol])
+            if idle is not None:
+                load_cov.setdefault(name, {})[str(owner)] = {'attributed': 'volume %s' % ivol, 'comparable': False, 'idle': idle}
+                judged[name].append(owner)
+                lw = idle['late_window_h']
+                if idle['grew']:
+                    f.append('IDLE GROWTH: %s: no operation on its volume after hour %.2f (its whole late window, hours %.1f-%.1f, '
+                             'idle): rose from %s (the first sample after its last operation, hour %.2f) to %s at its last sample '
+                             '(hour %.2f), max %s' % (what, idle['last_operation_h'], lw[0], lw[1], idle['baseline'],
+                                                      idle['baseline_h'], idle['last'], lw[1], idle['max']))
+                else:
+                    notes.append(Note('%s: idle after hour %.2f (no operation in its late window, hours %.1f-%.1f): net zero growth, '
+                                      '%s at the first sample after its last operation, %s at its last, max %s'
+                                      % (what, idle['last_operation_h'], lw[0], lw[1], idle['baseline'], idle['last'], idle['max'])))
+                continue
         if rule == 'slope':
             slope, top = _rg_slope(post), max(v for _, v in post)
             late = [(t, v) for t, v in post if t >= post[-1][0] - RG_LATE_H]
@@ -7029,9 +7187,16 @@ def rg(recs, rows=None):
                         what, ('its volume attribution conflicts (volumes %s)' % ', '.join([vol] + other)) if vol
                         else 'no volume its load could be attributed to'))
                     continue
-                own = load_vol.get(vol)
-                counts = own if own and any(own.values()) else load_run
-                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run)
+                own = load_vol.get(vol) or {}
+                # A volume's objects whose volume had any operation of its
+                # own while the series ran (its first sample to its last) are
+                # held to its own windows (zeros where it counted no load
+                # kind), never to the run-wide load.
+                held_own = bool(idle_cfg and name == idle_cfg['series'] and pts_ns
+                                and any(a <= pts_ns[-1][0] and b >= pts_ns[0][0] for a, b in idle_spans.get(vol, ())))
+                counts = own if any(own.values()) or held_own else load_run
+                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run,
+                                                load_times.get(vol if counts is own else None, {}))
                 det['attributed'] = 'volume %s' % vol if counts is own else 'run-wide'
                 det['comparable'] = ok
                 load_cov.setdefault(name, {})[str(owner)] = det
@@ -7087,6 +7252,8 @@ def rg(recs, rows=None):
     coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
                 for name in spec}
     coverage['not_covered'] = not_covered
+    if idle_cfg and idle_cfg['series'] in coverage:
+        coverage[idle_cfg['series']]['excluded_late_delete'] = excluded_late_delete
     # Reported, never judged: the series' slopes in coverage and notes only.
     coverage['reported'], reported_notes = _rg_reported(samples)
     for name, per in load_cov.items():
