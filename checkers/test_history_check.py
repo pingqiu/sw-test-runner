@@ -3853,6 +3853,18 @@ class MainRgUntil(unittest.TestCase):
         self.assertIn('refused', err)
         self.assertIn('RG manifest', err)
 
+    def test_bounded_rg_runs_once_in_the_checkers_dispatch(self):
+        calls = []
+        real = hc.CHECKERS['RG']
+
+        def counted(recs, **kw):
+            calls.append(kw.get('until_ns'))
+            return real(recs, **kw)
+        with mock.patch.dict(hc.CHECKERS, {'RG': counted}):
+            code, v, err = self.run_main(rg_late_growth_history(), '--rg-until', self.BOUND)
+        self.assertEqual(calls, [int(self.BOUND)], 'RG must run once, bounded, in check()')
+        self.assertEqual(v['RG']['verdict'], 'PASS')
+
     def test_red_a_bound_that_is_not_a_time_is_refused(self):
         for bad in ('soon', '-5', '0'):
             code, v, err = self.run_main(rg_late_growth_history(), '--rg-until', bad)
