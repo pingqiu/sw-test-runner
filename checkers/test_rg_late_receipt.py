@@ -151,6 +151,8 @@ class QuietTailReceiptTest(unittest.TestCase):
             r = Run(quiet=True)
             r.op(20 * H, 'write', 'ld', step=False, actor=actor)
             self.assertIn('quiet_tail', r.judge(others=ACTORS), actor)
+            # A bare volume name declares no actor, so it exempts nothing.
+            self.assertIn('quiet_tail', r.judge(others=('sv', 'ld')), actor)
 
     def test_red_a_restore_into_ld_from_steady_is_judged(self):
         # The reviewer's cross-actor red: the restore's source is STEADY a,
@@ -158,6 +160,7 @@ class QuietTailReceiptTest(unittest.TestCase):
         r = Run(quiet=True)
         r.op(23 * H, 'restore', 'ld', step=False, args={'source': 'a', 'snapshot': 'a-s1'}, actor='load')
         self.assertIn('quiet_tail', r.judge(others=ACTORS))
+        self.assertIn('quiet_tail', r.judge(others=('load=sv', 'load=ld')))
 
     def test_red_a_shared_fault_is_never_an_actors(self):
         r = Run(quiet=True)
