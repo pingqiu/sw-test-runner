@@ -2696,6 +2696,39 @@ def with_values(r):
     return r
 
 
+RG_UNTIL = {'bound_ns': 15 * 3600 * 10 ** 9, 'run_end_ns': 24 * 3600 * 10 ** 9,
+            'from': "the generator's RG manifest (late_start_ns)",
+            'not_judged': 'late window NOT judged by RG: mono_ns 54000000000000 to the run end 86400000000000 (9.00 h)'}
+
+
+class RgUntilDeclared(unittest.TestCase):
+    """The card declares RG bounded at the late window's start (--rg-until):
+    the checkers' RG must carry that bound, the verdict names the late window
+    not judged; an RG bounded without the card's word, or the card's bound
+    missing from the checkers' RG, fails RG."""
+
+    def test_green_a_declared_bound_passes_and_names_the_gap(self):
+        r = Run()
+        r.checks['RG'] = dict(r.checks['RG'], rg_until=RG_UNTIL)
+        v = r.judge(rg_until='late')
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['checker_set']['reported_not_judged'], {'RG': RG_UNTIL['not_judged']})
+        self.assertTrue(any('NOT judged' in x for x in v['reasons']), text(v))
+
+    def test_red_the_card_bound_missing_from_the_checkers_rg_fails(self):
+        v = Run().judge(rg_until='late')
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+        self.assertIn('RG', v['failed_checkers'] if 'failed_checkers' in v else text(v))
+        self.assertTrue(any('--rg-until' in x for x in v['reasons']), text(v))
+
+    def test_red_an_rg_bounded_without_the_cards_word_fails(self):
+        r = Run()
+        r.checks['RG'] = dict(r.checks['RG'], rg_until=RG_UNTIL)
+        v = r.judge()
+        self.assertNotEqual(v['verdict'], 'PASS', text(v))
+        self.assertTrue(any('--rg-until' in x for x in v['reasons']), text(v))
+
+
 class RgShortRow(unittest.TestCase):
     """Smoke row 9 (the 1 h soak): RG reported, never deciding, never PASS."""
 

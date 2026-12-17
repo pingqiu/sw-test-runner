@@ -3757,7 +3757,7 @@ def rg_late_growth_history(hours=12, grow_from_h=8.0, end=True, manifest_late_h=
          'result': {'interval_seconds': 60, 'start_token': 't1'}}, 0)
     if manifest_late_h is not None:
         add({'kind': 'observe', 'client': 'gen', 'verb': 'gen_step', 'volume': 'v01',
-             'result': {'action': 'v3_op_write', 'params': {}}}, 0.5)
+             'result': {'action': 'v3_op_write', 'params': {}}}, 0)
     n = int(hours * 60)
     for i in range(n + 1):
         t = i * 60
@@ -3770,8 +3770,13 @@ def rg_late_growth_history(hours=12, grow_from_h=8.0, end=True, manifest_late_h=
                         'store_apparent_bytes': 4096, 'store_block_bytes': 4096, 'tick': i + 1}}, t)
         add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'volume': 'v01',
              'result': {'kind': 'volume', 'state': 'active', 'volume': 'v01', 'objects': 100, 'tick': i + 1}}, t + 0.1)
+        # the steady load: one write a minute on v01
+        add({'kind': 'invoke', 'client': 'c1', 'op': 'HolderInterface.Write', 'verb': 'write', 'volume': 'v01',
+             'args': {'lba': i, 'sha256': '00'}}, t + 0.2)
+        add({'kind': 'complete', 'client': 'c1', 'op': 'HolderInterface.Write', 'verb': 'write', 'volume': 'v01',
+             'of': len(recs), 'outcome': 'ok', 'result': {}}, t + 0.3)
     if manifest_late_h is not None:
-        man = {'late_start_ns': int(manifest_late_h * 3600 * sec) - int(0.5 * sec)}
+        man = {'late_start_ns': int(manifest_late_h * 3600 * sec)}
         add({'kind': 'observe', 'client': 'gen', 'verb': 'gen_coverage',
              'result': {'notes': ['RG manifest: ' + json.dumps(man)]}}, n * 60 + 0.5)
     add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end',
@@ -3827,7 +3832,7 @@ class MainRgUntil(unittest.TestCase):
         code, v, err = self.run_main(rg_late_growth_history(end=False), '--rg-until', self.BOUND)
         self.assertEqual(code, 1)
         self.assertEqual(v['RG']['verdict'], 'FAIL')
-        self.assertEqual(v['RG']['fail_kind'], 'incomplete_history')
+        self.assertIn('the history has no end record', v['RG']['findings'][0])
         self.assertNotIn('rg_until', v['RG'])
 
     def test_the_other_checkers_read_the_whole_history(self):
