@@ -33,10 +33,12 @@ counts:
   - RG's excluded_late_delete, from the checkers' result.
 
 A manifest that says the tail is quiet adds the quiet-tail assertion
-(quiet_tail.py): from the late window's start to the run's end, only
-STEADY's single-volume reads and writes; and an empty POOL. A request of
-another writer (on names the generator never had: the session's volume, the
-steady load's) is not the generator's and is left out.
+(quiet_tail.py) on every raw invoke, one entry each, none merged into
+another: from the late window's start to the run's end, only STEADY's
+single-volume reads and writes; and an empty POOL. Only a declared other
+actor's request is left out (--others: the soak's session volume and steady
+load), and only one the generator did not issue (no expect_row). An invoke
+joins a generator step only as one of its calls (the step's verb).
 
 It also checks the manifest against the records where the oracle takes the
 manifest's word: each STEADY volume's early hours and the budget (0.8 of the
@@ -89,7 +91,32 @@ def median(c):
     return Fraction(c[len(c) // 2 - 1] + c[len(c) // 2], 2)
 
 
-def operations(recs):
+def other_actor(r, others):
+    """Invoke r is a declared other actor's (the session's volume, the
+    steady load's, beside the generator): on a declared name, and not issued
+    by the generator (its typed actions record their declared row,
+    expect_row, in every invoke's args)."""
+    return r.get('volume') in others and 'expect_row' not in (r.get('args') or {})
+
+
+def raw_late(recs, others):
+    """Every invoke of the history, one entry each, none merged into
+    another and only a declared other actor's left out: its verb, its
+    volume, the volumes and process its args name, its times and outcome."""
+    comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
+    out = []
+    for r in recs:
+        if r['kind'] != 'invoke' or other_actor(r, others):
+            continue
+        c = comp.get(r['seq'])
+        args = r.get('args') or {}
+        targets = {r.get('volume'), args.get('process')} | {args.get(k) for k in TARGET_ARGS}
+        out.append({'verb': r['verb'], 'targets': sorted(t for t in targets if t), 'invoke_ns': r['mono_ns'],
+                    'complete_ns': c['mono_ns'] if c else None, 'outcome': c['outcome'] if c else None})
+    return out
+
+
+def operations(recs, others=()):
     """The run's operations, in order: (gen_step-built and invoke-built)
     dicts with verb, targets, invoke_ns, complete_ns, outcome, and 'step'
     (the gen_step's volume, the generator's count key) for a generator one."""
@@ -129,13 +156,11 @@ def operations(recs):
         args = r.get('args') or {}
         if r['verb'] == 'snapshot' and c and c['outcome'] == 'ok' and args.get('name'):
             snaps[args['name']] = r.get('volume')
-        named = {r.get('volume')} | {args.get(k) for k in TARGET_ARGS}
-        if r['verb'] not in FAULT_VERBS and named - {None} and not (named - {None}) & names:
-            # Another writer's request on names the generator never had
-            # (the session's volume, the steady load's): not its, wherever
-            # it falls between the generator's steps.
-            continue
-        if r['verb'] in FAULT_VERBS or cur is None:
+        if r['verb'] not in FAULT_VERBS and other_actor(r, others):
+            continue   # a declared other actor's request, wherever it falls
+        # An invoke joins the step before it only as one of its calls (the
+        # step's own verb); any other stands alone, never merged.
+        if r['verb'] in FAULT_VERBS or cur is None or r['verb'] != cur['verb']:
             proc = str(args.get('process') or '')
             targets = {r.get('volume')}
             if proc.startswith('blockvolume:'):
@@ -167,7 +192,7 @@ def operations(recs):
     return ops
 
 
-def receipt(recs, excluded):
+def receipt(recs, excluded, others=()):
     """The normalized receipt, and the manifest checks' own failures."""
     man = manifest(recs)
     if man is None:
@@ -178,7 +203,7 @@ def receipt(recs, excluded):
     start = origin + man['late_start_ns']
     end_recs = [r['mono_ns'] for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sampling_end']
     end = end_recs[-1] if end_recs else max(r['mono_ns'] for r in recs)
-    ops = operations(recs)
+    ops = operations(recs, others)
     names = {(r.get('result') or {}).get('name') for r in recs if r['kind'] == 'observe' and r.get('verb') == 'gen_slot'}
     born, gone = {}, {}
     for o in ops:
@@ -239,7 +264,7 @@ def receipt(recs, excluded):
     return rec, sorted(set(own))
 
 
-def judge(history, checks=None):
+def judge(history, checks=None, others=()):
     """The oracle's failures and the manifest checks', together, sorted."""
     recs = load(history)
     excluded = None
@@ -247,14 +272,16 @@ def judge(history, checks=None):
         with open(checks, encoding='utf-8') as f:
             rg = json.load(f).get('RG') or {}
         excluded = ((rg.get('coverage') or {}).get('objects') or {}).get('excluded_late_delete')
-    rec, own = receipt(recs, excluded)
+    rec, own = receipt(recs, excluded, others)
     if rec is None:
         return own, None
     failures = set(rg_late_oracle.violations(rec)) | set(own)
     if manifest(recs).get('tail') == 'quiet':
         # A quiet tail: only STEADY's reads and writes from the late
-        # window's start to the run's end (quiet_tail.py), and no POOL.
-        rec['quiet_tail_forbidden'] = len(quiet_tail.violations(rec))
+        # window's start to the run's end (quiet_tail.py), on every raw
+        # invoke, none merged into another; and no POOL.
+        raw = dict(rec, dispatched=raw_late(recs, others))
+        rec['quiet_tail_forbidden'] = len(quiet_tail.violations(raw))
         if rec['quiet_tail_forbidden']:
             failures.add('quiet_tail')
         if rec['pool']:
@@ -267,8 +294,9 @@ def main(argv=None):
     ap.add_argument('history')
     ap.add_argument('--checks', help="the checkers' result (checks.json): RG's excluded_late_delete")
     ap.add_argument('--out', help='write the normalized receipt here')
+    ap.add_argument('--others', default='', help="the declared other actors' volumes, comma separated (the soak: sv,ld)")
     a = ap.parse_args(argv)
-    failures, rec = judge(a.history, a.checks)
+    failures, rec = judge(a.history, a.checks, others=tuple(n for n in a.others.split(',') if n))
     if a.out and rec is not None:
         with open(a.out, 'w', encoding='utf-8') as f:
             json.dump(rec, f)
