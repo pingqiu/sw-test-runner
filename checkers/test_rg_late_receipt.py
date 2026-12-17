@@ -63,17 +63,19 @@ class Run:
         self.recs.append(r)
         return self.seq
 
-    def op(self, at, verb, vol, step=True, outcome='ok', args=None):
+    def op(self, at, verb, vol, step=True, outcome='ok', args=None, actor='generator'):
         if step:
             self.rec('observe', at, verb='gen_step', client='gen', volume=vol, result={'action': 'v3_op_' + verb, 'params': {}})
-        inv = self.rec('invoke', at + 1, verb=verb, client='gen', volume=vol, args=args or {})
+        extra = {'actor': actor} if actor else {}
+        inv = self.rec('invoke', at + 1, verb=verb, client='gen', volume=vol, args=args or {}, **extra)
         self.rec('complete', at + 2, verb=verb, client='gen', volume=vol, of=inv, outcome=outcome)
 
-    def judge(self, others=()):
+    def judge(self, others=(), require_quiet=False, sampling_end=True, detail=False):
         recs = sorted(self.recs, key=lambda r: (r['mono_ns'], r['seq']))
         notes = ['RG manifest: ' + json.dumps(self.manifest)]
-        end = [{'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 5 * M, 'verb': 'gen_coverage', 'client': 'gen', 'result': {'notes': notes}},
-               {'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 6 * M, 'verb': 'resource_sampling_end', 'client': 'sampler', 'result': {}}]
+        end = [{'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 5 * M, 'verb': 'gen_coverage', 'client': 'gen', 'result': {'notes': notes}}]
+        if sampling_end:
+            end.append({'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 6 * M, 'verb': 'resource_sampling_end', 'client': 'sampler', 'result': {}})
         with tempfile.TemporaryDirectory() as d:
             h = os.path.join(d, 'history.jsonl')
             with open(h, 'w', encoding='utf-8') as f:
@@ -85,8 +87,11 @@ class Run:
                 rg['coverage']['objects']['excluded_late_delete'] = self.excluded
             with open(c, 'w', encoding='utf-8') as f:
                 json.dump({'RG': rg}, f)
-            failures, _ = rg_late_receipt.judge(h, c, others=others)
-            return failures
+            failures, rec = rg_late_receipt.judge(h, c, others=others, require_quiet=require_quiet)
+            return (failures, rec) if detail else failures
+
+
+ACTORS = {'session': ['sv'], 'load': ['ld']}  # the soak card's declared actors and their volumes
 
 
 class QuietTailReceiptTest(unittest.TestCase):
@@ -96,6 +101,7 @@ class QuietTailReceiptTest(unittest.TestCase):
 
     def test_a_quiet_tail_gives_no_failure(self):
         self.assertEqual(Run(quiet=True).judge(), [])
+        self.assertEqual(Run(quiet=True).judge(others=ACTORS, require_quiet=True), [])
 
     def test_red_a_late_create_in_a_quiet_tail(self):
         r = Run(quiet=True)
@@ -116,26 +122,74 @@ class QuietTailReceiptTest(unittest.TestCase):
         r.op(20 * H, 'restart', '', step=False, args={'process': 'blockvolume:0'})
         self.assertIn('quiet_tail', r.judge())
 
-    def test_a_declared_other_actors_request_is_not_the_generators(self):
-        # The session volume and the steady load run beside the generator:
-        # a request on a declared other actor's name that the generator did
-        # not issue (no expect_row) is that actor's.
+    def test_a_declared_actors_request_on_its_own_volume_is_its(self):
+        # The session and the steady load run beside the generator; each
+        # invoke records the actor that issued it (the scenario step's
+        # declared actor). A request whose actor is declared, every volume
+        # it touches in that actor's scope, is that actor's.
         r = Run(quiet=True)
-        r.op(20 * H, 'write', 'sv', step=False)
-        r.op(20 * H + M, 'delete', 'ld', step=False)
-        self.assertEqual(r.judge(others=('sv', 'ld')), [])
+        r.op(20 * H, 'write', 'sv', step=False, actor='session')
+        r.op(20 * H + M, 'delete', 'ld', step=False, actor='load')
+        self.assertEqual(r.judge(others=ACTORS), [])
 
     def test_red_an_undeclared_names_request_is_judged(self):
         # The reviewer's first red: a standalone delete on a name nobody
         # declared is not exempt by its name alone.
         r = Run(quiet=True)
         r.op(23 * H, 'delete', 'undeclared', step=False)
-        self.assertIn('quiet_tail', r.judge(others=('sv', 'ld')))
+        self.assertIn('quiet_tail', r.judge(others=ACTORS))
 
     def test_red_a_generator_owned_request_on_a_declared_name_is_judged(self):
         r = Run(quiet=True)
         r.op(20 * H, 'write', 'sv', step=False, args={'expect_row': 'write.attached'})
-        self.assertIn('quiet_tail', r.judge(others=('sv', 'ld')))
+        self.assertIn('quiet_tail', r.judge(others=ACTORS))
+
+    def test_red_no_actor_proof_is_no_exemption(self):
+        # The absence of expect_row is not actor proof: an ld write with no
+        # recorded actor, or with another actor, is judged.
+        for actor in (None, '', 'session', 'generator'):
+            r = Run(quiet=True)
+            r.op(20 * H, 'write', 'ld', step=False, actor=actor)
+            self.assertIn('quiet_tail', r.judge(others=ACTORS), actor)
+
+    def test_red_a_restore_into_ld_from_steady_is_judged(self):
+        # The reviewer's cross-actor red: the restore's source is STEADY a,
+        # so its scope is not the load's alone, even with the load's actor.
+        r = Run(quiet=True)
+        r.op(23 * H, 'restore', 'ld', step=False, args={'source': 'a', 'snapshot': 'a-s1'}, actor='load')
+        self.assertIn('quiet_tail', r.judge(others=ACTORS))
+
+    def test_red_a_shared_fault_is_never_an_actors(self):
+        r = Run(quiet=True)
+        r.op(23 * H, 'fault_apply', 'ld', step=False, args={'fault_key': 'store_pause:weed-filer'}, actor='load')
+        self.assertIn('quiet_tail', r.judge(others=ACTORS))
+
+    def test_red_a_refused_or_unanswered_late_delete_counts(self):
+        r = Run(quiet=True)
+        r.op(23 * H, 'delete', 'c', step=False, outcome='refused')
+        self.assertIn('quiet_tail', r.judge(others=ACTORS))
+        r = Run(quiet=True)
+        r.rec('invoke', 14 * H + 59 * M, verb='delete', client='gen', volume='c', args={}, actor='generator')
+        self.assertIn('quiet_tail', r.judge(others=ACTORS))
+
+    def test_red_the_card_says_quiet_and_the_receipt_does_not(self):
+        r = Run()
+        r.manifest['pool'] = []
+        failures = r.judge(others=ACTORS, require_quiet=True)
+        self.assertIn('quiet_tail_absent', failures)
+
+    def test_red_a_run_without_its_end_record(self):
+        r = Run(quiet=True)
+        self.assertIn('run_end_missing', r.judge(others=ACTORS, sampling_end=False))
+
+    def test_each_violation_names_its_invoke(self):
+        r = Run(quiet=True)
+        r.op(23 * H, 'restore', 'ld', step=False, args={'source': 'a'}, actor='load')
+        _, rec = r.judge(others=ACTORS, detail=True)
+        (v,) = rec['quiet_tail_violations']
+        self.assertEqual((v['verb'], v['targets']), ('restore', ['a', 'ld']))
+        self.assertIsInstance(v['seq'], int)
+        self.assertIn('read or write', v['why'])
 
     def test_red_a_delete_after_a_steady_read_is_not_absorbed(self):
         # The reviewer's second red: a delete of a STEADY volume right
