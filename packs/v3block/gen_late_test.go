@@ -68,7 +68,7 @@ func rgDryRun(t *testing.T, seed uint64, speed float64) string {
 	ns := func() int64 { return int64(spent * 1e9) }
 	exists := map[string]bool{}
 	nextTick := 0.0
-	for spent < plan.Seconds() {
+	sample := func() {
 		for ; nextTick <= spent; nextTick += 300 {
 			for _, n := range g.m.order {
 				if exists[n] {
@@ -77,30 +77,49 @@ func rgDryRun(t *testing.T, seed uint64, speed float64) string {
 				}
 			}
 		}
-		o, ok := g.Next()
-		if !ok {
-			t.Fatalf("seed %d: ended %q after %.1f h", seed, g.Ended(), spent/3600)
+	}
+	// exec runs o as the runner does: its gen_step (the history's
+	// operation), one invoke and completion per call (Calls: a write per
+	// lba), its outcome learnt, then its gen_step fed back to the model.
+	exec := func(o GenOp, step bool) {
+		params := map[string]any{}
+		for k, v := range o.Params {
+			params[k] = v
+		}
+		rec := map[string]any{"action": o.Action, "opno": o.No, "params": params}
+		if o.Forced != "" {
+			rec["forced"] = o.Forced
+		}
+		at := ns()
+		if step {
+			emit(map[string]any{"kind": "observe", "client": "gen", "verb": "gen_step", "volume": o.Volume, "mono_ns": at, "result": rec})
 		}
 		out := answer(o)
 		if o.Action == "v3_op_observe" {
 			emit(map[string]any{"kind": "observe", "client": "c1", "verb": "observe", "volume": o.Volume, "mono_ns": ns(), "result": map[string]any{}})
 			spent += cost[o.Action] / speed
-			g.Learn(o, out)
-			g.m.Observed(leaseRec(o.Volume, "expired"))
-			continue
+		} else {
+			// As the typed actions record them: the verb without its action
+			// prefix, the call's params as its args (a restore names its
+			// source snapshot and its target).
+			verb := strings.TrimPrefix(o.Action, "v3_op_")
+			for _, p := range g.m.Calls(o) {
+				args := map[string]any{}
+				for k, v := range p {
+					args[k] = v
+				}
+				inv := emit(map[string]any{"kind": "invoke", "client": "gen", "op": "Gen." + o.Action, "verb": verb, "volume": o.Volume, "mono_ns": ns(), "args": args})
+				emit(map[string]any{"kind": "complete", "client": "gen", "op": "Gen." + o.Action, "verb": verb, "volume": o.Volume, "of": inv, "outcome": out, "mono_ns": ns(), "result": map[string]any{}})
+			}
+			spent += cost[o.Action] / speed
 		}
-		// As the typed actions record them: the verb without its action
-		// prefix, the operation's params as its args (a restore names its
-		// source snapshot and its target).
-		verb := strings.TrimPrefix(o.Action, "v3_op_")
-		args := map[string]any{}
-		for k, v := range o.Params {
-			args[k] = v
-		}
-		inv := emit(map[string]any{"kind": "invoke", "client": "gen", "op": "Gen." + o.Action, "verb": verb, "volume": o.Volume, "mono_ns": ns(), "args": args})
-		spent += cost[o.Action] / speed
-		emit(map[string]any{"kind": "complete", "client": "gen", "op": "Gen." + o.Action, "verb": verb, "volume": o.Volume, "of": inv, "outcome": out, "mono_ns": ns(), "result": map[string]any{}})
 		g.Learn(o, out)
+		if o.Action == "v3_op_observe" {
+			g.m.Observed(leaseRec(o.Volume, "expired"))
+		}
+		if step {
+			g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Client: "gen", Verb: "gen_step", Volume: o.Volume, MonoNs: at, Result: rec})
+		}
 		if out == tr.OutcomeOK {
 			switch o.Action {
 			case "v3_op_create":
@@ -112,6 +131,48 @@ func rgDryRun(t *testing.T, seed uint64, speed float64) string {
 			}
 		}
 	}
+	for spent < plan.Seconds() {
+		sample()
+		o, ok := g.Next()
+		if !ok {
+			// Nothing to draw: the model's wait (randomrun.Pacer), on the
+			// run's clock; a run that ends before its plan fails.
+			d := g.Pause()
+			if d <= 0 {
+				t.Fatalf("seed %d: ended %q after %.1f h", seed, g.Ended(), spent/3600)
+			}
+			spent += d.Seconds()
+			continue
+		}
+		exec(o, true)
+	}
+	// The coverage tail, then the sweep (its reads and observations, after
+	// its record), as a run ends; the samples go on to the sampling's end.
+	for {
+		sample()
+		o, ok := g.Tail()
+		if !ok {
+			break
+		}
+		exec(o, true)
+	}
+	sw := g.m.Sweep()
+	var swops []any
+	for _, o := range sw {
+		swops = append(swops, map[string]any{"action": o.Action, "volume": o.Volume})
+	}
+	emit(map[string]any{"kind": "observe", "client": "gen", "verb": "gen_sweep", "mono_ns": ns(), "result": map[string]any{"ops": swops}})
+	for _, o := range sw {
+		sample()
+		exec(o, false)
+	}
+	for k, n := range g.m.order {
+		emit(map[string]any{"kind": "observe", "client": "gen", "verb": "gen_slot", "mono_ns": ns(), "result": map[string]any{"name": n, "slot": k}})
+	}
+	emit(map[string]any{"kind": "observe", "client": "gen", "verb": "gen_coverage", "mono_ns": ns(), "result": map[string]any{"notes": g.m.Notes()}})
+	spent += 30
+	sample()
+	emit(map[string]any{"kind": "observe", "client": "sampler", "verb": "resource_sampling_end", "mono_ns": ns(), "result": map[string]any{}})
 	emit(map[string]any{"kind": "end", "mono_ns": ns() + 1, "result": map[string]any{"open_invocations": 0}})
 	for _, n := range g.m.Notes() {
 		if strings.HasPrefix(n, "RG ") {
@@ -210,13 +271,51 @@ func judgeRGObjects(t *testing.T, history string) rgObjects {
 func TestSoak24hEveryObjectsSeriesIsJudged(t *testing.T) {
 	for _, speed := range []float64{1, 34.0 / 24} {
 		for _, seed := range []uint64{1, 2, 20261216} {
-			r := judgeRGObjects(t, rgDryRun(t, seed, speed))
+			h := rgDryRun(t, seed, speed)
+			r := judgeRGObjects(t, h)
 			t.Logf("seed %d x%.2f: objects series judged comparable %d, idle %d; too short %d; excluded (late delete) %d; not judged %d %v",
 				seed, speed, r.comparable, r.idle, r.short, r.excluded, len(r.notJudged), r.notJudged)
+			if f := judgeLateReceipt(t, h); len(f) != 0 {
+				t.Errorf("seed %d x%.2f: the late window's receipt fails the oracle: %v", seed, speed, f)
+			}
 			if len(r.notJudged) != 0 || r.comparable == 0 || r.excluded != 0 {
 				t.Errorf("seed %d x%.2f: %d objects series not judged (late window neither comparable nor idle): %v; comparable %d; excluded (late delete) %d",
 					seed, speed, len(r.notJudged), r.notJudged, r.comparable, r.excluded)
 			}
 		}
 	}
+}
+
+// judgeLateReceipt reads the run's history into the late window's receipt
+// (checkers/rg_late_receipt.py, with RG's result beside it, checks.json)
+// and has the late-window oracle judge it: the IDLE / STEADY / POOL
+// partition held on every operation the run made. The receipt is kept
+// beside the history (late-receipt.json); the failures are returned.
+func judgeLateReceipt(t *testing.T, history string) []string {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if py, err = exec.LookPath("python"); err != nil {
+			t.Skip("no python: the oracle cannot judge the run")
+		}
+	}
+	dir := filepath.Dir(history)
+	end, err := checkerEnd(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := runBounded(end, py, "-I", filepath.Join("..", "..", "checkers", "rg_late_receipt.py"), history,
+		"--checks", filepath.Join(dir, "checks.json"), "--out", filepath.Join(dir, "late-receipt.json"))
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("receipt: killed at its bound\n%s", b)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	var failures []string
+	if jerr := json.Unmarshal([]byte(lines[len(lines)-1]), &failures); jerr != nil {
+		t.Fatalf("receipt: %v (%v)\n%s", jerr, err, b)
+	}
+	if err != nil && len(failures) == 0 {
+		t.Fatalf("receipt: %v with no failure named\n%s", err, b)
+	}
+	return failures
 }

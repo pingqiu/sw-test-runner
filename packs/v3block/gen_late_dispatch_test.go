@@ -719,7 +719,13 @@ func TestSoak24hDispatchEveryObjectsSeriesIsJudged(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprintf("seed%d-x%.2f", seed, speed), func(t *testing.T) {
 				start := time.Now()
-				v := judgeDispatch(t, rgDispatchRun(t, seed, speed, opts...))
+				h := rgDispatchRun(t, seed, speed, opts...)
+				v := judgeDispatch(t, h)
+				lf := judgeLateReceipt(t, h)
+				t.Logf("seed %d x%.2f: late-window oracle %v", seed, speed, lf)
+				if len(lf) != 0 {
+					t.Errorf("seed %d x%.2f: the late window's receipt fails the oracle: %v", seed, speed, lf)
+				}
 				r := v.rg
 				t.Logf("seed %d x%.2f: objects series judged comparable %d, idle %d; too short %d; excluded (late delete) %d; not judged %d %v",
 					seed, speed, r.comparable, r.idle, r.short, r.excluded, len(r.notJudged), r.notJudged)
