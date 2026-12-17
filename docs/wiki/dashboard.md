@@ -4,7 +4,7 @@ A global run view across projects, served by the `testops-dashboard` binary.
 Result reports are read-only. On M01, the same service can also enable the
 suite queue submit/status panel.
 
-**URL:** `http://198.51.100.181:9099/` (client host)
+**URL:** port 9099 on the client host (example: `http://198.51.100.181:9099/`)
 
 | Page | Shows |
 |---|---|

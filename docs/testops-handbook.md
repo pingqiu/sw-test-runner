@@ -44,8 +44,8 @@ is how the whole team works in parallel without stepping on each other
 
 | Node | IP | Role |
 |---|---|---|
-| m01 | 198.51.100.181 | k3s worker, benchmark client, RDMA 10.0.0.1 |
-| m02 | 198.51.100.184 | k3s control-plane + build host, RDMA 10.0.0.3 |
+| client host | 198.51.100.181 | k3s worker, benchmark client, RDMA 203.0.113.1 |
+| server host | 198.51.100.184 | k3s control-plane + build host, RDMA 203.0.113.3 |
 | worker 3 | (lab address) | k3s worker (currently NotReady — restore before RF=3 work) |
 | swdev | (Debian box) | VFS kernel-module build/mount host |
 

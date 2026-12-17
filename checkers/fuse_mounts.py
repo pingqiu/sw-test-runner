@@ -763,7 +763,7 @@ def fc8_arm(h, arm):
                               'is still pending' if lb.pending else 'failed with %s' % lb.err if lb.failed
                               else 'was granted %.1f s after the cut' % ((lb.t1 - cut.t1) / 1e9)))
                 continue
-            # 8b, judged only when 8a holds; its own precondition (FUSE-JUDGE r3 at 6aac8fdb): after the uncut A
+            # 8b, judged only when 8a holds; its own precondition (FUSE-JUDGE r3): after the uncut A
             # writes and syncs under its lock, then unlocks
             after = [o for o in hd['ops'] if before(uncut, o)]
             verbs = [o.verb for o in after]

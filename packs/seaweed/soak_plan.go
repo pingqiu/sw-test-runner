@@ -190,8 +190,8 @@ type AssignLayout struct {
 	TTL         string `json:"ttl"`
 }
 
-// Frozen soak budgets (contract r3, R3/R4). SoakHorizon is the reviewer's ruling
-// (6ae7b460): a ceiling on the plan's hard deadline, never an extension.
+// Frozen soak budgets (contract r3, R3/R4). SoakHorizon is the reviewer's ruling:
+// a ceiling on the plan's hard deadline, never an extension.
 const (
 	SoakHorizon       = tr.SoakHorizon // one value: the worker envelope admits a soak scenario up to it
 	KillSettleBound   = 30 * time.Second

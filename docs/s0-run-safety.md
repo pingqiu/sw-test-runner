@@ -6,7 +6,7 @@ The status and missing-backend statements below describe the initial head only.
 Status: **not S0-complete; not launch-ready; blocked on scope repricing**.
 Current S0a scope, NEED-1..5 correction and budget stop: see s0a-needs.md.
 Base: c646219321adef0c4b2ed8ce6733d0da1d3b092e.
-Request: the lead 6ae3b20b9c9fd1ba9ca5271f; accepted port plan
+Request: the lead; accepted port plan
 `/mnt/share/testrunner-port-plan-20261029/PLAN.md`.
 
 ## Implemented

@@ -133,7 +133,7 @@ mkdocs serve            # http://127.0.0.1:8000   (or: make wiki)
   guide for Block, S3, VFS, and RDMA agents running shared lab tests and
   reporting evidence.
 - **Reference:** `docs/wiki/` — code map, packs & binaries, scenario catalog, product testing guides, the live dashboard
-- **Live run dashboard/controller:** http://198.51.100.181:9099/ (global run view; the client host can enable RDMA queue submit)
+- **Run dashboard/controller:** served on port 9099 of the client host (example: `http://198.51.100.181:9099/`); global run view, and the client host can enable RDMA queue submit.
 
 ## Agent quick start
 

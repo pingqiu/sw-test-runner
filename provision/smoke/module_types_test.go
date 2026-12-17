@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 )
 
-// lead ruling 6ae76c16: the create re-read and the sweep take their type
+// a lead ruling: the create re-read and the sweep take their type
 // coverage from moduleTypes, and moduleTypes is exactly the module's types.
 func TestModuleTypesAreTheModulesTypes(t *testing.T) {
 	src, err := os.ReadFile("../terraform/azure/main.tf")

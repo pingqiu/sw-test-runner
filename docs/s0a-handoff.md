@@ -1,6 +1,6 @@
 # S0a SSH Substrate Handoff
 
-Option C, relayed by the lead 6ae3c8e39c9fd1ba9ca5292c, lifts the 1,150-line
+Option C, relayed by the lead, lifts the 1,150-line
 ceiling and assigns the whole gradual migration to the migration author. This substrate is
 submitted for the independent reviewer's review, not self-accepted or lab-qualified.
 After acceptance a second reviewer becomes migration reviewer; the author writes one small

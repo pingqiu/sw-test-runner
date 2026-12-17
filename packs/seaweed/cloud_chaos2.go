@@ -16,7 +16,7 @@ import (
 	"github.com/pingqiu/sw-test-runner/inventory"
 )
 
-// Stage 2 (contract the reviewer 7c52e26a, rulings 6ae6e92a): replication 001,
+// Stage 2 (the reviewed contract and its rulings): replication 001,
 // mixed chaos_load.py on three clients, a marker on every client's own clock
 // before each fault action, per-op excusal, then exact read-back of every ACK.
 type chaos2Case struct {
@@ -77,8 +77,8 @@ func runCloudChaos2(ctx context.Context, d inventory.Document, c CloudConfig) er
 		return err
 	}
 	defer release()
-	// Read-only probe so run B knows before C6 whether netem exists (the lead
-	// 6ae71cae): kernel version and a dry-run modprobe; never installs, never fails.
+	// Read-only probe so run B knows before C6 whether netem exists (a lead
+	// ruling): kernel version and a dry-run modprobe; never installs, never fails.
 	if c.ChaosSet == "A" {
 		dir := filepath.Join(c.Output, "chaos", "netem-probe")
 		if e := os.MkdirAll(dir, 0700); e != nil {

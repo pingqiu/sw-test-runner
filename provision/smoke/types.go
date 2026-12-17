@@ -7,7 +7,7 @@ import (
 
 // moduleTypes lists every resource provision/terraform/azure declares (type
 // and name), and is the one source of type coverage for the create re-read
-// (settleCreates) and the orphan sweep (lead ruling 6ae76c16). A test keeps
+// (settleCreates) and the orphan sweep (a lead ruling). A test keeps
 // it equal to the module, so a new resource cannot slip past either. ARM is ""
 // for a type that is not a top-level ARM resource of its own (a child or an
 // association); it is neither re-read nor swept and goes with its parent.

@@ -31,8 +31,8 @@ standalone suite.
 
 | Node | Role |
 |---|---|
-| **client host** `198.51.100.181` | VFS **mount** (FUSE/kernel), reader/writer, RDMA `10.0.0.1` |
-| **server host** `198.51.100.184` | filer + volume (the shared object/KV data), RDMA `10.0.0.3` |
+| **client host** `198.51.100.181` | VFS **mount** (FUSE/kernel), reader/writer, RDMA `203.0.113.1` |
+| **server host** `198.51.100.184` | filer + volume (the shared object/KV data), RDMA `203.0.113.3` |
 
 Source lives in the mono repo `C:\work\rdma\seaweed-mono-rdma-refresh`:
 `seaweed-vfs` (client) + `enterprise/rust/sw-rdma-vfs` (RDMA VFS path) +

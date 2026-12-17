@@ -33,7 +33,7 @@ parses stable witness lines, and records the result as a normal TestOps bundle.
 | --- | --- |
 | **client host** `198.51.100.181` | client / VFS mount / object loader / runner |
 | **server host** `198.51.100.184` | master + filer + RDMA-enabled Rust volume |
-| **RoCE** | M01 `10.0.0.1`, M02 `10.0.0.3` |
+| **RoCE** | client host `203.0.113.1`, server host `203.0.113.3` |
 
 The lab is the hardware gate. Software-RDMA/SIW CI remains in `artifactory`.
 

@@ -27,7 +27,7 @@ type chaosWindows struct {
 	ReadyMono   float64
 }
 
-// checkChaosOps is the stage 2 per-op excusal (the lead 6ae6e92a, Q1/Q2/Q6).
+// checkChaosOps is the stage 2 per-op excusal (rulings Q1/Q2/Q6).
 // A failed op is excused only if, for the latest marker P <= its start, it
 // ends by P+60 and a same-kind exact op completes after it, also by P+60.
 // A C5 key whose both copies were on the killed pair may instead fail from
@@ -54,7 +54,7 @@ func checkChaosOps(ops []chaosOp, w chaosWindows) error {
 		return errors.New("NOT_COVERED: load does not span the fault actions")
 	}
 	// Every client must exercise both protocols: zero KV or zero S3 ACKs is
-	// NOT_COVERED, never PASS (the lead 6ae74dfb).
+	// NOT_COVERED, never PASS (a lead ruling).
 	acked := map[string]bool{}
 	for _, o := range ops {
 		acked[o.Kind] = acked[o.Kind] || o.Exact
