@@ -69,7 +69,7 @@ class Run:
         inv = self.rec('invoke', at + 1, verb=verb, client='gen', volume=vol, args=args or {})
         self.rec('complete', at + 2, verb=verb, client='gen', volume=vol, of=inv, outcome=outcome)
 
-    def judge(self):
+    def judge(self, others=()):
         recs = sorted(self.recs, key=lambda r: (r['mono_ns'], r['seq']))
         notes = ['RG manifest: ' + json.dumps(self.manifest)]
         end = [{'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 5 * M, 'verb': 'gen_coverage', 'client': 'gen', 'result': {'notes': notes}},
@@ -85,7 +85,7 @@ class Run:
                 rg['coverage']['objects']['excluded_late_delete'] = self.excluded
             with open(c, 'w', encoding='utf-8') as f:
                 json.dump({'RG': rg}, f)
-            failures, _ = rg_late_receipt.judge(h, c)
+            failures, _ = rg_late_receipt.judge(h, c, others=others)
             return failures
 
 
@@ -116,14 +116,33 @@ class QuietTailReceiptTest(unittest.TestCase):
         r.op(20 * H, 'restart', '', step=False, args={'process': 'blockvolume:0'})
         self.assertIn('quiet_tail', r.judge())
 
-    def test_another_writers_request_is_not_the_generators(self):
-        # The session volume and the steady load run beside the generator
-        # on names it never had (no gen_slot): not its operations.
+    def test_a_declared_other_actors_request_is_not_the_generators(self):
+        # The session volume and the steady load run beside the generator:
+        # a request on a declared other actor's name that the generator did
+        # not issue (no expect_row) is that actor's.
         r = Run(quiet=True)
         r.op(20 * H, 'write', 'sv', step=False)
-        self.assertEqual(r.judge(), [])
-        r.op(20 * H + M, 'write', 'c', step=False)
-        self.assertIn('idle_operation', r.judge())
+        r.op(20 * H + M, 'delete', 'ld', step=False)
+        self.assertEqual(r.judge(others=('sv', 'ld')), [])
+
+    def test_red_an_undeclared_names_request_is_judged(self):
+        # The reviewer's first red: a standalone delete on a name nobody
+        # declared is not exempt by its name alone.
+        r = Run(quiet=True)
+        r.op(23 * H, 'delete', 'undeclared', step=False)
+        self.assertIn('quiet_tail', r.judge(others=('sv', 'ld')))
+
+    def test_red_a_generator_owned_request_on_a_declared_name_is_judged(self):
+        r = Run(quiet=True)
+        r.op(20 * H, 'write', 'sv', step=False, args={'expect_row': 'write.attached'})
+        self.assertIn('quiet_tail', r.judge(others=('sv', 'ld')))
+
+    def test_red_a_delete_after_a_steady_read_is_not_absorbed(self):
+        # The reviewer's second red: a delete of a STEADY volume right
+        # after its read, with no step of its own, is judged as a delete.
+        r = Run(quiet=True)
+        r.op(23 * H + 40 * M + 5, 'delete', 'a', step=False)
+        self.assertIn('quiet_tail', r.judge())
 
 
 class ReceiptTest(unittest.TestCase):
