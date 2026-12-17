@@ -2701,8 +2701,8 @@ def rg_bounded(r, late_s=3600, card_bound=None):
     its first step) and the checkers' RG bounded there (history_check.py
     --rg-until's rg_until); card_bound: the bound the receipt claims
     instead. Returns the bound the manifest names."""
-    r.obs('gen_coverage', r.window + 2.5, {'notes': ['RG manifest: ' + json.dumps({'late_start_ns': late_s * S})]},
-          client='gen')
+    cov = [x for x in r.recs if x.get('verb') == 'gen_coverage']
+    cov[0]['result'] = dict(cov[0]['result'], notes=['RG manifest: ' + json.dumps({'late_start_ns': late_s * S})])
     origin = min(x['mono_ns'] for x in r.recs if x.get('verb') == 'gen_step')
     bound = origin + late_s * S
     run_end = max(x['mono_ns'] for x in r.recs)
@@ -2764,7 +2764,9 @@ class RgUntilDeclared(unittest.TestCase):
     def test_red_late_on_a_history_without_a_manifest_fails(self):
         r = Run()
         rg_bounded(r)
-        r.recs = [x for x in r.recs if x.get('verb') != 'gen_coverage' or 'notes' not in x['result']]
+        for x in r.recs:
+            if x.get('verb') == 'gen_coverage':
+                x['result'].pop('notes', None)
         v = r.judge(rg_until='late')
         self.assertNotEqual(v['verdict'], 'PASS', text(v))
 

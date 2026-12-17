@@ -269,10 +269,11 @@ env:
   # other checker on it whole, and judges RG only before the late window's
   # start (the generator's RG manifest); RG's verdict and the soak verdict
   # name the late window, from that start to the run's end, as NOT judged.
-  # The verdict fails RG when the checkers' RG and this parameter disagree.
-  # This card: "late" (the late window's quiet tail is not yet judged by a
-  # checker this soak relies on); "" judges RG on the whole run.
-  rg_until: "late"
+  # The verdict fails RG when the checkers' RG does not carry the bound this
+  # parameter names on the history. Opt-in: "" (here) judges RG on the whole
+  # run; a run that bounds RG sets it (-env rg_until=late), and a shortened
+  # profile, whose generator plans no late window, leaves it empty.
+  rg_until: ""
   soak_gap_limit_seconds: "300"
   soak_untyped_share: "0.05"
   # The sampler streams the verdict requires (V1): the volume of each of
