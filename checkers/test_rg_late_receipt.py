@@ -99,6 +99,18 @@ class ReceiptTest(unittest.TestCase):
         r.op(16 * H, 'kill', '', step=False, args={'process': 'blockvolume:2'})
         self.assertIn('idle_operation', r.judge())
 
+    def test_red_a_kill_names_its_holder_by_the_generators_order_not_the_slot(self):
+        # A spare takes slot 0 from a: the generator's order is a b c p s,
+        # so blockvolume:4 is s (POOL here), and blockvolume:2 still c.
+        r = Run()
+        r.manifest['pool'] = ['p', 's']
+        r.rec('observe', 22 * H, verb='gen_slot', client='gen', result={'name': 's', 'slot': 0, 'replaces': 'a'})
+        r.op(22 * H + 50 * M, 'create', 's')
+        r.op(22 * H + 52 * M, 'kill', '', step=False, args={'process': 'blockvolume:4'})
+        self.assertEqual(r.judge(), [])
+        r.op(22 * H + 54 * M, 'kill', '', step=False, args={'process': 'blockvolume:2'})
+        self.assertIn('idle_operation', r.judge())
+
     def test_red_a_store_pause_during_an_idle_volumes_operation(self):
         r = Run()
         r.op(16 * H, 'fault_apply', '', step=False, args={'fault_key': 'store_pause:weed-filer'})

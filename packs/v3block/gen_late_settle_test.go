@@ -255,8 +255,9 @@ func TestASteadyHourOffItsRateIsNamed(t *testing.T) {
 // From rgPoolLead before the end every late operation that is not STEADY's
 // is on POOL: volumes created then, fresh names; IDLE and STEADY get none of
 // it, and faults are confined to POOL: a holder kill and a kill during an
-// operation name only POOL's holders, a master outage has no write (the run
-// skips it).
+// operation name only POOL's holders, an in-operation fault's own operation
+// and a store pause's follow-ups only POOL's volumes, a master outage has no
+// write (the run skips it).
 func TestPoolTakesEveryOtherLateOperation(t *testing.T) {
 	var at time.Duration
 	g := steadyGen(t, &at)
@@ -299,6 +300,18 @@ func TestPoolTakesEveryOtherLateOperation(t *testing.T) {
 	}
 	if _, ok := g.m.HolderOf(op("v3_op_write", "g3", "lbas", "1")); ok {
 		t.Errorf("a kill during an operation on IDLE g3")
+	}
+	// An in-operation fault's own operation and a store pause's
+	// follow-ups: on POOL only.
+	for _, a := range []string{"v3_op_write", "v3_op_snapshot"} {
+		if o, ok := g.m.TargetOp(a); ok && g.m.late.pool[o.Volume] == 0 {
+			t.Errorf("an in-operation fault's %s on %s, not POOL's", a, o.Volume)
+		}
+	}
+	for _, n := range []string{"g1", "g3"} {
+		if f := g.m.AfterStorePause(op("v3_op_snapshot", n, "name", n+"-s1")); len(f) != 0 {
+			t.Errorf("a store pause's follow-ups on %s, not POOL's: %v", n, f)
+		}
 	}
 }
 
