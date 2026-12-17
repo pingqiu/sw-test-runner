@@ -1,20 +1,23 @@
 package v3block
 
 import (
-	"slices"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// RG's settle (gen_late.go): owed work drains before the late phase, and
-// what is still owed when it opens runs there, named in a note; never
-// dropped.
+// RG's late window (gen_late.go): at its start the generator splits the
+// volumes into IDLE (no operation to the end), STEADY (reads and writes at
+// each one's printed early rate, exactly, in every late hour) and POOL
+// (every other late operation, on volumes created in the late window).
 
 // settleGen is a generator on a 24 h plan at the clock *at.
 func settleGen(t *testing.T, at *time.Duration) *Generator {
 	t.Helper()
-	g, err := NewGenerator(GenConfig{Seed: 1, Ops: 5000, Pool: pool(6), Blocks: 8})
+	g, err := NewGenerator(GenConfig{Seed: 1, Ops: 50000, Pool: pool(6), Blocks: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,117 +25,291 @@ func settleGen(t *testing.T, at *time.Duration) *Generator {
 	return g
 }
 
+// stepAt learns o as the run does: its outcome, then its gen_step record
+// (the history's operation, stamped at its start, at) fed back.
+func stepAt(g *Generator, at time.Duration, ops ...GenOp) {
+	for _, o := range ops {
+		g.Learn(o, answer(o))
+		g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Client: "gen", Verb: "gen_step", Volume: o.Volume, MonoNs: int64(at),
+			Result: map[string]any{"action": o.Action}})
+	}
+}
+
 // restorePair drives g1 serving with a snapshot restored into g2.
-func restorePair(g *Generator) {
-	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"),
+func restorePair(g *Generator, at time.Duration) {
+	stepAt(g, at, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"),
 		op("v3_op_write", "g1", "lbas", "2 6", "round", "r"),
 		op("v3_op_snapshot", "g1", "name", "g1-s1"),
 		op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"))
 }
 
-// nextLearnt proposes g's next operation and learns it ok.
-func nextLearnt(t *testing.T, g *Generator) GenOp {
+// nextAt proposes g's next operation and learns it ok at *at, advancing
+// the clock by step; with nothing to draw it waits the model's pause
+// (false). The run must not end.
+func nextAt(t *testing.T, g *Generator, at *time.Duration, step time.Duration) (GenOp, bool) {
 	t.Helper()
 	o, ok := g.Next()
 	if !ok {
-		t.Fatalf("generator stopped: %s", g.Ended())
+		d := g.Pause()
+		if d <= 0 {
+			t.Fatalf("generator stopped at %s: %s", *at, g.Ended())
+		}
+		*at += d
+		return GenOp{}, false
 	}
-	g.Learn(o, answer(o))
-	return o
+	stepAt(g, *at, o)
+	*at += step
+	return o, true
+}
+
+// inScope says late operation o is allowed: an observation, a read or
+// write on a STEADY volume, or an operation on POOL volumes only.
+func inScope(g *Generator, o GenOp) bool {
+	if observation(o) {
+		return true
+	}
+	if _, ok := g.m.late.quota[o.Volume]; ok {
+		return o.Action == "v3_op_write" || o.Action == "v3_op_read"
+	}
+	return o.Action == "v3_op_create" && g.m.late.pool[o.Volume] == 0 && !g.m.late.idle[o.Volume] || g.m.inPool(o)
 }
 
 // A restore before the settle hour: its forced attach and pair windows run
-// in the settle, and the late phase's first operations are writes and reads.
-func TestSettleDrainsAPairBeforeTheLatePhase(t *testing.T) {
+// in the settle; in the late window the pair's volumes (IDLE: no early
+// hours for STEADY) get no operation, only waits.
+func TestSettleDrainsAPairBeforeTheLateWindow(t *testing.T) {
 	at := 13*time.Hour + 59*time.Minute
 	g := settleGen(t, &at)
-	restorePair(g)
+	restorePair(g, at)
 	at = 14 * time.Hour
-	for i := 0; i < 400; i++ {
-		nextLearnt(t, g)
+	for i := 0; i < 400 && at < 14*time.Hour+50*time.Minute; i++ {
+		nextAt(t, g, &at, time.Second)
 	}
-	at = 15 * time.Hour
+	at = 15*time.Hour + 2*time.Minute
 	for i := 0; i < 50; i++ {
-		if o := nextLearnt(t, g); o.Action != "v3_op_write" && o.Action != "v3_op_read" && o.Action != "v3_op_observe" {
-			t.Fatalf("late operation %d: %s %s (forced %q)", i, o.Action, o.Volume, o.Forced)
+		if o, ok := nextAt(t, g, &at, time.Second); ok && !observation(o) {
+			t.Fatalf("late operation %d on an IDLE volume: %s %s (forced %q)", i, o.Action, o.Volume, o.Forced)
 		}
 	}
+	if !g.m.late.idle["g1"] || !g.m.late.idle["g2"] {
+		t.Fatalf("IDLE %v, want g1 and g2", g.m.late.idle)
+	}
 	for _, n := range g.m.Notes() {
-		if strings.Contains(n, "owed") && strings.Contains(n, "ran in the late phase") {
-			t.Errorf("owed work left for the late phase: %s", n)
+		if strings.Contains(n, "withheld: out of scope") || strings.HasPrefix(n, "RG late window: owed") {
+			t.Errorf("owed work left for the late window: %s", n)
 		}
 	}
 }
 
-// A restore at the late phase's last minute before it (no settle left):
-// its forced attach is still owed, runs in the late phase, and a note
-// names it.
-func TestOwedWorkInTheLatePhaseRunsAndIsNamed(t *testing.T) {
-	at := 14*time.Hour + 59*time.Minute
+// A restore in the settle's last minutes: its owed attach would act on an
+// IDLE volume across the late window's start: withheld and named, never
+// run.
+func TestOwedWorkAtTheLateWindowIsWithheldAndNamed(t *testing.T) {
+	at := 14*time.Hour + 58*time.Minute
 	g := settleGen(t, &at)
-	restorePair(g)
-	at = 15 * time.Hour
-	o := nextLearnt(t, g)
-	if o.Action != "v3_op_attach" || o.Forced != "pair-attach" {
-		t.Fatalf("first late operation %s %s (forced %q), want the owed pair attach", o.Action, o.Volume, o.Forced)
+	restorePair(g, at)
+	for i := 0; i < 20; i++ {
+		if o, ok := nextAt(t, g, &at, time.Second); ok && !observation(o) {
+			t.Fatalf("operation %d in scope: %s %s (forced %q)", i, o.Action, o.Volume, o.Forced)
+		}
 	}
 	found := false
 	for _, n := range g.m.Notes() {
-		found = found || strings.Contains(n, "owed v3_op_attach g2 (forced pair-attach) ran in the late phase")
+		found = found || strings.Contains(n, "v3_op_attach g2 (forced pair-attach) withheld: out of scope")
 	}
 	if !found {
-		t.Errorf("no note names the owed attach: %q", g.m.Notes())
+		t.Errorf("no note names the withheld attach: %q", g.m.Notes())
 	}
 }
 
-// A kept volume that cannot take its quota for a late hour (fenced the
-// whole hour) is named: the hour, its count and its quota. The hours it
-// took its quota are not.
-func TestAnUnmetQuotaIsNamed(t *testing.T) {
+// steadyGen drives three volumes serving from hour 0: g1 10 and g2 12
+// operations an hour, g3 40; the budget is 0.8 of the recent 62/h, 49.6:
+// g3 first leaves no second volume room, so STEADY is the two smaller,
+// g1 10/h and g2 12/h (22/h), and g3 is IDLE.
+func steadyGen(t *testing.T, at *time.Duration) *Generator {
+	t.Helper()
+	g := settleGen(t, at)
+	for _, n := range []string{"g1", "g2", "g3"} {
+		stepAt(g, 0, op("v3_op_create", n), op("v3_op_attach", n, "host", "0"))
+	}
+	for h := 0; h < 14; h++ {
+		for n, c := range map[string]int{"g1": 10, "g2": 12, "g3": 40} {
+			for i := 0; i < c; i++ {
+				stepAt(g, time.Duration(h)*time.Hour+time.Duration(i)*time.Minute, op("v3_op_write", n, "lbas", "1", "round", "r"))
+			}
+		}
+	}
+	*at = 14 * time.Hour
+	g.m.phase()
+	return g
+}
+
+// STEADY is chosen within the budget from the volumes' early rates (their
+// gen_step counts), and in each late hour each STEADY volume receives
+// exactly its rate, only reads and writes, the rest of the hour waits; the
+// manifest prints the sets, the rates and their evidence.
+func TestSteadyRunsAtItsEarlyRateExactly(t *testing.T) {
+	var at time.Duration
+	g := steadyGen(t, &at)
+	if q := g.m.late.quota; len(q) != 2 || q["g1"] != 10 || q["g2"] != 12 {
+		t.Fatalf("STEADY %v, want g1 10/h and g2 12/h within the budget %g", q, g.m.late.budget)
+	}
+	at = 15 * time.Hour
+	counts := map[int]map[string]int{}
+	for at < 17*time.Hour {
+		h := int((at - 15*time.Hour) / time.Hour)
+		o, ok := nextAt(t, g, &at, 10*time.Second)
+		if !ok || observation(o) {
+			continue
+		}
+		if o.Volume != "g1" && o.Volume != "g2" || (o.Action != "v3_op_write" && o.Action != "v3_op_read") {
+			t.Fatalf("late hour %d: %s %s, only STEADY reads and writes before POOL", h, o.Action, o.Volume)
+		}
+		if counts[h] == nil {
+			counts[h] = map[string]int{}
+		}
+		counts[h][o.Volume]++
+	}
+	for h := 0; h < 2; h++ {
+		if counts[h]["g1"] != 10 || counts[h]["g2"] != 12 {
+			t.Errorf("late hour %d: %v, want g1 10 and g2 12", h, counts[h])
+		}
+	}
+	var man map[string]any
+	for _, n := range g.m.Notes() {
+		if s, ok := strings.CutPrefix(n, "RG manifest: "); ok {
+			if err := json.Unmarshal([]byte(s), &man); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if man == nil {
+		t.Fatalf("no manifest: %q", g.m.Notes())
+	}
+	steady, _ := man["steady"].(map[string]any)
+	g1, _ := steady["g1"].(map[string]any)
+	if g1["rate"] != "10" || len(steady) != 2 || len(man["idle"].([]any)) != 1 || man["budget_per_h"] != "49.6" {
+		t.Errorf("manifest %v", man)
+	}
+}
+
+// The early 100/h and the recent 10/h (a budget of 8/h): no volume's early
+// rate fits, so no STEADY rate is above the budget, and a note says STEADY
+// is unmet.
+func TestSteadyNeverExceedsTheBudget(t *testing.T) {
 	var at time.Duration
 	g := settleGen(t, &at)
-	drive(g, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"))
+	stepAt(g, 0, op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"))
 	for h := 1; h < 14; h++ {
-		at = time.Duration(h)*time.Hour + time.Minute
-		for i := 0; i < 20; i++ {
-			drive(g, op("v3_op_write", "g1", "lbas", "1", "round", "r"))
+		c := 100
+		if h >= 12 {
+			c = 10
+		}
+		for i := 0; i < c; i++ {
+			stepAt(g, time.Duration(h)*time.Hour+time.Duration(i)*time.Second, op("v3_op_write", "g1", "lbas", "1", "round", "r"))
 		}
 	}
 	at = 14 * time.Hour
-	for i := 0; i < 20; i++ {
-		nextLearnt(t, g)
+	g.m.phase()
+	if g.m.late.budget != 8 || len(g.m.late.quota) != 0 {
+		t.Fatalf("budget %g, STEADY %v; want 8 and none", g.m.late.budget, g.m.late.quota)
 	}
-	kept := false
+	unmet := false
 	for _, n := range g.m.Notes() {
-		kept = kept || (strings.HasPrefix(n, "RG settle at") && strings.Contains(n, "(g1 20/h)"))
+		unmet = unmet || strings.HasPrefix(n, "RG STEADY unmet: 0 volumes fit the budget 8/h")
 	}
-	if !kept {
-		t.Fatalf("no settle note keeps g1 at its early median 20/h: %q", g.m.Notes())
+	if !unmet {
+		t.Errorf("no STEADY unmet note: %q", g.m.Notes())
 	}
-	at = 15*time.Hour + time.Minute
-	for i := 0; i < 30; i++ {
-		nextLearnt(t, g)
+}
+
+// A STEADY volume that cannot take its operations for a late hour (fenced
+// the whole hour) is named: the hour, its count and its rate's share. The
+// hours it took them are not.
+func TestASteadyHourOffItsRateIsNamed(t *testing.T) {
+	var at time.Duration
+	g := steadyGen(t, &at)
+	at = 15 * time.Hour
+	for at < 16*time.Hour {
+		nextAt(t, g, &at, 10*time.Second)
 	}
-	at = 16*time.Hour + time.Minute
 	g.m.vols["g1"].fenced = true
-	for i := 0; i < 30; i++ {
-		if o := nextLearnt(t, g); o.Action != "v3_op_observe" {
-			t.Fatalf("fenced kept volume: drew %s %s", o.Action, o.Volume)
-		}
+	for at < 17*time.Hour {
+		nextAt(t, g, &at, 10*time.Second)
 	}
 	g.m.vols["g1"].fenced = false
-	at = 17*time.Hour + time.Minute
-	for i := 0; i < 30; i++ {
-		nextLearnt(t, g)
+	for at < 18*time.Hour {
+		nextAt(t, g, &at, 10*time.Second)
 	}
-	at = 18 * time.Hour
-	var unmet []string
+	var off []string
 	for _, n := range g.m.Notes() {
-		if strings.HasPrefix(n, "RG quota unmet") {
-			unmet = append(unmet, n)
+		if strings.HasPrefix(n, "RG STEADY off rate") {
+			off = append(off, n)
 		}
 	}
-	if want := []string{"RG quota unmet: g1 had 0 operations in hour 16, under half its quota 20/h"}; !slices.Equal(unmet, want) {
-		t.Errorf("unmet quota notes %q, want %q", unmet, want)
+	if want := "RG STEADY off rate: g1 had 0 operations in late hour 1, its rate's share 10"; len(off) != 1 || off[0] != want {
+		t.Errorf("off-rate notes %q, want [%q]", off, want)
 	}
+}
+
+// From rgPoolLead before the end every late operation that is not STEADY's
+// is on POOL: volumes created then, fresh names; IDLE and STEADY get none of
+// it, and faults are confined to POOL: a holder kill and a kill during an
+// operation name only POOL's holders, a master outage has no write (the run
+// skips it).
+func TestPoolTakesEveryOtherLateOperation(t *testing.T) {
+	var at time.Duration
+	g := steadyGen(t, &at)
+	at = 15 * time.Hour
+	g.m.phase()
+	if ws := g.m.OutageWrites(1); len(ws) != 0 {
+		t.Errorf("outage writes in the late window: %v", ws)
+	}
+	if p, ok := g.m.KillTarget("blockvolume:0"); ok {
+		t.Errorf("a kill in the late window before POOL: %s", p)
+	}
+	at = 22*time.Hour + 2*time.Minute
+	pooled := 0
+	for at < 23*time.Hour+30*time.Minute {
+		o, ok := nextAt(t, g, &at, 5*time.Second)
+		if !ok {
+			continue
+		}
+		if !inScope(g, o) {
+			t.Fatalf("late operation out of scope: %s %s (forced %q)", o.Action, o.Volume, o.Forced)
+		}
+		if g.m.late.pool[o.Volume] != 0 {
+			pooled++
+		}
+	}
+	if pooled == 0 || len(g.m.late.pool) == 0 {
+		t.Fatalf("no POOL operation: pool %v", g.m.late.pool)
+	}
+	for n, born := range g.m.late.pool {
+		if born < g.m.poolFrom() {
+			t.Errorf("POOL %s born at %s, before %s", n, born, g.m.poolFrom())
+		}
+	}
+	if p, ok := g.m.KillTarget("blockvolume:0"); ok {
+		k := strings.TrimPrefix(p, "blockvolume:")
+		n := g.m.order[atoi(t, k)]
+		if g.m.late.pool[n] == 0 {
+			t.Errorf("a kill of %s's holder, not POOL's", n)
+		}
+	}
+	if _, ok := g.m.HolderOf(op("v3_op_write", "g3", "lbas", "1")); ok {
+		t.Errorf("a kill during an operation on IDLE g3")
+	}
+}
+
+func atoi(t *testing.T, s string) int {
+	t.Helper()
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			t.Fatalf("not a number: %q", s)
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
 }

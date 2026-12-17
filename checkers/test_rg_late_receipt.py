@@ -1,0 +1,147 @@
+"""The late window's receipt (rg_late_receipt): a history read into the
+normalized receipt the late-window oracle judges. Green: a run that keeps
+the partition gives no failure. Red: each path an operation reaches a
+volume by (a drawn operation, a fault's kill by its slot, a store pause by
+its record, a sweep's read with no gen_step) is caught on IDLE, and the
+manifest's word is checked against the records (early hours, budget), as is
+RG's exclusion count."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rg_late_receipt  # noqa: E402
+
+H = 3600 * 10 ** 9
+M = 60 * 10 ** 9
+
+
+class Run:
+    """A small run, one operation at a time: STEADY a and b (2 operations an
+    hour each; a's early hours from hour 1, b's from hour 2, its first
+    operation a little after the run's),
+    IDLE c (1 an hour until the settle), POOL p (created at 22h30m)."""
+
+    def __init__(self):
+        self.recs, self.seq = [], 0
+        self.manifest = {
+            'settle_start_ns': 14 * H, 'late_start_ns': 15 * H, 'pool_from_ns': 22 * H, 'planned_end_ns': 24 * H,
+            'recent_per_h': '5', 'budget_per_h': '4.0', 'idle': ['c'], 'pool': ['p'],
+            'steady': {'a': {'rate': '2', 'early_hours': [1, 14], 'early_counts': [2] * 13},
+                       'b': {'rate': '2', 'early_hours': [2, 14], 'early_counts': [2] * 12}},
+        }
+        self.excluded = 0
+        for k, n in enumerate(['a', 'b', 'c', 'p']):
+            self.rec('observe', 0, verb='gen_slot', client='gen', result={'name': n, 'slot': k})
+        for i, n in enumerate(['a', 'b', 'c']):
+            self.op(i * M // 10, 'create', n)
+            self.op(i * M // 10 + M // 20, 'attach', n)
+        for h in range(1, 14):
+            for k, n in enumerate(('a', 'b')):
+                self.op(h * H + (10 + k) * M, 'write', n)
+                self.op(h * H + (40 + k) * M, 'read', n)
+            self.op(h * H + 20 * M, 'write', 'c')
+        for h in range(15, 24):
+            for k, n in enumerate(('a', 'b')):
+                self.op(h * H + (10 + k) * M, 'write', n)
+                self.op(h * H + (40 + k) * M, 'read', n)
+        self.op(22 * H + 30 * M, 'create', 'p')
+        self.op(22 * H + 35 * M, 'attach', 'p')
+        self.op(22 * H + 45 * M, 'write', 'p')
+
+    def rec(self, kind, at, **kw):
+        self.seq += 1
+        r = {'kind': kind, 'seq': self.seq, 'mono_ns': at}
+        r.update(kw)
+        self.recs.append(r)
+        return self.seq
+
+    def op(self, at, verb, vol, step=True, outcome='ok', args=None):
+        if step:
+            self.rec('observe', at, verb='gen_step', client='gen', volume=vol, result={'action': 'v3_op_' + verb, 'params': {}})
+        inv = self.rec('invoke', at + 1, verb=verb, client='gen', volume=vol, args=args or {})
+        self.rec('complete', at + 2, verb=verb, client='gen', volume=vol, of=inv, outcome=outcome)
+
+    def judge(self):
+        recs = sorted(self.recs, key=lambda r: (r['mono_ns'], r['seq']))
+        notes = ['RG manifest: ' + json.dumps(self.manifest)]
+        end = [{'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 5 * M, 'verb': 'gen_coverage', 'client': 'gen', 'result': {'notes': notes}},
+               {'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 6 * M, 'verb': 'resource_sampling_end', 'client': 'sampler', 'result': {}}]
+        with tempfile.TemporaryDirectory() as d:
+            h = os.path.join(d, 'history.jsonl')
+            with open(h, 'w', encoding='utf-8') as f:
+                for r in recs + end:
+                    f.write(json.dumps(r) + '\n')
+            c = os.path.join(d, 'checks.json')
+            rg = {'coverage': {'objects': {}}}
+            if self.excluded is not None:
+                rg['coverage']['objects']['excluded_late_delete'] = self.excluded
+            with open(c, 'w', encoding='utf-8') as f:
+                json.dump({'RG': rg}, f)
+            failures, _ = rg_late_receipt.judge(h, c)
+            return failures
+
+
+class ReceiptTest(unittest.TestCase):
+    def test_a_run_that_keeps_the_partition_gives_no_failure(self):
+        self.assertEqual(Run().judge(), [])
+
+    def test_red_a_drawn_write_on_idle(self):
+        r = Run()
+        r.op(16 * H, 'write', 'c')
+        self.assertIn('idle_operation', r.judge())
+
+    def test_red_a_kill_of_an_idle_volumes_holder_by_its_slot(self):
+        r = Run()
+        r.op(16 * H, 'kill', '', step=False, args={'process': 'blockvolume:2'})
+        self.assertIn('idle_operation', r.judge())
+
+    def test_red_a_store_pause_during_an_idle_volumes_operation(self):
+        r = Run()
+        r.op(16 * H, 'fault_apply', '', step=False, args={'fault_key': 'store_pause:weed-filer'})
+        r.rec('observe', 16 * H + 10, verb='store_pause', client='gen', volume='c', result={})
+        self.assertIn('idle_operation', r.judge())
+
+    def test_red_a_sweep_read_on_idle_after_its_record(self):
+        r = Run()
+        r.rec('observe', 23 * H + 50 * M, verb='gen_sweep', client='gen', result={'ops': []})
+        r.op(23 * H + 51 * M, 'read', 'c', step=False)
+        self.assertIn('idle_operation', r.judge())
+
+    def test_red_a_steady_hour_over_its_rate(self):
+        r = Run()
+        r.op(17 * H + 50 * M, 'write', 'a')
+        self.assertIn('steady_hour_rate', r.judge())
+
+    def test_red_the_manifests_early_hours_are_not_the_records(self):
+        r = Run()
+        r.manifest['steady']['a']['early_hours'] = [3, 14]
+        self.assertIn('manifest_early_hours', r.judge())
+
+    def test_red_the_manifests_budget_is_not_the_records(self):
+        r = Run()
+        r.manifest['budget_per_h'] = '5.0'
+        self.assertIn('manifest_budget', r.judge())
+
+    def test_red_a_steady_rate_that_is_not_its_early_rate(self):
+        r = Run()
+        r.manifest['steady']['a']['rate'] = '1.5'
+        self.assertIn('quota_early_rate', r.judge())
+
+    def test_red_no_exclusion_count(self):
+        r = Run()
+        r.excluded = None
+        self.assertIn('rg_exclusion', r.judge())
+
+    def test_red_a_volume_outside_the_manifest(self):
+        r = Run()
+        r.rec('observe', 0, verb='gen_slot', client='gen', result={'name': 'd', 'slot': 4})
+        r.op(5 * H, 'create', 'd')
+        self.assertIn('population_mismatch', r.judge())
+
+
+if __name__ == '__main__':
+    unittest.main()
