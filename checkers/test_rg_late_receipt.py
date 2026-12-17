@@ -63,19 +63,19 @@ class Run:
         self.recs.append(r)
         return self.seq
 
-    def op(self, at, verb, vol, step=True, outcome='ok', args=None, actor='generator'):
+    def op(self, at, verb, vol, step=True, outcome='ok', args=None, actor='generator', op=None):
         if step:
             self.rec('observe', at, verb='gen_step', client='gen', volume=vol, result={'action': 'v3_op_' + verb, 'params': {}})
         extra = {'actor': actor} if actor else {}
-        inv = self.rec('invoke', at + 1, verb=verb, client='gen', volume=vol, args=args or {}, **extra)
+        inv = self.rec('invoke', at + 1, verb=verb, op=op or OPS.get(verb, ''), client='gen', volume=vol, args=args or {}, **extra)
         self.rec('complete', at + 2, verb=verb, client='gen', volume=vol, of=inv, outcome=outcome)
 
-    def judge(self, others=(), require_quiet=False, sampling_end=True, detail=False):
+    def judge(self, others=(), require_quiet=False, sampling_end=True, detail=False, sampling_at=24 * H + 6 * M):
         recs = sorted(self.recs, key=lambda r: (r['mono_ns'], r['seq']))
         notes = ['RG manifest: ' + json.dumps(self.manifest)]
         end = [{'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 5 * M, 'verb': 'gen_coverage', 'client': 'gen', 'result': {'notes': notes}}]
         if sampling_end:
-            end.append({'kind': 'observe', 'seq': 0, 'mono_ns': 24 * H + 6 * M, 'verb': 'resource_sampling_end', 'client': 'sampler', 'result': {}})
+            end.append({'kind': 'observe', 'seq': 0, 'mono_ns': sampling_at, 'verb': 'resource_sampling_end', 'client': 'sampler', 'result': {}})
         with tempfile.TemporaryDirectory() as d:
             h = os.path.join(d, 'history.jsonl')
             with open(h, 'w', encoding='utf-8') as f:
@@ -91,6 +91,12 @@ class Run:
             return (failures, rec) if detail else failures
 
 
+# Each verb's operation id, as the product's actions record it.
+OPS = {'create': 'VolumeCreate.MarkReady', 'snapshot': 'SnapshotRemoval.Commit', 'restore': 'RestoreTarget.CreateHead',
+       'release': 'RestoreTarget.OpRelease', 'delete': 'MoveAdmission.DelMark', 'attach': 'HolderInterface.Start',
+       'kill': 'Env.Kill', 'fault_apply': 'Env.StorePause', 'fault_restore': 'Env.StoreContinue', 'restart': 'Env.Restart',
+       'stop': 'HolderInterface.StopCommit', 'move': 'MoveAdmission.IssueClean', 'write': 'HolderInterface.Write',
+       'read': 'Guest.Read', 'flush': 'Guest.Flush', 'cut': 'HolderInterface.Commit'}
 ACTORS = {'session': ['sv'], 'load': ['ld']}  # the soak card's declared actors and their volumes
 
 
@@ -184,6 +190,36 @@ class QuietTailReceiptTest(unittest.TestCase):
     def test_red_a_run_without_its_end_record(self):
         r = Run(quiet=True)
         self.assertIn('run_end_missing', r.judge(others=ACTORS, sampling_end=False))
+
+    def test_red_a_late_delete_after_the_samplers_end_is_judged(self):
+        # The sampler can end on its own duration before the generator's
+        # tail: the window runs to the history's end, not the sampler's.
+        # The reviewer's control: the sampler ends by its duration, then a
+        # STEADY delete, then the generator's coverage record.
+        r = Run(quiet=True)
+        r.op(24 * H + 4 * M + 30 * 10**9, 'delete', 'a', step=False)
+        failures, rec = r.judge(others=ACTORS, require_quiet=True, sampling_at=24 * H + 4 * M, detail=True)
+        self.assertIn('quiet_tail', failures)
+        self.assertEqual([v['verb'] for v in rec['quiet_tail_violations']], ['delete'])
+
+    def test_red_a_restore_with_its_source_unrecorded_is_judged(self):
+        # A restore records its source (actions.json); with the source
+        # absent, the actor's scope cannot be proved.
+        r = Run(quiet=True)
+        r.op(23 * H, 'restore', 'ld', step=False, args={'snapshot': 'a-s1'}, actor='load')
+        self.assertIn('quiet_tail', r.judge(others=ACTORS, require_quiet=True))
+
+    def test_red_an_undeclared_operation_is_no_actors(self):
+        # An invoke whose op the product does not declare proves no roles.
+        r = Run(quiet=True)
+        r.op(23 * H, 'write', 'ld', step=False, actor='load', op='Env.Unknown')
+        self.assertIn('quiet_tail', r.judge(others=ACTORS, require_quiet=True))
+
+    def test_the_roles_are_the_products_record(self):
+        # A restore's roles are its record's: the volume and args.source.
+        self.assertEqual(rg_late_receipt.required_roles('RestoreTarget.CreateHead', 'restore'), ('volume', 'source'))
+        self.assertEqual(rg_late_receipt.required_roles('HolderInterface.Write', 'write'), ('volume',))
+        self.assertIsNone(rg_late_receipt.required_roles('Env.Unknown', 'write'))
 
     def test_each_violation_names_its_invoke(self):
         r = Run(quiet=True)
