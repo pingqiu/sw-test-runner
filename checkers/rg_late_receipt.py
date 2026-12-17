@@ -35,10 +35,14 @@ counts:
 A manifest that says the tail is quiet adds the quiet-tail assertion
 (quiet_tail.py) on every raw invoke, one entry each, none merged into
 another: from the late window's start to the run's end, only STEADY's
-single-volume reads and writes; and an empty POOL. Only a declared other
-actor's request is left out (--others: the soak's session volume and steady
-load), and only one the generator did not issue (no expect_row). An invoke
-joins a generator step only as one of its calls (the step's verb).
+single-volume reads and writes; and an empty POOL. Each violation names its
+invoke (seq, verb, scope) and the failed condition. Only a declared
+independent actor's request is left out (--others actor=volume: the soak's
+session=sv, load=ld): its recorded actor is declared and every volume it
+affects (a restore's source too) is in that actor's scope; a fault never is.
+--require-quiet: the card declares a quiet tail, and a receipt without one
+fails. A run without its end record (resource_sampling_end) fails. An
+invoke joins a generator step only as one of its calls (the step's verb).
 
 It also checks the manifest against the records where the oracle takes the
 manifest's word: each STEADY volume's early hours and the budget (0.8 of the
@@ -91,12 +95,43 @@ def median(c):
     return Fraction(c[len(c) // 2 - 1] + c[len(c) // 2], 2)
 
 
+def declared_actors(others):
+    """The card's independent actors and their volumes, {actor: {volume}}:
+    from a mapping, or from "actor=volume" strings. A bare name carries no
+    actor and so declares nothing."""
+    if isinstance(others, dict):
+        return {a: set(v) for a, v in others.items() if a}
+    out = {}
+    for item in others or ():
+        actor, sep, vol = str(item).partition('=')
+        if sep and actor and vol:
+            out.setdefault(actor, set()).add(vol)
+    return out
+
+
+def effective_targets(r):
+    """Everything invoke r affects, by the operation's own roles: its
+    volume, the volumes its args name (a restore's source too) and the
+    process it names."""
+    args = r.get('args') or {}
+    return {t for t in ({r.get('volume'), args.get('process')} | {args.get(k) for k in TARGET_ARGS}) if t}
+
+
 def other_actor(r, others):
-    """Invoke r is a declared other actor's (the session's volume, the
-    steady load's, beside the generator): on a declared name, and not issued
-    by the generator (its typed actions record their declared row,
-    expect_row, in every invoke's args)."""
-    return r.get('volume') in others and 'expect_row' not in (r.get('args') or {})
+    """Invoke r is a declared independent actor's: its recorded provenance
+    (the actor field every invoke carries, the declared actor of the step
+    that issued it) names a declared actor, and every volume it affects is
+    in that actor's declared scope. A fault (a shared effect) is never one;
+    an invoke with no target it can prove is not one; the absence of the
+    generator's expect_row proves nothing."""
+    actors = declared_actors(others)
+    scope = actors.get(r.get('actor') or '')
+    if scope is None or r.get('verb') in FAULT_VERBS:
+        return False
+    if str((r.get('args') or {}).get('fault_key', '')).startswith(SHARED_PREFIX):
+        return False
+    targets = effective_targets(r)
+    return bool(targets) and targets <= scope
 
 
 def raw_late(recs, others):
@@ -109,11 +144,19 @@ def raw_late(recs, others):
         if r['kind'] != 'invoke' or other_actor(r, others):
             continue
         c = comp.get(r['seq'])
-        args = r.get('args') or {}
-        targets = {r.get('volume'), args.get('process')} | {args.get(k) for k in TARGET_ARGS}
-        out.append({'verb': r['verb'], 'targets': sorted(t for t in targets if t), 'invoke_ns': r['mono_ns'],
-                    'complete_ns': c['mono_ns'] if c else None, 'outcome': c['outcome'] if c else None})
+        out.append({'seq': r['seq'], 'verb': r['verb'], 'actor': r.get('actor'), 'targets': sorted(effective_targets(r)),
+                    'invoke_ns': r['mono_ns'], 'complete_ns': c['mono_ns'] if c else None,
+                    'outcome': c['outcome'] if c else None})
     return out
+
+
+def why_forbidden(o, steady):
+    """The failed condition of a forbidden late invoke, in words."""
+    if o['verb'] not in ('read', 'write'):
+        return f"{o['verb']} is not a read or write"
+    if len(o['targets']) != 1:
+        return f"a read or write must name exactly one STEADY volume; it names {len(o['targets'])}"
+    return f"a read or write on {o['targets'][0]}, not a STEADY volume"
 
 
 def operations(recs, others=()):
@@ -264,8 +307,9 @@ def receipt(recs, excluded, others=()):
     return rec, sorted(set(own))
 
 
-def judge(history, checks=None, others=()):
-    """The oracle's failures and the manifest checks', together, sorted."""
+def judge(history, checks=None, others=(), require_quiet=False):
+    """The oracle's failures and the manifest checks', together, sorted.
+    require_quiet: the card declares a quiet tail, so the receipt must."""
     recs = load(history)
     excluded = None
     if checks:
@@ -276,13 +320,20 @@ def judge(history, checks=None, others=()):
     if rec is None:
         return own, None
     failures = set(rg_late_oracle.violations(rec)) | set(own)
-    if manifest(recs).get('tail') == 'quiet':
+    if not any(r['kind'] == 'observe' and r.get('verb') == 'resource_sampling_end' for r in recs):
+        failures.add('run_end_missing')   # a truncated run: its end is not proven
+    quiet = manifest(recs).get('tail') == 'quiet'
+    if require_quiet and not quiet:
+        failures.add('quiet_tail_absent')
+    if quiet:
         # A quiet tail: only STEADY's reads and writes from the late
         # window's start to the run's end (quiet_tail.py), on every raw
         # invoke, none merged into another; and no POOL.
         raw = dict(rec, dispatched=raw_late(recs, others))
-        rec['quiet_tail_forbidden'] = len(quiet_tail.violations(raw))
-        if rec['quiet_tail_forbidden']:
+        bad = quiet_tail.violations(raw)
+        rec['quiet_tail_forbidden'] = len(bad)
+        rec['quiet_tail_violations'] = [dict(o, why=why_forbidden(o, rec['steady'])) for o in bad]
+        if bad:
             failures.add('quiet_tail')
         if rec['pool']:
             failures.add('quiet_tail_pool')
@@ -294,9 +345,12 @@ def main(argv=None):
     ap.add_argument('history')
     ap.add_argument('--checks', help="the checkers' result (checks.json): RG's excluded_late_delete")
     ap.add_argument('--out', help='write the normalized receipt here')
-    ap.add_argument('--others', default='', help="the declared other actors' volumes, comma separated (the soak: sv,ld)")
+    ap.add_argument('--others', default='',
+                    help="the card's independent actors and their volumes, actor=volume comma separated (the soak: session=sv,load=ld)")
+    ap.add_argument('--require-quiet', action='store_true', help='the card declares a quiet tail: the receipt must')
     a = ap.parse_args(argv)
-    failures, rec = judge(a.history, a.checks, others=tuple(n for n in a.others.split(',') if n))
+    failures, rec = judge(a.history, a.checks, others=tuple(n for n in a.others.split(',') if n),
+                          require_quiet=a.require_quiet)
     if a.out and rec is not None:
         with open(a.out, 'w', encoding='utf-8') as f:
             json.dump(rec, f)

@@ -48,10 +48,14 @@ const (
 
 // HistoryRecord is one line of the history file.
 type HistoryRecord struct {
-	Seq    uint64         `json:"seq"`
-	Kind   string         `json:"kind"`
-	Of     uint64         `json:"of,omitempty"` // a completion: the seq of its invocation
-	Client string         `json:"client,omitempty"`
+	Seq    uint64 `json:"seq"`
+	Kind   string `json:"kind"`
+	Of     uint64 `json:"of,omitempty"` // a completion: the seq of its invocation
+	Client string `json:"client,omitempty"`
+	// Actor, on an invocation: the actor that issued it, the declared
+	// "actor" of the scenario step that ran it (the generator, the session,
+	// the steady load). Absent: the step declared none.
+	Actor  string         `json:"actor,omitempty"`
 	Op     string         `json:"op,omitempty"`   // Module.Action of the model-to-code trace
 	Verb   string         `json:"verb,omitempty"` // the operator verb (create, write, ...)
 	Volume string         `json:"volume,omitempty"`

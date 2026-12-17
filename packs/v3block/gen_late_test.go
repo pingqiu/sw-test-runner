@@ -304,8 +304,13 @@ func judgeLateReceipt(t *testing.T, history string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := runBounded(end, py, "-I", filepath.Join("..", "..", "checkers", "rg_late_receipt.py"), history,
-		"--checks", filepath.Join(dir, "checks.json"), "--out", filepath.Join(dir, "late-receipt.json"))
+	args := []string{"-I", filepath.Join("..", "..", "checkers", "rg_late_receipt.py"), history,
+		"--checks", filepath.Join(dir, "checks.json"), "--out", filepath.Join(dir, "late-receipt.json"),
+		"--others", "session=sv,load=ld"}
+	if rgQuietTail {
+		args = append(args, "--require-quiet") // the card declares the quiet tail
+	}
+	b, err := runBounded(end, py, args...)
 	if errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("receipt: killed at its bound\n%s", b)
 	}
