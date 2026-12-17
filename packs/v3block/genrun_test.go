@@ -16,8 +16,11 @@ import (
 
 // fakeProduct stands in for the typed handlers: it records each call as an
 // invoke/complete pair (as record() does) and answers refused to every step
-// that declares expect=refused, ok otherwise; failWrite makes one lba's write
-// unknown, boom makes one action a runner error.
+// that declares expect=refused, ok otherwise, except the delete of a snapshot
+// a restore target depends on, which answers unknown as declared
+// (outcomes.json: snapshot_has_dependents on the store path, layout_refused
+// on the holder's); failWrite makes one lba's write unknown, boom makes one
+// action a runner error.
 type fakeProduct struct {
 	calls      []tr.Action
 	failWrite  string
@@ -29,14 +32,16 @@ type fakeProduct struct {
 	// and keeps each volume's blocks as a correct product would, so the
 	// data checkers can judge the history (c3_reach_test.go).
 	content *blockStore
-	// dependents: the product's restore dependents (RestoreTarget): a
-	// restore answered ok adds its target to the source snapshot's
-	// dependents (AddDep); a delete of the source, or a snapshot_delete of
-	// that snapshot, is refused while one lives (snapshot_has_dependents);
-	// the target's delete releases nothing here (the product's delete
-	// releases only the sources the target's roots still name chunks of:
-	// the worst case, a target that names none); the release (OpRelease)
-	// removes it.
+	// deps are the product's restore dependents (RestoreTarget), kept on
+	// every run: a restore answered ok adds its target to the source
+	// snapshot's dependents (AddDep); the target's delete releases nothing
+	// here (the product's delete releases only the sources the target's
+	// roots still name chunks of: the worst case, a target that names none);
+	// the release (OpRelease) removes it. A snapshot_delete of a snapshot
+	// with a dependent answers unknown (snapshot_has_dependents, declared
+	// unknown: the final check runs after intent pages are staged).
+	// dependents: also a delete of the source is refused while one lives
+	// (snapshot_has_dependents), and the answers carry the code's detail.
 	dependents bool
 	deps       map[string]map[string]string // source -> target -> snapshot
 }
@@ -66,33 +71,34 @@ func (f *fakeProduct) install(t *testing.T) {
 				out = tr.OutcomeRefused
 			}
 			var detail map[string]any
-			if f.dependents {
-				if f.deps == nil {
-					f.deps = map[string]map[string]string{}
+			if f.deps == nil {
+				f.deps = map[string]map[string]string{}
+			}
+			v := act.Params["volume"]
+			switch name {
+			case "v3_op_delete":
+				if f.dependents && len(f.deps[v]) > 0 {
+					out, detail = tr.OutcomeRefused, map[string]any{"detail": "snapshot_has_dependents: layout: a snapshot has dependents"}
 				}
-				v := act.Params["volume"]
-				switch name {
-				case "v3_op_delete":
-					if len(f.deps[v]) > 0 {
-						out, detail = tr.OutcomeRefused, map[string]any{"detail": "snapshot_has_dependents: layout: a snapshot has dependents"}
-					}
-				case "v3_op_snapshot_delete":
-					for _, sn := range f.deps[v] {
-						if sn == act.Params["name"] {
-							out, detail = tr.OutcomeRefused, map[string]any{"detail": "snapshot_has_dependents: layout: a snapshot has dependents"}
+			case "v3_op_snapshot_delete":
+				for _, sn := range f.deps[v] {
+					if sn == act.Params["name"] {
+						out = tr.OutcomeUnknown
+						if f.dependents {
+							detail = map[string]any{"detail": "snapshot_has_dependents: layout: a snapshot has dependents"}
 						}
 					}
-				case "v3_op_restore":
-					if out == tr.OutcomeOK {
-						if f.deps[v] == nil {
-							f.deps[v] = map[string]string{}
-						}
-						f.deps[v][act.Params["target_volume"]] = act.Params["snapshot"]
+				}
+			case "v3_op_restore":
+				if out == tr.OutcomeOK {
+					if f.deps[v] == nil {
+						f.deps[v] = map[string]string{}
 					}
-				case "v3_op_release":
-					if out == tr.OutcomeOK {
-						delete(f.deps[v], act.Params["target_volume"])
-					}
+					f.deps[v][act.Params["target_volume"]] = act.Params["snapshot"]
+				}
+			case "v3_op_release":
+				if out == tr.OutcomeOK {
+					delete(f.deps[v], act.Params["target_volume"])
 				}
 			}
 			verb := strings.TrimPrefix(name, "v3_op_")
@@ -228,8 +234,14 @@ func TestGenRunRecordsHeaderStepsObservationsAndCoverage(t *testing.T) {
 				}
 				j++
 			}
-			// invoke, complete(refused), then the observations after it
-			if recs[j].Kind != tr.HistoryInvoke || recs[j+1].Outcome != tr.OutcomeRefused {
+			// invoke, complete(its declared answer: refused, unknown for the
+			// delete of a snapshot a restore target depends on), then the
+			// observations after it
+			want := tr.OutcomeRefused
+			if r.Result["negative"] == limDeleteSnapDep {
+				want = tr.OutcomeUnknown
+			}
+			if recs[j].Kind != tr.HistoryInvoke || recs[j+1].Outcome != want {
 				t.Fatalf("negative step %v: %+v %+v", r.Result, recs[j], recs[j+1])
 			}
 			for k, s := range subjects {

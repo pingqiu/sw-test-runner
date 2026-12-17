@@ -147,7 +147,7 @@ class B4(unittest.TestCase):
         self.assertTrue(json.loads(result)["release_gate"])
         self.assertEqual(output.read_bytes(), (SOAK/"soak-24h.yaml").read_bytes())
         gate = output.read_text(encoding="utf-8")
-        self.assertIn('gen_spares: "117"', gate)
+        self.assertIn('gen_spares: "119"', gate)
         self.assertIn('checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"', gate)
         self.assertNotIn("soak-24h-prefix", gate)
 
