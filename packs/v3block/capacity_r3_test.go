@@ -328,7 +328,11 @@ func TestCapacityCauseStopsTheTail(t *testing.T) {
 		for name, inner := range genHandlers {
 			name, inner := name, inner
 			genHandlers[name] = func(ctx context.Context, a *tr.ActionContext, x tr.Action) (map[string]string, error) {
-				if st := lastStep(t, a.History.Path()); withSample && !written && name != "v3_op_observe" && st != nil && st["forced"] == "tail" {
+				// In the first tail operation's own call: an observation
+				// only when that operation is one (a tail may begin by
+				// observing a volume taken out of the run), never the
+				// observation made before another operation.
+				if st := lastStep(t, a.History.Path()); withSample && !written && st != nil && st["forced"] == "tail" && (name != "v3_op_observe" || st["action"] == "v3_op_observe") {
 					written = true
 					writeSample(a.History, fullStore())
 				}

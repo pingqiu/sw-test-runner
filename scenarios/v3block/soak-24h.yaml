@@ -145,17 +145,20 @@ env:
   # schedule the generator draws over a dry run's proposals and modeled
   # time, three seeds, over the 46560 operations 24 h makes at the measured
   # speed (a kill counts when a holder serves, an outage when a volume
-  # serves). Measured, per modeled hour: holder kills 30.3 against the
-  # default's 31.1 (0.98), master outages 11.3 against 11.8 (0.95). In real
-  # hours these follow each run's own speed: at soak 2's measured speed (34
-  # modeled hours in 24 h) about 44 kills and 16 outages an hour. The
-  # schedule runs to about 72000 proposals, past the 46560 of 24 h at that
-  # speed, with 52 to 67 faults in the last 24th of that window.
-  faults: "0.030"
+  # serves). Measured with the dependent snapshot delete answered unknown,
+  # as the product declares (its volume leaves the run, so fewer serve and
+  # fewer faults find a target than with the earlier fakes' refusal, which
+  # gave 0.90 and 0.87 at 0.030 and 0.0112), per modeled hour: holder kills
+  # 31.9 against the default's 33.0 (0.97), master outages 12.2 against
+  # 12.6 (0.97). In real hours these follow each run's own speed: at soak
+  # 2's measured speed (about 35 modeled hours in 24 h) about 46 kills and
+  # 18 outages an hour. The schedule runs to about 72000 proposals, past the
+  # 46560 of 24 h at that speed, with 61 to 64 faults in the last hour.
+  faults: "0.0333"
   fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
   fault_restart_within: "20"
   fault_healthy_wait: "95"
-  fault_master_outage: "0.0112"
+  fault_master_outage: "0.0129"
   fault_during: "v3_op_write v3_op_snapshot"
   fault_store: "weed-filer"
   fault_store_action: "v3_op_snapshot"
@@ -166,13 +169,13 @@ env:
   # operations. The run plan names this many spares (spare_volumes f001..),
   # the cluster spec declares them after the pool, and the generator takes
   # the next one whenever a name leaves the run for good (deleted, reserved,
-  # bound or unknown), so 32 names stay in play. The declared set stays at
-  # 151 (the pool, 117 spares, sv, ld). With #13458, a blockmaster restart
+  # bound or unknown), so 32 names stay in play. The declared set is 153
+  # (the pool, 119 spares, sv, ld): the names budget below. With #13458, a blockmaster restart
   # reads unchanged catalog records without rewriting them. The sampler's
   # list is the pool, the session's volume and the steady load's, and it
   # follows each pool slot's current occupant by the generator's gen_slot
   # records: a sweep samples 34 volumes and their holders.
-  gen_spares: "117"
+  gen_spares: "119"
   # Capacity budgets. Every bounded resource the run consumes has a budget:
   # its projection (rate an hour x gen_seconds, plus a fixed part) times 1.5
   # (TestSoak24hDeclaresItsCapacityBudgets). v3_capacity_preflight reads
@@ -202,18 +205,18 @@ env:
   #   - weed volumes: the store budget in 1024 MB volumes, 433 of the 440
   #     slots;
   budget_weed_volumes: "433"
-  #   - names: 0.0009 a drawn operation: five seeded dry runs lose at most
-  #     58 by gen_ops (the budget test re-runs them; a moved volume's delete
-  #     waits for its lease lapse, which keeps a few more names out); x 72000
-  #     = 64.8, x 1.5 = 97.2, so 98, within the 117 spares (at the measured
-  #     speed 24 h loses at most 40);
-  names_per_op: "0.0009"
-  budget_names: "98"
+  #   - names: 0.0011 a drawn operation: five seeded dry runs lose at most
+  #     76 by gen_ops (the budget test re-runs them; a moved volume's delete
+  #     waits for its lease lapse, which keeps a few more names out, and a
+  #     dependent snapshot delete's unknown answer takes its volume out);
+  #     x 72000 = 79.2, x 1.5 = 118.8, so 119, within the 119 spares;
+  names_per_op: "0.0011"
+  budget_names: "119"
   #   - the work directory (with the store, on the filesystem that holds
   #     work_prefix): the logs, assumed 0.4 GiB an hour (not measured: the
   #     capacity sampler's free bytes measure it in the run), and the
   #     holders' local stores, a fixed 9 GiB at most (every name's two hosts
-  #     at 16 MiB, durable_blocks 4096 x 4 KiB, 149 names: 4.7 GiB, and the
+  #     at 16 MiB, durable_blocks 4096 x 4 KiB, 151 names: 4.7 GiB, and the
   #     session volume's 4 GiB); (0.4 x 24 + 9) x 1.5 = 27.9 GiB;
   rate_local_gib_per_hour: "0.4"
   fixed_local_gib: "9"

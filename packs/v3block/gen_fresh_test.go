@@ -214,17 +214,23 @@ func TestSoak24hDeclaresItsSpares(t *testing.T) {
 		}
 	}
 	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
-	vols := s.Env["gen_pool"] + " " + s.Env["session_volume"]
+	vols := s.Env["gen_pool"] + " " + s.Env["session_volume"] + " " + s.Env["load_volume"]
 	act := tr.Action{Action: "v3_run_plan", Params: map[string]string{"port_base": s.Env["port_base"], "run_tag": "s1", "volumes": vols, "spares": s.Env["gen_spares"]}}
 	if _, err := v3RunPlan(context.Background(), actx, act); err != nil {
 		t.Fatalf("the soak's plan: %v", err)
 	}
 	// The declared set stays small: a blockmaster restart reads every
 	// declared volume before it serves (about 34 ms each), so the cluster
-	// spec holds at most 150 (the pool, the spares, the session's volume).
+	// spec (v3_op_spec: the pool, the spares, the session's and the load's
+	// volumes) holds at most 153: with the gen_spares spares the names
+	// budget needs once a dependent snapshot delete's unknown answer takes
+	// its volume out (119), about 5.2 s a restart.
 	spares := len(strings.Fields(actx.Vars["spare_volumes"]))
-	if n := len(strings.Fields(vols)) + spares; n > 150 || spares < 100 {
-		t.Errorf("%d declared volumes (%d spares): want at most 150, with at least 100 spares", n, spares)
+	if want := soakSpares(t); spares != want {
+		t.Errorf("the plan made %d spares, want gen_spares %d", spares, want)
+	}
+	if n := len(strings.Fields(vols)) + spares; n > 153 || spares < 100 {
+		t.Errorf("%d declared volumes (%d spares): want at most 153, with at least 100 spares", n, spares)
 	}
 	// One bind test per listener (8 a volume and the run's 7).
 	if d, err := time.ParseDuration(preflight.Timeout); err != nil || d < 5*time.Minute {
@@ -619,6 +625,20 @@ func soakGenRunConfig(t *testing.T) randomrun.Config {
 	return c
 }
 
+// soakSpares is the soak's gen_spares: the spare names its run plan makes.
+func soakSpares(t *testing.T) int {
+	t.Helper()
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.Atoi(s.Env["gen_spares"])
+	if err != nil || n <= 0 {
+		t.Fatalf("soak gen_spares %q", s.Env["gen_spares"])
+	}
+	return n
+}
+
 // faultLoad is a fault run's schedule played over a dry run's operation
 // stream: the generator with its fault config (NewGenerator draws the
 // schedule as the run does: kills with their restart intervals, no kill
@@ -710,7 +730,7 @@ func TestSoak24hKeepsTheFaultLoadPerHour(t *testing.T) {
 		// 24 h at the rc4c run's speed, in this seed's modeled hours.
 		// 24 h at the speed soak 2 measured on this mix, in modeled hours:
 		// the operations it makes of 24 h at this seed's modeled rate.
-		s := faultLoad(t, conf(seed, c.Weights, c.Faults, c.MasterOutage, c.Ops, len(spareNames(117))), 1e9, int(soakOpsPerHour(t)*24))
+		s := faultLoad(t, conf(seed, c.Weights, c.Faults, c.MasterOutage, c.Ops, soakSpares(t)), 1e9, int(soakOpsPerHour(t)*24))
 		day := s.hours
 		t.Logf("seed %d: default %.1f modeled h: kills %.2f, outages %.2f an hour; soak %.1f modeled h (24 h at the measured speed): kills %.2f, outages %.2f an hour, %d in its last hour; proposals %d, schedule to %d",
 			seed, d.hours, float64(d.kills)/d.hours, float64(d.outages)/d.hours, s.hours, float64(s.kills)/s.hours, float64(s.outages)/s.hours, s.lastHour, s.proposals, s.scheduleReaches)

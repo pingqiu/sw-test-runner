@@ -22,7 +22,7 @@ func TestAMovedVolumeIsAlwaysStartedAtOnce(t *testing.T) {
 	}{
 		{"default", func(seed uint64) GenConfig { return GenConfig{Seed: seed, Ops: 400, Pool: pool(6), Blocks: 8} }},
 		{"soak", func(seed uint64) GenConfig {
-			return GenConfig{Seed: seed, Ops: 1500, Pool: c.Pool, Blocks: 16, Negative: c.Negative, Weights: c.Weights, Spares: spareNames(117)}
+			return GenConfig{Seed: seed, Ops: 1500, Pool: c.Pool, Blocks: 16, Negative: c.Negative, Weights: c.Weights, Spares: spareNames(soakSpares(t))}
 		}},
 	}
 	for _, cf := range configs {

@@ -24,15 +24,17 @@ func pool(n int) []string {
 
 // answer is the outcome a product that follows its operator pages gives, as
 // the typed actions map it: ok to every ordinary operation; refused to a
-// negative one, except the three whose answer the actions cannot prove
+// negative one, except the four whose answer the actions cannot prove
 // changed nothing, which come back unknown (the source delete refused for a
 // snapshot dependent, the restore from a restore target's snapshot, the
-// eleventh snapshot).
+// eleventh snapshot, the delete of a snapshot a restore target depends on:
+// outcomes.json, snapshot_has_dependents and layout_refused). The proposal
+// alone carries no product state: the negative's limit decides.
 func answer(o GenOp) string {
 	switch o.Negative {
 	case "":
 		return "ok"
-	case "delete a source whose snapshot has a restore target", "restore from a snapshot of a restore target", "an eleventh snapshot":
+	case "delete a source whose snapshot has a restore target", "restore from a snapshot of a restore target", "an eleventh snapshot", limDeleteSnapDep:
 		return "unknown"
 	}
 	return "refused"
