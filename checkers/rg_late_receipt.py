@@ -39,7 +39,10 @@ single-volume reads and writes; and an empty POOL. Each violation names its
 invoke (seq, verb, scope) and the failed condition. Only a declared
 independent actor's request is left out (--others actor=volume: the soak's
 session=sv, load=ld): its recorded actor is declared and every volume it
-affects (a restore's source too) is in that actor's scope; a fault never is.
+affects (a restore's source too) is in that actor's scope, and it records
+every role its operation's product record declares (actions.json); a fault
+never is. The quiet window runs to the history's last record, not the
+sampler's end.
 --require-quiet: the card declares a quiet tail, and a receipt without one
 fails. A run without its end record (resource_sampling_end) fails. An
 invoke joins a generator step only as one of its calls (the step's verb).
@@ -109,6 +112,43 @@ def declared_actors(others):
     return out
 
 
+PRODUCT_ACTIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'packs', 'v3block', 'product', 'actions.json')
+ROLE_ARGS = ('target_volume', 'target', 'source', 'process')   # record args that name a volume or a process
+_ROLES = None
+
+
+def required_roles(op, verb):
+    """The roles an invoke of (op, verb) must record, by the product's own
+    action records (actions.json): 'volume' when the record names one, and
+    each non-optional record arg that names a volume or a process; across
+    every declaration of (op, verb). None: the product declares no such
+    operation, so no role, and no actor's scope, can be proved."""
+    global _ROLES
+    if _ROLES is None:
+        with open(PRODUCT_ACTIONS, encoding='utf-8') as f:
+            doc = json.load(f)
+        _ROLES = {}
+        for a in (doc['actions'] if isinstance(doc, dict) else doc):
+            rec = a.get('record') or {}
+            roles = _ROLES.setdefault((a.get('op'), a.get('verb')), set())
+            if rec.get('volume'):
+                roles.add('volume')
+            for k, v in (rec.get('args') or {}).items():
+                if k in ROLE_ARGS and not (isinstance(v, dict) and v.get('optional')):
+                    roles.add(k)
+    roles = _ROLES.get((op, verb))
+    return None if roles is None else tuple(sorted(roles, key=lambda k: (k != 'volume', k)))
+
+
+def roles_proved(r):
+    """Invoke r records every role its operation declares."""
+    roles = required_roles(r.get('op'), r.get('verb'))
+    if roles is None:
+        return False
+    args = r.get('args') or {}
+    return all(r.get('volume') if k == 'volume' else args.get(k) for k in roles)
+
+
 def effective_targets(r):
     """Everything invoke r affects, by the operation's own roles: its
     volume, the volumes its args name (a restore's source too) and the
@@ -130,6 +170,8 @@ def other_actor(r, others):
         return False
     if str((r.get('args') or {}).get('fault_key', '')).startswith(SHARED_PREFIX):
         return False
+    if not roles_proved(r):
+        return False   # a declared role unrecorded: its scope cannot be proved
     targets = effective_targets(r)
     return bool(targets) and targets <= scope
 
@@ -329,7 +371,10 @@ def judge(history, checks=None, others=(), require_quiet=False):
         # A quiet tail: only STEADY's reads and writes from the late
         # window's start to the run's end (quiet_tail.py), on every raw
         # invoke, none merged into another; and no POOL.
-        raw = dict(rec, dispatched=raw_late(recs, others))
+        # The window runs to the history's last record: the sampler can end
+        # on its own duration before the generator's tail and sweep.
+        rec['quiet_tail_end_ns'] = max(r['mono_ns'] for r in recs)
+        raw = dict(rec, dispatched=raw_late(recs, others), run_end_ns=rec['quiet_tail_end_ns'])
         bad = quiet_tail.violations(raw)
         rec['quiet_tail_forbidden'] = len(bad)
         rec['quiet_tail_violations'] = [dict(o, why=why_forbidden(o, rec['steady'])) for o in bad]
