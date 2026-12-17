@@ -4,7 +4,7 @@ A global run view across projects, served by the `testops-dashboard` binary.
 Result reports are read-only. On M01, the same service can also enable the
 suite queue submit/status panel.
 
-**URL:** `http://192.168.1.181:9099/` (M01)
+**URL:** `http://198.51.100.181:9099/` (client host)
 
 | Page | Shows |
 |---|---|
@@ -52,7 +52,7 @@ Point the runner at the shared results root, under your project's subdir:
 ```
 
 `<project>` (e.g. `block-qa`, `s3-qa`, `rdma-qa`) becomes the **Project** column.
-The shared root is on SMB (`//192.168.1.34/Work`), so bundles do **not** consume
+The shared root is on SMB (`//198.51.100.34/Work`), so bundles do **not** consume
 m01/m02 local disk.
 
 ## Run metadata (test_id · project · run_by · team)

@@ -27,7 +27,7 @@ the gate composition moves with release cadence.
 
 ## Why this milestone first
 
-- Captive customer: V3 ships a passing multipath smoke today
+- Existing users: V3 ships a passing multipath smoke today
   (commit a5ef1a5 on `frontend/nvme-ana-parity-plan`) and a passing
   mounted-failover smoke (e1e0e0c). Both have known-green
   reference outputs to anchor baselines against.

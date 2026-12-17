@@ -11,7 +11,7 @@ a TestOps scenario already exists.
 RDMA agent:
 
 ```bash
-ssh testdev@192.168.1.181
+ssh testdev@198.51.100.181
 cd /opt/rdma-lab-ci/sw-test-runner
 TESTOPS_MONO_REF=<branch-or-sha> ./scripts/testops-ci-submit.sh
 ```
@@ -19,7 +19,7 @@ TESTOPS_MONO_REF=<branch-or-sha> ./scripts/testops-ci-submit.sh
 If the dashboard is running with controller enabled, API submit is equivalent:
 
 ```bash
-curl -X POST http://192.168.1.181:9099/api/rdma/submit \
+curl -X POST http://198.51.100.181:9099/api/rdma/submit \
   -H 'Content-Type: application/json' \
   -d '{"mono_ref":"<branch-or-sha>","run_by":"<agent-name>"}'
 ```
@@ -30,7 +30,7 @@ block is registered but stays disabled until the block worker adapter is added.
 Then watch:
 
 ```text
-http://192.168.1.181:9099/?project=rdma-ci
+http://198.51.100.181:9099/?project=rdma-ci
 ```
 
 Block agent:
@@ -79,7 +79,7 @@ assertion if the run fails.
 Open:
 
 ```text
-http://192.168.1.181:9099/
+http://198.51.100.181:9099/
 ```
 
 The result view is read-only. On M01, the same dashboard may also show a small
@@ -92,9 +92,9 @@ RDMA queue submit/status panel. Result bundles live under:
 Useful filters:
 
 ```text
-http://192.168.1.181:9099/?project=rdma-ci
-http://192.168.1.181:9099/?project=block-qa
-http://192.168.1.181:9099/?team=rdma
+http://198.51.100.181:9099/?project=rdma-ci
+http://198.51.100.181:9099/?project=block-qa
+http://198.51.100.181:9099/?team=rdma
 ```
 
 ## RDMA Hardware Gate
@@ -102,7 +102,7 @@ http://192.168.1.181:9099/?team=rdma
 Use this for normal RDMA PR/lab validation:
 
 ```bash
-ssh testdev@192.168.1.181
+ssh testdev@198.51.100.181
 cd /opt/rdma-lab-ci/sw-test-runner
 TESTOPS_MONO_REF=<branch-or-sha> ./scripts/testops-ci-submit.sh
 ```
@@ -113,13 +113,13 @@ publish the result.
 Watch:
 
 ```text
-http://192.168.1.181:9099/?project=rdma-ci
+http://198.51.100.181:9099/?project=rdma-ci
 ```
 
 Status:
 
 ```bash
-curl http://192.168.1.181:9099/api/controller/status?suite=rdma
+curl http://198.51.100.181:9099/api/controller/status?suite=rdma
 ls -lt /mnt/smb/work/share/testops/state/rdma-ci/status
 test -f /mnt/smb/work/share/testops/state/rdma-ci/status/last-run.json && \
   cat /mnt/smb/work/share/testops/state/rdma-ci/status/last-run.json
@@ -243,7 +243,7 @@ RC push: 11645.4 MiB/s
 RC pull: 5492.2 MiB/s
 DC push: 9872.0 MiB/s
 bundle: /mnt/smb/work/share/testops/results/rdma-ci/20260629-211837-07e9
-dashboard: http://192.168.1.181:9099/?project=rdma-ci
+dashboard: http://198.51.100.181:9099/?project=rdma-ci
 ```
 
 Bad example:

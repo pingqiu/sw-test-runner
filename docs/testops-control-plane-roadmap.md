@@ -30,7 +30,7 @@ The same foundation should support two uses:
 | Scenario runner | Exists. `sw-test-runner`, `swblock`, `sweeds3`, and `sweedrdma` run YAML scenarios. |
 | SSH executor | Exists. It is the current default for M01/M02 and is good for bootstrap/debug. |
 | Agent mode | Exists as a foundation. It has coordinator/agent commands, persistent registration, token auth, `/run`, `/exec`, and `/artifacts`. |
-| Dashboard/controller | Exists at `http://192.168.1.181:9099/`. It scans shared result bundles; on M01 it can also expose the RDMA queue submit/status panel. |
+| Dashboard/controller | Exists at `http://198.51.100.181:9099/`. It scans shared result bundles; on the client host it can also expose the RDMA queue submit/status panel. |
 | Shared results | Exists under `/mnt/smb/work/share/testops/results`. |
 | M01 CI | Exists as a lab runner for RDMA gates. `testops-controller` can submit runs to the M01 queue; the worker executes them under the lab lock. |
 | Binary store | Not standardized yet. Lab runs still mix build-in-place, copied binaries, and product-specific scripts. |

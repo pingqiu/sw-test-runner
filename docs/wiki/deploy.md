@@ -18,15 +18,15 @@ and it drives the nodes over SSH.
 
 ```mermaid
 flowchart LR
-  WS["workstation / agent<br/>runs swblock"] -- SSH --> M01
-  WS -- SSH --> M02
+  WS["workstation / agent<br/>runs swblock"] -- SSH --> HA
+  WS -- SSH --> HB
   subgraph LAB["m01 / m02 lab"]
-    M01["M01 192.168.1.181<br/>kernel/VFS client · dashboard · RDMA 10.0.0.1"]
-    M02["M02 192.168.1.184<br/>SeaweedFS · block · k3s · RDMA 10.0.0.3"]
-    M01 <-- "25 Gbps RoCE" --> M02
+    HA["client host 198.51.100.181<br/>kernel/VFS client · dashboard · RDMA 10.0.0.1"]
+    HB["server host 198.51.100.184<br/>SeaweedFS · block · k3s · RDMA 10.0.0.3"]
+    HA <-- "25 Gbps RoCE" --> HB
   end
-  WS -- writes bundles --> SMB[("SMB //192.168.1.34/Work<br/>testops/results + docs")]
-  M01 -- serves --> DASH["dashboard/controller :9099<br/>reads SMB results · submits RDMA queue"]
+  WS -- writes bundles --> SMB[("SMB //198.51.100.34/Work<br/>testops/results + docs")]
+  HA -- serves --> DASH["dashboard/controller :9099<br/>reads SMB results · submits RDMA queue"]
   SMB --> DASH
 ```
 
@@ -42,8 +42,8 @@ name and the runner runs the command there via **`infra.Node`** (SSH or local):
 ```yaml
 topology:
   nodes:
-    m02: { host: 192.168.1.184, user: testdev, key: ~/.ssh/testdev_key }
-    m01: { host: 192.168.1.181, user: testdev, key: ~/.ssh/testdev_key, alt_ips: [10.0.0.1] }
+    m02: { host: 198.51.100.184, user: testdev, key: ~/.ssh/testdev_key }
+    m01: { host: 198.51.100.181, user: testdev, key: ~/.ssh/testdev_key, alt_ips: [10.0.0.1] }
 ```
 
 ```bash
@@ -173,7 +173,7 @@ ExecStart=/usr/local/bin/testops-controller \
   -queue /mnt/smb/work/share/testops/queue/rdma-ci \
   -state /mnt/smb/work/share/testops/state/rdma-ci \
   -logs /mnt/smb/work/share/testops/logs/rdma-ci \
-  -dashboard http://192.168.1.181:9099/ \
+  -dashboard http://198.51.100.181:9099/ \
   -port 9109
 Restart=always
 ```

@@ -187,10 +187,10 @@ def start_boundaries(events, begin, end, bounds):
 
 def vid_outcome(e, vid, ack, good, bounds, lo, hi, dat, hits, starts=None, vid_last_hit=None):
     """One chunk VID as this miss's retirement witness, every guard on that VID alone (never mixed with a sibling's):
-    'excused', 'undecidable' or 'unexcused'. Decision 3 revision (e45019f9 + codex01 8c56cca4): qualified observed
+    'excused', 'undecidable' or 'unexcused'. Decision 3 revision (e45019f9 + the reviewer 8c56cca4): qualified observed
     ordering under the stated limit, in M01 mono; not a retirement or durability proof and not parity. The stated
-    limit, accepted by Ping: a real loss between the version's last exact read and S is excused. `hits` are exact
-    GETs of this same version. Rule A (Ping, 2026-11-04): a GET submitted inside the clock bracket around B, i.e. in
+    limit, accepted by the owner: a real loss between the version's last exact read and S is excused. `hits` are exact
+    GETs of this same version. Rule A (owner decision 2026-11-04): a GET submitted inside the clock bracket around B, i.e. in
     (early(B), late(B)], cannot be ordered against B either way; it is 'undecidable', which does not fail the row,
     only when every other check holds, C9 included, AND the VID has its #972 retiring line (B < S). A GET provably
     before early(B), or inside the bracket without a retiring line, is unexcused."""
@@ -218,11 +218,11 @@ def vid_outcome(e, vid, ack, good, bounds, lo, hi, dat, hits, starts=None, vid_l
 
 
 def miss_judgement(e, version, ack, good, bounds, lo, hi, dat, hits, starts=None, vid_last_hit=None):
-    """Per miss, existential over its version's chunk VIDs (Ping 2026-11-06, runner #119): a whole-value miss is
+    """Per miss, existential over its version's chunk VIDs (owner decision 2026-11-06, runner #119): a whole-value miss is
     explained when ANY one chunk's VID is a fully qualified retirement witness on its own ('excused'); else, if any is
     'undecidable' under rule A, the miss is undecidable; else it is unexcused. Cache-availability semantics, not
     product-loss clearance: the full-value read does not identify the missing chunk, so a concurrent loss of another
-    chunk is invisible (accepted by Ping with the existing latent-loss limit). A single-VID version is judged exactly
+    chunk is invisible (accepted by the owner with the existing latent-loss limit). A single-VID version is judged exactly
     as before. Returns (outcome, witnesses): the VIDs that carry the outcome, in VID order; none when unexcused."""
     per = {vid: vid_outcome(e, vid, ack, good, bounds, lo, hi, dat, hits, starts, vid_last_hit)
            for vid in sorted({int(fid.split(',')[0]) for fid in version.fids})}
@@ -561,7 +561,7 @@ QUALIFICATION = dict(
     clock='conditional on the paired clock samples S1/S2: ordering is judged across their bracket, assuming a '
           'constant offset between the samples; an out-and-back offset excursion between them is not excluded; '
           'without usable samples no miss is excused',
-    limit='accepted by Ping: a real loss between a version\'s last exact read and its volume\'s rotation success line '
+    limit='accepted by the owner: a real loss between a version\'s last exact read and its volume\'s rotation success line '
           'is excused')
 
 

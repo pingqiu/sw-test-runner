@@ -44,4 +44,4 @@ Still pending: pack phase/scenario binding, retained service handles, replacemen
 readiness under the new generation, outage attribution, and M01/M02 end-to-end
 DC proof. Resource-soak and native mid-transfer exposure are outside this first
 case. Keep all Python leaves and historical controllers until reviewed parity
-and Ping cutover; this slice retires no file.
+and the owner's cutover; this slice retires no file.

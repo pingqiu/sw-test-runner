@@ -54,7 +54,7 @@ The GO pin is outside run-policy bytes to avoid circular GO/policy digests.
 http|rdma, inventory/scenario/policy/artifact FilePins, explicit node/endpoint/
 user/public-key/root set, existing lease ID/owner/resource, work/hard deadlines
 and cleanup reserve. The independently protected `s0b-go-v1` export matches
-the entire binding AND exact request-byte digest. A source Huly ID alone is
+the entire binding AND exact request-byte digest. A source chat message ID alone is
 not authorization. An operator must supply approved export bytes and revoke
 them via the protected cancellation path or changed/unreadable authority.
 Nothing here generates GO exports or auto-approves a queue submission.
