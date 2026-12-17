@@ -1,0 +1,245 @@
+"""The late window's receipt: a run's history read into the normalized
+receipt the late-window oracle (rg_late_oracle) judges, from the records
+alone, beside the generator's manifest.
+
+The generator splits the run's volumes at the late window's start into IDLE
+(no operation to the end), STEADY (reads and writes at each one's printed
+early rate) and POOL (every other late operation, on volumes created in the
+late window), and prints the sets in a note of its coverage record
+("RG manifest: {...}"). This reads, independently of the generator's own
+counts:
+
+  - the clock: hours from the run's origin, its first gen_step that is not
+    an observation (the generator counts the same records);
+  - the operations: each generator operation (a gen_step that is not an
+    observation) with every invoke it made (its targets: the volumes its
+    step and its records name, a restore's source by its snapshot; its
+    complete time: the last of them, none while one is open), and every
+    other invoke on its own (a fault's: a holder's process by its slot, a
+    store pause's apply and restore by the store_pause record that follows;
+    an outage's writes, the follow-ups, the sweep's reads). A process that
+    is no volume's holder (the master) has no target: the oracle sees it
+    unscoped;
+  - the RG population at the late window's start: every generator name
+    created or restored (answered ok or unknown) before it and not deleted
+    ok before it;
+  - each STEADY volume's early rate: the median of its operations in each
+    full hour from ceil(its first operation + 1 h) to the settle hour;
+  - each POOL volume's birth: its create's completion;
+  - the run's end: the sampling's end (resource_sampling_end), else the
+    history's end;
+  - RG's excluded_late_delete, from the checkers' result.
+
+It also checks the manifest against the records where the oracle takes the
+manifest's word: each STEADY volume's early hours and the budget (0.8 of the
+mean of the two full hours before the settle hour)."""
+
+import argparse
+import json
+import math
+import os
+import sys
+from fractions import Fraction
+
+# Beside this file; under python -I its directory is not on the path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rg_late_oracle  # noqa: E402
+
+HOUR = 3600 * 10 ** 9
+OBSERVATIONS = {'v3_op_observe', 'v3_op_healthy', 'v3_op_cut_look'}
+FAULT_VERBS = {'kill', 'restart', 'kill_term', 'kill_cut', 'kill_starting', 'restart_holder', 'fault_apply', 'fault_restore',
+               'stop_master', 'fault_apply_net', 'fault_restore_net', 'fault_apply_store', 'fault_restore_store'}
+# Records that end a generator operation's invokes: what follows is not its.
+ENDERS = {'gen_step', 'healthy', 'master_outage', 'store_pause', 'gen_sweep', 'fault_kill', 'fault_during', 'gen_coverage'}
+TARGET_ARGS = ('target_volume', 'target', 'source')
+BUDGET_SHARE = Fraction(4, 5)
+
+
+def load(path):
+    with open(path, encoding='utf-8') as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def manifest(recs):
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') == 'gen_coverage':
+            for n in (r.get('result') or {}).get('notes') or []:
+                if n.startswith('RG manifest: '):
+                    return json.loads(n[len('RG manifest: '):])
+    return None
+
+
+def median(c):
+    c = sorted(c)
+    if not c:
+        return Fraction(0)
+    if len(c) % 2:
+        return Fraction(c[len(c) // 2])
+    return Fraction(c[len(c) // 2 - 1] + c[len(c) // 2], 2)
+
+
+def operations(recs):
+    """The run's operations, in order: (gen_step-built and invoke-built)
+    dicts with verb, targets, invoke_ns, complete_ns, outcome, and 'step'
+    (the gen_step's volume, the generator's count key) for a generator one."""
+    comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
+    slots = {}
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') == 'gen_slot':
+            res = r.get('result') or {}
+            slots[int(res['slot'])] = res['name']
+    snaps, ops, cur, pending_store = {}, [], None, []
+    for r in recs:
+        if r['kind'] == 'observe':
+            verb = r.get('verb')
+            if verb == 'store_pause':
+                for o in pending_store:
+                    o['targets'] = [r['volume']] if r.get('volume') else []
+                pending_store = []
+            if verb == 'gen_step' and r.get('client') == 'gen':
+                res = r.get('result') or {}
+                action = res.get('action', '')
+                if action in OBSERVATIONS:
+                    cur = None
+                    continue
+                p = res.get('params') or {}
+                targets = {r.get('volume')} | {p.get(k) for k in TARGET_ARGS}
+                if action == 'v3_op_restore':
+                    targets.add(snaps.get(p.get('snapshot')))
+                cur = {'verb': action[len('v3_op_'):] if action.startswith('v3_op_') else action, 'targets': targets,
+                       'invoke_ns': r['mono_ns'], 'complete_ns': None, 'outcome': None, 'step': r.get('volume'), 'open': 0, 'calls': 0}
+                ops.append(cur)
+            elif verb in ENDERS:
+                cur = None
+            continue
+        if r['kind'] != 'invoke':
+            continue
+        c = comp.get(r['seq'])
+        args = r.get('args') or {}
+        if r['verb'] == 'snapshot' and c and c['outcome'] == 'ok' and args.get('name'):
+            snaps[args['name']] = r.get('volume')
+        if r['verb'] in FAULT_VERBS or cur is None:
+            proc = str(args.get('process') or '')
+            targets = {r.get('volume')}
+            if proc.startswith('blockvolume:'):
+                targets.add(slots.get(int(proc.split(':', 1)[1])))
+            targets |= {args.get(k) for k in TARGET_ARGS}
+            o = {'verb': r['verb'], 'targets': targets, 'invoke_ns': r['mono_ns'], 'complete_ns': c['mono_ns'] if c else None,
+                 'outcome': c['outcome'] if c else None, 'step': None}
+            if r['verb'] in ('fault_apply', 'fault_restore', 'fault_apply_store', 'fault_restore_store') and str(args.get('fault_key', '')).startswith('store_pause'):
+                pending_store.append(o)
+            ops.append(o)
+            continue
+        cur['targets'] |= {r.get('volume')} | {args.get(k) for k in TARGET_ARGS}
+        cur['calls'] += 1
+        if c is None:
+            cur['open'] += 1
+        else:
+            cur['complete_ns'] = max(cur['complete_ns'] or 0, c['mono_ns'])
+            cur['outcome'] = c['outcome']
+    for o in ops:
+        o['targets'] = sorted(t for t in o['targets'] if t)
+        if o.pop('open', 0):
+            o['complete_ns'] = None
+        o.pop('calls', None)
+    return ops
+
+
+def receipt(recs, excluded):
+    """The normalized receipt, and the manifest checks' own failures."""
+    man = manifest(recs)
+    if man is None:
+        return None, ['no_manifest']
+    steps = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'gen_step' and r.get('client') == 'gen'
+             and (r.get('result') or {}).get('action') not in OBSERVATIONS]
+    origin = steps[0]['mono_ns']
+    start = origin + man['late_start_ns']
+    end_recs = [r['mono_ns'] for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sampling_end']
+    end = end_recs[-1] if end_recs else max(r['mono_ns'] for r in recs)
+    ops = operations(recs)
+    names = {(r.get('result') or {}).get('name') for r in recs if r['kind'] == 'observe' and r.get('verb') == 'gen_slot'}
+    born, gone = {}, {}
+    for o in ops:
+        if o['complete_ns'] is None or o['complete_ns'] > start:
+            continue
+        if o['verb'] == 'create' and o['outcome'] in ('ok', 'unknown'):
+            for t in o['targets']:
+                born.setdefault(t, o['complete_ns'])
+        if o['verb'] == 'restore' and o['outcome'] in ('ok', 'unknown'):
+            for t in o['targets']:
+                if t not in born and t != o['step']:
+                    born[t] = o['complete_ns']   # its target: the source was born before
+        if o['verb'] == 'delete' and o['outcome'] == 'ok':
+            for t in o['targets']:
+                gone[t] = o['complete_ns']
+    population = sorted(n for n in names if n in born and n not in gone)
+    # Each STEADY volume's early rate, from the records.
+    per = {}
+    first = {}
+    for o in ops:
+        if o['step'] is None:
+            continue
+        t = o['invoke_ns'] - origin
+        first.setdefault(o['step'], t)
+        h = t // HOUR
+        per.setdefault(o['step'], {}).setdefault(h, 0)
+        per[o['step']][h] += 1
+    total = {}
+    for r in steps:
+        h = (r['mono_ns'] - origin) // HOUR
+        total[h] = total.get(h, 0) + 1
+    hs = man['settle_start_ns'] // HOUR
+    own = []
+    steady = {}
+    for n, row in man['steady'].items():
+        lo = math.ceil(Fraction(first.get(n, 0) + HOUR, HOUR)) if n in first else None
+        early = median([per.get(n, {}).get(h, 0) for h in range(lo, hs)]) if lo is not None else Fraction(0)
+        if lo is None or [lo, hs] != list(row['early_hours']):
+            own.append('manifest_early_hours')
+        steady[n] = {'rate': row['rate'], 'early_rate': str(early)}
+    budget = BUDGET_SHARE * Fraction(total.get(hs - 1, 0) + total.get(hs - 2, 0), 2)
+    if Fraction(man['budget_per_h']) != budget:
+        own.append('manifest_budget')
+    pool = {}
+    for n in man['pool']:
+        births = [o for o in ops if o['verb'] == 'create' and o['outcome'] == 'ok' and o['targets'] == [n] and o['complete_ns'] is not None]
+        pool[n] = births[0]['complete_ns'] if births else -1
+    rec = {
+        'late_start_ns': start, 'run_end_ns': end, 'planned_end_ns': origin + man['planned_end_ns'],
+        'idle': man['idle'], 'steady': steady, 'pool': pool, 'budget': man['budget_per_h'],
+        'rg_population': population, 'excluded_late_delete': excluded,
+        'dispatched': [{k: o[k] for k in ('verb', 'targets', 'invoke_ns', 'complete_ns', 'outcome')} for o in ops],
+    }
+    return rec, sorted(set(own))
+
+
+def judge(history, checks=None):
+    """The oracle's failures and the manifest checks', together, sorted."""
+    recs = load(history)
+    excluded = None
+    if checks:
+        with open(checks, encoding='utf-8') as f:
+            rg = json.load(f).get('RG') or {}
+        excluded = ((rg.get('coverage') or {}).get('objects') or {}).get('excluded_late_delete')
+    rec, own = receipt(recs, excluded)
+    if rec is None:
+        return own, None
+    return sorted(set(rg_late_oracle.violations(rec)) | set(own)), rec
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('history')
+    ap.add_argument('--checks', help="the checkers' result (checks.json): RG's excluded_late_delete")
+    ap.add_argument('--out', help='write the normalized receipt here')
+    a = ap.parse_args(argv)
+    failures, rec = judge(a.history, a.checks)
+    if a.out and rec is not None:
+        with open(a.out, 'w', encoding='utf-8') as f:
+            json.dump(rec, f)
+    print(json.dumps(failures))
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
