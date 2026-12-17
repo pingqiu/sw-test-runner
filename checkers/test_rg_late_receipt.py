@@ -25,7 +25,7 @@ class Run:
     operation a little after the run's),
     IDLE c (1 an hour until the settle), POOL p (created at 22h30m)."""
 
-    def __init__(self):
+    def __init__(self, quiet=False):
         self.recs, self.seq = [], 0
         self.manifest = {
             'settle_start_ns': 14 * H, 'late_start_ns': 15 * H, 'pool_from_ns': 22 * H, 'planned_end_ns': 24 * H,
@@ -48,6 +48,10 @@ class Run:
             for k, n in enumerate(('a', 'b')):
                 self.op(h * H + (10 + k) * M, 'write', n)
                 self.op(h * H + (40 + k) * M, 'read', n)
+        if quiet:
+            # A quiet tail: no POOL; the manifest says so.
+            self.manifest['tail'], self.manifest['pool'] = 'quiet', []
+            return
         self.op(22 * H + 30 * M, 'create', 'p')
         self.op(22 * H + 35 * M, 'attach', 'p')
         self.op(22 * H + 45 * M, 'write', 'p')
@@ -85,6 +89,43 @@ class Run:
             return failures
 
 
+class QuietTailReceiptTest(unittest.TestCase):
+    """A manifest that says the tail is quiet adds the quiet-tail
+    assertion (quiet_tail.py): from the late window's start to the run's
+    end, only STEADY's single-volume reads and writes; and POOL is empty."""
+
+    def test_a_quiet_tail_gives_no_failure(self):
+        self.assertEqual(Run(quiet=True).judge(), [])
+
+    def test_red_a_late_create_in_a_quiet_tail(self):
+        r = Run(quiet=True)
+        r.op(22 * H + 30 * M, 'create', 'p')
+        self.assertIn('quiet_tail', r.judge())
+
+    def test_red_a_pool_in_a_quiet_tails_manifest(self):
+        r = Run(quiet=True)
+        r.manifest['pool'] = ['p']
+        r.op(22 * H + 30 * M, 'create', 'p')
+        self.assertIn('quiet_tail_pool', r.judge())
+
+    def test_red_a_late_fault_in_a_quiet_tail_and_an_early_one_is_none(self):
+        r = Run(quiet=True)
+        r.op(5 * H, 'fault_apply', '', step=False, args={'fault_key': 'store_pause:weed-filer'})
+        r.op(5 * H + 5, 'fault_restore', '', step=False, args={'fault_key': 'store_pause:weed-filer'})
+        self.assertEqual(r.judge(), [])
+        r.op(20 * H, 'restart', '', step=False, args={'process': 'blockvolume:0'})
+        self.assertIn('quiet_tail', r.judge())
+
+    def test_another_writers_request_is_not_the_generators(self):
+        # The session volume and the steady load run beside the generator
+        # on names it never had (no gen_slot): not its operations.
+        r = Run(quiet=True)
+        r.op(20 * H, 'write', 'sv', step=False)
+        self.assertEqual(r.judge(), [])
+        r.op(20 * H + M, 'write', 'c', step=False)
+        self.assertIn('idle_operation', r.judge())
+
+
 class ReceiptTest(unittest.TestCase):
     def test_a_run_that_keeps_the_partition_gives_no_failure(self):
         self.assertEqual(Run().judge(), [])
@@ -111,11 +152,23 @@ class ReceiptTest(unittest.TestCase):
         r.op(22 * H + 54 * M, 'kill', '', step=False, args={'process': 'blockvolume:2'})
         self.assertIn('idle_operation', r.judge())
 
-    def test_red_a_store_pause_during_an_idle_volumes_operation(self):
+    def test_red_a_shared_store_pause_triggered_from_pool_reaches_every_volume(self):
+        # An unscoped store pause pauses the shared store backend every
+        # volume uses (product checks.json unknown_windows, scope
+        # shared_backend): a POOL operation's pause is on IDLE and STEADY too.
         r = Run()
-        r.op(16 * H, 'fault_apply', '', step=False, args={'fault_key': 'store_pause:weed-filer'})
-        r.rec('observe', 16 * H + 10, verb='store_pause', client='gen', volume='c', result={})
-        self.assertIn('idle_operation', r.judge())
+        for off, verb in ((0, 'fault_apply'), (5, 'fault_restore')):
+            r.op(23 * H + off, verb, '', step=False, args={'fault_key': 'store_pause:weed-filer'})
+        r.rec('observe', 23 * H + 10, verb='store_pause', client='gen', volume='p', result={})
+        f = r.judge()
+        self.assertIn('idle_operation', f)
+        self.assertIn('steady_verb_or_scope', f)
+
+    def test_a_store_pause_naming_its_volumes_reaches_only_them(self):
+        r = Run()
+        r.op(23 * H, 'fault_apply', '', step=False, args={'fault_key': 'store_pause:weed-filer', 'volumes': 'p'})
+        r.op(23 * H + 5, 'fault_restore', '', step=False, args={'fault_key': 'store_pause:weed-filer', 'volumes': 'p'})
+        self.assertEqual(r.judge(), [])
 
     def test_red_a_sweep_read_on_idle_after_its_record(self):
         r = Run()

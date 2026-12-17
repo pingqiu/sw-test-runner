@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -252,77 +253,74 @@ func TestASteadyHourOffItsRateIsNamed(t *testing.T) {
 	}
 }
 
-// From rgPoolLead before the end every late operation that is not STEADY's
-// is on POOL: volumes created then, fresh names; IDLE and STEADY get none of
-// it, and faults are confined to POOL: a holder kill and a kill during an
-// operation name only POOL's holders, an in-operation fault's own operation
-// and a store pause's follow-ups only POOL's volumes, a master outage has no
-// write (the run skips it).
-func TestPoolTakesEveryOtherLateOperation(t *testing.T) {
+// The quiet tail: through the late window and the run's end every
+// operation is a STEADY volume's read or write; no POOL is born; the run
+// holds faults from the settle on (HoldFaults), and no fault path names a
+// target anyway: no holder to kill or kill during an operation, no
+// in-operation fault's own operation, no store pause's follow-ups, no
+// master outage write. The tail and the sweep add none either.
+func TestTheQuietTailHasOnlySteady(t *testing.T) {
 	var at time.Duration
 	g := steadyGen(t, &at)
+	at = 13*time.Hour + 59*time.Minute
+	if g.m.HoldFaults() {
+		t.Fatalf("faults held before the settle")
+	}
+	at = 14 * time.Hour
+	if !g.m.HoldFaults() {
+		t.Fatalf("faults not held in the settle")
+	}
 	at = 15 * time.Hour
 	g.m.phase()
+	for at < 24*time.Hour {
+		o, ok := nextAt(t, g, &at, 5*time.Second)
+		if !ok || observation(o) {
+			continue
+		}
+		if _, steady := g.m.late.quota[o.Volume]; !steady || (o.Action != "v3_op_write" && o.Action != "v3_op_read") {
+			t.Fatalf("late operation at %s: %s %s (forced %q), only STEADY's reads and writes", at, o.Action, o.Volume, o.Forced)
+		}
+	}
+	if len(g.m.late.pool) != 0 {
+		t.Fatalf("POOL %v in a quiet tail", g.m.late.pool)
+	}
+	if !g.m.HoldFaults() {
+		t.Errorf("faults not held at the end")
+	}
 	if ws := g.m.OutageWrites(1); len(ws) != 0 {
 		t.Errorf("outage writes in the late window: %v", ws)
 	}
-	if p, ok := g.m.KillTarget("blockvolume:0"); ok {
-		t.Errorf("a kill in the late window before POOL: %s", p)
-	}
-	at = 22*time.Hour + 2*time.Minute
-	pooled := 0
-	for at < 23*time.Hour+30*time.Minute {
-		o, ok := nextAt(t, g, &at, 5*time.Second)
-		if !ok {
-			continue
-		}
-		if !inScope(g, o) {
-			t.Fatalf("late operation out of scope: %s %s (forced %q)", o.Action, o.Volume, o.Forced)
-		}
-		if g.m.late.pool[o.Volume] != 0 {
-			pooled++
+	for k := 0; k < 4; k++ {
+		if p, ok := g.m.KillTarget(fmt.Sprintf("blockvolume:%d", k)); ok {
+			t.Errorf("a kill in the late window: %s", p)
 		}
 	}
-	if pooled == 0 || len(g.m.late.pool) == 0 {
-		t.Fatalf("no POOL operation: pool %v", g.m.late.pool)
-	}
-	for n, born := range g.m.late.pool {
-		if born < g.m.poolFrom() {
-			t.Errorf("POOL %s born at %s, before %s", n, born, g.m.poolFrom())
+	for _, n := range []string{"g1", "g2", "g3"} {
+		if _, ok := g.m.HolderOf(op("v3_op_write", n, "lbas", "1")); ok {
+			t.Errorf("a kill during an operation on %s", n)
 		}
-	}
-	if p, ok := g.m.KillTarget("blockvolume:0"); ok {
-		k := strings.TrimPrefix(p, "blockvolume:")
-		n := g.m.order[atoi(t, k)]
-		if g.m.late.pool[n] == 0 {
-			t.Errorf("a kill of %s's holder, not POOL's", n)
-		}
-	}
-	if _, ok := g.m.HolderOf(op("v3_op_write", "g3", "lbas", "1")); ok {
-		t.Errorf("a kill during an operation on IDLE g3")
-	}
-	// An in-operation fault's own operation and a store pause's
-	// follow-ups: on POOL only.
-	for _, a := range []string{"v3_op_write", "v3_op_snapshot"} {
-		if o, ok := g.m.TargetOp(a); ok && g.m.late.pool[o.Volume] == 0 {
-			t.Errorf("an in-operation fault's %s on %s, not POOL's", a, o.Volume)
-		}
-	}
-	for _, n := range []string{"g1", "g3"} {
 		if f := g.m.AfterStorePause(op("v3_op_snapshot", n, "name", n+"-s1")); len(f) != 0 {
-			t.Errorf("a store pause's follow-ups on %s, not POOL's: %v", n, f)
+			t.Errorf("a store pause's follow-ups on %s: %v", n, f)
 		}
 	}
-}
-
-func atoi(t *testing.T, s string) int {
-	t.Helper()
-	n := 0
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			t.Fatalf("not a number: %q", s)
+	for _, a := range []string{"v3_op_write", "v3_op_snapshot"} {
+		if o, ok := g.m.TargetOp(a); ok {
+			t.Errorf("an in-operation fault's %s on %s", a, o.Volume)
 		}
-		n = n*10 + int(c-'0')
 	}
-	return n
+	for {
+		o, ok := g.Tail()
+		if !ok {
+			break
+		}
+		if !observation(o) {
+			t.Fatalf("a tail operation in a quiet tail: %s %s (forced %q)", o.Action, o.Volume, o.Forced)
+		}
+		stepAt(g, at, o)
+	}
+	for _, o := range g.m.Sweep() {
+		if _, steady := g.m.late.quota[o.Volume]; !observation(o) && !(steady && o.Action == "v3_op_read") {
+			t.Errorf("a sweep operation in a quiet tail: %s %s", o.Action, o.Volume)
+		}
+	}
 }
