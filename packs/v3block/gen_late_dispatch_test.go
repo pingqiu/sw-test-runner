@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,7 +137,12 @@ func rgDispatchRun(t *testing.T, seed uint64, speed float64, opts ...rgDispatchO
 		}
 	}
 	raw := filepath.Join(dir, "raw-history.jsonl")
-	h, err := tr.OpenHistory(raw)
+	// The history is stamped by the modeled clock (mtNow, kept beside mt
+	// without its lock: the history stamps under its own), so the gen_step
+	// stamps the model counts are the times the history keeps (a record
+	// between calls takes the modeled clock at its seq, as retime gives it).
+	var mtNow atomic.Int64
+	h, err := tr.OpenHistoryClock(raw, mtNow.Load)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,6 +188,7 @@ func rgDispatchRun(t *testing.T, seed uint64, speed float64, opts ...rgDispatchO
 		defer mu.Unlock()
 		if d > 0 {
 			mt += d
+			mtNow.Store(int64(mt))
 			marks = append(marks, dispatchMark{h.NextSeq(), mt})
 		}
 		return nil
@@ -202,6 +209,7 @@ func rgDispatchRun(t *testing.T, seed uint64, speed float64, opts ...rgDispatchO
 			out, err := hf(ctx, actx, a)
 			mu.Lock()
 			mt += time.Duration(c / speed * float64(time.Second))
+			mtNow.Store(int64(mt))
 			s1 := actx.History.NextSeq()
 			params := map[string]string{}
 			for k, v := range a.Params {
