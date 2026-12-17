@@ -28,32 +28,25 @@ share_pinned='  save_to: V:''/share/sw-block-evidence/phase20-t6'
 self=(':(exclude)scripts/public-text-check.sh' ':(exclude)scripts/tests/test_public_text_check.sh')
 
 hit=0
-# report CATEGORY: reads "TREE:PATH:LINE:TEXT" lines, prints PATH:LINE only.
-report() {
-	local cat=$1 line rest path n
-	while IFS= read -r line; do
-		rest=${line#*:}
-		path=${rest%%:*}
-		rest=${rest#*:}
-		n=${rest%%:*}
-		echo "$path:$n: $cat"
-		hit=1
-	done
-}
+tmpf=$(mktemp)
+trap 'rm -f "$tmpf"' EXIT
 
-# scan CATEGORY PATTERN FILTER PATHSPEC...: hits of PATTERN, minus lines
-# whose text equals FILTER exactly (when FILTER is not empty).
+# scan CATEGORY PATTERN FILTER PATHSPEC...: reports each hit of PATTERN as
+# PATH:LINE: CATEGORY, skipping lines whose text equals FILTER exactly (when
+# FILTER is not empty). git grep -z separates the path and the line number
+# with NUL, so a path holding ':' is reported whole.
 scan() {
-	local cat=$1 pat=$2 filter=$3 out rc=0
+	local cat=$1 pat=$2 filter=$3 rc=0 name n text
 	shift 3
-	out=$(git grep -I -n -i -E "$pat" "$tree" -- "$@") || rc=$?
+	git grep -z -I -n -i -E "$pat" "$tree" -- "$@" >"$tmpf" || rc=$?
 	[ "$rc" -le 1 ] || { echo "public-text: git grep failed ($rc)" >&2; exit 2; }
-	[ -n "$out" ] || return 0
-	if [ -n "$filter" ]; then
-		out=$(printf '%s\n' "$out" | awk -v f="$filter" '{ s=$0; sub(/^[^:]*:[^:]*:[0-9]+:/, "", s); if (s != f) print }')
-	fi
-	[ -n "$out" ] || return 0
-	report "$cat" <<<"$out"
+	while IFS= read -r -d '' name && IFS= read -r -d '' n && IFS= read -r text; do
+		if [ -n "$filter" ] && [ "${text%$'\r'}" = "$filter" ]; then
+			continue
+		fi
+		echo "${name#"$tree":}:$n: $cat"
+		hit=1
+	done <"$tmpf"
 }
 
 lab_excl=()
