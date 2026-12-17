@@ -66,20 +66,26 @@ import (
 // shorter than rgMinPlan, none of this applies: the run is the run as
 // before.
 const (
-	rgLateWindow    = 8 * time.Hour                // checkers RG_LATE_H
-	rgQuiet         = rgLateWindow + time.Hour     // the late window, and a margin for the clocks' offset
-	rgSettle        = time.Hour                    // the owed work's hour before the late window
-	rgShortLife     = 2*time.Hour + 30*time.Minute // under RG's 1 h warm-up and 2 h span
-	rgPoolLead      = 2 * time.Hour                // POOL creates from this before the planned end
-	rgClose         = 5 * time.Minute              // the settle's last minutes: STEADY only, faults on POOL only
-	rgGuard         = time.Minute                  // STEADY operations only this far inside each late hour
-	rgMinPlan       = 2 * (rgQuiet + rgSettle)     // a plan with as long an early part as its late phase
-	rgBudgetShare   = 0.8                          // of the recent rate, the STEADY rates together
-	rgWarmup        = time.Hour                    // checkers RG_WARMUP_H
-	rgPaceMax       = time.Minute                  // the longest wait with nothing to draw
-	rgMinSteady     = 2                            // STEADY volumes
-	rgKeepers       = 3                            // volumes kept serving before the settle: STEADY's candidates
-	rgMinEarlyHours = 2                            // full early hours a STEADY volume's rate is a median of
+	rgLateWindow = 8 * time.Hour                // checkers RG_LATE_H
+	rgQuiet      = rgLateWindow + time.Hour     // the late window, and a margin for the clocks' offset
+	rgSettle     = time.Hour                    // the owed work's hour before the late window
+	rgShortLife  = 2*time.Hour + 30*time.Minute // under RG's 1 h warm-up and 2 h span
+	rgPoolLead   = 2 * time.Hour                // POOL creates from this before the planned end (not in a quiet tail)
+	// rgQuietTail: the late window is a quiet tail: only STEADY's paced
+	// reads and writes, no POOL, and the run starts no fault from the
+	// settle on (HoldFaults). A fault on the shared store backend reaches
+	// every volume, so no late fault can be confined to POOL; the late
+	// window's operations other than STEADY's are a later soak's.
+	rgQuietTail     = true
+	rgClose         = 5 * time.Minute          // the settle's last minutes: STEADY only, faults on POOL only
+	rgGuard         = time.Minute              // STEADY operations only this far inside each late hour
+	rgMinPlan       = 2 * (rgQuiet + rgSettle) // a plan with as long an early part as its late phase
+	rgBudgetShare   = 0.8                      // of the recent rate, the STEADY rates together
+	rgWarmup        = time.Hour                // checkers RG_WARMUP_H
+	rgPaceMax       = time.Minute              // the longest wait with nothing to draw
+	rgMinSteady     = 2                        // STEADY volumes
+	rgKeepers       = 3                        // volumes kept serving before the settle: STEADY's candidates
+	rgMinEarlyHours = 2                        // full early hours a STEADY volume's rate is a median of
 )
 
 // The run's phases, by its clock.
@@ -192,7 +198,7 @@ func (m *blockModel) lateDrawable(o GenOp) bool {
 	if _, ok := m.late.quota[o.Volume]; ok {
 		return o.Action == "v3_op_write" || o.Action == "v3_op_read"
 	}
-	if !m.late.frozen || m.elapsed() < m.poolFrom() {
+	if rgQuietTail || !m.late.frozen || m.elapsed() < m.poolFrom() {
 		return false
 	}
 	if o.Action == "v3_op_create" {
@@ -203,6 +209,11 @@ func (m *blockModel) lateDrawable(o GenOp) bool {
 
 // poolFrom is the run's clock from which POOL volumes are created.
 func (m *blockModel) poolFrom() time.Duration { return m.plan - rgPoolLead }
+
+// HoldFaults (randomrun.FaultHolder): in a quiet tail the run starts no
+// fault from the settle on, so a holder killed before it is restarted
+// before the late window and nothing of a fault reaches the late window.
+func (m *blockModel) HoldFaults() bool { return rgQuietTail && m.phaseNow() >= phSettle }
 
 // fresh says n can be born into POOL: unborn, in no set.
 func (m *blockModel) fresh(n string) bool {
@@ -791,6 +802,7 @@ func (m *blockModel) lateManifest() string {
 		"settle_start_ns":     at(m.plan - rgQuiet - rgSettle),
 		"late_start_ns":       at(m.plan - rgQuiet),
 		"pool_from_ns":        at(m.poolFrom()),
+		"tail":                map[bool]string{true: "quiet", false: "pool"}[rgQuietTail],
 		"planned_end_ns":      at(m.plan),
 		"recent_per_h":        fmt.Sprintf("%g", m.late.recent),
 		"budget_per_h":        fmt.Sprintf("%d.%d", m.late.budgetTenths/10, m.late.budgetTenths%10),

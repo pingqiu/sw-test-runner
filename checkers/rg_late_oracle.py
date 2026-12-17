@@ -76,5 +76,3 @@ if __name__ == "__main__":
         failures = violations(json.load(receipt))
     print(json.dumps(failures))
     sys.exit(bool(failures))
-
-

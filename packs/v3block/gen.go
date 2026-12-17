@@ -1924,6 +1924,7 @@ var _ randomrun.BeforeObserver = (*blockModel)(nil)
 
 // RG's late window waits with nothing to draw (gen_late.go Pace).
 var _ randomrun.Pacer = (*blockModel)(nil)
+var _ randomrun.FaultHolder = (*blockModel)(nil)
 
 // Calls issues a write over several lbas one lba per call (the handler
 // records one operation per lba either way), so that every lba's outcome

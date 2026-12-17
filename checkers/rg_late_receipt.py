@@ -17,7 +17,8 @@ counts:
     complete time: the last of them, none while one is open), and every
     other invoke on its own (a fault's: a holder's process by its place in
     the generator's order, the pool then each spare as taken, a
-    store pause's apply and restore by the store_pause record that follows;
+    store fault's apply and restore on every volume, the shared backend's
+    scope, unless the apply names its volumes;
     an outage's writes, the follow-ups, the sweep's reads). A process that
     is no volume's holder (the master) has no target: the oracle sees it
     unscoped;
@@ -30,6 +31,12 @@ counts:
   - the run's end: the sampling's end (resource_sampling_end), else the
     history's end;
   - RG's excluded_late_delete, from the checkers' result.
+
+A manifest that says the tail is quiet adds the quiet-tail assertion
+(quiet_tail.py): from the late window's start to the run's end, only
+STEADY's single-volume reads and writes; and an empty POOL. A request of
+another writer (on names the generator never had: the session's volume, the
+steady load's) is not the generator's and is left out.
 
 It also checks the manifest against the records where the oracle takes the
 manifest's word: each STEADY volume's early hours and the budget (0.8 of the
@@ -44,6 +51,7 @@ from fractions import Fraction
 
 # Beside this file; under python -I its directory is not on the path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import quiet_tail  # noqa: E402
 import rg_late_oracle  # noqa: E402
 
 HOUR = 3600 * 10 ** 9
@@ -51,6 +59,8 @@ OBSERVATIONS = {'v3_op_observe', 'v3_op_healthy', 'v3_op_cut_look'}
 FAULT_VERBS = {'kill', 'restart', 'kill_term', 'kill_cut', 'kill_starting', 'restart_holder', 'fault_apply', 'fault_restore',
                'stop_master', 'fault_apply_net', 'fault_restore_net', 'fault_apply_store', 'fault_restore_store'}
 # Records that end a generator operation's invokes: what follows is not its.
+SHARED_PREFIX, SHARED_SUBJECTS = 'store_pause:', 'volumes'
+EVERY = '*'  # a shared fault's target before the names are known: every volume
 ENDERS = {'gen_step', 'healthy', 'master_outage', 'store_pause', 'gen_sweep', 'fault_kill', 'fault_during', 'gen_coverage'}
 TARGET_ARGS = ('target_volume', 'target', 'source')
 BUDGET_SHARE = Fraction(4, 5)
@@ -92,14 +102,11 @@ def operations(recs):
             n = (r.get('result') or {}).get('name')
             if n and n not in order:
                 order.append(n)
-    snaps, ops, cur, pending_store = {}, [], None, []
+    names = set(order)
+    snaps, ops, cur = {}, [], None
     for r in recs:
         if r['kind'] == 'observe':
             verb = r.get('verb')
-            if verb == 'store_pause':
-                for o in pending_store:
-                    o['targets'] = [r['volume']] if r.get('volume') else []
-                pending_store = []
             if verb == 'gen_step' and r.get('client') == 'gen':
                 res = r.get('result') or {}
                 action = res.get('action', '')
@@ -122,6 +129,12 @@ def operations(recs):
         args = r.get('args') or {}
         if r['verb'] == 'snapshot' and c and c['outcome'] == 'ok' and args.get('name'):
             snaps[args['name']] = r.get('volume')
+        named = {r.get('volume')} | {args.get(k) for k in TARGET_ARGS}
+        if r['verb'] not in FAULT_VERBS and named - {None} and not (named - {None}) & names:
+            # Another writer's request on names the generator never had
+            # (the session's volume, the steady load's): not its, wherever
+            # it falls between the generator's steps.
+            continue
         if r['verb'] in FAULT_VERBS or cur is None:
             proc = str(args.get('process') or '')
             targets = {r.get('volume')}
@@ -131,8 +144,12 @@ def operations(recs):
             targets |= {args.get(k) for k in TARGET_ARGS}
             o = {'verb': r['verb'], 'targets': targets, 'invoke_ns': r['mono_ns'], 'complete_ns': c['mono_ns'] if c else None,
                  'outcome': c['outcome'] if c else None, 'step': None}
-            if r['verb'] in ('fault_apply', 'fault_restore', 'fault_apply_store', 'fault_restore_store') and str(args.get('fault_key', '')).startswith('store_pause'):
-                pending_store.append(o)
+            if str(args.get('fault_key', '')).startswith(SHARED_PREFIX):
+                # A store fault's scope is the shared backend's: every volume,
+                # unless its apply names its volumes (product checks.json
+                # unknown_windows, scope shared_backend, subjects_arg).
+                named = str(args.get(SHARED_SUBJECTS) or '').split()
+                o['targets'] = set(named) if named else {EVERY}
             ops.append(o)
             continue
         cur['targets'] |= {r.get('volume')} | {args.get(k) for k in TARGET_ARGS}
@@ -178,6 +195,10 @@ def receipt(recs, excluded):
             for t in o['targets']:
                 gone[t] = o['complete_ns']
     population = sorted(n for n in names if n in born and n not in gone)
+    every = sorted(set(names) | set(man['idle']) | set(man['steady']) | set(man['pool']))
+    for o in ops:
+        if EVERY in o['targets']:
+            o['targets'] = every
     # Each STEADY volume's early rate, from the records.
     per = {}
     first = {}
@@ -229,7 +250,16 @@ def judge(history, checks=None):
     rec, own = receipt(recs, excluded)
     if rec is None:
         return own, None
-    return sorted(set(rg_late_oracle.violations(rec)) | set(own)), rec
+    failures = set(rg_late_oracle.violations(rec)) | set(own)
+    if manifest(recs).get('tail') == 'quiet':
+        # A quiet tail: only STEADY's reads and writes from the late
+        # window's start to the run's end (quiet_tail.py), and no POOL.
+        rec['quiet_tail_forbidden'] = len(quiet_tail.violations(rec))
+        if rec['quiet_tail_forbidden']:
+            failures.add('quiet_tail')
+        if rec['pool']:
+            failures.add('quiet_tail_pool')
+    return sorted(failures), rec
 
 
 def main(argv=None):
