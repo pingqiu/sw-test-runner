@@ -15,7 +15,8 @@ counts:
     observation) with every invoke it made (its targets: the volumes its
     step and its records name, a restore's source by its snapshot; its
     complete time: the last of them, none while one is open), and every
-    other invoke on its own (a fault's: a holder's process by its slot, a
+    other invoke on its own (a fault's: a holder's process by its place in
+    the generator's order, the pool then each spare as taken, a
     store pause's apply and restore by the store_pause record that follows;
     an outage's writes, the follow-ups, the sweep's reads). A process that
     is no volume's holder (the master) has no target: the oracle sees it
@@ -83,11 +84,14 @@ def operations(recs):
     dicts with verb, targets, invoke_ns, complete_ns, outcome, and 'step'
     (the gen_step's volume, the generator's count key) for a generator one."""
     comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
-    slots = {}
+    # A holder process blockvolume:<i> is the generator's i-th name: the
+    # pool, then each spare as it took a slot (its first gen_slot record).
+    order = []
     for r in recs:
         if r['kind'] == 'observe' and r.get('verb') == 'gen_slot':
-            res = r.get('result') or {}
-            slots[int(res['slot'])] = res['name']
+            n = (r.get('result') or {}).get('name')
+            if n and n not in order:
+                order.append(n)
     snaps, ops, cur, pending_store = {}, [], None, []
     for r in recs:
         if r['kind'] == 'observe':
@@ -122,7 +126,8 @@ def operations(recs):
             proc = str(args.get('process') or '')
             targets = {r.get('volume')}
             if proc.startswith('blockvolume:'):
-                targets.add(slots.get(int(proc.split(':', 1)[1])))
+                i = int(proc.split(':', 1)[1])
+                targets.add(order[i] if i < len(order) else None)
             targets |= {args.get(k) for k in TARGET_ARGS}
             o = {'verb': r['verb'], 'targets': targets, 'invoke_ns': r['mono_ns'], 'complete_ns': c['mono_ns'] if c else None,
                  'outcome': c['outcome'] if c else None, 'step': None}

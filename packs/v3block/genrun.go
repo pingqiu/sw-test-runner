@@ -438,6 +438,10 @@ func (m *blockModel) AfterStorePause(o GenOp) []GenOp {
 	if v == nil || v.awaitObs { // a kept busy delete's volume: observed first (observeAfterBusy)
 		return nil
 	}
+	if !m.tailScope(o.Volume) { // RG's late window (gen_late.go): POOL's only
+		m.late.faultHeld++
+		return nil
+	}
 	var out []GenOp
 	if len(v.snaps) < MaxSnapshots-1 {
 		out = append(out, op("v3_op_snapshot", o.Volume, "name", fmt.Sprintf("%s-after%d", o.Volume, o.No)))
@@ -467,6 +471,9 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 	for _, n := range m.order {
 		v := m.vols[n]
 		if v.state != stServing || v.fenced || v.killed || v.awaitObs {
+			continue
+		}
+		if !m.tailScope(n) { // RG's late window (gen_late.go): POOL's only
 			continue
 		}
 		if m.held(v) {

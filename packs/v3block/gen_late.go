@@ -719,6 +719,7 @@ type lateState struct {
 	keepers       []string        // volumes kept serving before the settle (keeperNext)
 	keeperTried   map[string]bool // a keeper's create or attach not answered ok
 	keeperHeld    int             // draws held off a keeper
+	faultHeld     int             // a store pause's follow-ups held off a volume out of scope
 	idle          map[string]bool
 	pool          map[string]time.Duration // POOL: each volume's birth on the run's clock
 	poolOrder     []string
@@ -809,8 +810,8 @@ func (m *blockModel) lateNotes() []string {
 	if m.elapsed == nil || m.plan <= 0 {
 		return nil
 	}
-	out := []string{fmt.Sprintf("RG late window: an ordinary candidate withheld %d times in the settle and late window, a forced operation %d times and a tail operation %d times out of scope, a delete %d times (the tail's %d) while its volume was old enough for RG to judge (%s); %d waits (%s) with nothing to draw; STEADY owed with no read or write %d times; %d owed operations ran in scope off POOL; %d master outages skipped",
-		m.late.held, m.late.outHeld, m.late.tailHeld, m.late.quietHeld, m.late.tailQuietHeld, rgShortLife, m.late.waits, m.late.waited.Truncate(time.Second), m.late.steadyNoCand, m.late.owed, m.late.outageSkipped)}
+	out := []string{fmt.Sprintf("RG late window: an ordinary candidate withheld %d times in the settle and late window, a forced operation %d times and a tail operation %d times out of scope, a delete %d times (the tail's %d) while its volume was old enough for RG to judge (%s); %d waits (%s) with nothing to draw; STEADY owed with no read or write %d times; %d owed operations ran in scope off POOL; %d master outages skipped; a store pause's follow-ups held %d times",
+		m.late.held, m.late.outHeld, m.late.tailHeld, m.late.quietHeld, m.late.tailQuietHeld, rgShortLife, m.late.waits, m.late.waited.Truncate(time.Second), m.late.steadyNoCand, m.late.owed, m.late.outageSkipped, m.late.faultHeld)}
 	if !m.late.frozen {
 		return out
 	}
